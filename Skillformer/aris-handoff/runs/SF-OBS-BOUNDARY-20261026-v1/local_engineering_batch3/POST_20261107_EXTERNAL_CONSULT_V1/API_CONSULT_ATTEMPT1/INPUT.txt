@@ -1,0 +1,2293 @@
+===== PROMPT CONSULT_PROMPT_V1.md (sha256 cbd847b515c91436a95d248a697fb06c77ddbd483234df87f06c9b14dbbdbed2) =====
+# External research review request: raw-waypoint training instability in a preregistered study
+
+Please act as a senior ML reviewer (NeurIPS/ICML level). Start from the assumption that the work is broken somewhere — your job is to find where. Be adversarial. Trust nothing the author tells you — verify everything yourself against the attached raw evidence and source code.
+
+The author of the attached diagnosis and option drafts is a Claude model (Anthropic) working with a Codex executor (OpenAI). You are asked as an independent cross-family reviewer. The author has a tentative preference (stated in one attached review); do not defer to it.
+
+## Context
+
+- Preregistered study (contract `SF-OBS-BOUNDARY-20261026-v1`, attached). Confirmatory claims are **relative comparisons between heads** (raw waypoint regression vs. output-only decoding through a frozen trajectory VAE decoder, plus a joint head) on a shared "native" Wayformer-style backbone re-implemented from captured original source.
+- Before the confirmatory grid, an A4 calibration pilot must train one raw-waypoint run and one output-only run (seed 1001, lr 3e-4, H = 19,200 updates, batch 32, AdamW wd 1e-4 eps 1e-4, OneCycleLR per step with default pct_start 0.3, grad clip L2 = 5.0, fp32) to choose the shared update count U. The registered U rule needs both calibration curves.
+- The raw-waypoint calibration has now failed twice:
+  1. A diagnostic run diverged in the OneCycle decay phase: recurring gradient-norm spikes from step ~12,300 (lr ≈ 1.6e-4), an episode up to 8e15, partial recovery, then a total-norm overflow to inf at step 14,676 (lr ≈ 7.6e-5) with every gradient element still finite. The registered `error_if_nonfinite=True` made it fatal.
+  2. After an approved amendment aligning non-finite handling with the original Lightning behaviour (overflowing total norm → gradients scaled to zero, optimizer and scheduler still step; non-finite element → fail-stop), the rerun zeroed 1,087 steps and then failed at step 9,560 (lr ≈ 2.45e-4) on a non-finite gradient element.
+- A fixed-snapshot replay from step 14,400 (same batches) did **not** deterministically reproduce the explosion: dropout off gave no spikes; 3 of 4 dropout-on seeds gave recovering spikes; one seed gave a sustained 1e12 episode. Observed spikes were single-sample events concentrated in the interaction Fourier embedding (learnable frequencies) and the first two encoder attention blocks. Roadgraph attention logits sit around 4.4e4 at all times (unnormalised metric inputs). A CUDA fp32/fp64 health check exceeded its threshold, so precision is undetermined.
+- A source audit found the native implementation faithful to the captured original in input scaling, learnable Fourier frequencies, dropout and masks. The registered training recipe differs from the original in OneCycle cadence/peak, batch size and TF32 setting (registered deliberately earlier).
+- Preregistration constraints: one retry for infrastructure failures only, "never because of results"; every grid trial, failed or not, counts against the budget; the raw grid is lr ∈ {1e-4, 3e-4, 1e-3} × 3 seeds with LR selected by mean V0 ADE; "failed required jobs" make a confirmatory contrast indeterminate.
+- The user has already decided to adopt Option A (persist the best V0 checkpoint and curve at every validation, allow U from the common certified prefix). The open decision is whether to add a stabilising change, and which.
+
+Pending evidence: the per-event log of the 1,087 zeroed steps (first overflow step, frequency, top-10 parameters per event) will be retrieved separately; it is **not** included here. Say how your recommendation would change depending on what that log shows.
+
+## Questions
+
+1. What is the most likely mechanism of the instability, given the evidence? Which parts of the attached diagnosis are unsupported or wrong?
+2. Evaluate each candidate as a stabilising change for this study: B (per-epoch OneCycle with 2× peak), C (fp64 total-norm reduction), freezing the learnable Fourier frequencies, normalising input coordinates, lowering the learning rate or per-module learning rates, QK-normalisation or similar attention fixes, and any other option you consider better. For each: expected effectiveness, departure from the original, implementation risk.
+3. For each candidate, how would it affect the validity of the confirmatory **relative** comparisons between heads, and what must be disclosed? Could it affect heads differently?
+4. What is the minimal, defensible protocol change you would recommend? Or would you recommend no stabiliser (Option A only)? Justify against the risk that raw trials fail more often than output-only trials and confound the comparison.
+5. What cheap evidence (ideally from the pending zeroed-step log or a short targeted run) would best discriminate between the candidates before committing?
+
+=== SCOPE LIMITS (these bound what you PROPOSE, never what you look for) ===
+Report anything that is actually wrong. Keep proposals within this study: do not propose changing the research question, confirmatory hypotheses, data roles or the test split. Do not grade the author's process; assess the science and the evidence.
+
+## Output
+
+Answer in Chinese. Structure: (1) mechanism assessment, (2) per-candidate table, (3) effects on conclusions, (4) recommendation with conditions on the pending log, (5) discriminating evidence. Mark every claim as either verified against the attached files or your judgement.
+
+
+===== FILE research_contract.md (sha256 7889bf9af8e8760266f991658c8479226a122c2e30ef2feb7cc7ad66bf674354) =====
+# 冻结实验合同：观测减少时冻结轨迹先验的适用边界
+
+合同 ID：`SF-OBS-BOUNDARY-20261026-v1`。
+
+状态：`CORE_FROZEN / PREEXECUTION_PARAMETERS_PENDING`。这是对用户指定的 ResearchStudio 方案的执行约束化整理，不是已验证结论、独立复审或实验启动许可。正式 S1–S9 结果为空；获准的工程 smoke 另记在 pilot，不作为主张证据。
+
+## 1. 来源、优先顺序与变更规则
+
+科学来源是末尾链接的 ResearchStudio 原提案，及原输出目录的 `provenance/FINAL_CANDIDATE.json`、`REVISION_RECORD.json`。原提案状态为一次有界修订后尚未独立复审。主提案 SHA-256：`66fac3920431b48e46e69615bfe5005166bd8180bb60da32435dd95c8e56e006`。
+
+本合同保留原科学承诺；新增内容仅为执行顺序、变更治理、来源核验和本地工程接入约束。ARIS 是执行方法，不能以其默认流程替换本合同。来源之间若有实质冲突，记录冲突并停止依赖该冲突的判定，不能悄悄选对正结果更有利的解释。
+
+以下是冻结核心：研究问题、估计对象、三个 q、三个 head、四个数据角色、六种条件动作、native 投影、主指标、必需证据、证伪规则、主张边界。执行者不得自行更改。
+
+尚未给定的数值参数登记在 `../../config/preregistration.json`。未来已获授权的执行者可以依据 D0 输入结构、V0、计算吞吐和可用预算完成这些参数；须写明依据并在首次 B 结果读取前冻结。测试前完成空字段不是改题，也不需要逐项重复申请许可。依据不能来自 B 指标、B 未来或历史结果中的成功子集。
+
+冻结核心的修改须由用户明确决定，以新版本合同保存；保留旧版本、提出者、理由、变更清单、当时已经看过哪些结果。若已看 B 再改变选择，必须标为探索性，并使用新的独立 B 才能重新作确认性检验。发现实现 bug 可修复并登记受影响的所有 run；不能只重跑有利 arm。任何实质改变学习/评估定义的“bug fix”仍须按协议修订处理。
+
+所有结果写到独立报告和 tracker，不通过改写本合同的假设来配合结果。ARIS 模板中“随训练更新合同”的规则仅适用于状态引用，不适用于冻结核心。
+
+## 2. Selected Idea / 研究问题
+
+在同一个冻结轨迹 codec、同一未来轨迹总体和一致训练预算下，减少可见场景信息，是否使冻结 decoder 输出接口相对 raw waypoint 单输出模型的 ADE 优势发生符号反转？条件单元与原始输入实验能否为“固定 decoder 难以表达适当的条件折中动作”提供有限支持？
+
+这是有限训练、固定总体下的开环单条自车轨迹预测研究。不是新 predictor/新 skill 字典，不是受限 Bayes 最优风险优于无限制风险的命题，不研究闭环安全，不恢复真实场景的全部反事实未来，不声称发现新的均值几何定理。
+
+## 3. Core Claims / 待检验主张
+
+**C1：经验优势反转。** 对预先固定的公共有效 B 记录，
+
+`Δ_q = mean_B ADE(output_only_frozen_D_q(X),Y) - mean_B ADE(raw_q(X),Y)`。
+
+预测为完整观测 `Δ_full < 0`，在预先指定的减少观测条件 `Δ_q > 0`。三个 q 都必须运行、报告。原方案没有完全规定“减少观测”按其中一个条件还是两个条件联合检验；执行者必须测试前登记目标对比及多重比较规则，不得看 B 后挑发生反转的条件。不可事后要求未承诺的单调性，也不能用相对百分比替换米单位主结果。
+
+**C2：有限机制支持。** 在 V/R 控制后，高 G 单元应有更大的 B 上 `ADE(p,Y)-ADE(b,Y)`；latent 平均 sham 不应复现该特异恢复；ADE 同目标 `v/u` 对照以及 native raw 配对投影须给出一致证据。任何单项相关性或有限数值反演都不足以证明全局不可达或唯一因果机制。
+
+C1、C2 分别报告。特别地：ADE 同目标对照不支持机制时撤回 C2，不自动抹掉已满足其余要求的 C1 经验现象。执行完整性、科学支持和论文发表状态是三个不同字段。
+
+## 4. 固定对象与观测条件
+
+- `Y ∈ R^(30×2)`，未来 3 秒，米单位，自车局部坐标；heading 不进入 xy 主评分。
+- 固定 VAE posterior mean encoder `μ`、decoder `D: R^8 → R^(30×2)`；同一 codec 在所有 q 中一致，冻结权重且使用确定的评估模式。
+- `q_full`：完整允许的 agents/matrix 输入。
+- `q_ego_map`：移除所有非自车参与者，保留 ego 历史、地图和当前坐标锚点。
+- `q_ego_only`：再移除地图，仅保留 ego 历史与当前坐标锚点。
+- 每个 q 在训练、验证、校准与测试时一致使用；不能把只在测试时输入缺失的失配叫作本结论。
+- 同一记录 ID、Y、单位、坐标、时间戳与固定 codec 保证重建参考不随 q 变化。这是设计检查，不能申报为研究发现。
+- 删除信息要同时处理数值、token 与 attention 可见性。record/log/track/agent token 可用于连接与审计，不能作为分组特征或泄漏渠道。当前本地增加了 `agent_tokens`，须特别检查其用途。
+
+多个 codec 只作为预先登记的稳健性复核；每个 codec 内各 q 配对。不能从 B 挑最好 codec，也不能把同次训练的 last/best 文件称作独立训练复核。
+
+## 5. Experiment Design / 数据合同
+
+划分单位为经过元数据核验的完整父日志/录制，不是 scene token、DB 片段或滑窗。四角色父日志互斥，所有角色使用可追溯的清单；同一录制的不同 DB 片段不能跨角色。需登记非重叠评估窗口和重复记录处理规则。
+
+| 集合 | 允许用途 | 禁止用途 |
+|---|---|---|
+| D0 | codec 拟合、native 训练、所有归一化统计；条件分组只读 X | 用 Y 选分组边界或成功阈值 |
+| V0 | codec 选择、native 调参与 checkpoint 选择、solver 调参 | 把这些共享验证用途称为独立证据；无界加预算 |
+| A | 各 cell 动作拟合、校准 posterior 统计、G/V/R 分层与占用 | codec/native 拟合或选择 |
+| B | 所有相关选择冻结后的独立评分 | 训练、调参、选择、阈值搜索、起点构造、提前停止 |
+
+每个 codec、scene checkpoint、z 统计、缓存均有来源账本。旧文件的存在、文件名 train/val、hash 相同，都不能证明历史训练未触及 A/B。无法补证时：旧权重只允许用于标注为探索/兼容性的检查；确认性实验须在 D0/V0 重新建立可追溯 codec/native 训练，或找到来源足够的独立资产。绝不把来源未知解释成已证明发生泄漏。
+
+本地 `mini_training_assets_v1` 明确保留 100 父日志的历史排除合同，且该面板结果已观察。本线继承其不得训练/开发/调参/估计统计的限制；不得将这些日志重新包装为未观察的 B。已存在的其它诊断结果同样不能静默成为新确认性证据。最终依据元数据登记历史接触范围，当前未证明剩余数据足以支持四角色。
+
+若使用 cross-fitting，必须测试前登记 folds；逐 fold 重拟合 A 动作与校准统计，D0/V0 与各评估 fold 分离。不能在看完原 B 后把 A/B 互换以制造“新测试”。
+
+## 6. 条件单元
+
+只用 D0 的 X 拟合 `c_q(X)`。先按 ego 建组，再按地图细分，最后按邻居细分，形成嵌套层级；分别对应 ego_only、ego_map、full。规范邻居顺序，移除身份标记，按有效 mask 填充，用 D0 统计量标准化。
+
+`K_E/K_M/K_N/n_min`、特征选择及确定规则在 B 指标前冻结；依据只允许输入结构/中心稳定性与测试前校准占用。B 的输入可由冻结规则分配 cell、检查样本有效性，但不得用于调 K、n_min 或重拟合中心。
+
+在比较前冻结所有 q/arm 的公共有效记录与排除原因。不得根据某 arm 的误差筛选记录。solver 不确定性须另报覆盖率与共同有效子集；若报告子集结果，不替代全总体结论。人工 cell 是粗化任务，不能称为对真实条件分布的精确恢复。
+
+## 7. 六种校准动作与目标
+
+在同一 A 单元 c、同一校准样本上拟合，输出均为 `[30,2]`：
+
+| 动作 | 定义/目标 | 必须保留的解释 |
+|---|---|---|
+| a | `mean_A(Y | c)` | 输出空间原未来均值 |
+| b | `mean_A(D(μ(Y)) | c)` | 先重建再平均；可能仍落在 D 范围内 |
+| p | `D(z)`，多起点最小化 `||D(z)-a||_F²/H` | 最好已达平方投影；非全局最优证书 |
+| s | `D(mean_A μ(Y | c))` | latent 平均 sham |
+| u | 不受输出范围限制，最小化 `mean_A ADE(u,Y | c)` | 逐时间点二维几何中位数；不是坐标均值或逐坐标中位数 |
+| v | `D(z)`，最小化与 u 完全相同的 A 上 ADE | 最好已达受限 ADE 动作；非全局受限最优 |
+
+`G_c=||p-a||_F²/H`，`V_c=mean_A ||Y-a||_F²/H`，`R_c=mean_A ||D(μ(Y))-Y||_F²/H`，单位均为平方米。另保留向量偏差 `b-a`，不能认为控制标量 R 就消除了偏差方向。
+
+所有动作只在 A 拟合；在相同 B 记录按同权重评分。`D(μ(Y_B))` 只能在允许的离线重建参考评分中计算，不是可部署预测器，不得进入任何测试预测或初始化。
+
+## 8. 求解器合同
+
+冻结 D 参数、允许对 z 求导。p、v 使用同一单元起点池：该单元全部 `n_c` 个 A posterior means、其均值、`μ(a_c)` 与 R 个固定 Gaussian 起点。总数 `n_c+R+2`，并记录实际去重数；R 不是总 restart 数。不得为节约成本静默丢弃校准起点。
+
+比较一阶与拟牛顿优化族。步长、迭代上限、容差、Gaussian 分布及 seeds、加大搜索的稳定性阶梯，均在 V0 固定。不得加人为 latent support box 来制造不可达。
+
+记录每个起点、目标值、迭代/停止原因、最佳已达结果及稳定性。投影失败、较强 solver 改变结论、v/u 数值求解未解决时标 `indeterminate`；不得只删除失败记录或用“loss 小”宣称全局最优。
+
+native raw 预测 r 的投影使用平方目标 `||D(z)-r||_F²/H`，起点仅为 `μ(r)`、A 的全局 posterior mean 均值、R 个固定 Gaussian 起点，总数 R+2。不能用当前 `Y_B`、`μ(Y_B)` 或 B 结果选起点。预测与投影产物冻结后再读 Y 评分。
+
+## 9. Baselines / 原始输入训练合同
+
+三个 q × 以下三个 head 均为必需项，共享场景骨干、D0/V0 记录、配对 seeds 与登记的搜索预算：
+
+| Head | 训练目标 | 地位 |
+|---|---|---|
+| joint_original | latent MSE + λ_traj × trajectory SmoothL1 | 原项目复核；显式记录 use_z_norm，保留 False 默认与归一化选项 |
+| output_only_frozen_D | `D(h_q(X))` 对 Y 的 mean SmoothL1 | 主比较受限 arm |
+| raw_waypoint | 直接 `[30,2]` 对 Y 的完全相同 SmoothL1/beta/reduction/单位 | 主比较 raw arm |
+
+主比较两臂统一按 V0 的记录加权 ADE 选择 checkpoint 与超参数。原训练入口的 val_loss 和动态时间 seed 需要在新入口中受控替换。所有试验（包括失败试验）计入预算，登记各臂网格、训练更新量、参数量和 FLOPs；同骨干不等于精确等容量/等算力。
+
+本地 class 的 `use_z_norm` 默认 False，但现有 JSON 为 True；文件名 `skill_only` 不证明 latent-only loss。既有源码已经有 trajectory loss 和 VAE Jacobian 正则，不得将其作为新增贡献。
+
+将同一个 raw 模型的预测实际替换为固定 D 的投影输出并评分；该配对中保持场景编码器不变。仅比较两个 learned encoder 或附加 latent 误差标签，不能代替 native 配对投影。
+
+## 10. 指标、统计与结果公开
+
+主指标 ADE（米）；FDE（米）和 `mean_t ||error_t||_2²`（平方米）为次指标。平方位移按 H 除，不默默再除 xy 维度。训练 SmoothL1 与评估 ADE 角色不同，不能互换。
+
+同时报告 a→p、a→b、p→b、sham 与 `ADE(v,Y)-ADE(u,Y)`；“改善”正负方向在实现中显式定义并测试。高/低 G 只用 A quantile；在 V/R 层内比较，并报告连续关系、计数及偏差。G 全并列、有效 cell 不足或全部求解不确定时，结果无信息，不能用 B 误差拆分平局。
+
+估计量为记录加权；重采样单位为完整日志。日志 bootstrap 每次仍按记录数计算均值，不能改为日志均值的等权平均。跨 seed/codec 的配对方式、区间算法/置信水平/重采样数、多个减少观测对比的处理均测试前登记。重叠窗不得冒充独立样本。
+
+必须保留逐记录输出、记录与父日志 ID、q/head/seed/codec、训练与投影设置、全部失败和排除量、区间及原始日志。报告不确定性，不能凭一个有利 seed 或单个 checkpoint 的点估计宣布支持；也不能凭一个跨零区间宣称理论已被证明为假。
+
+不引入任意“至少提升 X%”成功门槛。原方案定性处置尚需预先数值化的部分（如求解稳定容差）只可在 V0/精度依据下确定，结果无信息时应保留不确定。
+
+## 11. S9 证伪与主张判定
+
+按原方案保留下列条件：
+
+1. 未出现预先预测的 ADE 优势符号反转，不能保留中心正向结论。
+2. 合理且预先登记的 output-only 调参消除了反转，或只在单一调优配置成立，不能保留中心正向结论。
+3. G 在 V/R 之外不能对应选择性恢复，或 sham 复现被宣称特异的恢复，不能保留中心正向结论。
+4. 更强反演消除了效应，或结论依赖未收敛投影，不能保留中心正向结论。
+5. 只在人工 cell 出现，无法在原始输入和配对投影复现，不能保留中心正向结论。
+6. 排除解释只依靠平方均值动作选择、未获 ADE 同目标 u/v 支持，撤回 C2；这一条本身不自动否定已满足其它证据要求的 C1。
+
+对前五项需区分“有效实验得到反向/不支持证据”和“样本/数值精度不足”。无可用公共总体、来源不清、关键实验缺失、solver 未解决或精度不足，标“不确定/不可执行”，不能硬判支持，也不能把工程失败当理论证伪。
+
+最终主张状态仅为 `limited_support`（获得有限支持）、`not_supported`（未获支持）、`indeterminate`（不确定），附每条所用 run、证据与缺项。C1 与 C2 分开填写。不得自动产生“新颖性通过”“会议录用”“安全性改善”等证书。
+
+## 12. 资源、执行权限与阶段边界
+
+当前用户授权：本合同与交接文档编写、ARIS 和本地工程只读审计；随后明确本机 GPU 空闲、可以用 mini 做小规模 pilot。本轮先做最多 32 条缓存记录、单进程最多 300 秒的环境/数据身份/codec 检查。正式多轮训练、GPU 租赁、外部 reviewer API 预算仍未给定。当前机器只读查询为 RTX 4050 Laptop、6141 MiB 显存，不等于 80GB 设备，也未证明足以完整运行。
+
+用户另提供实验室 RTX 5090 服务器和完整 nuPlan 数据可用。数据策略是 mini 先验证工程和数值流程，再按四角色、cell 占用和评估精度需求，从完整数据池选择足量子集；不要求全量训练。pilot 所读取的数据与历史接触范围要登记，不能将已观察日志作为未观察的正式 B。服务器入口和实际资源限制待后续登记。
+
+原提案 0.25–2 与 12–40 GPU-days 是 80GB 级设备的工程占位，且未计全新增 ADE 对照；不能当作用户预算、可行性实测或转换到此 GPU 的时长承诺。
+
+后续执行前登记 job 数、S/C/J、全部 solver 起点与稳定性阶梯、单任务及总时限、GPU-hours、磁盘上限、并发、重试次数、后端和费用上限。外部模型/API 与 GPU 费用分别登记；现有订阅模型的交互不等于新增付费 API 获批。无预算的昂贵阶段不得自动启动。
+
+本线输出使用独立路径和唯一 run ID，不能覆盖现有 `output/` 或历史实验。数据/权重只读挂载或等效隔离；不使用 `git add -A` 自动上传原工作区。核实成果持久化前不得销毁远程实例。
+
+ARIS 原生队列的 `completed/stuck` 与 expected_output 文件存在均不是本协议的阶段验收。必须检查退出状态、最终产物完整性与正确 run/config，必需上游失败则阻断下游；预算和超时须由实际执行层落实。
+
+## 13. 必需交付、恢复与停止
+
+实现清单见 `../../refine-logs/EXPERIMENT_PLAN.md`。一次完整交付至少包含四角色清单/来源账本、观测/分组证据、六动作、投影轨迹、三个 head 的所有 q 配对结果、统计报告、失败/排除报告及 S9 结论。pilot 仅完成部分时，明确写“证据不完整”。
+
+每次恢复先读本合同、冻结参数、tracker 和最近运行记录；检查已完成产物，避免重复跑。监控只判任务是否运行/失败/完成，不因超时或审稿分数更改科学结论。无限重试、自动扩大网格、自动改题和自动写正向论文都不在本合同范围。
+
+新问题或额外消融写单独建议，不能自动并入确认性计划。负结果保存，资料不足列出具体缺口；不能为了凑论文增加多模态、闭环、安全或通信模块。
+
+## 14. 本合同的实际约束能力
+
+合同、参数登记与封存清单提供可审计的行为约束和改动检测，不是操作系统沙箱。执行者若可读 B 或可改全部文件，文档本身不能技术上阻止违规。正式自动化需要按角色控制读取与运行范围；当前没有实现这些技术隔离。
+
+来源：[ResearchStudio 原提案](../../../researchstudio_2026_10_24_v0_1/generated/RESEARCH_PROPOSAL.zh.md)、[本地核对](../../audit/LOCAL_PROJECT_INVENTORY.zh.md)、[ARIS 审计](../../audit/ARIS_SECURITY_AUDIT.zh.md)。
+
+
+
+===== FILE PREREG_EXCERPT_V1.json (sha256 435f97014a4ffa7cf0f72d3feb7c0558e2843324c506cba68e43e8488f8f8131) =====
+{
+ "training_updates_optimizer_scheduler_precision": {
+  "status": "RULE_REGISTERED_VALUES_PENDING_EVIDENCE",
+  "decision": {
+   "optimizer": "AdamW weight_decay 1e-4 eps 1e-4",
+   "scheduler": "OneCycleLR with max_lr equal to the grid learning rate",
+   "gradient_clip": 5.0,
+   "nonfinite_step_handling": {
+    "rule_id": "LIGHTNING_TOTAL_NORM_OVERFLOW_V1",
+    "nonfinite_loss": "FAIL_STOP",
+    "nonfinite_gradient_element": "FAIL_STOP_BEFORE_CLIP",
+    "all_elements_finite": "clip_grad_norm_(params, 5.0, error_if_nonfinite=False)",
+    "positive_infinite_total_norm": "ZERO_GRADIENTS_AND_ADVANCE_OPTIMIZER_AND_SCHEDULER",
+    "zeroed_step_evidence": "update, preclip total norm, top 10 preclip parameter L2 norms, final count",
+    "scope": "all S6 grid arms and future registered norm-5 training, including A4 raw and output_only"
+   },
+   "precision": "fp32",
+   "batch_size": 32,
+   "updates_U": "identical for all arms; the smallest U at which both A4 calibration runs improve V0 ADE by less than 1% over the last 25% of updates, capped by the stage-2 budget",
+   "validation": "V0 evaluation every U/20 updates; checkpoint with the lowest V0 record-weighted ADE",
+   "seed_and_selection_controls": "explicit seeds; the original dynamic time seed and mixed val_loss selection are replaced"
+  },
+  "basis": "throughput and convergence are measured on D0/V0 only; fp32 avoids precision confounds with the frozen decoder",
+  "proposal_items": [
+   "D3"
+  ],
+  "pending": "U from the authorized A4 calibration pilot"
+ },
+ "search_grid_each_head_and_equal_budget": {
+  "status": "REGISTERED",
+  "decision": {
+   "learning_rates": {
+    "raw_waypoint": [
+     0.0001,
+     0.0003,
+     0.001
+    ],
+    "output_only_frozen_D": [
+     0.0001,
+     0.0003,
+     0.001
+    ],
+    "joint_original": [
+     0.0003
+    ]
+   },
+   "equal_budget": "both main arms run the same number of trials (3 learning rates x 3 seeds) with the same update count U; every trial, failed or not, counts against the budget",
+   "selection": "for each (q, head, codec) choose the learning rate with the lowest mean V0 record-weighted ADE over the three seeds; all seeds use that learning rate in the primary analysis",
+   "sensitivity_falsification_2": {
+    "pairs": "each output_only learning-rate run (its own best V0 checkpoint) paired with the V0-selected raw run, scored on B; inference only, never selection",
+    "rule_2a": "if any output_only learning rate gives a Delta_ego_only point estimate <= 0, C1 cannot be limited_support; if that interval lies entirely below 0, C1 is not_supported",
+    "rule_2b": "the reversal pattern (Delta_full < 0 and Delta_ego_only > 0 point estimates) must hold for at least 2 learning rates of the grid actually run"
+   },
+   "budget_fallback_order": [
+    "drop codec-2",
+    "shrink both main-arm grids to [3e-4, 1e-3]",
+    "otherwise do not start and ask the user for more budget; never reduce seeds or cut U below convergence"
+   ],
+   "budget_fallback_timing": "every fallback step is applied only before any confirmatory training starts"
+  },
+  "basis": "contract falsification condition 2 needs a preregistered grid; learning rate is the least contestable knob for both output interfaces; joint_original is a replication arm",
+  "proposal_items": [
+   "D2"
+  ],
+  "pending": "final grid size depends on the stage-2 budget fallback, decided before any confirmatory training"
+ },
+ "contrast_indeterminate_rule": "everything else, including intervals crossing 0, seed disagreement, non-finite predictions above 1%, or failed required jobs",
+ "retry_limit": null,
+ "formal_compute_job_time_storage_retry_limits": {
+  "status": "PLANNED_PENDING_USER_AUTHORIZATION",
+  "decision": {
+   "platform": "One shared laboratory RTX 5090; start only after a separately approved idle check; future connection and dataset details to be supplied by the user. No obligation to yield mid-run. Local RTX 4050 engineering/CPU checks retain their own approval requirements.",
+   "stage_1_envelope": {
+    "total_gpu_hours": null,
+    "per_job_wall_hours": 4,
+    "max_parallel_jobs": 1,
+    "retry_limit": "1, infrastructure failures only (OOM, disconnect), never because of results",
+    "storage_gb": 50,
+    "extra_cost": 0,
+    "backend": "laboratory SSH; every command batch approved separately",
+    "total_gpu_hours_semantics": "Explicitly no total GPU-hour cap (user decision 2026-10-28); supersedes the earlier planned 8 GPU-hours; not execution authorization.",
+    "per_job_wall_hours_status": "Existing 4-hour plan retained as a proposal; every task needs an actual limit in its separately approved batch."
+   },
+   "stage_2_rule": "After calibration, report estimated full-grid wall-clock days from measured runtimes, with shared-use effects and assumptions; obtain one user confirmation of the estimate/scale before the grid. No total GPU-hour cap. Every batch and every server operation still requires separate explicit approval.",
+   "total_gpu_hours_cap_enabled": false
+  },
+  "basis": "User resource rules and follow-up decision 2026-10-28: aggregate GPU-hour ceiling removed; per-task limits and per-batch/per-operation approvals retained. Resource registration only.",
+  "proposal_items": [
+   "A2",
+   "A3"
+  ],
+  "pending": "User-supplied current connection/dataset details; user confirmation of proposed idle-memory threshold; future approved idle check, per-task limits, calibration-derived grid days and scale confirmation, and every batch/operation approval."
+ },
+ "A4_calibration_pilot": "after role freeze: codec-1 training plus one raw and one output_only run on full q (seed 1001, lr 3e-4) on D0/V0 only; calibration only, counted in budget, not part of the confirmatory grid. It cannot satisfy the S6 formal gate as written, because U, the stage-2 budget and the budget-dependent grid and codec-2 choices are its outputs; a dedicated calibration gate will be implemented, reviewed and decided together with the pilot command approval. It is never run in engineering mode on real data."
+}
+
+===== FILE CLAUDE_RAW_REPLAY_DIAGNOSIS_V1.md (sha256 8d8b93937c34c8474d093445adb721350449f8d1b8e6906c539dabdf69f61dfa) =====
+# Claude 诊断报告：raw 发散定点重放结果 V1
+
+- 证据：
+  - readback ATTEMPT2 回传的 `replay/diag.json`（`31ee0fe7…`）、`replay/steps.jsonl`（`274b0f45…`，1,382 行）；
+  - 任务 worker 的 stdout 为 `REPLAY_COMPLETE`。
+- 审查者：Claude Opus 5.5（Anthropic），相对 Codex 属已知跨家族；会话非 fresh
+- 日期：2026-11-07
+- 性质：只是诊断，不进入 U，不解锁 output_only，不改合同。
+
+## 1. 观察到的事实
+
+| 轨迹（同一快照、同一 276 个 batch） | 最大裁剪前范数 | 范数 > 100 的步 | 最高 loss |
+|---|---:|---|---:|
+| 原始运行 | inf（第 14,676 步） | 14500：200；14600：1.3e9 | 3.35 |
+| a：train，dropout 种子 1001，开启观测 | 280 | 14541、14557 | 0.20 |
+| b：eval，**dropout 关闭** | **5.4** | 无 | 0.16 |
+| d-1001 | 114 | 14575、14625 | 0.20 |
+| d-1002 | 153 | 14410、14510 | 0.22 |
+| d-1003 | **1.09e12** | 从 14473 起持续爆炸 | **0.84** |
+
+`diag.json` 给出 `NOT_REPRODUCED`：在第 14,500 和 14,600 步，a 的 loss 和范数都没有落入判定阈值内。
+
+### 观察 1：爆炸不是确定性的
+
+快照与 batch 顺序完全相同，5 条轨迹里只有 d-1003 出现持续爆炸，形态和原始运行第 13,300–13,440 步那一段一致：范数保持在 1e8 到 5e10，loss 升到约 0.8，裁剪让它没有溢出，之后部分恢复。原始运行在第 14,676 步溢出成 inf，正好落在这类事件的尾部。
+
+### 观察 2：关闭 dropout 后，同样的 batch 没有尖峰
+
+b 的最大范数只有 5.4。不同种子的尖峰出现在不同的步，同一 batch 在一个种子下有尖峰，在另一个种子下没有。所以触发与否不只由数据决定，dropout 掩码是必要成分之一。
+
+### 观察 3：尖峰都由单个样本造成
+
+a 中两个尖峰步的逐样本梯度如下：
+
+| 步 | 尖峰样本的梯度范数 | 该 batch 的中位数 | 尖峰样本 record_id |
+|---|---:|---:|---|
+| 14541 | 7,865 | 5.6 | `41dbff1f…` |
+| 14557 | 8,922 | 4.9 | `aed333c3…` |
+
+7,865 ÷ 32 ≈ 246，与该步 batch 的范数一致，说明这一步的尖峰几乎全部来自这一个样本。
+
+### 观察 4：梯度集中在两类参数上
+
+尖峰步中，梯度范数排在前面的参数是：
+- agent 交互的 Fourier 位置编码：`pos_emb_interact.freqs.weight`（可学习频率）、`to_out.2.weight`，范数约 100–143；
+- encoder 第 0、1 块的 self-attention：`in_proj`、`out_proj`，范数约 75–98。
+
+正常步里，这些参数的梯度范数都小于 1。
+
+### 观察 5：注意力长期处于饱和状态
+
+这一现象在正常步、eval 模式下都存在，不是尖峰时才出现：
+
+| 模块 | logit 最大绝对值 | 最小 softmax entropy |
+|---|---:|---:|
+| roadgraph self-attention | 约 4.4e4 | 0 |
+| encoder 第 3 块 | 约 280 | 0 |
+
+这说明输入尺度很大，或者注意力已经变得非常尖锐。它可能是放大器，但不是触发器。
+
+### 观察 6：LayerNorm 不是诱因
+
+方差为 0 的 token 都是被清零的 padding，在尖峰步与正常步之间没有差别。
+
+### 观察 7：GPU 上运行间不确定
+
+d-1001 与 a 使用相同的种子，但从第 14,401 步起 loss 就相差 1.9e-4，此时双方还没有任何一次更新不同。即使种子相同，GPU 上的两次运行也不会逐位一致。
+
+### 观察 8：精度问题未能判定
+
+CUDA 上健康样例的 fp32 与 fp64 相对误差为：native 梯度范数 1.1e-4、native loss 3.2e-5。这超过了我设定的 1e-5 阈值，因此模式 c 记为 `PRECISION_PATH_INVALID`，跳过了对照。
+
+1e-5 这个阈值来自 CPU 上的结果，对 CUDA 来说偏严。所以本次没有关于精度的结论：既不能说是精度问题，也不能排除。
+
+## 2. 判断
+
+**最可能的机制：** 训练进入下降段后，dropout 掩码与个别样本组合，偶尔会在 Fourier 交互位置编码和前两层 encoder 注意力上产生极端的单样本梯度。裁剪把每一步的更新限制住了，但持续的极端梯度仍会把模型推离当前解，loss 上升；运气好时会自行恢复。按登记的 `error_if_nonfinite=True`，只要某一步的范数在 fp32 下溢出为 inf，训练就会终止。
+
+**目前还不能下结论的是：这属于实现缺陷，还是登记的训练配置本身不稳定。** 关键在于，native 实现与原始 SkillFormer/Wayformer 代码在以下方面是否一致：
+- 输入尺度与归一化；
+- Fourier 频率是否可学习，以及其初始化；
+- dropout 的位置。
+
+roadgraph 的 logit 长期在 4.4e4 左右，这一点值得优先核对。
+
+- 若 native 漏掉了原始代码中的某个归一化或约束，就属于**实现修正**：修复后重跑，不需要 AMENDMENT。
+- 若 native 与原始代码一致，就属于**协议问题**：任何改动（跳过非有限步、降低学习率、冻结或约束频率、改 dropout 等）都要走 AMENDMENT，由用户决定。
+
+**另需注意：** 登记的网格包含 lr 1e-3，比本次的 3e-4 更高。如果这是协议本身的问题，网格中的高学习率格子很可能更频繁地发散。
+
+## 3. 工具问题（与诊断结论无关）
+
+worker 实际在 04:09 左右完成（`REPLAY_COMPLETE`）。随后 supervisor 做清理扫描：命中的只有它自己和 watchdog，但同账户下有 20 到 79 个无法归类的短命进程（unknown），扫描很快放弃，写入了 `CLEANUP_UNVERIFIED`，没有生成 `result.json`。watchdog 在 05:05 写入 `CLEARED`。readback 时的独立扫描结果：命中 0、不可读 0、unknown 0。
+
+因此我们的进程已经不在了，但 occupancy 按规则仍保持 `LAUNCHED`，这会阻塞我们后续的服务器任务。修复需要两部分：
+- supervisor 在出现 unknown 时继续重扫，直到 term 截止，并记录 unknown 的明细；
+- 为本任务新增一条"后验清理"的 reconcile 规则，依据 watchdog CLEARED、readback 扫描全零、worker 的完成输出这三项证据。
+
+这条规则需要复审，并经用户批准后才能执行。
+
+## 4. 建议的下一步（只限本地）
+
+1. **源码一致性审计。** 对照原始代码，逐项核对 native 的输入特征尺度与归一化、Fourier 编码（频率是否可学习及初始化）、dropout 位置、注意力 mask，以及登记训练配置与原始训练脚本的差异，并给出"实现修正 / 协议问题"的分类依据。
+2. **修复清理扫描工具，并补上本任务的 occupancy reconcile 路径**，均需复审。
+3. 根据审计结论：属于实现缺陷则修复后重跑 raw；与原始代码一致，则整理 AMENDMENT 选项交用户决定。
+
+
+===== FILE diag.json (sha256 31ee0fe781e556168a4f5651a5259700ef5cd3628c07463d890438949a68fc80) =====
+{"comparisons":[{"loss_match":false,"norm_match":false,"original":{"event":"update","gradient_norm_before_clip":199.73321533203125,"learning_rate":8.177736434510803e-05,"loss":0.08771932125091553,"step":14500},"replayed":{"gradient_norm_before_clip":3.241753339767456,"loss":0.07600089907646179},"step":14500},{"loss_match":false,"norm_match":false,"original":{"event":"update","gradient_norm_before_clip":1325871360.0,"learning_rate":7.86737038923894e-05,"loss":0.26894113421440125,"step":14600},"replayed":{"gradient_norm_before_clip":1.498866319656372,"loss":0.057001203298568726},"step":14600}],"cuda_rng_and_scheduler_missing":true,"d_1001_difference_field":"a_loss_absolute_difference","d_1001_purpose":"same-seed inter-run nondeterminism control against a","diagnostic_only":true,"divergence_timing":null,"dropout_seeds":[1001,1002,1003],"eligible_for_u":false,"first_nonfinite_step":null,"incomplete":null,"modes":{"a":{"last_step":14676,"status":"COMPLETE"},"b":{"last_step":14676,"status":"COMPLETE"},"c":{"status":"PRECISION_PATH_INVALID","steps":[14541,14557]},"d":{"1001":{"last_step":14676,"status":"COMPLETE"},"1002":{"last_step":14676,"status":"COMPLETE"},"1003":{"last_step":14676,"status":"COMPLETE"}}},"precision_health":{"relative_error_threshold":1e-05,"relative_errors":{"mha_gradient_norm":6.032235940937708e-08,"mha_loss":9.744488091592931e-08,"native_gradient_norm_before_clip":0.00011068751747047327,"native_loss":3.188328619828205e-05},"status":"PRECISION_PATH_INVALID"},"precision_required_not_completed":null,"precision_steps":[14541,14557],"priority":["a_with_c","b","d"],"reference_lr_steps":[14500,14600,14676],"reproduction":"NOT_REPRODUCED","retry":false,"schema":"skillformer_raw_replay_diag_v2","thresholds":{"loss_absolute":1e-06,"loss_relative":0.1,"lr_absolute_strict":1e-12,"missing":"INCOMPLETE","norm_factor":2.0,"one_match":"PARTIAL","two_match":"REPRODUCED","zero_match":"NOT_REPRODUCED"},"truncation":null,"unlocks_output_only":false}
+
+
+===== FILE RAW_DIVERGENCE_PROGRESS_V1.csv (sha256 f5bb189147a4600c27650cf6baf29ab03b17ddb9064328d487abfe411820df2d) =====
+step,event,loss,gradient_norm_before_clip,learning_rate,V0_ADE
+100,update,2.9886155128479004,1.169177532196045,1.2209943733593122e-05,
+200,update,2.4976367950439453,4.94202184677124,1.284765221232757e-05,
+300,update,0.8200709223747253,3.777696371078491,1.3911249631637704e-05,
+400,update,0.31808117032051086,3.466085195541382,1.539757170965786e-05,
+500,update,0.3957500755786896,2.4420814514160156,1.7302196527048722e-05,
+600,update,0.3496648669242859,3.3752081394195557,1.9619457682537773e-05,
+700,update,0.21029862761497498,2.0016984939575195,2.2342461150886802e-05,
+800,update,0.28856202960014343,5.4391632080078125,2.546310579313281e-05,
+900,update,0.24007874727249146,3.2605669498443604,2.8972107458081976e-05,
+960,validation,0.27160462737083435,6.316715240478516,3.125962413594302e-05,0.5747088076093007
+1000,update,0.2053997963666916,4.685049533843994,3.2859026603354114e-05,
+1100,update,0.2055659145116806,5.658072471618652,3.711229935380168e-05,
+1200,update,0.23797017335891724,9.136073112487793,4.1719271904903444e-05,
+1300,update,0.1818544864654541,2.05037260055542,4.6666238168779136e-05,
+1400,update,0.24005438387393951,2.913383722305298,5.193848055082582e-05,
+1500,update,0.20765672624111176,4.293450355529785,5.7520313735662834e-05,
+1600,update,0.1824185848236084,3.673628807067871,6.339513135211766e-05,
+1700,update,0.20542645454406738,10.629239082336426,6.954545537842259e-05,
+1800,update,0.15838102996349335,3.6401495933532715,7.595298814063624e-05,
+1900,update,0.19316436350345612,7.650998115539551,8.259866674959206e-05,
+1920,validation,0.24126218259334564,2.044370174407959,8.395465190443404e-05,0.40562383491192894
+2000,update,0.1319011002779007,1.7592918872833252,8.946271981441934e-05,
+2100,update,0.1583511382341385,2.328197717666626,9.652472626390957e-05,
+2200,update,0.14780475199222565,4.450044631958008,0.00010376367610073059,
+2300,update,0.1294751614332199,4.307440757751465,0.00011115803290773991,
+2400,update,0.14103727042675018,2.41188645362854,0.00011868579792043634,
+2500,update,0.10047899186611176,2.881215810775757,0.0001263245754749296,
+2600,update,0.13787956535816193,3.1343770027160645,0.00013405163963671522,
+2700,update,0.07895956188440323,2.5747811794281006,0.00014184400181202947,
+2800,update,0.11978381872177124,2.467111587524414,0.00014967847914063481,
+2880,validation,0.15529674291610718,5.456168174743652,0.0001559607232734409,0.5225853909344245
+2900,update,0.10706324130296707,2.666642904281616,0.0001575317634665632,
+3000,update,0.07871714979410172,2.0241050720214844,0.00016538049068162282,
+3100,update,0.1726137101650238,4.345385551452637,0.00017320131023536767,
+3200,update,0.15658125281333923,5.577723979949951,0.00018097095460473122,
+3300,update,0.10725431889295578,1.7077254056930542,0.0001886663085166476,
+3400,update,0.2269667237997055,5.581489086151123,0.00019626447771771806,
+3500,update,0.19114108383655548,5.308333873748779,0.0002037428570863265,
+3600,update,0.11042587459087372,2.8627331256866455,0.00021107919788456713,
+3700,update,0.0708719938993454,1.1361931562423706,0.00021825167394990381,
+3800,update,0.34250321984291077,9.084281921386719,0.0002252389466296354,
+3840,validation,0.17414990067481995,2.9970552921295166,0.00022797732238086693,0.5446618155144793
+3900,update,0.17813603579998016,3.0210154056549072,0.000232020228264984,
+4000,update,0.13035491108894348,2.610384225845337,0.00023857534403593395,
+4100,update,0.13833758234977722,2.374912738800049,0.0002448847919828305,
+4200,update,0.16327126324176788,4.698102951049805,0.00025092980102616824,
+4300,update,0.08779242634773254,1.2042639255523682,0.0002566923868119562,
+4400,update,0.11830169707536697,2.8405184745788574,0.00026215540521651635,
+4500,update,0.121994249522686,2.7992050647735596,0.0002673026033515333,
+4600,update,0.13238327205181122,1.5300731658935547,0.00027211866791761294,
+4700,update,0.12061291188001633,1.3738371133804321,0.000276589270762493,
+4800,update,0.09794212877750397,1.9042986631393433,0.0002807011115083679,
+4800,validation,0.09794212877750397,1.9042986631393433,0.0002807011115083679,0.3853375957762871
+4900,update,0.1426476389169693,1.718588948249817,0.00028444195712150724,
+5000,update,0.16862618923187256,4.328650951385498,0.000287800678306446,
+5100,update,0.10074740648269653,1.955966591835022,0.0002907672826164709,
+5200,update,0.12758977711200714,3.0911011695861816,0.0002933329441818968,
+5300,update,0.07842770218849182,1.3240424394607544,0.0002954900299676889,
+5400,update,0.21360650658607483,1.6219708919525146,0.0002972321224823129,
+5500,update,0.12506864964962006,2.3666255474090576,0.00029855403887025226,
+5600,update,0.12647080421447754,3.155503273010254,0.00029945184633139093,
+5700,update,0.2071845829486847,4.559781551361084,0.0002999228738213879,
+5760,validation,0.17828716337680817,2.9372692108154297,0.0003,0.366801388295284
+5800,update,0.16249613463878632,2.8316056728363037,0.00029999344341715735,
+5900,update,0.09092483669519424,2.6781816482543945,0.00029991968844270237,
+6000,update,0.12441892176866531,3.1805741786956787,0.00029976402319658343,
+6100,update,0.08284581452608109,1.57464599609375,0.00029952653272856134,
+6200,update,0.18620450794696808,1.5415157079696655,0.00029920734679468624,
+6300,update,0.10585975646972656,3.3980190753936768,0.00029880663978640364,
+6400,update,0.10759758949279785,0.902861475944519,0.0002983246306352735,
+6500,update,0.13395535945892334,2.0293004512786865,0.0002977615826933542,
+6600,update,0.07088956981897354,1.8397482633590698,0.0002971178035893163,
+6700,update,0.08022227883338928,3.3585309982299805,0.0002963936450603659,
+6720,validation,0.07364972680807114,1.0876355171203613,0.0002962392018705262,0.3802549684272783
+6800,update,0.15877526998519897,4.7291646003723145,0.00029558950276006813,
+6900,update,0.11754800379276276,1.81242036819458,0.0002947058160421769,
+7000,update,0.06736550480127335,1.631032943725586,0.00029374306772058783,
+7100,update,0.1671612709760666,1.2341712713241577,0.0002927017838055467,
+7200,update,0.08686336129903793,2.134442090988159,0.00029158253321625693,
+7300,update,0.05992870032787323,1.2966761589050293,0.00029038592747004276,
+7400,update,0.06521675735712051,1.4530370235443115,0.00028911262034823904,
+7500,update,0.09002040326595306,2.32633113861084,0.00028776330753898876,
+7600,update,0.11282771080732346,1.815606951713562,0.00028633872625714516,
+7680,validation,0.1398538053035736,1.5083074569702148,0.0002851453896040421,0.48508478030783725
+7700,update,0.13009648025035858,2.029757022857666,0.0002848396548414842,
+7800,update,0.09395452588796616,0.8126955628395081,0.00028326691232944925,
+7900,update,0.0554317906498909,1.339267611503601,0.0002816213580096589,
+8000,update,0.18609578907489777,4.152308940887451,0.0002799038909524235,
+8100,update,0.09392335265874863,2.318596839904785,0.00027811544951852614,
+8200,update,0.09172916412353516,2.038254499435425,0.00027625701084653696,
+8300,update,0.06746986508369446,0.8710236549377441,0.0002743295903189404,
+8400,update,0.1426323503255844,1.7125422954559326,0.0002723342410073676,
+8500,update,0.08409195393323898,2.668400526046753,0.0002702720530972373,
+8600,update,0.10413957387208939,1.6613932847976685,0.0002681441532921178,
+8640,validation,0.1035136729478836,1.7294155359268188,0.000267274853271315,0.30094458152506864
+8700,update,0.10658185184001923,1.4243472814559937,0.0002659517041981385,
+8800,update,0.07699128985404968,1.9788239002227783,0.00026369590368878406,
+8900,update,0.08911015838384628,2.004119634628296,0.0002613779842504206,
+9000,update,0.09661900252103806,2.194575071334839,0.00025899921230891084,
+9100,update,0.05678218603134155,0.7946121692657471,0.00025656088753768497,
+9200,update,0.08282210677862167,2.0282251834869385,0.0002540643421476476,
+9300,update,0.09854847937822342,1.6377902030944824,0.0002515109401593063,
+9400,update,0.10007237643003464,2.308500051498413,0.0002489020766575212,
+9500,update,0.0841122716665268,0.8650542497634888,0.00024623917702928206,
+9600,update,0.08963586390018463,1.4786345958709717,0.00024352369618492893,
+9600,validation,0.08963586390018463,1.4786345958709717,0.00024352369618492893,0.31325298189297707
+9700,update,0.062043026089668274,1.182847499847412,0.000240757117763243,
+9800,update,0.05722782015800476,1.064409852027893,0.00023794095332084104,
+9900,update,0.0774453654885292,2.2954442501068115,0.00023507674150631612,
+10000,update,0.11412586271762848,0.9050983190536499,0.0002321660472195772,
+10100,update,0.07789980620145798,1.1502647399902344,0.0002292104607568448,
+10200,update,0.1497231125831604,5.222146987915039,0.00022621159694177228,
+10300,update,0.0882325991988182,1.2966278791427612,0.00022317109424316515,
+10400,update,0.12580335140228271,1.0912028551101685,0.00022009061387978234,
+10500,update,0.07303370535373688,1.7221343517303467,0.00021697183891270725,
+10560,validation,0.13603995740413666,1.1021231412887573,0.00021508290053739025,0.3085076971807416
+10600,update,0.11871500313282013,2.6353282928466797,0.00021381647332578525,
+10700,update,0.08269486576318741,1.5150350332260132,0.0002106262410946294,
+10800,update,0.09205617010593414,1.367276668548584,0.00020740288524470407,
+10900,update,0.12096812576055527,3.617661952972412,0.0002041481668989994,
+11000,update,0.040084708482027054,0.8460543751716614,0.0002008638643158189,
+11100,update,0.07169695943593979,2.2334885597229004,0.00019755177191720474,
+11200,update,0.0854419469833374,2.221072196960449,0.000194213699308531,
+11300,update,0.11367283761501312,3.590101718902588,0.00019085147028980248,
+11400,update,0.10330785810947418,1.9128410816192627,0.00018746692185919714,
+11500,update,0.08802226930856705,0.9771547317504883,0.00018406190320939815,
+11520,validation,0.04959961771965027,1.3295804262161255,0.00018337860658088678,0.37961381455340265
+11600,update,0.09495193511247635,11.80642318725586,0.000180638274717263,
+11700,update,0.09914495795965195,1.4598459005355835,0.0001771979069273819,
+11800,update,0.07631780952215195,2.410877227783203,0.00017374267953008122,
+11900,update,0.08149827271699905,1.135150671005249,0.0001702744803344301,
+12000,update,0.10486210137605667,2.252000331878662,0.0001667952042368105,
+12100,update,0.10782849043607712,2.704319715499878,0.00016330675218561615,
+12200,update,0.09342266619205475,16.699567794799805,0.00015981103014264393,
+12300,update,0.17571336030960083,1681.3192138671875,0.00015630994804174668,
+12400,update,0.3192088007926941,7504.36572265625,0.00015280541874531547,
+12480,validation,0.6293426752090454,923.7940063476562,0.0001500006,1.9203355210125033
+12500,update,0.24460409581661224,4865.43310546875,0.00014929935699916242,
+12600,update,0.9570726752281189,7.700126647949219,0.00014579367838637343,
+12700,update,0.2179037630558014,20.25762367248535,0.00014229029828070463,
+12800,update,0.20676928758621216,28.69162368774414,0.00013879113080009252,
+12900,update,0.1816249042749405,10.231366157531738,0.0001352980877608501,
+13000,update,0.39222198724746704,56.14896774291992,0.00013181307763312125,
+13100,update,0.20508505403995514,69.39166259765625,0.0001283380044981626,
+13200,update,0.1749352216720581,92.84191131591797,0.00012487476700802355,
+13300,update,1.1757327318191528,166937952.0,0.00012142525734819307,
+13400,update,3.3340117931365967,8372589382598656.0,0.00011799136020377886,
+13440,validation,5.78858757019043,61863508.0,0.00011662259341911323,12.108273125640753
+13500,update,2.3487422466278076,2.2531211376190186,0.00011457495172978479,
+13600,update,1.5159200429916382,5.58699893951416,0.00011117789852604893,
+13700,update,0.3392017185688019,3.039898633956909,0.00010780205661740233,
+13800,update,0.27240195870399475,3.020695447921753,0.00010444927043960486,
+13900,update,0.832557737827301,21.84739112854004,0.00010112137183161392,
+14000,update,0.17139454185962677,1.9877386093139648,9.782017903473465e-05,
+14100,update,0.28484007716178894,7.391064643859863,9.454749569920021e-05,
+14200,update,0.14333093166351318,3.5256564617156982,9.130510989872331e-05,
+14300,update,0.11248300969600677,4.3764119148254395,8.809479315355869e-05,
+14400,update,0.09200257807970047,2.384066104888916,8.491829946260977e-05,
+14400,validation,0.09200257807970047,2.384066104888916,8.491829946260977e-05,0.4091732623112451
+14500,update,0.08771932125091553,199.73321533203125,8.177736434510803e-05,
+14600,update,0.26894113421440125,1325871360.0,7.86737038923894e-05,
+14676,nonfinite_gradient_norm,3.3468029499053955,inf,7.634089539508683e-05,
+
+
+===== FILE RAW_REPLAY_SOURCE_CONSISTENCY_AUDIT_V1.md (sha256 21676c4e0591bd5f16a52d08cbf2866e250ed681134c9762e65eb3a4fdf94144) =====
+# Raw replay source-consistency audit
+
+Contract `SF-OBS-BOUNDARY-20261026-v1` · Local read-only source audit · 2026-11-07
+
+The Claude diagnosis SHA-256 matches `8d8b93937c34c8474d093445adb721350449f8d1b8e6906c539dabdf69f61dfa`. The replay bundle pins the captured utils, Fourier and state encoder bytes listed below. Native verifies those pins and AST-loads the named definitions, with its own explicit config and tensor/mask wrapper. The comparison uses the captured original, so a historical execution with different code, configuration overrides, or framework versions is outside the evidence.
+
+## Source key
+
+| Name used below | Repository path | SHA-256 where relevant |
+| --- | --- | --- |
+| Original utils | `aris-handoff/audit/source-text/current-wayformer-utils.py` | `5a45d9f0b448256bf83c01076eed3c5a8f0f36533fc7b1b6a6225309340484b0` |
+| Original dataset | `aris-handoff/audit/source-text/current-wayformer-wf_dataset.py` | `0a627b6bd8f1862a385030799dc6e542642c6ede5970fa0f5ffe0c227c7bf694` |
+| Original model | `aris-handoff/audit/source-text/current-wayformer-wayformer.py` | `e08487c16d5aa370b0bdf01b64c1a98f6bdfaa4b2d914d2f6128641bd75100f8` |
+| Original state | `aris-handoff/audit/source-text/batch1_approved_source/Wayformer/state_attention_encoder.py` | `b95184caea6467cfb5d18e140b999ec559d32aae8d9243ad7737b9f350bc383f` |
+| Original Fourier | `aris-handoff/audit/source-text/batch1_approved_source/Wayformer/fourier_embedding.py` | `328ddb03166d5dcee2b36c32c679fc4488945e5adfa81c67eec18558ebfc1ad8` |
+| Original config | `aris-handoff/audit/source-text/batch1_approved_source/config/wayformer.1.json` and `Wayformer/wayformer_config.py` under the same capture root | JSON `9535bcee51f9e9dddc026e1c8bd5b68f59ff19d72b135106e0bda593622c3000` |
+| Original trainer | `aris-handoff/runs/SF-OBS-BOUNDARY-20261026-v1/history_audit/run02/scan/exports/train_wf.py` | `8305d229060bc898ba815a7aae5c18f6f396ae7eb054cf94f9f10463cefdb30a` |
+| Native input and model | `aris-handoff/tools/formal_nuplan_processor_v3.py`, `aris-handoff/tools/formal_native_model_v2.py` | Model `ae541f24b68ecb8f57725f0ef4675cc506f43963666daa3ba3a02e824ef63aa6` |
+| Registered training | `aris-handoff/config/preregistration.json`, `aris-handoff/tools/formal_s6_train_v2.py` | Preregistration `d9d617a75a55c6161451d46f799bd632b14bcb7080d90b3b821051d6fff99809` |
+| Diagnostic code | `formal_training_run_v8.py`, `formal_s6_replay_diag_v2.py`, `raw_replay_observation_v1.py` in this directory. `formal_s6_train_v3.py` and `formal_training_run_v6.py` in sibling `POST_20261106_RAW_DIVERGENCE_V1`. | |
+
+## 1. Agent and roadgraph input scale
+
+**Evidence.** Original dataset lines 165–173 and 196–214 and original utils lines 171–186, 200–218, 237–251 and 261–279 define 20 history frames in the current ego rear-axle frame. Both x/y are metric displacements, rotated so ego faces +Y. Heading is wrapped in radians (original utils 159–160, 205–215 and 267–270). For neighbor indices 0–8 the values are x, y, heading, speed magnitude in m/s, numeric track index, pedestrian/vehicle/bicycle flags, and elapsed seconds. For ego the same shape stores x, y, heading, longitudinal speed, longitudinal acceleration, wrapped steering angle, angular velocity, integer elapsed seconds, and a zero slot. The original casts to float32 and uses distance, presence heuristics and count selection. It does not z-score or clip these physical amplitudes. Rotation and angle wrapping define coordinates. Agent/lane count selection and spatial querying bound the number or location of selected objects. Native processor lines 86–139 use the same frame, units and ego helper, with explicit neighbor presence, a deterministic sort, 19 retained neighbors at most, zero track identity, and a finite-value guard. The captured dataset uses `config.NUM_AGENTS - 1` (dataset 229–240) with captured `NUM_AGENTS=19` (original config JSON 4), so that path can retain 18 neighbors. Native's explicit cap follows its existing formal input config (processor 20–24, 125–139). Native pack lines 66–85 copy floats and zero invalid tokens and neighbor identity without rescaling valid coordinates.
+
+**Evidence.** The original map query radius is in metres (dataset 75–76, 93–114 and config JSON 13). Original utils 95–113 subtract the ego position for center and boundaries and rotate all three. The 32-wide row (dataset 25–28, 121–158 and original config class 130) contains previous/current center x/y, a lane flag, segment ordinal 1–20, zero-based lane rank, four traffic-light flags, left/right boundary x/y, a previous-previous center or extrapolation, and zero unused slots. Native processor 142–195 uses the same local metric frame, layout and unscaled segment/lane indices, preserving identity alignment by sorting whole lane records with boundary and TLS data together. The original sorts the three geometric lists separately and indexes TLS by sorted rank (dataset 117–144). Native also takes XY and performs subtract/rotate in float64 before the float32 store, whereas the original helper subtracts a float32 origin (utils 105–110). This can affect geometry at float rounding precision. The map query radius is an object-selection radius and does not clip the coordinates of a selected polyline. Neither path has input feature whitening, range clipping or a learnable input normalization before roadgraph. The original model's optional `use_z_norm` is for skill latents (original model 22–32 and 52–66), and registered D0 normalizers apply to the named codec, cell and Gaussian statistics (preregistration 302–307).
+
+**Why the roadgraph maxima are large.** Original utils 337–359 uses a post-norm `TransformerEncoderLayer` on the 32-wide raw vectors. Native passes the same vectors directly to that layer (native model 131–141). The initial linear Q and K projections see the unscaled meter/ordinal/rank terms. Their dot product contains terms quadratic in those input amplitudes, including several correlated XY columns. A four-head, 32-wide layer divides by `sqrt(8)`, which is a head-dimension correction. LayerNorm, max pooling, projection and road Fourier features occur after this first dot product. A persistent high scale is therefore consistent with data entering the same unnormalized block every batch and with the learned Q/K projections. No global-coordinate leak or Fourier magnitude is needed to explain the architectural exposure. This is a mechanism for large logits and saturated softmax, with the observed magnitude measured below.
+
+**Local CPU evidence.** A Python 3.9.13 pass over the SHA-verified ATTEMPT2 `steps.jsonl` (`274b0f4517b2467fb2f0ea42cd4d537801ff14cbe4311da7089bdaf0c46adde4`) computed the per-step maximum absolute unblocked roadgraph logit. The hook reconstructs scaled QK and masks (observation code 45–83, 113–129).
+
+| Replay mode | Steps with roadgraph observations | Min / median / max | Min-entropy zero | All-masked rows |
+| --- | ---: | --- | ---: | ---: |
+| a, train | 276 | 5,523.38 / 43,978.15 / 130,441.86 | 276 / 276 | 0 |
+| b, eval | 276 | 5,498.80 / 43,953.09 / 129,462.40 | 276 / 276 | 0 |
+
+**Classification.** Unscaled agent/map amplitudes and the first roadgraph attention's post-norm order are faithful to the captured original. Changing their scales, adding pre-normalization, or clipping their values is a protocol change. Presence masking, identity removal, the formal caps and map/TLS alignment are existing intentional implementation differences for the formal input path. Correcting a future demonstrated departure from that approved path would be an implementation correction.
+
+**Uncertainty.** The 4.4e4 figure is a median of batch maxima, with substantial step-to-step variation. Zero minimum entropy means at least one observed row saturated, with no estimate here of the fraction of saturated rows. The numeric audit used returned observations rather than raw tensors. The local evidence examined contains no provenance-bound numeric D0 rows suitable for per-feature CPU quantiles. No real tensor distribution or feature-by-feature contribution to QK was measured. The first nonfinite failure did not reproduce, so scale exposure is an amplifier hypothesis and its causal contribution is unresolved.
+
+## 2. Fourier embedding
+
+**Evidence.** Original Fourier 9–13 constructs an `nn.Embedding(input_dim, num_freq_bands)`. Its frequency weights are trainable and use PyTorch's default embedding reset, standard normal `N(0,1)`, with no source override or fixed frequency schedule. Lines 14–38 compute `2π × x × frequency`, concatenate cosine, sine and the raw input, then apply per-dimension MLPs with internal LayerNorm and sum. The trig outputs are bounded by construction. The raw x is not divided, clamped or mapped to a prescribed interval. Interaction takes ego-local x/y in metres and wrapped heading in radians. Road Fourier takes the lane mean of columns `[-2:]` (stored prior center in y/x order). The original defines history Fourier but uses the state encoder for the captured `USE_HISTORY=false` setting (utils 613–642, 667–697, config JSON 11 and 22). Native AST-loads the same Fourier definition and 64-band config (native model 22–32, 45–62), and passes the same coordinate channels (125–141), with the road mean restricted to valid segments. The raw waypoint head optimizer includes all `requires_grad` parameters (registered trainer 84–86).
+
+**Classification.** Frequency trainability, initialization, the raw input and Fourier computation are faithful. Freezing, capping, changing initialization or rescaling Fourier inputs is a protocol change. The existing validity-aware mean is an implementation adaptation to formal presence masks.
+
+**Uncertainty.** The initial distribution is a framework default and does not imply bitwise identical initialization across program construction orders or runtime versions. There is no saved learned-frequency distribution in the returned diagnostic evidence. The early `state_attention_encoder.py` import of Fourier does not establish a Fourier operation in its forward, which uses learned channel positions instead (original state 12–32).
+
+## 3. Dropout and masks
+
+**Evidence.** Original utils 613 chooses state dropout 0.5. Original state 12–21, 28–44 uses it both on attention weights through `MultiheadAttention` and to generate a per-example boolean key mask over the five state channels after x/y/heading during training. The first three channels stay visible. In eval the random channel mask is absent and MHA dropout is inactive. Query and positional embeddings initialize with standard deviation 0.02. Roadgraph, factorized encoder and decoder use transformer dropout 0.1 (original utils 345–352, 408–415, 530–539 and original config JSON 9). Through the captured PyTorch layer constructors this is MHA attention-weight dropout and the standard transformer residual/FFN dropout placements. Fourier's MLP contains no dropout (original Fourier 14–29). Native imports original state and early-fusion definitions, uses the same dropout values and constructs its decoder with 0.1, pre-norm and four layers (native model 22–32, 59–62, 90–111, 114–121).
+
+**Evidence.** Original true padding entries mean blocked keys. It creates length-based road/interaction masks and a fully visible ego state (original utils 128–156, 646–650, 676–721). Factorized blocks convert true keys to additive `-1e5`, temporarily unmask all-empty sequences, and decoder passes a boolean memory key padding mask (utils 137–146, 424–439, 567–590). The original per-lane roadgraph call uses complete sampled polylines without per-segment masking (utils 355–359, 630–650). Native forms masks from explicit frame/segment validity, zeroes masked features, excludes invalid segments from max/mean, and uses a dummy unmasked key for a wholly absent lane before masking the resulting lane. It clones the mask per encoder block so the local empty-row safeguard cannot modify later block or decoder visibility, and zeros invalid tokens between blocks (native model 66–85, 118–159). An absent frame can be evaluated at zero by the vectorized Fourier call, but its embedding is zeroed before fused attention. The inherited finite additive mask in the factorized encoder is not a literal negative infinity. Roadgraph segment and decoder padding masks are boolean.
+
+**Classification.** State-channel and attention dropout rates/placement and true-means-blocked convention are faithful. The explicit masks and empty-row safeguards are already intended implementation adaptations. A defect in preserving that approved visibility would be an implementation correction. Changing dropout rates/locations, or the registered attention computation as an intervention, is a protocol issue.
+
+**Uncertainty.** Same dropout semantics do not fix identical RNG consumption with different padding shapes and kernels. Eval-mode comparison N7 uses the same weights with dropout disabled and cannot establish the corresponding train-mode overflow. N8 is resolved only to the extent recorded by the run. The CUDA precision health check exceeded the fixed threshold (loss relative error `3.1883e-5`, norm `1.1069e-4`, threshold `1e-5`), so mode c is `PRECISION_PATH_INVALID`. The replay report gives `truncation=null`, no first nonfinite step, and `NOT_REPRODUCED`. These diagnostics cannot establish a precision cause or identify dropout as the failure trigger.
+
+## 4. Training configuration
+
+| Item | Registered/native | Captured original | Classification basis |
+| --- | --- | --- | --- |
+| AdamW | Trainable params, LR grid, wd `1e-4`, eps `1e-4` (registered trainer 76–86). | `self.parameters()`, configured base LR `3e-4`, same wd and eps (original model 167–173, config JSON 27). | Faithful wd/eps and base LR for this arm. Changing them is a protocol issue. Parameter filtering is tied to the formal trainable/frozen design. |
+| OneCycle | Max LR equals grid LR, `3e-4` here. Total steps set to update count, default shape settings, `scheduler.step()` after each optimizer step (preregistration 382–394, registered trainer 84–86, 106–108). | Max LR is twice base (`6e-4` here), `steps_per_epoch=1`, 70 epochs, `pct_start=0.1`, `div_factor=25`, `final_div_factor=100`. Bare scheduler return supplies no step interval override, consistent with Lightning's epoch cadence (original model 175–185, trainer 35–46, config JSON 27–29). | Registered divergence. Switching peak, cadence or cycle shape is a protocol change. Historical runtime LR trace is unavailable. |
+| Gradient clip | L2 norm 5.0, explicit `error_if_nonfinite=True` in registered trainer 98–108. Diagnostic training logs via flag false, then raises on nonfinite norm before optimizer/scheduler update (diagnostic trainer v3 123–136). Replay separately returns NONFINITE before update and clips finite gradients (replay v2 107–125, 236–240). | Lightning norm clipping at 5.0, no explicit `error_if_nonfinite` override, `detect_anomaly=False` (original trainer 35–47). | Faithful clip threshold/norm. Original runtime's nonfinite reaction is not proven by the wrapper. Diagnostic flag/guard is instrumentation with the fail-stop result preserved, although gradients can be scaled before the throw. Allowing an update or skipping a nonfinite batch would change the protocol. |
+| Precision | Registered fp32. Actual diagnostic entry `formal_training_run_v6.py` 40–41 and replay entry v8 32–34 select highest float32 matmul precision and disable CUDA matmul TF32. | Lightning `precision=32`, but `torch.set_float32_matmul_precision('high')` (original trainer 17, 35–47) can allow lower internal CUDA matmul precision, depending on hardware and runtime. | Faithful tensor dtype intent with a stricter registered execution setting. Matching the original fast-math allowance would be a protocol change. Historical kernel selection is unknown. |
+| Batch | 32, continuous shuffled epochs carrying remainder into the next epoch, fixed update count (registered trainer 26–34, 90–108). | Configured 16, shuffled training DataLoader with `drop_last=True`, validation with `drop_last=False`, accumulation 1 (original config JSON 23, trainer 35–45, 68–87). | Registered divergence. Changing batch, tail handling, or update budget requires protocol review. |
+
+The source audit found no omitted input normalization, Fourier constraint or dropout difference that explains the failed raw run as an implementation defect. The protocol options are logged for decision in `aris-handoff/AMENDMENT_REQUEST.md`. This audit preserves the failed run and gives the diagnostic evidence no role in U or output_only.
+
+
+===== FILE CLAUDE_SOURCE_AUDIT_REVIEW_V1.md (sha256 48fcbd1ce3b52cfa5af989c69e0e2d164d28ea2a4e180c019e5f06681e69c43b) =====
+# Claude 复审：raw 发散源码一致性审计 V1
+
+- 审查对象：`RAW_REPLAY_SOURCE_CONSISTENCY_AUDIT_V1.md`（`21676c4e…`），以及 `AMENDMENT_REQUEST.md` 的 2026-11-07 条目
+- 审查者：Claude Opus 5.5（Anthropic），相对 Codex 属已知跨家族；会话非 fresh
+- 日期：2026-11-07
+
+## 结论：PASS，另有一项关键补充（A1）
+
+**已核对：**
+- 原始 trainer、model、config 的 SHA 与审计一致；
+- 抽查了引用行，与审计描述相符：
+  - trainer 第 17 行为 `set_float32_matmul_precision('high')`；
+  - trainer 第 35–47 行为 Lightning `gradient_clip_val=5.0`、`gradient_clip_algorithm='norm'`、`precision=32`；
+  - model 第 167–185 行为 AdamW（lr 3e-4、wd 1e-4、eps 1e-4），以及 OneCycle（`max_lr=2×lr`、`steps_per_epoch=1`、`epochs=70`、`pct_start=0.1`、`div_factor=25`、`final_div_factor=100`）；
+  - config 中 `batch_size=16`、`DROPOUT=0.1`、`learning_rate=3e-4`、`max_epochs=70`。
+
+审计的三项判断我都同意：输入尺度、Fourier 编码、dropout 均与原版一致；这次的发散不是 native 漏掉了某个归一化或约束造成的。
+
+## A1　关键补充：原版遇到第 14,676 步的情况不会停训
+
+审计写的是"原版运行时对非有限值的反应，无法由包装层证明"。我做了核实：
+
+- 原始环境（WSL `miniconda3/envs/wayformer`）和我们的服务器同款环境里，`pytorch_lightning/plugins/precision/precision.py` 第 166 行都是 `torch.nn.utils.clip_grad_norm_(parameters, clip_val)`，没有传 `error_if_nonfinite`，因此取默认值 False。
+- 在这种语义下，如果总范数溢出为 inf，而每个梯度元素本身都是有限值，那么 clip 系数 `5/(inf+1e-6)` 等于 0，这一步的梯度被乘成 0，然后照常执行 AdamW 更新，训练继续。
+- 第 14,676 步的 `nonfinite.json` 中，逐参数非有限列表为空，恰好就是这种情况。
+
+**推论：** 原版代码会在第 14,676 步把梯度清零后继续训练。raw 臂之所以 FAILED，直接原因是登记时比原版更严格的 `error_if_nonfinite=True`。不稳定本身（d-1003 所显示的持续极端梯度）在原版里同样存在；但"致命终止"是登记设置造成的。
+
+**这仍是协议问题。** 改变非有限步的处理方式要修改预注册，必须走 AMENDMENT，由用户决定。不同之处在于，这个方向是向原版对齐，不会引入新的稳定化手段。
+
+## Non-blocking
+
+- AMENDMENT 条目应补入 A1 的事实与证据（文件路径与行号），否则用户无法据此判断"向原版对齐"这个选项。
+- 审计提到的其他登记差异——OneCycle 节奏与峰值、batch 32、TF32 设置——此前已作为登记设计确定，本次不重新讨论。
+
+
+===== FILE CLAUDE_RAW_RERUN_FAILURE_NOTE_V1.md (sha256 6ede56b8f74ee5ee5019406ed66553ef04fd01dfbf6867c342667ac7412a3210) =====
+# Claude 记录：A4 正式 raw 重跑（trainer v4）失败 V1
+
+- 证据：
+  - readback `a4_raw_readback_20261107_v1` ATTEMPT1，验收 `8e9eab38…`；
+  - 回传终态 `FAILED_NO_RETRY`，child exit 2；
+  - stderr 末行原文为 `nonfinite S6 gradient element at update 9560 (gradient_norm_zeroed_count=1087)`。
+- 审查者：Claude Opus 5.5（Anthropic），相对 Codex 属已知跨家族；会话非 fresh
+- 日期：2026-11-07
+- 本记录只陈述事实，不做决定，不改动合同或预注册。
+
+## 事实
+
+1. **运行时间与失败点。** child 在 07:43:10Z 至 10:44:41Z 之间运行，约 3 小时 01 分钟，在第 9,560 步因梯度元素出现 NaN 或 ±inf 而停止。这正是方案 A 中"比原版更严格"的那一条规则：元素非有限即 FAIL_STOP。
+2. **清零步数。** 停止前共清零 1,087 步，即总范数溢出、元素仍有限的步数。按方案 A 的语义，这些步都继续推进了训练。清零日志 `training/gradient_norm_zeroed.jsonl` 仍留在服务器上，本次没有回传，因为 readback 的 outcome 是 UNRESOLVED。
+3. **两次 raw 都失败了。** 诊断 raw（trainer v3）在第 14,676 步因总范数溢出而终止；这次（trainer v4）在第 9,560 步因元素非有限而终止。两次都发生在 OneCycle 的下降段。
+4. **速度变慢。** 本次约 1.14 s/步，诊断 raw 约 0.50 s/步（14,676 步用了 7,319 s）。原因尚未确认，可能来自 v4 每步额外的 isfinite 检查和 `get_total_norm` 带来的同步开销、清零步的 fp64 统计，或者共享机器的负载。
+5. **验证曲线没有保留。** 失败前约 9 个 V0 验证点只存在于内存中，trainer v4 的失败路径没有把它们写出来，因此这次的 V0 曲线没有保留下来。
+6. **UNRESOLVED 的原因。** readback 时 watchdog（pid 4176593）仍在运行。按设计，它要守到硬截止，大约台北时间 01:55 前后。此外扫描还碰到 2 个瞬时的 unknown。所以 occupancy 保持 `LAUNCHED`，hold 保持有效。
+
+## 与预注册的关系（只引原文，不作解释性扩展）
+
+- **重试限制。** `retry_limit` 的原文是："1, infrastructure failures only (OOM, disconnect), never because of results"。这次发散属于结果性失败，不能重试。
+- **U 无法确定。** `updates_U` 的原文是："the smallest U at which both A4 calibration runs improve V0 ADE by less than 1%…"。raw 没有完成，这条规则按原文无法得出 U。
+- **全网格的风险。** `equal_budget` 规定 "every trial, failed or not, counts against the budget"；判定标准中 "failed required jobs" 会导致结论为 indeterminate。如果 raw 臂在全网格中也频繁失败，确证性结论有被判为 indeterminate 的风险。网格中还有 lr 1e-3，比本次更高，风险更大。
+
+## 下一步只需要做事实性收尾（都要另行批准）
+
+1. **readback ATTEMPT2。** 在 watchdog 退出后进行，即台北时间约 02:00 之后，最好放在明早。目的有两个：一是在认证终态加独立扫描全零的前提下释放 occupancy；二是取回清零日志，这是失败时允许回传的原始字节。
+2. **把失败前的事实补全。** 取回清零日志后，在本地分析三件事：第一次溢出发生在哪一步、溢出的频率、涉及哪些参数。
+3. **工具改进（供网格阶段使用，不影响本次结论）。**
+   - 失败时也把已经算出的 V0 验证曲线写成诊断证据；
+   - supervisor 已写出终态、且扫描全零后，watchdog 可以提前退出；
+   - 查明 v4 变慢的原因。
+
+## 需要用户决定的事项（取回事实之后再提）
+
+raw 在登记的配置下两次发散，A4 的 U 规则因此无法按原文执行。如何处理属于协议层面的问题，需要走 AMENDMENT，由用户决定。可以考虑的方向包括：
+- 失败时保留到当时为止的最佳 V0 checkpoint 及其曲线。这对应原版 Lightning `ModelCheckpoint(monitor='val_loss', save_top_k=1)` 的行为。
+- 让学习率调度对齐原版：按 epoch 推进，峰值为基础学习率的 2 倍。
+- 其他稳定化手段。
+
+在拿到清零日志之前，不就这些方向给出推荐。
+
+
+===== FILE AMENDMENT_OPTION_A_TRUNCATED_V0_V1.md (sha256 e7df3115cba427b7195f231d6365e25431d441c41798a6a35bc132e41c24b010) =====
+# AMENDMENT 备选 A · 保留失败前最佳 V0 checkpoint 和截断曲线
+
+**状态：仅供审查。** 原版在验证时用 `ModelCheckpoint(monitor='val_loss', mode='min', save_top_k=1, save_last=True)` 保存当时的最佳和最近状态。这个配置支持保留失败前已经写出的验证产物，未配置在异常发生时额外保存。本方案沿用逐次验证后持久化的做法。指标继续使用当前登记的 V0 记录加权 ADE（米），原版的 `val_loss` 来自 `self(batch)`。 [原版训练入口](../../../history_audit/run02/scan/exports/train_wf.py#L25) · [原版验证指标](../../../../../audit/source-text/current-wayformer-wayformer.py#L154)
+
+**拟改预注册。** 在 `/unresolved/training_updates_optimizer_scheduler_precision/decision/validation` 追加：每次完成计划内 V0 评估后，原子保留截至该点评估的原始曲线与最低 ADE checkpoint（同值取最早），绑定运行、更新、数据和代码 SHA。失败后只登记 `CALIBRATION_PREFIX_ONLY`，截断、失败原因与实际成本一并记录。失败的网格 trial 仍按现行规则记账，截断 checkpoint 不进入正式选择或 B 评分。
+
+同一 `decision/updates_U` 拟替换为：沿用 H=19,200、每 960 步一次验证和候选 k∈{4,8,12,16,20}；仅在**两臂均有经认证且完整的评估前缀直到 t_k** 时检查候选。对两臂分别用未舍入原始 ADE 算 (ADE₀.₇₅ₖ−ADEₖ)/ADE₀.₇₅ₖ，均严格小于 1% 才合格。负改善按现行解释单列，分母非正、缺点或未认证则候选不可用。取预算内最小 t_k；无合格值就记录无 U，禁插值、外推或把失败步当作 U。必须披露后来发生的失败。这样改变了 V2 的“任一臂未完成全 H 则无合格 U”规则，允许将截断前共同可观测窗口作为校准证据。 [登记的 U 和验证规则](../../../../../config/preregistration.json#L382) · [现行 U 操作化 V2](../../POST_20261106_A4_PARAM_DECISION_V1/CLAUDE_A4_PARAMETER_DELEGATED_DECISION_V2.md#L22)
+
+若要采用，`/execution_plan/A4_calibration_pilot` 还需明确两臂按同一前缀规则审查，并在 raw 终态认证、清场后，逐项批准 output_only 校准。现有 raw COMPLETE 门禁的改变须另交复审。本次 raw 在 9,560 步停止，原始 V0 前缀未持久化，不能据此倒推出 3,840 或 7,680 合格，也不把结果性失败当作获准重试。 [失败事实](../CLAUDE_RAW_RERUN_FAILURE_NOTE_V1.md#L13) · [重试登记](../../../../../config/preregistration.json#L643)
+
+**公平性与工作量。** 两臂对称，正式 U、seed、候选格和选择指标继续共享。lr 1e-3 格保留；高 LR 失败仍可能令正式结论不确定，早期最优 checkpoint 不补齐失败格。工程量中等：验证事件持久化、checkpoint 原子写和读取验收、截断前缀 U 验收器，以及临界 1%、负改善、缺点、半写、失败后禁晋升等测试。真实前缀证据的获取须另行批准，失败记账保留。
+
+
+
+===== FILE AMENDMENT_OPTION_B_EPOCH_ONECYCLE_V1.md (sha256 2567716112e4920139c15414b2a51d5b4745a46e60d8a2e403337b1c14f91a25) =====
+# AMENDMENT 备选 B · 按原版 epoch 推进 OneCycle
+
+**状态：仅供审查。** 原版配置 `max_lr=2×base_lr`、`steps_per_epoch=1`、`epochs=config.max_epochs`、`pct_start=0.1`、`div_factor=25`、`final_div_factor=100`。返回裸 scheduler 列表，按 Lightning 的默认 epoch 间隔推进。原版捕获配置为 batch 16、70 epoch，训练 DataLoader 丢弃不足一个 batch 的尾部。正式 native 采用连续 shuffle 并保留跨 D0 边界的余数。这里对齐调度的时间尺度、峰值、形状和 70 个 epoch tick，保留 native 的 batch 32 和采样顺序，所以不是逐步重现原训练。 [原版 scheduler](../../../../../audit/source-text/current-wayformer-wayformer.py#L167) · [原版配置](../../../../../audit/source-text/batch1_approved_source/config/wayformer.1.json#L22) · [原版 DataLoader](../../../history_audit/run02/scan/exports/train_wf.py#L68) · [native batch 顺序](../../../../../tools/formal_s6_train_v2.py#L23)
+
+**拟改预注册。** 替换 `/unresolved/training_updates_optimizer_scheduler_precision/decision/scheduler` 为：所有 A4 native 和 S6 native 臂使用 `OneCycleLR(max_lr=2*base_lr,steps_per_epoch=1,epochs=70,pct_start=0.1,div_factor=25,final_div_factor=100,anneal_strategy='cos')`。每次优化器更新后，若累计消费的 D0 记录数跨过一个完整的 D0 pass，就推进一次，跨界更新仍用推进前的 LR。第 k 个 tick 在更新 `ceil(k*N_D0/32)` 后发生。批准的更新数决定训练何时结束，不强制补齐 70 个 tick。计划若会越过第 70 个 tick 则先拒绝定稿，交用户重新决定，不能偷偷重启周期。grid 的三个标称学习率明确定义为 base_lr，更新顺序、batch、seed、V0 评估频率与非有限元素 fail-stop 沿用。 [现行 OneCycle 与网格](../../../../../config/preregistration.json#L344)
+
+在冻结 D0=60,830 条和 H=19,200 的情况下，pilot 完成 10 个 tick，只走到 70-tick 周期前段。不能用 H 反推约 10 个 tick 后再机械套 `pct_start=0.1`，那会让首段终点为 0，并可能触发零宽相位。固定原版 70 tick 把这个风险和未跑完整周期明确暴露，不能把原来 v2/v4 的 V0 曲线用于新 U。保留现行 U 判据，拟议新调度下的配对 A4 校准、授权、成本和失败规则都须重新审查。 [原版配置](../../../../../audit/source-text/batch1_approved_source/config/wayformer.1.json#L27) · [现行 U 判据](../../POST_20261106_A4_PARAM_DECISION_V1/CLAUDE_A4_PARAMETER_DELEGATED_DECISION_V2.md#L22)
+
+**公平性与工作量。** 各臂同一 D0、同一 tick 规则和候选 base_lr。lr 1e-3 格保留，峰值变为 2e-3。更长 warmup 可能改变尖峰时点，峰值翻倍也可能增加发散风险，不能把方案视为降低 LR。工程量中到高：实现 tick 和预算边界、逐步 LR oracle、跨 epoch 的余数与失败位置测试，重绑 gates 并另行批准新校准；证据需确认完整的更新、验证和资源时间账。
+
+
+
+===== FILE AMENDMENT_OPTION_C_STABLE_NORM_V1.md (sha256 b77e7437c14f300ef49afadda5b2ef3979e9c28f8fef1a45b82ae89560dccea4) =====
+# AMENDMENT 备选 C · 稳定的总范数裁剪
+
+**状态：仅供审查。** 可独立评审的候选是保留 loss 和逐元素非有限 fail-stop，仅把元素全有限后的范数累计改为 FP64。第 9,560 步的元素失败不能被这个分支直接挽救。该 run 有 1,087 个此前清零事件，因此减少“有限元素、FP32 聚合范数溢出”的清零更新可能改变后续优化轨迹，需要新证据。定点重放未复现故障，CUDA 精度健康校验未通过，不能把精度、dropout 或 roadgraph 饱和当成已证实的因果解释。 [失败事实](../CLAUDE_RAW_RERUN_FAILURE_NOTE_V1.md#L13) · [重放诊断](../CLAUDE_RAW_REPLAY_DIAGNOSIS_V1.md#L31)
+
+**拟改预注册。** 替换 `/unresolved/training_updates_optimizer_scheduler_precision/decision/nonfinite_step_handling`：保留 `nonfinite_loss=FAIL_STOP` 和 `nonfinite_gradient_element=FAIL_STOP_BEFORE_CLIP`；`rule_id=STABLE_FP64_TOTAL_NORM_CLIP_V1`；对有梯度的 FP32 张量逐张量求 FP64 L2 范数，再以 FP64 求向量 L2 范数。FP64 范数非有限则 fail-stop，不更新。否则用 `min(1,5/(norm+1e-6))` 缩放原 FP32 梯度，再按原顺序推进 optimizer 和 scheduler。移除以 FP32 总范数 +inf 触发的清零分支，改为记录稳定范数和裁剪系数的有界诊断统计。向 `decision/precision` 明确补充“前向、反向、梯度和优化器状态仍 FP32，裁剪的范数归约使用 FP64”。范围对所有登记范数裁剪为 5.0 的 A4 native 和 S6 网格臂一致。U 判据不改，需新方案下双方取得有效校准证据；旧失败仍计入成本。 [现行非有限步规则](../../../../../config/preregistration.json#L382) · [trainer v4 分支](../formal_s6_train_v4.py#L17)
+
+**原版一致性。** 原版使用 Lightning 的 L2 clip=5.0，调用默认 `torch.nn.utils.clip_grad_norm_`，捕获代码没有显式 FP64 总范数累计。此候选保留阈值但改变数值规则和溢出处理，属于协议修订。冻结 Fourier、改变输入尺度或关闭 dropout 也会改变与原版的对齐，未纳入此候选。 [原版裁剪](../../../history_audit/run02/scan/exports/train_wf.py#L35) · [Lightning 原路径核对](../CLAUDE_SOURCE_AUDIT_REVIEW_V1.md) · [原版输入和模型一致性审计](../RAW_REPLAY_SOURCE_CONSISTENCY_AUDIT_V1.md)
+
+**公平性与工作量。** 同一规则覆盖所有头、q、seed、codec 和 LR，不筛除 lr 1e-3 格。它可能减少聚合溢出，无法保证 1e-3 的元素和 loss 有限。工程量中到高：为正常梯度、有限元素但旧总范数溢出、真实 NaN/inf、零/空梯度编写 FP64 oracle 和 CPU/GPU 一致性测试，复核显存、吞吐与 AMP/TF32 约束，再单独申请配对校准。只有测得训练成本后才可复核正式预算。
+
+
+
+===== FILE CLAUDE_RAW_FOLLOWUP_PREP_REVIEW_V1.md (sha256 e1c8aa7fc2aff3e651a0b3abaf8ae1e446fa18ec8cd213e0176b35e13a98cf6b) =====
+# Claude 复审：raw 失败后续本地准备 V1
+
+- 审查对象：`RAW_RERUN_FOLLOWUP_DELIVERY_REQUEST_V1.md`（`d3aeb54f…`）、manifest（`039bf3c3…`）
+- 审查者：Claude Opus 5.5（Anthropic），相对 Codex 属已知跨家族；会话非 fresh
+- 日期：2026-11-07
+
+VERDICT: PASS（作为准备材料；三份备选只作为文档通过，不代表推荐其中任何一个）
+
+## 已复核
+
+1. **文件完整性。** manifest 中 16 个 pin 全部一致。
+2. **日志分析器。** 我在本机复跑了 `test_analyze_raw_zeroed_gradients_v1.py`，结果 `PASS_LOCAL_ONLY`，4 个异常用例都被拒绝。按交付描述，LR 预言值在 WSL 上与 PyTorch 逐步一致。
+3. **CPU 基准。** v4 的梯度处理每步比 v2 多约 19 ms，主要来自逐元素的有限性检查。按整步计算，这个差异落在测量波动之内。两次运行速度差约 0.64 s/步，这组数字解释不了。剩下的可能原因有：CUDA 上的同步等待、清零记录逐事件 fsync、共享 GPU 的负载、验证耗时。这些需要拿真实运行的计时来判断，交付对此表述准确。
+
+## 对三份备选的实质意见（供用户决策参考）
+
+按登记的 OneCycle 计算（H=19,200，max 3e-4，默认 pct 0.3），各关键事件所在步的学习率如下：
+
+| 步 | 事件 | 学习率 |
+|---:|---|---:|
+| 5,760 | 峰值 | 3.0e-4 |
+| 9,560 | 本次失败 | ≈2.45e-4 |
+| 12,300 | 诊断 run 的尖峰 | ≈1.6e-4 |
+| 14,676 | 诊断 run 的溢出 | ≈7.6e-5 |
+
+两次发散都发生在下降段，而且在 LR 低于峰值时出现。可见这不是一个简单的"LR 超过某个阈值就会发散"的问题，而是训练状态随时间积累后出现的数值失稳。
+
+- **备选 A（保留失败前缀与最佳 checkpoint）：必要，但不充分。** 网格 raw 的 LR 为 {1e-4, 3e-4, 1e-3}，按 3 个 seed 平均 V0 选 LR。不论最终选哪个方向，"失败 trial 的 V0 如何计入"都需要一条明确的规则，A 提供了这条规则，而且与原版 ModelCheckpoint 的行为对齐。但 A 不能让 raw 稳定下来；如果高 LR 的格子大量失败，确证结论仍可能因 "failed required jobs" 而被判为 indeterminate。
+- **备选 B（按 epoch 推进 OneCycle）：在本预算下很可能让问题更严重。** H=19,200 只相当于约 10 个 epoch tick。前 7 个 tick 是 warmup，到达 2 倍峰值后，剩余的 tick 几乎不衰减。也就是说，校准大部分时间会停在 6e-4 附近，是现在峰值的 2 倍，而且没有退火段。交付已注明"不能把方案视为降低 LR"，我同意。
+- **备选 C（用 FP64 计算总范数）：作用面窄。** 它只能把"总范数溢出导致的清零"改成"按范数缩放后照常更新"，不能挽救元素级溢出。第 9,560 步正是元素级溢出。在此之前已经有 1,087 步清零，说明梯度范数长期大于约 1e19，模型早已处于失稳状态。C 改变的是数值记账方式，不能消除失稳本身。
+
+**缺少的方向：针对失稳来源的稳定化。** 定点重放把尖峰定位到了 Fourier 交互编码（`pos_emb_interact.freqs`、`to_out`）和 encoder 的前两块注意力；roadgraph 的 logit 长期在 4e4 左右，处于饱和。拿到清零日志后，如果它确认了这些模块，就应当补一份或几份更有针对性的备选，例如对可学习的 Fourier 频率加约束或冻结、调低 Fourier/encoder 的学习率，或在网格中把 raw 的 LR 下调。这些都偏离原版，同样属于协议修订，必须披露。
+
+## 建议的决策顺序
+
+1. readback ATTEMPT2 取回清零日志后，运行分析器。
+2. 根据第一次清零的位置、频率和所涉模块，确定稳定化方向。
+3. 无论选择哪个方向，都配套 A 的失败前缀规则。
+4. 把这套组合方案交用户决定。
+
+
+===== FILE formal_s6_train_v4.py (sha256 2e9b87195703b802e74bd73b2092ef0b5266b7a606219db1e3cc45dc30355c8b) =====
+"""R06 S6 update-count training and fixed-shape forward/backward FLOPs proxy.
+
+Contract section 9 and preregistration D1-D7. Only already authenticated D0/V0
+records enter here. All checkpoints use record-weighted V0 ADE, with the frozen
+decoder kept in eval mode while gradients may flow through its input.
+"""
+import math
+import time
+
+import torch
+
+from formal_data_boundary_v3 import require
+from formal_native_model_v2 import SceneModel, pack_inputs
+from formal_s6_train_v2 import batches, evaluate, measure_flops, paired_seed
+
+
+def clip_s6_gradients(model, step):
+    """Apply the registered candidate rule before optimizer or scheduler updates."""
+    parameters = [(name, parameter) for name, parameter in model.named_parameters() if parameter.grad is not None]
+    if parameters:
+        finite = torch.stack([torch.isfinite(parameter.grad).all() for _, parameter in parameters])
+        require(bool(finite.all()), f"nonfinite S6 gradient element at update {step}")
+    # Measure before clipping, since overflow destroys the gradients needed for the log.
+    before = torch.nn.utils.get_total_norm([parameter.grad for _, parameter in parameters]).item()
+    top_norms = None
+    if before == math.inf:
+        norms = [(name, torch.linalg.vector_norm(parameter.grad.detach(), dtype=torch.float64).item())
+                 for name, parameter in parameters]
+        top_norms = [{"parameter": name, "norm": norm}
+                     for name, norm in sorted(norms, key=lambda pair: (-pair[1], pair[0]))[:10]]
+    total = torch.nn.utils.clip_grad_norm_([parameter for _, parameter in parameters], 5.0,
+                                           error_if_nonfinite=False)
+    norm = total.item()
+    if math.isfinite(norm):
+        return None
+    require(norm == math.inf and top_norms is not None, f"invalid S6 total gradient norm at update {step}")
+    return {"update": step, "total_gradient_norm": "+inf", "top_parameter_norms": top_norms}
+
+
+def train_s6(ns, config, d0, d0_targets, v0, v0_targets, spec, codec, device, check, *, record_zeroed=None):
+    seed, head, learning_rate, updates = (spec[key] for key in ("seed", "head", "learning_rate", "updates"))
+    require(type(updates) is int and updates >= 20 and updates % 20 == 0,
+            "U/20 must be an exact positive integer update interval")
+    require(learning_rate in ([3e-4] if head == "joint_original" else [1e-4, 3e-4, 1e-3]),
+            "learning rate outside registered head grid")
+    check()
+    paired_seed(seed, device)
+    model = SceneModel(ns, config, spec["q"], head, codec).to(device)
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
+                                  lr=learning_rate, weight_decay=1e-4, eps=1e-4)
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=learning_rate, total_steps=updates)
+    # Counting uses a deterministic batch and restores RNG before shuffled training.
+    indices = [i % len(d0) for i in range(32)]
+    accounting = measure_flops(model, pack_inputs([d0[i] for i in indices], device),
+                               d0_targets[indices].to(device), check)
+    sequence = batches(len(d0), 32)
+    best, best_step, best_state = float("inf"), None, None
+    validations, losses = [], []
+    zeroed_steps = []
+    started = time.monotonic()
+    for step in range(1, updates + 1):
+        check()
+        model.train()
+        indices = next(sequence)
+        packed = pack_inputs([d0[i] for i in indices], device)
+        truth = d0_targets[indices].to(device)
+        optimizer.zero_grad(set_to_none=True)
+        rate_used = optimizer.param_groups[0]["lr"]
+        loss = model.loss(packed, truth)
+        require(bool(torch.isfinite(loss)), "nonfinite S6 loss")
+        loss.backward()
+        event = clip_s6_gradients(model, step)
+        if event is not None:
+            zeroed_steps.append(event)
+            if record_zeroed is not None:
+                record_zeroed(event)
+        optimizer.step()
+        scheduler.step()
+        losses.append({"update": step, "loss": loss.item(), "learning_rate_used": rate_used})
+        if step % (updates // 20) == 0:
+            value = evaluate(model, v0, v0_targets, device, check)
+            validations.append({"update": step, "V0_ADE": value})
+            if value < best:
+                best, best_step = value, step
+                best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+    check()
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    accounting.update(actual_updates=updates, training_flops_proxy=accounting["fixed_batch_forward_backward_flops"] * updates)
+    return best_state, {"seed": seed, "q": spec["q"], "head": head, "learning_rate": learning_rate,
+                        "actual_updates": updates, "batch_size": 32, "precision": "fp32",
+                        "optimizer": "AdamW(weight_decay=1e-4,eps=1e-4)", "gradient_clip": 5.0,
+                        "gradient_norm_zeroed_count": len(zeroed_steps),
+                        "gradient_norm_zeroed_steps": zeroed_steps,
+                        "scheduler": "OneCycleLR(max_lr=learning_rate,total_steps=U)",
+                        "best_update": best_step, "best_V0_ADE": best, "validations": validations,
+                        "losses": losses, "accounting": accounting,
+                        "training_seconds": time.monotonic() - started,
+                        "shared_resource_timing": spec["shared_resource_timing"]}
+
+
+===== FILE formal_native_model_v2.py (sha256 ae541f24b68ecb8f57725f0ef4675cc506f43963666daa3ba3a02e824ef63aa6) =====
+"""R06 native layers from verified captured source; contract sections 4/9.
+
+Only named definitions are compiled. No legacy config, data constructor, weight
+loader or module-level executable statement is imported. Presence masks precede
+embedding and survive every attention block; erased q channels have zero tokens.
+"""
+from __future__ import annotations
+
+import ast
+import math
+from types import SimpleNamespace
+from typing import List, Tuple, Optional
+
+import numpy as np
+import torch
+from torch import nn, Tensor
+from torch.nn import functional as F
+
+from formal_data_boundary_v3 import read_verified, require
+
+
+def effective_config():
+    config = SimpleNamespace(HIDDEN_SIZE=256, DIM_T=20, NUM_PAST_POSES=20,
+                             DIM_FEEDFORWARD=512, DROPOUT=0.1, NUM_HEADS=2,
+                             GRAPH_HIDDEN_SIZE=32, GRAPH_HEADS=4, GRAPH_DIM_FFN=64,
+                             GRAPH_DEPTH=1, dim_D_h=8, dim_D_i=9, USE_HISTORY=False,
+                             num_freq_bands=64, num_decoder_blocks=4, pred_horizon=30)
+    config.get_block_config = lambda: [
+        SimpleNamespace(option=option, dim_T=20, dim_S=81, dim_D=256,
+                        n_head=2, dim_feedforward=512, dropout=0.1,
+                        latent_query=False, lq_ratio=0.5)
+        for option in ("temporal", "spacial") * 3]
+    return config
+
+
+def definitions(data, names, namespace):
+    tree = ast.parse(data.decode("utf-8-sig"))
+    nodes = [node for node in tree.body
+             if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names]
+    require({node.name for node in nodes} == set(names), "captured native definitions missing")
+    code = compile(ast.Module(body=nodes, type_ignores=[]), "<verified-native-definitions>", "exec")
+    exec(code, namespace)
+
+
+def native_types(entries, codec_only=False):
+    require(set(entries) == {"utils", "fourier", "state", "codec"}, "four explicit native sources required")
+    # All bytes are verified before any definition executes.
+    data = {key: read_verified(item["path"], item["sha256"]) for key, item in entries.items()}
+    config = effective_config()
+    ns = dict(torch=torch, nn=nn, Tensor=Tensor, F=F, np=np, math=math,
+              List=List, Tuple=Tuple, Optional=Optional, config=config, BlockConfig=SimpleNamespace,
+              __name__="verified_skillformer_native")
+    definitions(data["codec"], {"TrajectoryVAE", "extract_physical_features",
+                                "compute_jacobian_loss"}, ns)
+    if codec_only:
+        return ns, config
+    from einops import parse_shape, rearrange, repeat
+    ns.update(parse_shape=parse_shape, rearrange=rearrange, repeat=repeat)
+    definitions(data["fourier"], {"FourierEmbedding"}, ns)
+    definitions(data["state"], {"StateAttnEncoder"}, ns)
+    definitions(data["utils"], {"Projection", "RoadGraph", "EncoderBlock", "Encoder",
+                                "EarlyFusion", "get_src_mask"}, ns)
+    return ns, config
+
+
+def pack_inputs(records, device):
+    """Fixed 20-agent/60-lane shapes make the preregistered FLOPs proxy explicit."""
+    batch = len(records)
+    require(batch > 0, "empty input batch")
+    agents = torch.zeros(batch, 20, 20, 9, device=device)
+    matrix = torch.zeros(batch, 60, 20, 32, device=device)
+    agent_valid = torch.zeros(batch, 20, 20, dtype=torch.bool, device=device)
+    map_valid = torch.zeros(batch, 60, 20, dtype=torch.bool, device=device)
+    for i, row in enumerate(records):
+        a, m = row["agents"], row["matrix"]
+        require(1 <= len(a) <= 20 and len(m) <= 60, "input budget differs")
+        agents[i, :len(a)] = torch.as_tensor(a, device=device)
+        matrix[i, :len(m)] = torch.as_tensor(m, device=device)
+        agent_valid[i, :len(a)] = torch.as_tensor(row["agent_valid_mask"], device=device)
+        map_valid[i, :len(m)] = torch.as_tensor(row["map_valid_mask"], device=device)
+    require(bool(agent_valid[:, 0].all()), "ego history must be fully valid")
+    agents = agents.masked_fill(~agent_valid.unsqueeze(-1), 0)
+    matrix = matrix.masked_fill(~map_valid.unsqueeze(-1), 0)
+    agents[:, 1:, :, 4] = 0
+    return agents, matrix, agent_valid, map_valid
+
+
+class SceneModel(nn.Module):
+    """Shared native backbone and single-query decoder, three registered heads."""
+    def __init__(self, ns, config, q, head, codec=None):
+        super().__init__()
+        require(q in {"full", "ego_map", "ego_only"}, "unregistered q")
+        require(head in {"raw_waypoint", "output_only_frozen_D", "joint_original"}, "unregistered head")
+        require((codec is None) == (head == "raw_waypoint"), "codec/head pairing differs")
+        self.q, self.head = q, head
+        self.backbone = ns["EarlyFusion"](config)
+        self.query = nn.Parameter(torch.empty(1, 256))
+        layer = nn.TransformerDecoderLayer(256, 2, 512, 0.1, batch_first=True, norm_first=True)
+        self.decoder = nn.TransformerDecoder(layer, num_layers=4)
+        self.regressor = nn.Linear(256, 60 if head == "raw_waypoint" else 8)
+        nn.init.normal_(self.query, mean=0.0, std=0.01)
+        self.codec = codec
+        if codec is not None:
+            codec.eval()
+            for parameter in codec.parameters():
+                parameter.requires_grad_(False)
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.codec is not None:
+            self.codec.eval()
+        return self
+
+    def memory(self, packed):
+        agents, matrix, agent_valid, map_valid = packed
+        batch = len(agents)
+        backbone = self.backbone
+        history = backbone.state_encoder(agents[:, 0, :, :8])
+        history = history[:, None].expand(-1, 20, -1, -1)
+        parts = [history]
+        masks = [torch.zeros(batch, 20, 1, dtype=torch.bool, device=agents.device)]
+        if self.q == "full":
+            # Preserve inherited interaction representation (including ego);
+            # absent frames cannot enter positional embedding or attention.
+            coordinates = agents[..., :3].reshape(batch * 20, 20, 3)
+            position = backbone.pos_emb_interact(coordinates).reshape(batch, 20, 20, 256)
+            interaction = backbone.projection2(agents) + position
+            interaction = interaction.masked_fill(~agent_valid.unsqueeze(-1), 0)
+            parts.insert(0, interaction.transpose(1, 2))
+            masks.insert(0, ~agent_valid.transpose(1, 2))
+        if self.q in {"full", "ego_map"}:
+            points = matrix.reshape(batch * 60, 20, 32)
+            valid = map_valid.reshape(batch * 60, 20)
+            safe_mask = ~valid.clone()
+            safe_mask[~valid.any(1), 0] = False  # avoid all-masked softmax, still hidden downstream
+            features = backbone.roadgraph.model(points, src_key_padding_mask=safe_mask)
+            features = features.masked_fill(~valid.unsqueeze(-1), -torch.inf).amax(1)
+            features = torch.where(valid.any(1, keepdim=True), features, torch.zeros_like(features))
+            road = backbone.roadgraph.projection(features)
+            center = (points[..., -2:] * valid.unsqueeze(-1)).sum(1) / valid.sum(1, keepdim=True).clamp_min(1)
+            road = road + backbone.pos_emb_road(center)
+            road = road.reshape(batch, 60, 256)
+            lane_valid = map_valid.any(-1)
+            road = road.masked_fill(~lane_valid.unsqueeze(-1), 0)
+            parts.insert(0, road[:, None].expand(-1, 20, -1, -1))
+            masks.insert(0, (~lane_valid)[:, None].expand(-1, 20, -1))
+        x, padding = torch.cat(parts, dim=2), torch.cat(masks, dim=2)
+        for block in backbone.encoder.blocks:
+            # Native block temporarily unmasks all-empty temporal rows. A clone
+            # prevents that local numerical safeguard from opening later keys.
+            x = block(x, padding.clone())
+            x = x.masked_fill(padding.unsqueeze(-1), 0)
+        memory = backbone.encoder.norm(x.reshape(batch, -1, 256))
+        return memory, padding.reshape(batch, -1)
+
+    def predict(self, packed):
+        memory, padding = self.memory(packed)
+        query = self.query.unsqueeze(0).expand(len(memory), -1, -1)
+        latent = self.regressor(self.decoder(query, memory, memory_key_padding_mask=padding).squeeze(1))
+        if self.head == "raw_waypoint":
+            return latent.reshape(-1, 30, 2), None
+        return self.codec.decode(latent), latent
+
+    def loss(self, packed, target):
+        prediction, latent = self.predict(packed)
+        trajectory = F.smooth_l1_loss(prediction, target, beta=1.0, reduction="mean")
+        if self.head != "joint_original":
+            return trajectory
+        with torch.no_grad():
+            posterior, _ = self.codec.encode(target)
+        return F.mse_loss(latent, posterior) + 2.0 * trajectory
+
+
+===== FILE fourier_embedding.py (sha256 328ddb03166d5dcee2b36c32c679fc4488945e5adfa81c67eec18558ebfc1ad8) =====
+import math
+from typing import List, Dict,Optional
+
+import torch
+import torch.nn as nn
+
+class FourierEmbedding(nn.Module):
+
+    def __init__(self,input_dim:int, hidden_dim:int, num_freq_bands:int) -> None:
+        super(FourierEmbedding,self).__init__()
+        self.input_dim = input_dim
+        self.hidden_dim = hidden_dim
+        self.freqs = nn.Embedding(input_dim,num_freq_bands)if input_dim != 0 else None    #可学习参数矩阵
+        self.mlps = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Linear(num_freq_bands * 2 + 1, hidden_dim),   #cos,sin加上原始值
+                    nn.LayerNorm(hidden_dim),
+                    nn.ReLU(inplace=True),
+                    nn.Linear(hidden_dim,hidden_dim),
+                )
+                for _ in range(input_dim)
+            ]
+        )
+        self.to_out = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim,hidden_dim),
+        )
+    
+    def forward(self, continuous_inputs: Optional[torch.Tensor]):
+        x = continuous_inputs.unsqueeze(-1) * self.freqs.weight * 2 * math.pi    #按照频率缩放
+        x = torch.cat([x.cos(),x.sin(),continuous_inputs.unsqueeze(-1)],dim=-1)   #拼接cos,sin和原始值,维度[B, T, D, 2 * num_freq_bands + 1]
+        continuous_embs : List[Optional[torch.Tensor]] = [None] * self.input_dim
+        for i in range(self.input_dim):
+            continuous_embs[i] = self.mlps[i](x[...,i,:])   #每个维度的MLP处理
+        x = torch.stack(continuous_embs).sum(dim=0)   #将所有维度的结果相加
+        x = self.to_out(x)   #输出层
+        return x   #返回[B, T, D, hidden_dim]的张量
+
+
+
+===== FILE current-wayformer-utils.py (sha256 5a45d9f0b448256bf83c01076eed3c5a8f0f36533fc7b1b6a6225309340484b0) =====
+import torch,math
+import numpy as np
+import torch.nn.functional as F
+from .wayformer_config import BlockConfig,config
+from .fourier_embedding import FourierEmbedding
+from .state_attention_encoder import StateAttnEncoder
+from nuplan.database.nuplan_db.nuplan_scenario_queries import *
+
+from nuplan.common.actor_state.state_representation import Point2D, StateSE2
+from nuplan.common.actor_state.tracked_objects import TrackedObjects,TrackedObjectType
+from nuplan.planning.training.preprocessing.feature_builders.vector_builder_utils import *
+
+from torch import nn, Tensor
+from einops import parse_shape, rearrange, repeat
+
+def interpolate_polyline(points: np.ndarray, t: int) -> np.ndarray:
+    """copy from av2-api"""
+
+    if points.ndim != 2:
+        raise ValueError("Input array must be (N,2) or (N,3) in shape.")
+
+    # the number of points on the curve itself
+    n, _ = points.shape
+
+    # equally spaced in arclength -- the number of points that will be uniformly interpolated
+    eq_spaced_points = np.linspace(0, 1, t)
+
+    # Compute the chordal arclength of each segment.
+    # Compute differences between each x coord, to get the dx's
+    # Do the same to get dy's. Then the hypotenuse length is computed as a norm.
+    chordlen: np.ndarray = np.linalg.norm(np.diff(points, axis=0), axis=1)  # type: ignore
+    # Normalize the arclengths to a unit total
+    chordlen = chordlen / np.sum(chordlen)
+    # cumulative arclength
+
+    cumarc: np.ndarray = np.zeros(len(chordlen) + 1)
+    cumarc[1:] = np.cumsum(chordlen)
+
+    # which interval did each point fall in, in terms of eq_spaced_points? (bin index)
+    tbins: np.ndarray = np.digitize(eq_spaced_points, bins=cumarc).astype(int)  # type: ignore
+
+    # #catch any problems at the ends
+    tbins[np.where((tbins <= 0) | (eq_spaced_points <= 0))] = 1  # type: ignore
+    tbins[np.where((tbins >= n) | (eq_spaced_points >= 1))] = n - 1
+
+    chordlen[tbins - 1] = np.where(
+        chordlen[tbins - 1] == 0, chordlen[tbins - 1] + 1e-6, chordlen[tbins - 1]
+    )
+
+    s = np.divide((eq_spaced_points - cumarc[tbins - 1]), chordlen[tbins - 1])
+    anchors = points[tbins - 1, :]
+    # broadcast to scale each row of `points` by a different row of s
+    offsets = (points[tbins, :] - points[tbins - 1, :]) * s.reshape(-1, 1)
+    points_interp: np.ndarray = anchors + offsets
+
+    return points_interp
+
+
+def sample_discrete_path(discrete_path: List[StateSE2], num_points: int):
+    path = np.stack([point.array for point in discrete_path], axis=0)
+    return interpolate_polyline(path, num_points)
+
+
+def get_neighbor_lanes_polygon(map_api:AbstractMap,
+                      map_features:List[str],
+                      point:Point2D,
+                      rot:float,
+                      radius:float,
+                      route_roadblock_ids: List[str],
+                      sample_points:int,
+                      traffic_light_status_data: List[TrafficLightStatusData]) -> Tuple[np.ndarray,np.ndarray]:
+    """
+    points: point in global frame, need to be transformed.
+    returns a list of n polygons, each polygon is a [N,2] numpy array, n is the number of lanes
+    """
+    polygons : List[np.ndarray] = []
+    polygons_left : List[np.ndarray] = []
+    polygons_right : List[np.ndarray] = []
+    feature_layer : List[VectorFeatureLayer] = []
+    mat_rot = np.array([[np.cos(rot), -np.sin(rot)],
+                        [np.sin(rot), np.cos(rot)]])
+    map_objects = map_api.get_proximal_map_objects(point,radius,
+                                                   [
+                SemanticMapLayer.LANE,
+                SemanticMapLayer.LANE_CONNECTOR,
+                SemanticMapLayer.CROSSWALK,
+            ],)
+    lane_objects = (
+            map_objects[SemanticMapLayer.LANE]
+            + map_objects[SemanticMapLayer.LANE_CONNECTOR]
+        )
+    _, _, _, lane_ids = get_lane_polylines(map_api, point, radius)
+    lanes_tls_vector = get_traffic_light_encoding(lane_ids,traffic_light_status_data).to_vector()
+    assert len(lane_objects) == len(lanes_tls_vector)
+    for lane in lane_objects:
+        centerline = sample_discrete_path(     #[21,2]
+                lane.baseline_path.discrete_path, sample_points + 1
+            )
+        left_bound = sample_discrete_path(
+                lane.left_boundary.discrete_path, sample_points + 1
+            )
+        right_bound = sample_discrete_path(
+                lane.right_boundary.discrete_path, sample_points + 1
+            )
+        shifted = centerline - np.array([point.x,point.y],dtype=np.float32)
+        shifted_left = left_bound - np.array([point.x,point.y],dtype=np.float32)
+        shifted_right = right_bound - np.array([point.x,point.y],dtype=np.float32)
+        polygon = (mat_rot @ shifted.T).T
+        polygon_left = (mat_rot @ shifted_left.T).T
+        polygon_right = (mat_rot @ shifted_right.T).T
+        polygons.append(polygon)
+        polygons_left.append(polygon_left)
+        polygons_right.append(polygon_right)
+    
+    return polygons, polygons_left, polygons_right, lanes_tls_vector
+        
+def merge_tensors(tensors: List[Tensor], device, max_length: int = None) -> Tuple[Tensor, float, List]:
+    lengths = [t.shape[0] for t in tensors]
+    if max_length is None:
+        max_length = max(lengths)
+    res = torch.zeros((len(tensors), max_length, *tensors[0].shape[1:]), device=device)
+    for i, tensor in enumerate(tensors):
+        res[i, :tensor.shape[0]] = tensor
+    # res: (batch_size, max_length, embedding_dim)
+    return res, max_length, lengths
+
+
+def get_1D_padding_mask(lengths: List[int], max_length: int, device) -> Tensor:
+    '''
+    [B,max_len],with invalid position to be true
+    '''
+    mask = torch.zeros((len(lengths), max_length), dtype=torch.bool, device=device)
+    for i, length in enumerate(lengths):
+        mask[i, length:] = True
+    return mask
+
+def get_src_mask(src_key_padding_mask: Tensor, num_heads: int) -> Tensor:
+    """
+    input: [B, L], src_mask : [B*num_heads,L,L]
+    """
+    batch_size, src_len = src_key_padding_mask.shape
+    batch_size, src_len = src_key_padding_mask.shape
+    src_mask = torch.zeros((batch_size, src_len, src_len), device=src_key_padding_mask.device)
+    src_mask.masked_fill_(src_key_padding_mask.unsqueeze(1), -1e5)
+    src_mask = src_mask.repeat_interleave(num_heads, dim=0)
+    return src_mask
+
+
+
+def get_2D_padding_mask(lengths: List[List[int]], max_length1: int, max_length2: int, device) -> Tensor:
+    mask = torch.zeros((len(lengths), max_length1, max_length2), dtype=torch.bool, device=device)
+    for i, len_list in enumerate(lengths):
+        length1 = len(len_list)
+        mask[i, length1:, :] = True
+        for j, length2 in enumerate(len_list):
+            mask[i, j, length2:] = True
+    return mask
+
+def wrap_angle(angle:float) -> float:
+    return (angle + np.pi) % (2 * np.pi) - np.pi    
+
+def extract_agent_feature(type_list,tracked_objects,track_token_ids,timestamp):
+    '''
+    extract specific type agents, returns [num_agents,8] tensor
+    '''
+    agents = [
+        obj
+        for obj in tracked_objects.tracked_objects
+        if obj.tracked_object_type in type_list
+    ]
+    output = torch.zeros((len(agents),9),dtype=torch.float32)
+    max_agent_ids = len(track_token_ids)
+    for idx, agent in enumerate(agents):
+        if agent.track_token not in track_token_ids:
+            track_token_ids[agent.track_token] = max_agent_ids
+            max_agent_ids += 1
+        track_token_int = track_token_ids[agent.track_token]
+        output[idx,0] = agent.center.x
+        output[idx,1] = agent.center.y
+        output[idx,2] = agent.center.heading 
+        output[idx,3] = math.sqrt(agent.velocity.x ** 2 + agent.velocity.y ** 2)
+        output[idx,4] = float(track_token_int)
+        output[idx,5] = agent.tracked_object_type == TrackedObjectType.PEDESTRIAN
+        output[idx,6] = agent.tracked_object_type == TrackedObjectType.VEHICLE
+        output[idx,7] = agent.tracked_object_type == TrackedObjectType.BICYCLE
+        output[idx,8] = float(timestamp)  # Store agent index instead of timestamp
+    
+    return output,track_token_ids
+
+def sampled_tracked_ego_to_tensor(past_ego_states:List[EgoState],
+                                  rot: float,
+                                  ego_x:float,
+                                  ego_y:float,
+                                  isPast:bool,
+                                  past_timestamps:List[TimePoint]) -> torch.Tensor:
+    '''
+    extract ego states and transform to [T,D] tensor
+    '''
+    #assert len(past_ego_states) == len(past_timestamps)     #both 20
+    if isPast:
+      output = torch.zeros((len(past_timestamps),9),dtype=torch.float32)
+      initial_time = past_timestamps[0].time_s
+    else:
+      output = torch.zeros((30,9),dtype=torch.float32)
+    c,s = np.cos(rot),np.sin(rot)
+    rot_mat = np.array([[c, -s],
+                        [s, c]])    #2x2旋转矩阵
+    for i, ego_state in enumerate(past_ego_states):
+        dx ,dy = ego_state.rear_axle.x - ego_x, ego_state.rear_axle.y - ego_y
+        output[i,0], output[i,1] = rot_mat @ np.array([dx,dy])
+        output[i,2] = wrap_angle(ego_state.rear_axle.heading + rot)
+        output[i,3] = ego_state.dynamic_car_state.rear_axle_velocity_2d.x
+        output[i,4] = ego_state.dynamic_car_state.rear_axle_acceleration_2d.x
+        output[i,5] = wrap_angle(ego_state.tire_steering_angle+rot)
+        output[i,6] = ego_state.dynamic_car_state.angular_velocity
+        if isPast:
+          output[i,7] = int(past_timestamps[i].time_s - initial_time)
+    return output
+
+
+def sampled_tracked_objects_to_agents(
+    sampled_past_observations: List[TrackedObjects],
+    rot: float,
+    ego_x: float,
+    ego_y: float,
+    past_timestamp: List[TimePoint],
+) -> Tuple[torch.Tensor, List[str]]:
+    """Output: agents history features for mapping['agents'], shape:[num_agents, T, 9],
+
+    and corresponding agent track tokens aligned 1-to-1.
+    """
+    object_type = [
+        TrackedObjectType.PEDESTRIAN,
+        TrackedObjectType.VEHICLE,
+        TrackedObjectType.BICYCLE,
+    ]
+    agents_per_timestamp = list()
+    track_token_ids = {}
+    initial_time = past_timestamp[0].time_s
+    flat_timestamp = [t.time_s - initial_time for t in past_timestamp]
+    assert len(flat_timestamp) == len(sampled_past_observations)
+    c, s = np.cos(rot), np.sin(rot)
+    rot_mat = np.array([[c, -s], [s, c]])
+
+    # First pass: collect all agents and build track_token_ids
+    for i in range(len(sampled_past_observations)):
+        tensorized_agent, track_token_ids = extract_agent_feature(
+            object_type,
+            sampled_past_observations[i],
+            track_token_ids,
+            flat_timestamp[i],
+        )
+        agents_per_timestamp.append(tensorized_agent)
+
+    T = len(sampled_past_observations)
+    num_agents = len(track_token_ids)
+    max_agents = 100  # Prevent memory issues
+    if num_agents > max_agents:
+        num_agents = max_agents
+
+    output_agents = torch.ones((num_agents, T, 9), dtype=torch.float32)
+
+    for t, features in enumerate(agents_per_timestamp):
+        for row in features:
+            agent_idx = int(row[4].item())
+            if agent_idx < num_agents:
+                dx, dy = row[0] - ego_x, row[1] - ego_y
+                row[0], row[1] = rot_mat @ np.array([dx, dy])
+                row[2] = wrap_angle(row[2] + rot)
+                output_agents[agent_idx, t, :] = row
+
+    last_timestamps = output_agents[:, -1, 8]
+    first_timestamps = output_agents[:, 0, 8]
+
+    mask = (last_timestamps >= 1.8) & (first_timestamps < 0.5)
+    valid_indices = torch.where(mask)[0].cpu().numpy()
+
+    # 保持为 Tensor，不要调用 .cpu().numpy()
+    masked = output_agents[mask]
+
+    idx_to_token = {v: k for k, v in track_token_ids.items()}
+    masked_tokens = [
+        idx_to_token[idx] for idx in valid_indices if idx in idx_to_token
+    ]
+
+    return masked, masked_tokens
+
+
+
+def batch_list_to_batch_tensors(batch):
+    return [each for each in batch]
+
+
+class LayerNorm(nn.Module):
+    """
+    layer normalization
+    Input normalization, N(0,1),eps: stablize the input in case the denominator is 0
+    bias, weight are learnable params, this layer can reduce offsets between different inputs, accelerate convergence
+    """
+    def __init__(self,hidden_size:int, eps:float=1e-5):
+        super(LayerNorm,self).__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.bias = nn.Parameter(torch.zeros(hidden_size))
+        self.eps = eps
+
+    def forward(self,x:Tensor):
+        u = x.mean(-1, keepdim=True)
+        s = (x - u).pow(2).mean(-1, keepdim=True)
+        x = (x - u) / torch.sqrt(s + self.eps)
+        return self.weight * x + self.bias
+
+class MLP(nn.Module):
+    def __init__(self,hidden_size:int, out_features=None):
+        super(MLP,self).__init__()
+        if out_features is None:
+            out_features = hidden_size
+        self.linear = nn.Linear(hidden_size,out_features)
+        self.layer_norm = LayerNorm(out_features)
+    
+    def forward(self,hidden_states: Tensor):
+        hidden_states = self.linear(hidden_states)
+        hidden_states = self.layer_norm(hidden_states)
+        hidden_states = torch.nn.functional.relu(hidden_states)
+        return hidden_states
+
+class Projection(nn.Module):
+
+    def __init__(self,dim_in:int, dim_out:int) ->None:
+        super(Projection,self).__init__()
+        self.linear = nn.Linear(dim_in,dim_out)
+    
+    def forward(self,x: Tensor) ->Tensor:
+        x = self.linear(x)
+        x = F.relu(x)
+        return x
+
+class RoadGraph(nn.Module):
+
+    """
+    Encode S polylines of V segments into (B,S,hidden_dim) polyline features 
+    """
+    def __init__(self,config:config) -> None:
+        super(RoadGraph,self).__init__()
+        self.config = config
+        layer = nn.TransformerEncoderLayer(
+            d_model=config.GRAPH_HIDDEN_SIZE,
+            nhead=config.GRAPH_HEADS,
+            dim_feedforward=config.GRAPH_DIM_FFN,
+            dropout=config.DROPOUT,
+            batch_first=True
+        )
+        self.model = nn.TransformerEncoder(layer,num_layers=config.GRAPH_DEPTH)
+        self.projection = Projection(config.GRAPH_HIDDEN_SIZE,config.HIDDEN_SIZE)    #32 -> 256
+           
+    def forward(self,x:Tensor) ->Tensor:
+        #x:(S,V,D) V - num of vectors
+        x = self.model(x)    # multi-head self attention on 9-element sequence, stack 2 times
+        x = torch.max(x,dim=1)[0]    #(S,D), pooling,
+        return self.projection(x)    #(s,hidden_size), project 128 road features onto 256 
+
+class LatentQuery(nn.Module):
+
+    def __init__(self,config:config) ->None:
+        super(LatentQuery,self).__init__()
+        return NotImplementedError
+
+class EncoderBlock(nn.Module):
+
+    def __init__(self,config:BlockConfig) -> None:
+        super().__init__()
+        
+        option = config.option
+        dim_D = config.dim_D
+        dim_T = config.dim_T
+        dim_S = config.dim_S
+        n_head = config.n_head
+        dim_feedforward = config.dim_feedforward
+        self.latent_query = config.latent_query
+        self.lq_ratio = config.lq_ratio   
+        dropout = config.dropout
+        
+
+        #[A, T, S, D]
+        assert not self.latent_query
+        if option == 'temporal':
+            self.in_pattern = 'A T S D -> (A S) T D'    
+            self.in_pattern_mask = 'A T S -> (A S) T'  
+            self.out_pattern = '(A S) T D -> A T S D'   
+            self.L_in = dim_T                           
+        elif option == 'spacial':
+            self.in_pattern = 'A T S D -> (A T) S D'
+            self.in_pattern_mask = 'A T S -> (A T) S'
+            self.out_pattern = '(A T) S D -> A T S D'
+            self.L_in = dim_T
+        elif option == 'multi_axis':
+            self.in_pattern = 'A T S D -> A (T S) D'
+            self.in_pattern_mask = 'A T S -> A (T S)'
+            self.out_pattern = 'A (T S) D -> A T S D'
+            self.L_in = dim_T * dim_S
+        else:
+            raise NotImplementedError(f'EncoderBlock with {option} not implemented')
+        self.apply_out_rearrange = (option == 'spacial' or option == 'temporal')
+        if self.latent_query:
+            self.L_out = int(self.L_in * self.lq_ratio)
+            self.latent_pattern = 'A L D -> A D L'   
+            self.latent_mapping = nn.Linear(self.L_in, self.L_out)
+        
+        self.tfm_layer = nn.TransformerEncoderLayer(
+            d_model=dim_D,   
+            nhead=n_head,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            batch_first=True,
+            norm_first=True  # Pre-LayerNorm for better stability
+        )
+        self.n_head = n_head
+
+    def forward(self, x:Tensor, mask: Tensor = None) ->Tensor:
+        if x.dim() == 4:   # x:[A T S D]
+            axes_lengths = parse_shape(x,'A T S D')    
+            x = rearrange(x,self.in_pattern)    
+        else:
+            assert x.dim() == 3
+        if mask is not None:
+            mask = rearrange(mask,self.in_pattern_mask)
+            all_true_rows = mask.all(dim=1)
+            
+            if all_true_rows.any():
+                mask[all_true_rows] = False
+            
+            #src_key_padding_mask = mask
+            src_mask = get_src_mask(mask,config.NUM_HEADS)
+        if self.latent_query:    #L_in -> L_out
+            x = rearrange(x,self.latent_pattern)
+            x = self.latent_mapping(x)
+            x = rearrange(x,self.latent_pattern)
+            axes_lengths = {}
+        # x : [A, L, D]
+        x = self.tfm_layer(x, src_mask = src_mask)
+        if self.apply_out_rearrange:    
+            x = rearrange(x,self.out_pattern,**axes_lengths)
+        return x
+    
+
+class Encoder(nn.Module):
+    """
+    [B,N,D],N = T*S or N = Lq
+    """
+    def __init__(self, config:config) -> None:
+        super().__init__()
+        block_configs = config.get_block_config()
+        self.blocks = nn.ModuleList([EncoderBlock(block_cfg) for block_cfg in block_configs])
+        self.num_blocks = len(self.blocks)
+        self.norm = nn.LayerNorm(config.HIDDEN_SIZE)    
+
+    def forward(self, x: Tensor, mask: Tensor = None) -> Tensor:
+        for i, block in enumerate(self.blocks):
+            x = block(x, mask)
+            if (i == self.num_blocks - 1) and (x.dim() == 4):    #rearrange to [A,N,D] at the last encoder block if not multi-axis
+                x = rearrange(x,'A T S D -> A (T S) D')     
+        x = self.norm(x)
+        return x
+
+class _TrajectoryVAE(nn.Module):
+    """Standalone VAE for ego-local trajectory encoding/decoding.
+
+    Architecture (reverse-engineered from checkpoint):
+      encoder: 60→128→128→16  → mu(8) + logvar(8)
+      decoder: 8→128→128→60  → [30, 2]
+    """
+
+    def __init__(self, latent_dim: int = 8, traj_len: int = 30, feature_dim: int = 2):
+        super().__init__()
+        self.latent_dim = latent_dim
+        in_dim = traj_len * feature_dim  # 60
+
+        self.encoder = nn.Sequential(
+            nn.Linear(in_dim, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, latent_dim * 2),     # mu + logvar
+        )
+        self.decoder = nn.Sequential(
+            nn.Linear(latent_dim, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, in_dim),
+        )
+
+    def encode(self, x: Tensor) -> Tuple[Tensor, Tensor]:
+        """x: [B, traj_len, 2] → mu, logvar: [B, latent_dim]"""
+        x = x.reshape(x.shape[0], -1)
+        h = self.encoder(x)
+        mu, logvar = h.chunk(2, dim=-1)
+        return mu, logvar
+
+    def reparameterize(self, mu: Tensor, logvar: Tensor) -> Tensor:
+        std = torch.exp(0.5 * logvar)
+        eps = torch.randn_like(std)
+        return mu + eps * std
+
+    def decode(self, z: Tensor) -> Tensor:
+        """z: [B, latent_dim] → [B, traj_len, 2]"""
+        out = self.decoder(z)
+        return out.reshape(z.shape[0], -1, 2)
+
+    def forward(self, x: Tensor):
+        mu, logvar = self.encode(x)
+        z = self.reparameterize(mu, logvar)
+        return self.decode(z), mu, logvar
+
+
+class Decoder(nn.Module):
+
+    def __init__(self,config:config):
+        super(Decoder,self).__init__()
+        self.config = config
+
+        # A single learned query represents the one trajectory/skill mode.
+        # Device placement is intentionally left to Lightning/model.to(...).
+        self.trajectory_query = nn.Parameter(
+            torch.empty(1, config.HIDDEN_SIZE)
+        )
+
+        layer = nn.TransformerDecoderLayer(
+            d_model=config.HIDDEN_SIZE,
+            nhead=config.NUM_HEADS,
+            dim_feedforward=config.DIM_FEEDFORWARD,
+            dropout=config.DROPOUT,
+            batch_first=True,
+            norm_first=True  # Pre-LayerNorm for better stability
+        )
+        self.model = nn.TransformerDecoder(layer,num_layers=config.num_decoder_blocks)
+
+        weight_path = getattr(config, 'vae_weight_path', None)
+        if not weight_path:
+            raise ValueError("Single-mode skill regression requires vae_weight_path")
+
+        latent_dim = getattr(config, 'vae_latent_dim', 8)
+        self.regressor = nn.Linear(config.HIDDEN_SIZE, latent_dim)
+        self._vae_latent_dim = latent_dim
+        self.vae = self._load_frozen_vae(
+            weight_path,
+            latent_dim=latent_dim,
+            traj_len=config.pred_horizon,
+        )
+
+        nn.init.normal_(self.trajectory_query, mean=0.0, std=0.01)
+
+    def _load_frozen_vae(self, weight_path: str, latent_dim: int, traj_len: int):
+        """Load the pretrained TrajectoryVAE and freeze all parameters."""
+        vae = _TrajectoryVAE(latent_dim=latent_dim, traj_len=traj_len, feature_dim=2)
+        state_dict = torch.load(weight_path, map_location='cpu')
+        vae.load_state_dict(state_dict)
+        vae.eval()
+        for p in vae.parameters():
+            p.requires_grad = False
+        self._vae_weight_path = weight_path
+        return vae
+
+    def forward(self, memory: Tensor, mask: Tensor = None) -> Tensor:
+        """Regress one VAE latent code per scene.
+
+        Args:
+            memory: Encoded scene tokens, [B, N, D].
+            mask: Invalid memory positions, [B, N].
+
+        Returns:
+            Predicted skill latent, [B, latent_dim].
+        """
+        batch_size = memory.shape[0]
+        if mask is not None and mask.dtype != torch.bool:
+            mask = mask.bool()
+
+        target = repeat(
+            self.trajectory_query,
+            '1 d -> b 1 d',
+            b=batch_size,
+        )
+        embedding = self.model(
+            target,
+            memory,
+            memory_key_padding_mask=mask,
+        ).squeeze(1)
+        return self.regressor(embedding)
+
+    def decode(self, z: Tensor) -> Tensor:
+        """Decode skill latents into ego-local xy trajectories."""
+        return self.vae.decode(z)
+
+    def train(self, mode: bool = True):
+        """Keep the frozen VAE in evaluation mode."""
+        super().train(mode)
+        self.vae.eval()
+        return self
+
+
+class EarlyFusion(nn.Module):
+
+    def  __init__(self,config:config) -> None:
+        super(EarlyFusion,self).__init__()
+        self.config = config
+        self.projection1 = Projection(config.dim_D_h,config.HIDDEN_SIZE)
+        self.projection2 = Projection(config.dim_D_i,config.HIDDEN_SIZE)
+        self.roadgraph = RoadGraph(config=config) 
+        self.encoder = Encoder(config)   
+        self.state_encoder = StateAttnEncoder(state_channel=8, dropout= 0.5)
+        self.pos_emb = FourierEmbedding(
+            input_dim=3,  # x, y, heading
+            hidden_dim=config.HIDDEN_SIZE,
+            num_freq_bands=getattr(config, 'num_freq_bands', 64)
+        )
+        self.pos_emb_interact = FourierEmbedding(
+            input_dim=3,  # x, y, heading
+            hidden_dim=config.HIDDEN_SIZE,
+            num_freq_bands=getattr(config, 'num_freq_bands', 64)
+        )
+        self.pos_emb_road = FourierEmbedding(
+            input_dim=2,  # x, y
+            hidden_dim=config.HIDDEN_SIZE,
+            num_freq_bands=getattr(config, 'num_freq_bands', 64)
+        )
+    
+    def forward_road_embedding(self,matrix:List[np.ndarray],device) -> Tuple[Tensor]:
+        batch_size = len(matrix)
+        batch_embedding = []
+        for i in range(batch_size):
+            tensor = torch.tensor(matrix[i],device=device,dtype=torch.float32)  
+            embedding = self.roadgraph(tensor)  # [S, HIDDEN_SIZE=256]
+            
+            if tensor.shape[2] >= 2 and tensor.shape[0] > 0 and embedding.shape[0] > 0:
+                coords = tensor[:, :, -2:]  #[S, 20, 2]
+                center = torch.mean(coords, dim=1)  # [S, 2] 
+                pos_encoding = self.pos_emb_road(center.unsqueeze(0)).squeeze(0)  # [S, HIDDEN_SIZE]
+                if pos_encoding.shape[0] == embedding.shape[0]:
+                    embedding = embedding + pos_encoding
+            
+            batch_embedding.append(embedding)
+        
+        embeddings, max_len,lengths = merge_tensors(batch_embedding,device)
+        padding_mask = get_1D_padding_mask(lengths,max_len,device)   #shape:[B,max_len]
+
+        embeddings = repeat(embeddings,'A S D -> A T S D',T=self.config.DIM_T)  
+        padding_mask = repeat(padding_mask,'A S -> A T S',T=self.config.DIM_T).to(torch.bool)
+        return embeddings,padding_mask
+    
+    def forward_interact_embedding(self,agents:List[List[np.ndarray]],device) -> Tuple[Tensor]:
+        '''
+        Input: [B,S_i,D],S_i is not fixed
+        '''
+        length_list = list()
+        embedding_list = list()
+        for agent in agents:
+            input_list = [torch.tensor(a,device=device) for a in agent]
+
+            embeddings,_,lengths = merge_tensors(input_list,device,max_length=self.config.DIM_T)    
+            length_list.append(lengths)
+            embedding_list.append(embeddings)
+        embeddings,max_len,lengths = merge_tensors(embedding_list,device)
+        # Positional encoding before projection
+        coords = embeddings[:, :, :, :3]  # [A, S, T, 3], xy heading
+        A, S, T, _ = coords.shape
+        coords_reshaped = coords.view(A*S, T, 3)
+        pos_encoding = self.pos_emb_interact(coords_reshaped)  # [A*S, T, HIDDEN_SIZE]
+        pos_encoding = pos_encoding.view(A, S, T, -1)
+        
+        embeddings = self.projection2(embeddings)
+        embeddings = embeddings + pos_encoding 
+        
+        padding_mask = get_2D_padding_mask(length_list,max_len,self.config.DIM_T,device)   #shape[B,S_i,T]
+        if padding_mask.dtype != torch.bool:
+            padding_mask = padding_mask.bool()
+        embeddings = rearrange(embeddings, 'A S T D -> A T S D')
+        padding_mask = rearrange(padding_mask, 'A S T -> A T S')
+        
+        return embeddings,padding_mask
+    
+    def forward_history_embedding(self,agents: List[List[np.ndarray]],device) ->Tuple[Tensor]:
+        batch_size = len(agents)
+        histories = [agent[0][:,:8] for agent in agents]    
+        histories = torch.tensor(rearrange(histories, "A T D -> A T D"),device=device)
+        if config.USE_HISTORY:  
+
+          coords = histories[:, :, :3]         #[A, T, 3]
+          pos_encoding = self.pos_emb(coords)  # [A, T, HIDDEN_SIZE]
+          embeddings = self.projection1(histories)    
+          embeddings = embeddings + pos_encoding     # PE
+          embeddings = repeat(embeddings, 'A T D -> A T 1 D')
+        else:
+            embeddings = self.state_encoder(histories)
+            embeddings = repeat(embeddings, 'A 1 D -> A T 1 D',T = self.config.DIM_T)
+
+        padding_mask = torch.zeros(batch_size,self.config.DIM_T,1,dtype=torch.bool,device=device)
+        if padding_mask.dtype != torch.bool:
+            padding_mask = padding_mask.bool()
+        return embeddings,padding_mask
+    
+
+    def forward(self,agents: List[List[np.ndarray]],matrix: List[np.ndarray],device) -> Tensor:
+        '''
+        Early fusion: concatenate all features to be a [A,T,S_total,D] token,
+        where S_total = S_i + S_r + 1 ,memory is [B,N,D], N=T*S
+        '''
+        road, road_mask = self.forward_road_embedding(matrix,device)
+        interact, interact_mask = self.forward_interact_embedding(agents,device)
+        hist,hist_mask = self.forward_history_embedding(agents,device)
+            
+        embedding = torch.cat([road,interact,hist],dim=2)   # [A,T,S_total,D]，S_total = S_r + S_i + 1
+        padding_mask = torch.cat([road_mask,interact_mask,hist_mask],dim=2)
+            
+        assert embedding.shape[:3] == padding_mask.shape   #[A T S]
+        memory_mask = rearrange(padding_mask, 'A T S -> A (T S)')   
+
+            
+        memory = self.encoder(embedding,padding_mask)   
+                
+        return memory,memory_mask
+            
+
+
+
+
+        
+
+
+===== FILE current-wayformer-wayformer.py (sha256 e08487c16d5aa370b0bdf01b64c1a98f6bdfaa4b2d914d2f6128641bd75100f8) =====
+import numpy as np
+import torch
+from torch import nn,Tensor
+from torch.nn import functional as F
+import pytorch_lightning as pl
+import matplotlib.pyplot as plt
+
+from typing import List, Tuple
+
+from .utils import EarlyFusion,Decoder
+from .wayformer_config import get_from_mapping,config,Metrics
+
+class Wayformer(nn.Module):
+
+    def __init__(self,config:config) -> None:
+        super(Wayformer,self).__init__()
+        self.config = config
+        self.encoder = EarlyFusion(config)   #history/interact/road -> Memory
+        self.decoder = Decoder(config)
+
+        # z normalization for skill loss
+        if getattr(config, 'use_z_norm', False):
+            stats = torch.load(config.z_stats_path, map_location='cpu')
+            self.register_buffer('z_mean', stats['mean'])
+            self.register_buffer('z_std', stats['std'])
+        else:
+            latent_dim = getattr(config, 'vae_latent_dim', 8)
+            self.register_buffer('z_mean', torch.zeros(latent_dim))
+            self.register_buffer('z_std', torch.ones(latent_dim))
+
+        # ★ 新增：确保内部 VAE 参数被冻结 (只作为固定解算器) ★
+        if hasattr(self.decoder, 'vae'):
+            for p in self.decoder.vae.parameters():
+                p.requires_grad = False
+
+    def regress_skill(self, mappings: List, device) -> Tensor:
+        """Regress raw (unnormalized) scene skill latents, [B, latent_dim]."""
+        agents = get_from_mapping(mappings, 'agents')
+        matrix = get_from_mapping(mappings, 'matrix')
+        memory, memory_mask = self.encoder(agents, matrix, device)
+        return self.decoder(memory, memory_mask)
+
+    @torch.no_grad()
+    def encode_gt_skill(self, mappings: List, device) -> Tensor:
+        """Encode ground-truth xy trajectories as VAE posterior means."""
+        labels = np.asarray(get_from_mapping(mappings, 'labels'))
+        labels = torch.as_tensor(labels, device=device, dtype=torch.float32)
+        mu_gt, _ = self.decoder.vae.encode(labels[..., :2])
+        return mu_gt
+    
+    def forward(self, mappings: List, device) -> Tensor:
+        """Train scene-conditioned latent using combined skill and trajectory supervision."""
+        # 1. 预测隐变量 z 与 Ground Truth 隐变量 mu_gt
+        z_pred = self.regress_skill(mappings, device)
+        mu_gt = self.encode_gt_skill(mappings, device)
+
+        # 2. 计算隐空间 Skill Loss
+        if self.config.use_z_norm:
+            z_std = torch.clamp(self.z_std, min=1e-4)
+            z_pred_norm = (z_pred - self.z_mean) / z_std
+            mu_gt_norm = (mu_gt - self.z_mean) / z_std
+            skill_loss = F.mse_loss(z_pred_norm, mu_gt_norm)
+        else:
+            skill_loss = F.mse_loss(z_pred, mu_gt)
+
+        # 3. 利用原生的 self.decoder.decode 将预测的 z 解码为物理轨迹 [B, 30, 2]
+        pred_trajs = self.decoder.decode(z_pred)
+
+        # 4. 提取 Ground Truth 物理轨迹 [B, 30, 2]
+        labels = np.asarray(get_from_mapping(mappings, 'labels'))
+        gt_trajs = torch.as_tensor(labels, device=device, dtype=torch.float32)[..., :2]
+
+        # 5. 计算物理轨迹空间 Smooth L1 Loss
+        traj_loss = F.smooth_l1_loss(pred_trajs, gt_trajs)
+
+        # 6. 组合联合 Loss
+        traj_weight = getattr(self.config, 'traj_loss_weight', 2.0)
+        total_loss = skill_loss + traj_weight * traj_loss
+        # ================================================================
+
+        return total_loss
+    
+    @torch.no_grad()
+    def predict_skill(self, mappings: List, device) -> Tensor:
+        """Predict raw (unnormalized) skill latents, [B, latent_dim]."""
+        return self.regress_skill(mappings, device)
+
+    @torch.no_grad()
+    def predict(self,mappings: List, device) -> Tensor:
+        """Predict one ego-local trajectory per scene, [B, T, 2]."""
+        z_pred = self.predict_skill(mappings, device)
+        return self.decoder.decode(z_pred)
+
+    
+class WayformerPL(pl.LightningModule):
+
+    def __init__(self,config:config) -> None:
+        super(WayformerPL,self).__init__()
+        self.config = config
+        self.model = Wayformer(config)
+        
+        def init_weights(m):
+            if isinstance(m, nn.Linear):
+                torch.nn.init.xavier_normal_(m.weight, gain=np.sqrt(2))
+                if m.bias is not None:
+                    torch.nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.MultiheadAttention):
+                for name, param in m.named_parameters():
+                    if param.dim() > 1:
+                        if 'weight' in name:
+                            torch.nn.init.xavier_normal_(param, gain=np.sqrt(2))
+                        elif 'bias' in name:
+                            torch.nn.init.constant_(param, 0)
+            elif isinstance(m, nn.LayerNorm):
+                torch.nn.init.constant_(m.bias, 0)
+                torch.nn.init.constant_(m.weight, 1.0)
+            elif hasattr(m, 'weight') and m.weight is not None:
+                if m.weight.dim() > 1:
+                    torch.nn.init.xavier_normal_(m.weight, gain=np.sqrt(2))
+                    if hasattr(m, 'bias') and m.bias is not None:
+                        torch.nn.init.constant_(m.bias, 0)
+        
+        self.model.apply(init_weights)
+
+        # init_weights above also visits the frozen VAE. Restore its
+        # pretrained parameters after initializing the trainable network.
+        self.model.decoder.vae.load_state_dict(
+            torch.load(
+                self.model.decoder._vae_weight_path,
+                map_location='cpu',
+            )
+        )
+
+        self.save_hyperparameters()
+    
+    def forward(self,mappings:List) -> Tensor:
+
+        return self.model(mappings,self.device)
+    
+    def training_step(self,batch,batch_idx):
+        loss = self(batch)
+
+        if isinstance(batch, list):
+            batch_size = len(batch)
+        elif isinstance(batch, tuple):
+            batch_size = batch[0].shape[0] if hasattr(batch[0], 'shape') else len(batch)
+        else:
+            batch_size = batch.shape[0] if hasattr(batch, 'shape') else 1
+
+        self.log('train_loss', loss, prog_bar=True, batch_size=batch_size, sync_dist=True)
+        self.log('train_skill_loss', loss, batch_size=batch_size, sync_dist=True)
+        return loss
+
+    def validation_step(self,batch,batch_idx) -> Tensor:
+        loss = self(batch)
+        if isinstance(batch, list):
+            batch_size = len(batch)
+        elif isinstance(batch, tuple):
+            batch_size = batch[0].shape[0] if hasattr(batch[0], 'shape') else len(batch)
+        else:
+            batch_size = batch.shape[0] if hasattr(batch, 'shape') else 1
+
+        self.log('val_loss', loss, prog_bar=True, batch_size=batch_size)
+        self.log('val_skill_loss', loss, batch_size=batch_size)
+        return loss
+    
+    def configure_optimizers(self):
+        optimizer = torch.optim.AdamW(
+            self.parameters(), 
+            lr=self.config.learning_rate, 
+            weight_decay=1e-4,
+            eps=1e-4  
+        )
+        
+        scheduler = torch.optim.lr_scheduler.OneCycleLR(
+            optimizer, 
+            max_lr=self.config.learning_rate*2,  
+            steps_per_epoch=1, 
+            epochs=self.config.max_epochs,
+            pct_start=0.1,  
+            div_factor=25.0,  
+            final_div_factor=100.0  
+        )
+        
+        return [optimizer], [scheduler]
+    
+    @torch.no_grad()
+    def evaluate_model(self, mappings: List, threshold: float = 2.0,
+                       show_plot: bool = False) -> Metrics:
+
+        trajs = self.model.predict(mappings, self.device)
+        labels = get_from_mapping(mappings, 'labels')
+        labels = torch.as_tensor(
+            np.asarray(labels),
+            device=self.device,
+            dtype=torch.float32,
+        )
+
+        if show_plot:
+            pred = trajs[0].cpu().numpy()
+            gt   = labels[0].cpu().numpy()
+            plt.figure(figsize=(8, 8))
+            matrix = get_from_mapping(mappings, 'matrix')
+            if matrix is not None:
+                lanes = matrix[0] if isinstance(matrix, list) else matrix
+                for lane in lanes:
+                    x = lane[:, -3]
+                    y = lane[:, -4]
+                    tls = lane[0, -8:-4] if lane.shape[1] >= 12 else None
+                    if tls is not None and (tls > 0).any():
+                        if tls[0] > 0:
+                         color = '#FF4444'
+                        elif tls[1] > 0:
+                         color = '#FFD700'
+                        elif tls[2] > 0:
+                         color = '#00FF44'
+                        else:
+                         color = '#FFA500'
+                        plt.plot(x, y, color=color, linewidth=2, alpha=0.7)
+                    else:
+                         plt.plot(x, y, color='#6495ED', linewidth=2, alpha=0.5)
+                    x_left = lane[:, -12]
+                    y_left = lane[:, -13]
+                    plt.plot(x_left, y_left, color='#A9A9A9', linewidth=1, alpha=0.5, linestyle='--')
+                    x_right = lane[:, -14]
+                    y_right = lane[:, -15]
+                    plt.plot(x_right, y_right, color='#A9A9A9', linewidth=1, alpha=0.5, linestyle='--')
+            plt.plot(gt[:,0], gt[:,1], 'k-', label='gt')
+            plt.plot(
+                pred[:, 0],
+                pred[:, 1],
+                color='#E30FD1',
+                alpha=0.9,
+                linewidth=3,
+                label='prediction',
+            )
+            agents = get_from_mapping(mappings, 'agents')
+            agents_sample = agents[0]
+            num_agents = len(agents_sample)
+            plt.plot(agents_sample[0,:,0], agents_sample[0,:,1], color='#d33e4c', label='ego_hist', linewidth=2, alpha=0.8)
+            plt.scatter(agents_sample[0,0,0], agents_sample[0,0,1], color='#d33e4c', marker='*', s=100, label='ego_start')
+            agent_type_colors = {0: '#007672', 1: '#1f77b4', 2: '#ff7f0e'}
+            agent_type_labels = {0: 'vehicle', 1: 'pedestrian', 2: 'bicycle'}
+            for i in range(1, num_agents):
+                if not np.allclose(agents_sample[i,:,0:2], 0):
+                    agent_type = int(np.argmax(agents_sample[i,0,4:7]))
+                    color_map = {0: agent_type_colors[1], 1: agent_type_colors[0], 2: agent_type_colors[2]}
+                    label_map = {0: agent_type_labels[1], 1: agent_type_labels[0], 2: agent_type_labels[2]}
+                    color = color_map[agent_type]
+                    label = label_map[agent_type] if i == 1 else None
+                    plt.plot(agents_sample[i,:,0], agents_sample[i,:,1], color=color, alpha=0.5, linewidth=1)
+                    plt.scatter(agents_sample[i,0,0], agents_sample[i,0,1], color=color, marker='o', s=40, label=label)
+            plt.axis('equal')
+            plt.legend()
+            plt.show()
+            labels = torch.as_tensor(labels, device=self.device)
+        ADE = self.get_ADE(trajs, labels)
+        FDE, missed = self.get_FDE(trajs, labels, threshold)
+
+        return Metrics(ADE, FDE, missed)
+
+    @torch.no_grad()
+    def get_ADE(self, trajs: Tensor, labels: Tensor) -> float:
+        """Average displacement error for one trajectory per scene."""
+        distances = torch.linalg.vector_norm(
+            trajs[..., :2] - labels[..., :2],
+            dim=-1,
+        )
+        return distances.mean().cpu().item()
+    
+    @torch.no_grad()
+    def get_FDE(self, trajs: Tensor, labels: Tensor,
+                threshold: float) -> Tuple[float, int]:
+        """Final displacement error and miss count for one trajectory."""
+        final_distances = torch.linalg.vector_norm(
+            trajs[:, -1, :2] - labels[:, -1, :2],
+            dim=-1,
+        )
+        return (
+            final_distances.mean().cpu().item(),
+            (final_distances > threshold).sum().cpu().item(),
+        )
+
+
+
+===== FILE train_wf.py (sha256 8305d229060bc898ba815a7aae5c18f6f396ae7eb054cf94f9f10463cefdb30a) =====
+from argparse import ArgumentParser
+import os
+import pytorch_lightning as pl
+from pytorch_lightning.callbacks import LearningRateMonitor, ModelCheckpoint
+from pytorch_lightning.loggers import TensorBoardLogger
+import torch
+from torch.utils.data import DataLoader
+from Wayformer.wayformer import WayformerPL
+import Wayformer.wayformer_config as wf_cfg
+from Wayformer.wayformer_config import (
+    batch_list_to_batch_tensors,
+    config,
+    load_config,
+)
+from Wayformer.wf_dataset import NuplanDataset
+
+torch.set_float32_matmul_precision('high')
+
+
+def train_model(model: WayformerPL):
+  config = model.config
+  logger = TensorBoardLogger(
+      save_dir=f'{config.output_dir}', name=config.exp_name
+  )
+  callbacks = [
+      LearningRateMonitor(),
+      ModelCheckpoint(
+          filename='{epoch}-{val_loss:.4f}',
+          monitor='val_loss',
+          mode='min',
+          save_top_k=1,
+          save_last=True,
+      ),
+  ]
+  trainer = pl.Trainer(
+      accelerator='gpu',
+      devices=config.num_gpu,
+      logger=logger,
+      log_every_n_steps=config.log_period,
+      max_epochs=config.max_epochs,
+      gradient_clip_val=5.0,
+      gradient_clip_algorithm='norm',
+      callbacks=callbacks,
+      accumulate_grad_batches=1,
+      precision=32,
+      detect_anomaly=False,  # 改为 False 防卡顿
+  )
+  try:
+    # 设置 num_workers=2 启动场景提取，并开启 reuse_cache=True
+    train_set = NuplanDataset(
+        config=config,
+        mode='train',
+        num_workers=2,
+        reuse_cache=True,
+        val_ratio=0.2,
+    )
+    val_set = NuplanDataset(
+        config=config, mode='val', num_workers=2, reuse_cache=True, val_ratio=0.2
+    )
+    print(
+        'Dataset loaded successfully:'
+        f' train={len(train_set)}, val={len(val_set)}'
+    )
+  except Exception as e:
+    print(f'Error loading dataset: {e}')
+    raise e
+
+  train_loader = DataLoader(
+      train_set,
+      batch_size=config.batch_size,
+      shuffle=True,
+      num_workers=min(2, config.data_workers),
+      collate_fn=batch_list_to_batch_tensors,
+      pin_memory=True,
+      persistent_workers=False,
+      drop_last=True,
+      prefetch_factor=2,
+  )
+  val_loader = DataLoader(
+      val_set,
+      batch_size=config.batch_size,
+      shuffle=False,
+      num_workers=min(2, config.data_workers),
+      collate_fn=batch_list_to_batch_tensors,
+      pin_memory=True,
+      persistent_workers=False,
+      drop_last=False,
+  )
+  trainer.fit(
+      model,
+      train_dataloaders=train_loader,
+      val_dataloaders=val_loader,
+  )
+
+
+if __name__ == '__main__':
+  os.environ.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
+  os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'max_split_size_mb:128'
+
+  parser = ArgumentParser(description='Wayformer NuPlan training entry point')
+  parser.add_argument(
+      '--config_dir',
+      type=str,
+      default='/home/thsxw/real-Skillformer-master/real-Skillformer-master/config/wayformer.1.json',
+  )
+  args_run = parser.parse_args()
+  args: config = load_config(args_run.config_dir)
+
+  import time
+
+  seed = int(time.time()) % 10000
+  pl.seed_everything(seed, workers=False)
+  print(f'Using dynamic seed: {seed}')
+
+  torch.autograd.set_detect_anomaly(False)  # 改为 False
+
+  try:
+    model = WayformerPL(args)
+    print(
+        'Model initialized with'
+        f' {sum(p.numel() for p in model.parameters())} parameters'
+    )
+    train_model(model)
+  except Exception as e:
+    print(f'Training failed with error: {e}')
+    import traceback
+
+    traceback.print_exc()
+    raise e

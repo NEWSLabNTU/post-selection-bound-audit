@@ -1,0 +1,4 @@
+SYNTHETIC P14 FIXTURE ONLY; NOT A PRODUCTION FREEZE
+```json
+{"manifest_sha256": "f2de3e28e4ab7b595eb9946268111c30e832c24bb4c658b4fc45edfce9c29f9f", "package_sha256": "73f533480491da7289757753ffd6ab0c42ee102d9fa96fcdfef795a671cdf50b"}
+```

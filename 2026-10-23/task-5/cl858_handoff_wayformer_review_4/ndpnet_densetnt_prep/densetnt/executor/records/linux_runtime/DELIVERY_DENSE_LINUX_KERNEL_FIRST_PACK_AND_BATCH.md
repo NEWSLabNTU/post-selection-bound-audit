@@ -1,0 +1,28 @@
+# DenseTNT on 118: native Linux build, first production-format pack and batch-16 timing
+
+Tier 1 - A wrong size or timing would misstate the training schedule. This bounded training-only measurement can be repeated on the accepted pack.
+Action: none
+
+**Runtime.** The compiled 21-frame Cython extension on 118 is 348,656 B. The completed run records the binary SHA-256 [C02]. The formal kernel uses separate column ranges for the two ten-segment history blocks. The first compile selected the system NumPy 1 headers and failed at import before model execution. Placing the target NumPy 2.2.6 include path first fixed the import using the existing GCC, Python 3.10 and Torch 2.11.0+cu128. The C came from the already-present Cython 3.1.3 on the PC; no Linux package installation was needed. An earlier PyPI wheel download request was denied by automatic approval review because it concerned an external binary under the prior read-only scope. [C01][C02][C03][C04][N01]
+
+**Physical input, scoring and loss.** The accepted configuration uses raw 0–20 as history and raw 21–80 for training. The physical sample 7e56d643fe08a4ed, center 0, supplied 11 CL250-ranked actors and an actor/map matrix with shape (797, 128). All ten slots in each history block were occupied in the center polyline. The supervised step produced a finite loss, 76 finite gradient tensors and a maximum observed parameter change of 0.001000002. The paired singleton inference calls returned six 60-point planar trajectories with six scores before and after deleting physical actor 35 without refill. The map and goals remained equal. Another actual selected center, 3964ab15e8d9a967/5272, had 59 valid future steps including its six-second endpoint. Its masked loss was finite at 22.9380. [C02][C05][C06]
+
+**First formal cache.** The official build subcommand consumed shard 00008 and its selected raw80-valid member list. It published 3,805 rows in 48.6951 s. The SQLite file occupies 432,181,248 logical bytes, averaging 113,582.46 B per selected center. The readback returned all 3,805 rows and the same selection binding. The decoded example 10e424d5522ff037/0 included 32 actor identifiers, a matrix with shape (1536, 128), 60 valid labels, a valid final point and 20,069 local goals. The file is in the 118 home task's cache directory. [C07][C08]
+
+**Practical device measurement.** On the selected 118 RTX 4090 GPU 1, eighty different members of shard 00008 in seed 20261006's physical subsequence supplied five batches of sixteen. These foreground updates started from random weights and produced finite losses. The first update took 0.9571 s including data loading. The next four synchronous updates averaged 0.43657 s end-to-end (range 0.41223–0.48070), comprising 0.07490 s loader and 0.36167 s compute per update. Peak allocated and reserved memory across all five were 5,505,821,696 B and 6,937,378,816 B. This includes the formal model, loss, Adam update and locally packed input with zero loader workers. The short timing used the home NVMe and one shard. It does not measure an entire epoch or sustained mixed-shard throughput. [C03][C09][C10]
+
+The resulting starting estimate for one seed is ceiling(final training members / 16) × 30 × 0.43657 seconds before checkpoint handling and validation. The full source and cohort, exact total pack size, choice of training read medium and formal-run release are separate downstream results. The background raw upload did not feed the timed loader. No training checkpoint was written by either bounded sample. [C06][C09][C10][N01]
+
+```claims
+C01 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\executor\records\linux_runtime\native_linux_step.txt | 5ad47ce24a05abf7c2260dcebafceee79f84454d58c8b99eaa6e8d3c9cd7b9c0
+C02 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\executor\records\linux_runtime\corrected_step.txt | be244237bd52a0bc1729479faf0d8349f1d18eae1206f68184b14ad91a98abcd
+C03 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\executor\records\linux_runtime\SUPPLEMENT_DENSE_LINUX_NATIVE_SAMPLE.md | e037a4f9e84d33d18973f8985a0d9470a428f572946f87ed96cae13cbf2e2cdb
+C04 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\executor\records\linux_runtime\SUPPLEMENT_DENSE_NUMPY_HEADERS.md | 7264ffb487f91141333936e5b8f8020bdbe6a2fa0c547fa29dbe2d515d824354
+C05 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\executor\records\linux_runtime\native_step.py | 9b07f2a095b800b3237cf4c150418b02a37c789333612d1b2586466b281e9a6a
+C06 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\consultation\REVIEW_AND_DESIGN_OPTIONS_r2.md | c6f57d0f408e72d35c3c702e0544052f7693c27b403a4858465c21f80c898f3e
+C07 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\executor\records\linux_runtime\formal_shard00008.txt | 7738b5f1944cf9d78e9a260183aaed9d96f528aa3a6fd25b5a66495c00d56947
+C08 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\executor\records\linux_runtime\source_bundle.json | 34787726f3b316be33d633f8194c2af56ec708e9c13e3c7841d7fe46f3e80aff
+C09 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\executor\records\linux_runtime\short_batch.txt | 9d0970f928bb7c63b258d35812b8bdb243af52ea46f8aef4ebf953901d529bdc
+C10 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\executor\records\linux_runtime\measure_training_steps.py | 9f180d476bb12f786cae22f0ac5b96a297d6c08fc4cc8a11cc7fe897ec2291e7
+N01 | nocode | Scope, denied dependency download, and forecast interpretation.
+```

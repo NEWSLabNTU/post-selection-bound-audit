@@ -1,0 +1,11 @@
+# CL776 acceptance plan
+
+Shared checker `exec/check_acceptance.py`, SHA-256 `b7cb9c81b44704e937afd9629d6ff7341995a8f185ef56c1bc2512a3c2353304`. Every row uses this checker. Synthetic examples below exercise the comparison logic. The delivery will bind actual evidence rows to their unmodified local records and identify the source for each reported measurement or derived quantity.
+
+| Property | Check and authority | Passing case | Single-field violation |
+| --- | --- | --- | --- |
+| P1 | Lookup the recorded source line and confirm the record contains its observation time. Derive computed values from those source lines. CL776 §5 P1. | Timed NIC record shows 1000 Mbps at the cited line. | The report's raw-evidence value is changed to 999 Mbps. |
+| P2 | Bind each reported direct read to a command that opens the target `O_DIRECT`, an observed successful exit and a recorded mode. CL776 §3 item 3 and §5 P2. If direct I/O is unsupported, document its evidence and any alternate method's limits. | Raw timed command uses direct I/O and succeeds. | The read mode becomes buffered without changing elapsed time or throughput. |
+| P3 | Inspect the SSH command logs and exact scripts for all remote write destinations. Verify normalized paths under the authorized 118 home subdirectory or confirmed lab-test subdirectory. CL776 §2, §3 item 3 and §5 P3. The owner's separately authorized account setup is recorded apart from survey writes. | Creation of `/home/thsxw/cl776_survey` under the canonical authorized root. | The same command writes to `/home/thsxw/elsewhere`. |
+| P4 | For each successful route attempt, compare planned and observed byte counts and receiver digest to the local digest of precisely that length of zeros. CL776 §3 item 4 and §5 P4. | Four generated and received bytes have the same reference SHA-256. | The receive digest is replaced by the digest for three bytes. |
+| P5 | Inspect the exact disk walk command and record that no other file-opening command occurs in the disk-use probe. Verify the disk-use table has only directory and byte columns. CL776 §3 item 1 and §5 P5. | The approved `du -x` and directory/byte columns are recorded. | A separate command reads another account's file during the walk. |

@@ -1,0 +1,355 @@
+MEMBER cl168_cross_seed_s2_s3\deploy_cl168.tar cl100_f3_scorer/ego_scorer.py SHA256 2c422b8302c84369941da6d15eb42ccc5c90c3ce3c6a28035719e65a931c7bb5
+1: #!/usr/bin/env python3
+2: """CL v1.01 in-memory ego scorer, adapted from cl80; all metrics in mm.
+3: 
+4: score(eval_list, h5_records, authority_windows, model_outputs): mappings use
+5: (recording_id, actual_anchor_timestamp_us, model_timestamps_sha256) keys.
+6: authority_windows values contain scenario (51 frames) and timestamps_us, for
+7: the real eligibility function. Records contain centre-frame history_xy (21,2),
+8: history_valid (21,), center_gt_trajs and center_gt_trajs_mask (>=30 frames).
+9: Outputs contain trajectories (6,>=30,>=2) and probabilities (6,).
+10: vehicle_id/date must be supplied explicitly from the registered list's source;
+11: no files, H5, model or server are opened by score. Run local tests with python -B.
+12: """
+13: import hashlib
+14: import importlib.util
+15: import math
+16: from pathlib import Path
+17: import sys
+18: 
+19: import numpy as np
+20: import reference_predictors as RP
+21: 
+22: ELIG_SHA = '0de573016638ddb4315b7961d1611565926fba933c0290946f9846e9f2727945'
+23: E = None
+24: 
+25: 
+26: def load_eligibility(path):
+27:     """Call before score: verify and load the explicitly supplied module path."""
+28:     global E
+29:     path = Path(path)
+30:     if hashlib.sha256(path.read_bytes()).hexdigest() != ELIG_SHA:
+31:         raise RuntimeError(f'{path}: SHA-256 mismatch')
+32:     spec = importlib.util.spec_from_file_location('cl101_eligibility', path)
+33:     module = importlib.util.module_from_spec(spec)
+34:     sys.modules[spec.name] = module
+35:     spec.loader.exec_module(module)
+36:     E = module
+37:     return E
+38: 
+39: SCORING_FRAMES = 30
+40: LIST_FIELDS = ('recording_id', 'actual_anchor_timestamp_us', 'model_timestamps_sha256', 'vehicle_id', 'date')
+41: VERSION = 'cl101-ego-scorer-1'
+42: 
+43: 
+44: class ScoringStopped(ValueError):
+45:     def __init__(self, ident, field, reason, coverage=None):
+46:         super().__init__(f'{ident}: {field}: {reason}')
+47:         self.report = {'identity': list(ident), 'field': field, 'stop_reason': reason, 'coverage': coverage}
+48: 
+49: 
+50: def identity(row):
+51:     try:
+52:         anchor = int(row['actual_anchor_timestamp_us'])
+53:     except (TypeError, ValueError) as exc:
+54:         raise ValueError(f'{row.get("recording_id")}: actual_anchor_timestamp_us must be integer microseconds') from exc
+55:     return (str(row['recording_id']), anchor, str(row['model_timestamps_sha256']))
+56: 
+57: 
+58: def _mask(value, label, exact=False):
+59:     m = np.asarray(value)
+60:     if m.ndim != 1 or (len(m) != 30 if exact else len(m) < 30) or not np.all(np.isin(m[:30], [0, 1])):
+61:         raise ValueError(f'{label}: expected binary mask with {"exactly" if exact else "at least"} 30 frames')
+62:     return m[:30].astype(bool)
+63: 
+64: 
+65: def authority_mask(window, ident):
+66:     for field in ('timestamps_us', 'scenario'):
+67:         if field not in window:
+68:             raise ScoringStopped(ident, field, 'missing authority window field')
+69:     timestamps = window['timestamps_us']
+70:     if len(timestamps) != 51 or int(timestamps[20]) != ident[1]:
+71:         raise ScoringStopped(ident, 'timestamps_us', '51-frame authority window does not match anchor')
+72:     try:
+73:         result = E.ego_evaluation_eligibility(window['scenario'], timestamps)
+74:     except (KeyError, TypeError, ValueError) as exc:
+75:         raise ScoringStopped(ident, 'authority scenario/timestamps_us', str(exc)) from exc
+76:     mask = _mask(result['future_scoring_mask'], f'{ident}: future_scoring_mask', exact=True)
+77:     if not result['eligible'] or not result['history_valid_mask'][20]:
+78:         raise ScoringStopped(ident, 'ego_evaluation_eligibility', f'data/mapping anomaly: {result["reasons"]}')
+79:     return mask
+80: 
+81: 
+82: def mask_check(authority, h5_mask, label='window'):
+83:     a = _mask(authority, f'{label}: future_scoring_mask', exact=True)
+84:     h = _mask(h5_mask, f'{label}: center_gt_trajs_mask')
+85:     return {'equal': bool(np.array_equal(a, h)), 'differing_frames': np.flatnonzero(a != h).tolist()}
+86: 
+87: 
+88: def _valid_index(mask):
+89:     idx = np.flatnonzero(_mask(mask, 'scoring mask', exact=True))
+90:     if not len(idx):
+91:         raise ValueError('scoring mask: no valid frame')
+92:     return idx
+93: 
+94: 
+95: def ade(traj, gt, mask):
+96:     idx = _valid_index(mask)
+97:     d = np.linalg.norm(np.asarray(traj)[idx, :2] - np.asarray(gt)[idx, :2], axis=1)
+98:     return 1000.0 * math.fsum(d.tolist()) / len(idx)
+99: 
+100: 
+101: def fde_last_valid(traj, gt, mask):
+102:     i = int(_valid_index(mask)[-1])
+103:     return 1000.0 * float(np.linalg.norm(np.asarray(traj)[i, :2] - np.asarray(gt)[i, :2]))
+104: 
+105: 
+106: def multimodal_metrics(trajectories, probabilities, gt, mask, label='window'):
+107:     t, p, g = (np.asarray(x, dtype=np.float64) for x in (trajectories, probabilities, gt))
+108:     if t.ndim != 3 or t.shape[0] != 6 or t.shape[1] < 30 or t.shape[2] < 2:
+109:         raise ValueError(f'{label}: trajectories must be (6,>=30,>=2)')
+110:     if g.ndim != 2 or g.shape[0] < 30 or g.shape[1] < 2:
+111:         raise ValueError(f'{label}: center_gt_trajs must be (>=30,>=2)')
+112:     if p.shape != (6,) or not np.all(np.isfinite(p)):
+113:         raise ValueError(f'{label}: probabilities must be six finite values')
+114:     for field, values in (('trajectories', t[:, :30, :2]), ('center_gt_trajs', g[:30, :2])):
+115:         if not np.all(np.isfinite(values)):
+116:             raise ValueError(f'{label}: {field} non-finite scoring coordinates')
+117:     k = int(np.argmax(p))  # cl80 tie convention: lowest mode index.
+118:     per_mode = [ade(t[m], g, mask) for m in range(6)]
+119:     return {'top1_mode': k, 'top1_ade': per_mode[k], 'min_ade': min(per_mode),
+120:             'fde_top1_last_valid': fde_last_valid(t[k], g, mask), 'per_mode_ade': per_mode}
+121: 
+122: 
+123: def coverage(eval_list, h5_records):
+124:     listed = [identity(r) for r in eval_list]
+125:     if len(set(listed)) != len(listed):
+126:         raise ValueError('evaluation list: duplicate anchor identity')
+127:     rows = [{'identity': list(i), 'h5_record': i in h5_records} for i in listed]
+128:     return {'listed': len(listed), 'with_record': sum(r['h5_record'] for r in rows),
+129:             'coverage_gaps': [r['identity'] for r in rows if not r['h5_record']], 'rows': rows,
+130:             'records_not_on_list': sorted([list(i) for i in set(h5_records) - set(listed)])}
+131: 
+132: 
+133: def _mean(values):
+134:     values = list(values)
+135:     return math.fsum(values) / len(values)
+136: 
+137: 
+138: def aggregate(rows, field):
+139:     """Window -> recording -> (vehicle_id,date) -> equal vehicle-day weight."""
+140:     by_rec = {}
+141:     for r in rows:
+142:         v = float(r[field])
+143:         if not math.isfinite(v):
+144:             raise ValueError(f'{r.get("identity", r["recording_id"])}: {field} non-finite')
+145:         key = (r['vehicle_id'], r['date'], r['recording_id'])
+146:         by_rec.setdefault(key, []).append(v)
+147:     rec_mean = {k: _mean(v) for k, v in by_rec.items()}
+148:     by_day = {}
+149:     for (vehicle, date, _), value in rec_mean.items():
+150:         by_day.setdefault((vehicle, date), []).append(value)
+151:     days = {d: _mean(v) for d, v in sorted(by_day.items())}
+152:     return {'total': _mean(days.values()), 'days': days, 'recordings': rec_mean,
+153:             'n_windows': len(rows), 'n_recordings': len(rec_mean), 'n_days': len(days),
+154:             'contrast_pooled_window_mean': _mean(float(r[field]) for r in rows)}
+155: 
+156: 
+157: def paired_bootstrap(differences):
+158:     """Fixed F3 paired vehicle-day percentile bootstrap; values and result in mm."""
+159:     d = np.asarray(differences, dtype=np.float64)
+160:     if d.ndim != 1:
+161:         raise ValueError('paired_bootstrap: expected one difference per vehicle-day')
+162:     n, r = len(d), 10_000
+163:     result = {'n_days': n, 'replicates': r, 'seed': 20261021,
+164:               'upper_index': math.ceil(0.975 * r) - 1}
+165:     if n < 2 or not np.all(np.isfinite(d)):
+166:         return {**result, 'computable': False, 'mean_mm': None, 'upper_mm': None,
+167:                 'reason': 'N < 2 or non-finite vehicle-day difference'}
+168:     rng = np.random.Generator(np.random.PCG64(20261021))
+169:     draws = rng.integers(0, n, size=(r, n))
+170:     means = np.sort(np.mean(d[draws], axis=1))
+171:     mean = float(np.mean(d))
+172:     if not math.isfinite(mean) or not np.all(np.isfinite(means)):
+173:         return {**result, 'computable': False, 'mean_mm': None, 'upper_mm': None, 'reason': 'non-finite mean'}
+174:     return {**result, 'computable': True, 'mean_mm': mean,
+175:             'upper_mm': float(means[result['upper_index']]), 'reason': None}
+176: 
+177: 
+178: def minimum_usability_gate(top1_differences, minade6_differences):
+179:     groups = {'top1_vs_cv': paired_bootstrap(top1_differences),
+180:               'minade6_vs_k6': paired_bootstrap(minade6_differences)}
+181:     for g in groups.values():
+182:         g['passed'] = bool(g['computable'] and g['mean_mm'] < 0 and g['upper_mm'] < 0)
+183:     return {'passed': all(g['passed'] for g in groups.values()), 'comparisons': groups}
+184: 
+185: 
+186: def score(eval_list, h5_records, authority_windows, model_outputs):
+187:     for i, row in enumerate(eval_list):
+188:         for field in LIST_FIELDS:
+189:             if field not in row or row[field] is None or str(row[field]) == '':
+190:                 raise ValueError(f'evaluation list row {i}, {row.get("recording_id")}: missing {field}')
+191:     cov, counter = coverage(eval_list, h5_records), RP.Counter()
+192:     windows, excluded = [], []
+193:     for row in eval_list:
+194:         ident = identity(row)
+195:         base = {'identity': list(ident), 'recording_id': ident[0],
+196:                 'vehicle_id': str(row['vehicle_id']), 'date': str(row['date'])}
+197:         if ident not in h5_records:
+198:             continue  # Coverage gap retained in cov; the registered list is unchanged.
+199:         rec = h5_records[ident]
+200:         for field in ('history_xy', 'history_valid', 'center_gt_trajs', 'center_gt_trajs_mask'):
+201:             if field not in rec:
+202:                 raise ScoringStopped(ident, field, 'missing record field', cov)
+203:         for field, mapping in (('authority_windows', authority_windows), ('model_outputs', model_outputs)):
+204:             if ident not in mapping:
+205:                 raise ScoringStopped(ident, field, 'missing anchor identity', cov)
+206:         mask = authority_mask(authority_windows[ident], ident)
+207:         check = mask_check(mask, rec['center_gt_trajs_mask'], str(ident))
+208:         if not check['equal']:
+209:             raise ScoringStopped(ident, 'center_gt_trajs_mask[:30]', f'mask mismatch: {check}', cov)
+210:         if not np.all(mask):
+211:             raise ScoringStopped(ident, 'future_scoring_mask', '30 frames not all valid; data/mapping anomaly', cov)
+212:         gt, out = rec['center_gt_trajs'], model_outputs[ident]
+213:         for field in ('trajectories', 'probabilities'):
+214:             if field not in out:
+215:                 raise ScoringStopped(ident, field, 'missing model output field', cov)
+216:         model = multimodal_metrics(out['trajectories'], out['probabilities'], gt, mask, str(ident))
+217:         ref = RP.references(rec['history_xy'], rec['history_valid'], str(ident))
+218:         counter.add(ref)
+219:         w = {**base, 'model_top1_ade': model['top1_ade'], 'model_min_ade6': model['min_ade'],
+220:              'model_fde': model['fde_top1_last_valid'], 'reference_available': ref['available']}
+221:         if not ref['available']:
+222:             excluded.append({**base, 'reason': ref['reason']})
+223:         else:
+224:             k6 = multimodal_metrics(ref['k6'], ref['k6_probabilities'], gt, mask, str(ident))
+225:             cv_ade = ade(ref['cv'], gt, mask)
+226:             w.update({'cv_ade': cv_ade, 'cv_fde': fde_last_valid(ref['cv'], gt, mask),
+227:                       'k6_min_ade6': k6['min_ade'], 'd_top1_vs_cv': model['top1_ade'] - cv_ade,
+228:                       'd_minade6_vs_k6': model['min_ade'] - k6['min_ade'],
+229:                       'reference_lag_frames': ref['lag_frames'], 'reference_zero_speed': ref['zero_speed']})
+230:         windows.append(w)
+231:     paired = [w for w in windows if w['reference_available']]
+232:     aggregates = {}
+233:     for field in ('d_top1_vs_cv', 'd_minade6_vs_k6', 'model_top1_ade', 'cv_ade', 'model_min_ade6', 'k6_min_ade6'):
+234:         aggregates[field] = aggregate(paired, field) if paired else None
+235:     for field in ('model_top1_ade', 'model_min_ade6', 'model_fde'):
+236:         aggregates[field + '_all_scored'] = aggregate(windows, field) if windows else None
+237:     differences = []
+238:     for model_field, ref_field in (('model_top1_ade', 'cv_ade'), ('model_min_ade6', 'k6_min_ade6')):
+239:         md = aggregates[model_field]['days'] if paired else {}
+240:         rd = aggregates[ref_field]['days'] if paired else {}
+241:         differences.append([md[day] - rd[day] for day in md])
+242:     return {'version': VERSION, 'units': 'mm', 'coverage': cov, 'windows': windows, 'aggregate': aggregates,
+243:             'mask_checks': {'checked': len(windows), 'all_equal': True},
+244:             'reference_counts': counter.counts, 'reference_lags': counter.lags,
+245:             'paired_subset': {'windows': len(paired), 'excluded': len(excluded), 'excluded_rows': excluded,
+246:                               'excluded_recordings': sorted({e['recording_id'] for e in excluded}),
+247:                               'excluded_vehicle_days': sorted({(e['vehicle_id'], e['date']) for e in excluded})},
+248:             'minimum_usability_gate': minimum_usability_gate(*differences)}
+MEMBER cl168_cross_seed_s2_s3\deploy_cl168.tar cl100_f3_scorer/reference_predictors.py SHA256 c742eae5f289b9b1df5e3c86caf8b3394b40837e5aae932980cc60ef7dc6d9bb
+1: #!/usr/bin/env python3
+2: """CL v1.01 references, adapted from cl80: centre-t0 coordinates in metres.
+3: 
+4: Use the target's obj_trajs[..., :2] and obj_trajs_mask history, selected with
+5: track_index_to_predict, in the SAME frame as center_gt_trajs/model output.
+6: Anchor index 20; predictions cover +0.1..+3.0 s. See REPORT_CL_v1_01.md.
+7: """
+8: import math
+9: 
+10: import numpy as np
+11: 
+12: DT = 0.1
+13: ANCHOR_INDEX = 20
+14: HISTORY_FRAMES = 21
+15: SCORING_FRAMES = 30
+16: OMEGAS = (0.1, -0.1, 0.3, -0.3)
+17: DECEL = -2.0
+18: NUM_MODES = 6
+19: VERSION = 'cl101-reference-predictors-1'
+20: 
+21: 
+22: def cv_state(positions, valid, label='history'):
+23:     """Latest consecutive valid velocity pair, retaining the anchor position."""
+24:     p = np.asarray(positions, dtype=np.float64)
+25:     v = np.asarray(valid)
+26:     if p.shape != (21, 2) or v.shape != (21,):
+27:         raise ValueError(f'{label}: history_xy/history_valid must have shapes (21,2)/(21,)')
+28:     if not np.all(np.isin(v, [0, 1])):
+29:         raise ValueError(f'{label}: history_valid must be binary')
+30:     v = v.astype(bool)
+31:     if not v[20]:
+32:         raise ValueError(f'{label}: history_valid[20] invalid; data/mapping anomaly')
+33:     if not np.all(np.isfinite(p[v])):
+34:         raise ValueError(f'{label}: history_xy non-finite on valid frames')
+35:     for j in range(20, 0, -1):
+36:         if v[j] and v[j - 1]:
+37:             lag = 20 - j
+38:             return {'available': True, 'p0': p[20].copy(), 'v0': (p[j] - p[j - 1]) / DT,
+39:                     'pair_frames': (j - 1, j), 'lag_frames': lag,
+40:                     'lag_seconds': round(lag * DT, 10), 'reason': None}
+41:     return {'available': False, 'reason': 'no_consecutive_valid_pair'}
+42: 
+43: 
+44: def scoring_times():
+45:     return DT * np.arange(1, SCORING_FRAMES + 1, dtype=np.float64)
+46: 
+47: 
+48: def predict_cv(state):
+49:     return state['p0'][None, :] + state['v0'][None, :] * scoring_times()[:, None]
+50: 
+51: 
+52: def _arc(p0, s0, psi0, omega, t):
+53:     x = p0[0] + (s0 / omega) * (np.sin(psi0 + omega * t) - math.sin(psi0))
+54:     y = p0[1] - (s0 / omega) * (np.cos(psi0 + omega * t) - math.cos(psi0))
+55:     return np.stack([x, y], axis=1)
+56: 
+57: 
+58: def decel_distance(s0, t):
+59:     t = np.minimum(np.asarray(t, dtype=np.float64), s0 / -DECEL)
+60:     return s0 * t + 0.5 * DECEL * t * t
+61: 
+62: 
+63: def predict_k6(state):
+64:     p0, v0 = state['p0'], state['v0']
+65:     s0 = float(math.hypot(*v0))
+66:     probabilities = np.full(NUM_MODES, 1.0 / NUM_MODES)
+67:     if s0 == 0.0:
+68:         return {'trajectories': np.tile(p0, (6, 30, 1)), 'probabilities': probabilities,
+69:                 's0': 0.0, 'psi0': None, 'zero_speed': True}
+70:     psi0, t = math.atan2(v0[1], v0[0]), scoring_times()
+71:     modes = [predict_cv(state)] + [_arc(p0, s0, psi0, w, t) for w in OMEGAS]
+72:     d = decel_distance(s0, t)
+73:     modes.append(p0 + d[:, None] * np.array([math.cos(psi0), math.sin(psi0)]))
+74:     return {'trajectories': np.stack(modes), 'probabilities': probabilities,
+75:             's0': s0, 'psi0': psi0, 'zero_speed': False}
+76: 
+77: 
+78: def references(positions, valid, label='history'):
+79:     st = cv_state(positions, valid, label)
+80:     if not st['available']:
+81:         return st
+82:     k6 = predict_k6(st)
+83:     return {'available': True, 'cv': predict_cv(st), 'k6': k6['trajectories'],
+84:             'k6_probabilities': k6['probabilities'], 'zero_speed': k6['zero_speed'],
+85:             's0': k6['s0'], 'lag_frames': st['lag_frames'],
+86:             'lag_seconds': st['lag_seconds'], 'pair_frames': st['pair_frames']}
+87: 
+88: 
+89: class Counter:
+90:     """Per-run reference availability, zero-speed count and fallback lags."""
+91:     def __init__(self):
+92:         self.counts = {'windows': 0, 'available': 0, 'unavailable_no_consecutive_valid_pair': 0,
+93:                        'zero_speed': 0, 'lag_nonzero': 0}
+94:         self.lags = {}
+95: 
+96:     def add(self, ref):
+97:         self.counts['windows'] += 1
+98:         if not ref['available']:
+99:             self.counts['unavailable_' + ref['reason']] += 1
+100:             return
+101:         self.counts['available'] += 1
+102:         self.counts['zero_speed'] += int(ref['zero_speed'])
+103:         if ref['lag_frames']:
+104:             self.counts['lag_nonzero'] += 1
+105:             self.lags[ref['lag_frames']] = self.lags.get(ref['lag_frames'], 0) + 1

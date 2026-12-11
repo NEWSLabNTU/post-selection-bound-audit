@@ -1,0 +1,156 @@
+225 /home/thsxw/cl131/policy_pipeline_v1_2_cl224/supp01/code/inputs/cl131/ledger.py
+"""Tool 3: label-free action ledger.
+
+For every cached window: S0, one D(o) per occupied non-target slot, the full K x L_w grid of R(o,i) (v0.70 section 3).
+Each action's complete model output is stored (all modes' trajectories with the 5 Gaussian parameters, mode
+probabilities, Top-1 index) together with its identity (window, type, slot o and its object id, candidate i id) and
+a post-action input identity (SHA of the slot-id list, SHA of the agent tensors).  No truth is read.
+
+Batches never mix windows and are cut at fixed offsets, so a window's output depends only on (window, batch size,
+checkpoint, environment) - a resumed run reproduces an uninterrupted one.  One shard per window with its SHA in
+LEDGER.jsonl; a rerun skips shards whose SHA and cache binding verify.  T1 (S0 path), T2 (write-back) and T4
+(identity) are checked on every window before anything is written.
+"""
+import argparse
+import io
+import json
+import os
+import shutil
+import sys
+
+import numpy as np
+
+from . import cache_build as CB
+from .common import (load_json, read_bytes, A, K, MODES, FUT, AGENT_FIELDS, A_S0, A_DEL, A_REP, InvariantFailed, append_jsonl,
+                     atomic_write_bytes, atomic_write_json, guard_path, read_jsonl, sha256_file, sha256_json,
+                     sha256_bytes, shard_key, tools_sha256, canonical_json)
+from . import semantics as S
+from .model_adapter import top1
+
+LEDGER_VERSION = 'cl131-ledger-1'
+STORE_BYTES = {'full': MODES * FUT * 5 * 4, 'xy30': MODES * 30 * 2 * 4}
+PER_ACTION_OVERHEAD = MODES * 4 + 2 + 1 + 2 + 4 + 2 * 65   # probs, top1, type, o, i, two hex digests
+
+
+def actions_for(meta):
+    return S.enumerate_actions(meta['slot_ids'], meta['cand_ids'])
+
+
+def estimate_bytes(metas, store='full'):
+    n = sum(len(actions_for(m)) for m in metas if m['status'] == 'cached')
+    return n, n * (STORE_BYTES[store] + PER_ACTION_OVERHEAD)
+
+
+def check_volume(out_dir, est_bytes, free_bytes=None, fraction=0.10):
+    free = shutil.disk_usage(out_dir).free if free_bytes is None else free_bytes
+    ok = est_bytes <= fraction * free
+    return {'estimated_bytes': int(est_bytes), 'free_bytes': int(free), 'limit_bytes': int(fraction * free), 'ok': bool(ok)}
+
+
+def window_batches(meta, arrays):
+    s0 = {f: arrays['s0_' + f] for f in AGENT_FIELDS}
+    cand = {f: arrays['cand_' + f] for f in AGENT_FIELDS}
+    return s0, cand
+
+
+def check_window(meta, s0, cand, acts, built):
+    """T1 (S0 path), T2, T4 on every action of one window; raises InvariantFailed."""
+    center = meta['slot_ids'][0]
+    post = []
+    for j, (kind, o, i) in enumerate(acts):
+        post.append(S.check_identity(meta['slot_ids'], kind, o, meta['cand_ids'], i, center))
+        if kind == A_S0:
+            for f in AGENT_FIELDS:
+                if not S.arrays_equal(built[f][j], s0[f]):
+                    raise InvariantFailed('T1: S0 action tensor %s differs from the cache/H5' % f)
+        elif kind == A_DEL:
+            back = S.writeback({f: built[f][j] for f in AGENT_FIELDS}, o, {f: s0[f][o] for f in AGENT_FIELDS})
+            for f in AGENT_FIELDS:
+                if not S.arrays_equal(back[f], s0[f]):
+                    raise InvariantFailed('T2: write-back of slot %d does not restore S0 (%s)' % (o, f))
+        else:
+            for f in AGENT_FIELDS:
+                if not S.arrays_equal(built[f][j][A - 1], cand[f][i]):
+                    raise InvariantFailed('R(%d,%d): tail slot is not the candidate row (%s)' % (o, i, f))
+    return post
+
+13:import argparse
+14:import io
+15:import json
+16:import os
+17:import shutil
+18:import sys
+20:import numpy as np
+22:from . import cache_build as CB
+23:from .common import (load_json, read_bytes, A, K, MODES, FUT, AGENT_FIELDS, A_S0, A_DEL, A_REP, InvariantFailed, append_jsonl,
+26:from . import semantics as S
+27:from .model_adapter import top1
+110:def _ledger_rows(out_dir):
+114:def load_shard(out_dir, row):
+def _ledger_rows(out_dir):
+    return {r['window_id']: r for r in read_jsonl(os.path.join(out_dir, 'LEDGER.jsonl'))}
+
+
+def load_shard(out_dir, row):
+def load_shard(out_dir, row):
+    p = os.path.join(out_dir, row['file'])
+    if sha256_file(p) != row['sha256']:
+        raise InvariantFailed('ledger shard SHA mismatch: %s' % p)
+    with np.load(p, allow_pickle=False) as z:
+        arrays = {k: z[k] for k in z.files if k != 'side_json'}
+        side = json.loads(bytes(z['side_json']).decode('utf-8'))
+    return arrays, side
+
+
+def run_ledger(cache_dir, out_dir, adapter, batch_size, store='full', windows=None, free_bytes=None, log=print):
+7:import csv
+8:import hashlib
+9:import io
+10:import json
+11:import math
+12:import os
+14:import numpy as np
+65:class Dev:
+80:        self.window_id = [r['window_id'] for r in ev]
+81:        if self.window_id != sorted(self.window_id, key=ukey):
+82:            raise RuntimeError('eval_windows.csv not in window_id byte order')
+123:        pos = {w: e for e, w in enumerate(self.window_id)}
+124:        self.row_off = np.array([int(r['row_offset']) for r in wi], dtype=np.int64)
+125:        self.n_rows = np.array([int(r['n_rows']) for r in wi], dtype=np.int64)
+130:            self.repl_eval[j] = pos[r['window_id']]
+131:            if self.widx[pos[r['window_id']]] != j:
+133:        self.n_oi = int(self.n_rows.sum())
+135:        self.row_window = np.repeat(np.arange(self.n_repl), self.n_rows)        # widx of each x_oi row
+136:        idx = np.load(os.path.join(feat_dir, 'index_oi.npy'))
+140:            raise RuntimeError('index_oi.npy window column differs from windows_index.csv')
+147:        self.x_oi = self.x_o = None
+149:            self.x_oi = np.load(os.path.join(feat_dir, 'x_oi.npy'))
+151:            if self.x_oi.shape != (self.n_oi, 111) or self.x_o.shape != (self.n_o, 43):
+153:            if not (np.isfinite(self.x_oi).all() and np.isfinite(self.x_o).all()):
+157:        """Per replaceable window: s_w (NaN = H_cv unscoreable) and the x_oi row of (o*, i*) (-1 if unscoreable)."""
+162:            L = int(self.n_rows[w] // K)
+171:            row[w] = self.row_off[w] + o * L + i
+252:        self.row = np.full(dev.n, -1, dtype=np.int64)      # x_oi row of the chosen swap
+289:        L = dev.n_rows[w] // K
+290:        start = dev.row_off[w] + (acts.o[on] - 1) * L
+305:    the best action per window (x_oi row for swap, slot for del) and a numeric threshold: act iff s_w > tau."""
+437:    """Training action table of one fit for G_direct / G_rank (x_oi rows) or P_del (x_o rows)."""
+451:            rows = np.concatenate([np.arange(dev.row_off[w], dev.row_off[w] + dev.n_rows[w]) for w in wins]) \
+453:            self.X = dev.x_oi
+458:            n_act = dev.n_rows[wins]
+495:           'train_windows': int(len(tt.wins)), 'train_rows': int(len(tt.rows)), 'train_table_sha256': tt.digest(),
+573:    """Scores of x_oi rows (G_direct, G_rank) or x_o rows (P_del) with one snapshot; mm (x100) for MSE models,
+576:    X = dev.x_o if policy == 'P_del' else dev.x_oi
+593:    order (x_oi row for swaps, slot 1..14 for deletions).  preds aligned with the concatenated rows of wins."""
+597:        n = K if policy == 'P_del' else int(dev.n_rows[w])
+602:        best[j] = (k + 1) if policy == 'P_del' else int(dev.row_off[w]) + k
+610:    return np.concatenate([np.arange(dev.row_off[w], dev.row_off[w] + dev.n_rows[w]) for w in wins]) \
+723:    additive: per window, the full 14 x L_w Top-1 table M (row r = row_offset[w] + (o-1) L_w + i) is replaced by its
+733:        a, n = int(dev.row_off[w]), int(dev.n_rows[w])
+758:    shape: D is (3 systems, 3 metrics, n_oi) float64.  action binding: every x_oi row r of window w carries
+759:    index_oi (w, o, i) with r = row_offset[w] + (o-1) L_w + i, o = 1..14, i = 0..L_w-1 (the common feature / action
+772:        a, n = int(dev.row_off[w]), int(dev.n_rows[w])
+775:            raise VariantRefused('window %d: n_rows %d is not 14 x L_w' % (w, n))
+779:            raise VariantRefused('window %d: index_oi rows differ from r = row_offset + (o-1) L_w + i' % w)
+/usr/bin/python3
+1.21.5

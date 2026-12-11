@@ -1,0 +1,258 @@
+D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\task_C_v1_2\code\cross_stage_ledger.py
+SHA256 81af76204a029a9087e50259e3514367269a92a02352af6714000d22322e0d8f
+427:     def authorize_write(self, *, token: str, actual_written_bytes: int,
+428:                         next_write_bytes: int) -> dict[str, Any]:
+429:         actual = int(actual_written_bytes)
+430:         upcoming = int(next_write_bytes)
+431:         if actual < 0 or upcoming < 0:
+432:             raise StateRejected("write checkpoint bytes must be non-negative")
+433:         with self._tx():
+434:             row = self._reservation(token, active_only=True)
+435:             previous = int(row["actual_written_bytes"])
+436:             if actual < previous:
+437:                 raise StateRejected("actual_written_bytes must be monotone")
+438:             reserved = int(row["reserved_bytes"])
+439:             if actual > reserved or actual + upcoming > reserved:
+440:                 need = max(0, actual + upcoming - reserved)
+441:                 raise ExtensionRequired(f"request at least {need} additional bytes before writing")
+442:             self.db.execute("UPDATE reservations SET actual_written_bytes=?, updated_unix_ns=? WHERE token=?",
+443:                             (actual, _now_ns(), token))
+444:             # Current df already includes actual bytes. Only not-yet-written reservation remains are subtracted.
+445:             disk = self._check_disk_gate(0)
+446:             self._event("write_authorized", row["task_id"], row["stage"],
+447:                         {"token": token, "actual_written_bytes": actual, "next_write_bytes": upcoming,
+448:                          "disk": disk})
+449:         return {"token": token, "authorized": True, "reserved_bytes": reserved,
+450:                 "actual_written_bytes": actual, "next_write_bytes": upcoming, "disk_gate": disk}
+
+D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\task_C_v1_2\code\cross_stage_ledger.py
+SHA256 81af76204a029a9087e50259e3514367269a92a02352af6714000d22322e0d8f
+452:     def commit(self, *, token: str, actual_allocated_bytes: int, artifact_path: str,
+453:                sha256: str | None = None) -> dict[str, Any]:
+454:         actual = int(actual_allocated_bytes)
+455:         if actual < 0:
+456:             raise StateRejected("negative committed bytes")
+457:         path = _safe_resolve_under(self.config.project_root, artifact_path)
+458:         with self._tx():
+459:             row = self._reservation(token, active_only=True)
+460:             if actual > int(row["reserved_bytes"]):
+461:                 raise ExtensionRequired(f"request {actual-int(row['reserved_bytes'])} additional bytes before commit")
+462:             if actual < int(row["actual_written_bytes"]):
+463:                 raise StateRejected("commit cannot shrink below last observed bytes")
+464:             artifact_id = uuid.uuid4().hex
+465:             self.db.execute(
+466:                 "INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?)",
+467:                 (artifact_id, row["task_id"], row["stage"], row["component"], str(path), actual,
+468:                  sha256, _now_ns(), "PRODUCTION_COMMIT"),
+469:             )
+470:             self.db.execute("UPDATE reservations SET actual_written_bytes=?, state='COMMITTED', updated_unix_ns=? WHERE token=?",
+471:                             (actual, _now_ns(), token))
+472:             self._event("reservation_committed", row["task_id"], row["stage"],
+473:                         {"token": token, "artifact_id": artifact_id, "actual_allocated_bytes": actual})
+474:         return {"token": token, "artifact_id": artifact_id, "committed_bytes": actual, "path": str(path)}
+
+D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\task_C_v1_2\code\cross_stage_ledger.py
+SHA256 81af76204a029a9087e50259e3514367269a92a02352af6714000d22322e0d8f
+476:     def hold(self, *, token: str, actual_written_bytes: int, reason: str) -> dict[str, Any]:
+477:         actual = int(actual_written_bytes)
+478:         with self._tx():
+479:             row = self._reservation(token, active_only=True)
+480:             if actual < int(row["actual_written_bytes"]) or actual > int(row["reserved_bytes"]):
+481:                 raise StateRejected("invalid held-byte checkpoint")
+482:             self.db.execute("UPDATE reservations SET actual_written_bytes=?, state='HELD', updated_unix_ns=? WHERE token=?",
+483:                             (actual, _now_ns(), token))
+484:             self._event("reservation_held", row["task_id"], row["stage"],
+485:                         {"token": token, "actual_written_bytes": actual, "reason": str(reason)})
+486:         return {"token": token, "state": "HELD", "actual_written_bytes": actual,
+487:                 "reserved_bytes": int(row["reserved_bytes"])}
+
+D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\task_C_v1_2\code\cross_stage_ledger.py
+SHA256 81af76204a029a9087e50259e3514367269a92a02352af6714000d22322e0d8f
+489:     def close_held(self, *, token: str, expected_task_id: str, expected_output_root: str,
+490:                    worker_pid: int | None = None, worker_start_ticks: int | None = None,
+491:                    _requester_pid: int | None = None) -> dict[str, Any]:
+492:         """Account retained residue and release only the unused part of a HELD cap.
+493: 
+494:         No file is removed, truncated, renamed, or rewritten.  The residual tree is
+495:         observed twice after confirming no process references it.  The actual tree
+496:         allocation becomes a committed artifact; only reserved-actual is released.
+497:         """
+498:         row = self._reservation(token, active_only=False)
+499:         if row["state"] != "HELD":
+500:             raise StateRejected(f"reservation is not HELD: {row['state']}")
+501:         if str(row["task_id"]) != str(expected_task_id):
+502:             raise StateRejected("expected task id does not match the HELD reservation")
+503:         output = _safe_resolve_under(self.config.project_root, expected_output_root)
+504:         if output != Path(str(row["output_root"])).resolve():
+505:             raise StateRejected("expected output root does not match the HELD reservation")
+506:         if (worker_pid is None) != (worker_start_ticks is None):
+507:             raise StateRejected("worker_pid and worker_start_ticks must be supplied together")
+508:         worker_proof: dict[str, Any]
+509:         if worker_pid is not None:
+510:             if int(worker_pid) <= 0 or int(worker_start_ticks) < 0:
+511:                 raise StateRejected("invalid worker identity")
+512:             observed_start = _proc_start_ticks(int(worker_pid))
+513:             if observed_start == int(worker_start_ticks):
+514:                 raise StateRejected("corresponding worker is still running")
+515:             worker_proof = {
+516:                 "mode": "PID_START_IDENTITY_EXITED",
+517:                 "worker_pid": int(worker_pid),
+518:                 "worker_start_ticks": int(worker_start_ticks),
+519:                 "current_pid_start_ticks": observed_start,
+520:             }
+521:         else:
+522:             worker_proof = {"mode": "LEGACY_UNBOUND_PATH_QUIESCENCE"}
+523:         ignore = {os.getpid()}
+524:         if _requester_pid is not None:
+525:             ignore.add(int(_requester_pid))
+526:         refs_before = self._process_refs(output, ignore)
+527:         if refs_before:
+528:             raise StateRejected(f"process still references HELD output root: {refs_before}")
+529:         first = _tree_state(output)
+530:         self._sleep(2.0)
+531:         refs_after = self._process_refs(output, ignore)
+532:         if refs_after:
+533:             raise StateRejected(f"process began referencing HELD output root: {refs_after}")
+534:         second = _tree_state(output)
+535:         if first != second:
+536:             raise StateRejected("HELD residual tree changed during the 2-second quiescence interval")
+537:         actual = int(second["actual_allocated_bytes"])
+538:         reserved = int(row["reserved_bytes"])
+539:         if actual > reserved:
+540:             raise ExtensionRequired(f"residual exceeds reservation by {actual-reserved} bytes")
+541:         with self._tx():
+542:             current = self._reservation(token, active_only=False)
+543:             if current["state"] != "HELD" or int(current["updated_unix_ns"]) != int(row["updated_unix_ns"]):
+544:                 raise StateRejected("HELD reservation changed during close verification")
+545:             artifact_id = uuid.uuid4().hex
+546:             self.db.execute(
+547:                 "INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?)",
+548:                 (artifact_id, current["task_id"], current["stage"], current["component"], str(output),
+549:                  actual, None, _now_ns(), "HELD_RESIDUAL_COMMIT"),
+550:             )
+551:             self.db.execute(
+552:                 "UPDATE reservations SET actual_written_bytes=?, state='CLOSED_RESIDUAL', updated_unix_ns=? WHERE token=?",
+553:                 (actual, _now_ns(), token),
+554:             )
+555:             payload = {
+556:                 "token": token,
+557:                 "artifact_id": artifact_id,
+558:                 "previous_actual_written_bytes": int(current["actual_written_bytes"]),
+559:                 "residual": second,
+560:                 "released_unused_bytes": reserved - actual,
+561:                 "post_exit_reconciled_delta_bytes": int(current["actual_written_bytes"]) - actual,
+562:                 "worker_exit_proof": worker_proof,
+563:                 "process_reference_checks": 2,
+564:                 "quiescence_seconds": 2.0,
+565:                 "files_modified_or_deleted": False,
+566:             }
+567:             self._event("held_reservation_closed", current["task_id"], current["stage"], payload)
+568:         return {
+569:             "token": token,
+570:             "state": "CLOSED_RESIDUAL",
+571:             "artifact_id": artifact_id,
+572:             "committed_residual_bytes": actual,
+573:             "released_unused_bytes": reserved - actual,
+574:             "residual": second,
+575:             "worker_exit_proof": worker_proof,
+576:             "files_modified_or_deleted": False,
+577:         }
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\runtime_contract.py
+SHA256 389092d59536e8c5490dd9440520f65d697afba04f865012ec4eca3dacdac122
+181: class RuntimeGuard:
+182:     def __init__(self, client, reservation, root, publish_root):
+183:         self.client, self.reservation = client, reservation
+184:         self.task_root, self.publish_root = Path(root).resolve(), Path(publish_root).resolve()
+185:         self.cap = int(reservation["reserved_bytes"])
+186:         self.held = False
+187:         self.check_count = 0
+188:         self._checking = False
+189: 
+190:     def authorize_remaining(self):
+191:         if self.held:
+192:             raise RuntimeError("runtime already HELD; no further creation/write authorization")
+193:         actual = tree_allocated_bytes(self.task_root)
+194:         if actual >= self.cap:
+195:             raise RuntimeError("runtime exhausted explicit cap; no extension")
+196:         result = self.client.authorize_write(token=self.reservation["token"],
+197:             actual_written_bytes=actual, next_write_bytes=self.cap-actual)
+198:         self.check_count += 1
+199:         return result
+200: 
+201:     def hold_actual(self):
+202:         actual, observed = tree_allocated_bytes(self.task_root), time.time_ns()
+203:         result = self.client.hold(token=self.reservation["token"], actual_written_bytes=actual,
+204:             reason="v1.10 runtime writes complete; PREEXIT actual; wait+fence+postexit close required")
+205:         self.held = True
+206:         return {"receipt": result, "measured_actual_bytes": actual, "measured_unix_ns": observed,
+207:                 "hold_return_unix_ns": time.time_ns(), "write_checks": self.check_count}
+208: 
+209:     def audit(self, event, args):
+210:         if self._checking:
+211:             return
+212:         if event in ("subprocess.Popen", "os.fork", "os.forkpty", "os.posix_spawn", "os.exec", "os.system"):
+213:             runner=getattr(self,"sync_font_discovery",None)
+214:             if runner is not None and runner.permit_audit(event,args):
+215:                 return
+216:             raise RuntimeError("recording worker may not launch/exec another process")
+217:         paths, deletion = [], False
+218:         if event == "open":
+219:             path, mode, flags = args
+220:             if isinstance(path, int):
+221:                 return  # already-open standard pipes; paths are checked at opening.
+222:             if not ((isinstance(mode, str) and any(c in mode for c in "wax+")) or
+223:                     (isinstance(flags, int) and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC))):
+224:                 return
+225:             if os.fsdecode(path) == os.devnull:
+226:                 return
+227:             paths = [path]
+228:         elif event == "os.mkdir":
+229:             if args[2] not in (-1, None):
+230:                 raise RuntimeError("relative-dirfd mkdir is not supported")
+231:             paths = [args[0]]
+232:         elif event in ("os.remove", "os.rmdir"):
+233:             deletion = True
+234:             path, dirfd = args
+235:             if dirfd not in (-1, None):
+236:                 path = Path(os.readlink(f"/proc/self/fd/{dirfd}")) / os.fsdecode(path)
+237:             paths = [path]
+238:         elif event in ("os.rename", "os.link", "os.symlink"):
+239:             if event != "os.rename":
+240:                 raise RuntimeError("links are forbidden in controlled roots")
+241:             if any(fd not in (-1, None) for fd in args[2:]):
+242:                 raise RuntimeError("relative-dirfd rename is not supported")
+243:             paths = list(args[:2])
+244:         else:
+245:             return
+246:         for raw in paths:
+247:             path = Path(os.fsdecode(raw)).absolute()
+248:             # os.open dirfd cleanup uses resolved absolute paths above.
+249:             if any(p.is_symlink() for p in (path, *path.parents)):
+250:                 raise RuntimeError("write through symlink forbidden")
+251:             path = path.resolve()
+252:             runtime = path == self.task_root or self.task_root in path.parents
+253:             publish = path == self.publish_root or self.publish_root in path.parents
+254:             if not runtime and not publish:
+255:                 raise RuntimeError("write outside reserved roots: " + str(path))
+256:             if publish and deletion:
+257:                 raise RuntimeError("publication deletion forbidden")
+258:             if self.held and (not runtime or not deletion):
+259:                 raise RuntimeError("only runtime cleanup permitted after HELD")
+260:             if runtime and not deletion:
+261:                 self._checking = True
+262:                 try:
+263:                     self.authorize_remaining()
+264:                 finally:
+265:                     self._checking = False
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\h5_bounded.py
+SHA256 6312815128691de58246322d9340a73736467cb142ab44cf06183da3488be615
+67: class WorkerLedger:
+68:     """Worker capability: no reserve, extend, close_held or commit method."""
+69:     def __init__(self, client, tokens): self._client, self.tokens = client, set(tokens)
+70:     def _check(self, kwargs):
+71:         if kwargs.get('token') not in self.tokens: raise Rejected('worker token outside request')
+72:     def status(self): return self._client.status()
+73:     def authorize_write(self, **kwargs): self._check(kwargs); return self._client.authorize_write(**kwargs)
+74:     def hold(self, **kwargs): self._check(kwargs); return self._client.hold(**kwargs)

@@ -1,0 +1,85 @@
+KEYS ['finding', 'verified_root_cause', 'general_rule', 'fix_design', 'files_changed', 'pins_and_importers', 'adversarial_cases', 'tests_to_add', 'interactions', 'registered_rule_impact', 'open_questions']
+Parallelism is released (release=2) only by a pure, fail-closed function. Every fact it uses is derived inside the function from SHA-bound accepted evidence, never from caller assertions. The function requires all of the following:
+- Three distinct COMPLETE_ACCEPTED runs (distinct plan row, stage run, attempt, output and provenance) of one configuration. "One configuration" means the runs are equal after removing an explicit allowlist of per-run keys, so any other difference refuses.
+- Roles taken from batch membership: the single is the only run of a one-run, max_parallel-1 batch, and its whole batch window is disjoint (half-open) from the window of the two-run, max_parallel-2 pair batch.
+- Loss and actual-LR values over updates 1..960 compared by IEEE-754 binary64 bit pattern. Comparison is defined only for finite Python floats, so -0.0 != +0.0, an int never equals a float, and strings or non-finite values make the evidence invalid. This happens only after each run's recorder rows have been shown bit-identical to its own accepted loss history.
+- Throughput and overlap decided by exact integer-microsecond arithmetic: 5*S_us >= 3*W_us and 10*shared_us >= 9*own_us. The timestamps must be canonical UTC training timestamps that lie inside their scheduler admission windows.
+Any missing, unpinned, non-canonical, aliased or inconsistent input yields release=1 with a reason. The function never raises on content.
+
+Companion invariant (artifacts v8, for all step-2 runs, not only E-det): every recorder value that duplicates a value in the run's accepted history (loss, lr, beta1, update, step-0 ADE, validations, rescale events) is compared by bit pattern, never by Python ==. Every recorder row is in canonical byte form.
+=====FIX
+A. edet_report_v2.py (new file; v1 kept as history). Pure, no I/O. Exceptions caused by content become release 1 with a reason, following the recorder_evidence pattern.
+
+Signature: determinism_report(plan, batches, runs, *, clock_tolerance_us) -> dict.
+- plan = {raw, sha256}: the approved E-det plan, the same pinned bytes the requests name in e_plan.
+- batches = a list of exactly two {spec_raw, spec_sha256, result_raw, result_sha256}: the approved stage batch specs and the batch_result.json bytes from the accepted terminal readback, with their pins. Roles are not passed in; they are derived.
+- runs = {e_run_id: {verdict, request_raw, provenance_raw, completion_raw, steps_raw, diagnostics_raw}}.
+
+Checks, in order. Each failure adds a reason. If stage 1, 2 or 3 fails, the evidence is invalid and the report sets reproducibility='not_established'.
+
+1. _run_evidence (binding).
+   - The sha256 of every input equals its pin.
+   - _strict_json parses with an object_pairs_hook that refuses duplicate keys and a parse_constant that refuses NaN/Infinity, and requires raw == canonical(value) for canonical files. steps and diagnostics go through artifacts v8 _rows.
+   - verdict.status == 'COMPLETE_ACCEPTED', and the verdict's pins equal the provenance and completion SHAs.
+   - The completion receipt has status ACCEPTED_BY_PARENT_SUPERVISOR, provenance_sha256 == sha256(provenance_raw), and checkpoint_sha256 == provenance.checkpoint_sha256 (64 lowercase hex).
+   - provenance.attempt_id == request.attempt_id, and provenance.request_sha256 == sha256(request_raw) == the batch spec's pin for that run.
+   - request.e_plan.sha256 == plan.sha256, and request.e_run_id is the run's key.
+   - artifacts v8 validate_curve(result, spec, stage) passes.
+   - actual_updates == scheduler_horizon == spec.updates == 960.
+   - result.diagnostic_files holds steps.jsonl and diagnostics.jsonl, with bytes and SHA equal to the passed bytes, and no TRUNCATED.json.
+   - artifacts v8 recorder_evidence(files, spec.attention, result=result) returns ACCEPTED, which proves the steps rows are bit-identical to result.losses.
+
+2. _plan_rows and _batch_roles.
+   - The plan has segment 'Edet', exactly three rows with distinct run_ids, identical (q, head, learning_rate, seed) and updates 960 (plus the DD2 configuration if OQ2 is confirmed).
+   - Exactly one batch has one run and max_parallel 1 (the single). Exactly one has two runs and max_parallel 2 (the pair).
+   - Every spec run's request e_run_id is a plan row, the three rows are covered exactly once across the two batches, and each stage run_id equals its e_run_id.
+   - Each batch result has schema skillformer_stage2_batch_result_v1 and batch_status ALL_RUNS_ENDED. Each run has status CHILD_EXIT0, exit_code 0, and a last admission with exit_code 0.
+
+3. _distinct and _same_configuration.
+   - e_run_id, stage run_id, attempt_id, output_dir and provenance SHA each take three distinct values.
+   - provenance.training_request is equal for all three runs.
+   - The requests are equal after deleting an explicit allowlist of per-run keys: attempt_id, e_run_id, and the authorization, approval and path fields named in the request schema. Any other difference refuses.
+   - The provenances are equal on code_sha256, R03_code_sha256, model_sources, freeze_sha256, data_sha256, codec_asset, record_ids and gpu_memory_cap_mib, and on input_control_sha256 minus its request and authorization entries.
+
+4. (a) _bitwise.
+   - bits(v) = struct.pack('>d', v), defined only when type(v) is float and math.isfinite(v).
+   - For each run the sequence is [(update, bits(loss), bits(learning_rate_used))] for updates 1..960, taken from the steps rows. The three sequences must be equal.
+   - The product checkpoint SHAs must be equal. Per OQ1, the SHAs of snapshot_rolling.pt (the update-960 snapshot, from result.diagnostic_files) must also be equal.
+   - If the evidence is valid but a sequence or SHA differs, the report says 'seed-level reproducible'.
+
+5. _timing.
+   - _instant(s) = datetime.fromisoformat(s), with utcoffset 0 and s == moment.isoformat() (canonical spelling only).
+   - _us(a, b) = (b - a) // timedelta(microseconds=1), an exact integer.
+   - Per run: start < finish; the last admission's started_at_utc <= start; finish <= that admission's finished_at_utc; and |wall_us - round(training_seconds*1e6)| <= clock_tolerance_us (OQ3).
+   - Solo: the single batch window [started_at_utc, finished_at_utc) is disjoint from the pair batch window. Touching is allowed. This implies the single's training never overlaps any part of a pair child's life (data load, step-0 evaluation, finalization).
+   - Pair: W = max(finish) - min(start), and shared = max(0, min(finish) - max(start)).
+   - (b) 5*S_us >= 3*W_us, which is exactly pair_rate >= 1.2*single_rate.
+   - (c) 10*shared_us >= 9*own_us for both pair runs.
+   - Rates are shown as floats for display only; decisions use the integers.
+
+6. Decision and report.
+   - release = 2 only if stages 1-3 pass and (a), solo, (b) and (c) all hold. Otherwise release = 1, and every failed condition is listed.
+   - Report schema skillformer_edet_determinism_report_v2. It holds:
+     - the input SHAs and the derived roles;
+     - per run: SHAs, timestamps and admission windows;
+     - the integers and the display values;
+     - the GPU observations from each provenance's gpu_checks and the last admission check in each batch result (disclosure only, not a release condition);
+     - the fixed disclosure text, the reasons, release, and reproducibility.
+
+B. stabilization_artifacts_v8.py (one new version, shared with F5 and F7).
+- New helpers _bits and _same.
+- _rows requires every line to equal canonical(json.loads(line)). This refuses NaN tokens, duplicate keys and non-canonical number spellings.
+- _losses requires update to be an int, loss a finite float, and lr and beta1 finite non-negative floats.
+- validate_curve also calls _losses(result['losses'], updates).
+- _recorder_evidence, after the consecutive-update check:
+  - Requires len(steps) <= len(history). For each row: the exact key set (finite-norm row, or rescaled row with grad_norm_fp64), row.update == history.update, and equal bits for loss, learning_rate_used and beta1_used.
+  - COMPLETE: len(steps) == len(result.losses) == actual_updates. The rescaled rows must match result.gradient_norm_rescaled_steps: same update list, and fp64 norm and coefficient compared by bits.
+  - Run-written failure: record.losses must also be bit-equal to result.losses.
+  - Trainer-written training failure: the rows must be a prefix of record.losses. Shorter coverage is allowed only under the existing io_error/flush rule.
+  - The step-0 ADE and the validations are compared by bits.
+
+C. Prevention at admission (shared with F1).
+- formal_eng_coverage_run_v2.check_plan: an Edet plan has exactly three rows of one configuration, with updates 960.
+- a4_remote_stage_v19.check_batch: an Edet batch holds exactly one row with max_parallel 1, or exactly two rows with max_parallel 2.
+
+Refused (release 1): any missing, unpinned, non-canonical or aliased input; any run that is not COMPLETE_ACCEPTED; anything other than three distinct runs; a differing configuration; roles that cannot be derived; overlapping single and pair batch windows; timestamps that are non-canonical, out of order, outside their admission windows or inconsistent with the monotonic duration; and any failure of (a), (b) or (c).

@@ -1,0 +1,85 @@
+92:def make_loader(train_ds, tr_idx, bs, num_workers):
+93-    """as UniTraj train.py (drop_last False, the dataset's collate_fn, no generator of its own), with the sampler Lightning injects (make_sampler). epoch_order() must be called before every epoch."""
+94-    sub = Subset(train_ds, tr_idx)
+95-    return DataLoader(sub, batch_size=bs, sampler=make_sampler(sub), num_workers=num_workers, drop_last=False, collate_fn=train_ds.collate_fn)
+96-def epoch_order(loader, epoch):
+97-    """set_epoch(epoch) as Lightning's fit loop does (fit_loop.py:441 with epoch_progress.current.processed = epochs completed); returns that epoch's index sequence (positions in loader.dataset)"""
+98-    loader.sampler.set_epoch(epoch); idx = list(iter(loader.sampler)); assert loader.sampler.epoch == epoch and sorted(idx) == list(range(len(loader.dataset))); return idx
+99-def ints_sha(xs): return hashlib.sha256(np.asarray(xs, dtype='<i8').tobytes()).hexdigest()
+100-def state_sha(model, opt):
+101-    """content hashes of the parameters / buffers and of the optimizer state tensors, in a fixed order (epoch-end states are compared between runs through them)"""
+102-    hm = hashlib.sha256(); ho = hashlib.sha256()
+103-    for k, v in model.state_dict().items(): hm.update(f'{k}.{v.dtype}.{tuple(v.shape)}'.encode()); hm.update(v.detach().cpu().numpy().tobytes())
+104-    for gi, g in enumerate(opt.param_groups):
+105-        for pi, p in enumerate(g['params']):
+192:    # construction order of UniTraj train.py: set_seed -> build_model -> train set -> val set
+193-    if a.model == 'autobot':
+194-        model = AutoBotEgo(cfg)
+195-    else:
+196-        model = sm.GateSimple(with_agents=(a.model == 'gate')); assert sum(p.numel() for p in model.parameters()) == sm.expected_param_count(a.model == 'gate')
+197-    cwd = os.getcwd(); os.chdir(run)
+198-    train_ds = AutoBotDataset(config=cfg, is_validation=False); val_ds = AutoBotDataset(config=cfg, is_validation=True); os.chdir(cwd)
+199-    chain = dict(train_keys=len(train_ds), val_keys=len(val_ds), h5_paths_absolute=all(os.path.isabs(v['h5_path']) for v in train_ds.data_loaded.values()), h5_files=sorted({v['h5_path'] for v in list(train_ds.data_loaded.values()) + list(val_ds.data_loaded.values())}),
+200-                 expected_train=spec.get('expected_train_samples'), expected_val=spec.get('expected_val_samples'))
+201-    assert chain['expected_train'] in (None, chain['train_keys']) and chain['expected_val'] in (None, chain['val_keys']), 'sample count differs: truncation or missing cache'
+202-    def ids_of(ds): return [ds[i]['scenario_id'] for i in range(len(ds))]
+203-    tr_ids = ids_of(train_ds); va_ids = ids_of(val_ds); assert len(set(tr_ids)) == len(tr_ids) and len(set(va_ids)) == len(va_ids)
+204-    tr_keep = set(spec['train_subset_ids']) if spec.get('train_subset_ids') else None; va_keep = set(spec['val_subset_ids']) if spec.get('val_subset_ids') else None
+205-    tr_idx = [i for i, s in enumerate(tr_ids) if tr_keep is None or s in tr_keep]                     # dataset order kept (per-path shuffle done once by the UniTraj loader); the sampler permutes it anew every epoch
+206-    va_idx = sorted([i for i, s in enumerate(va_ids) if va_keep is None or s in va_keep], key=lambda i: va_ids[i])     # evaluation order: sorted by scenario id
+207-    assert tr_keep is None or len(tr_idx) == len(tr_keep); assert va_keep is None or len(va_idx) == len(va_keep)
+208-    order_sha = hashlib.sha256('|'.join(tr_ids[i] for i in tr_idx).encode()).hexdigest(); val_meta = spec['val_meta']
+209-    bs = max(int(cfg['train_batch_size']) // 1, 1)                                                     # train.py: train_batch_size // len(devices)
+210-    loader = make_loader(train_ds, tr_idx, bs, cfg.load_num_workers); assert type(loader.sampler) is DistributedSampler and loader.generator is None and len(loader.dataset) == len(tr_idx)      # sampler state = epoch number only
+211-    sub_ids = [tr_ids[i] for i in tr_idx]
+212-    dev = torch.device('cuda:0'); model.to(dev); model.train()
+213-    opt, sched, interval, frequency, compat = build_optim(model, a.model, a.lr, cfg); optim_desc = oc.describe(opt, sched, interval, frequency)
+214-    nparam = sum(p.numel() for p in model.parameters()); params = [p for p in model.parameters() if p.requires_grad]
+215-    epoch = 0; step = 0; history = []; restored = None
+216-    if a.resume:
+217-        ck = load_checkpoint(run / 'last.pt'); assert ck['order_sha'] == order_sha and ck['model_kind'] == a.model and ck['sampler'] == dict(SAMPLER_SPEC, next_set_epoch=ck['epoch'])
+218-        jl = [json.loads(l) for l in (run / 'eval_history.jsonl').read_text().splitlines() if l.strip()]; assert [r['epoch'] for r in jl] == [r['epoch'] for r in ck['eval_history']]
+219-        restored = restore(ck, model, opt, sched); epoch = ck['epoch']; step = ck['global_step']; history = ck['eval_history']      # generator states are set last, inside restore()
+220-    resume_state = dict(optim=oc.describe(opt, sched, interval, frequency), lr=[g['lr'] for g in opt.param_groups], scheduler_last_epoch=int(sched.last_epoch), scheduler_step_count=int(sched._step_count), epoch=epoch, global_step=step, restore=restored) if a.resume else None
+221-    state1 = numeric_state()                                                                        # "callback" at training start: assert again (item 8(2)c)
+222-    meta = dict(model=a.model, lr=(cfg['learning_rate'] if a.model == 'autobot' else a.lr), parameters=nparam, batch_size=bs, steps_per_epoch=len(loader), train_samples=len(tr_idx), val_windows=len(va_idx), numeric_state_before_build=state0,
+223-                numeric_state_at_train_start=state1, read_chain=chain, order_sha=order_sha, config_diff_vs_cert=diff, resumed_from_epoch=(epoch if a.resume else None),
+224-                optim=(json.loads((run / 'run_meta.json').read_text())['optim'] if a.resume else optim_desc), optim_compat=compat, resume_state=resume_state, code_sha256=code_sha256(a.spec),
+225-                loader=dict(sampler=sampler_desc(loader.sampler), sampler_total_size=loader.sampler.total_size, set_epoch='before every epoch, with the number of epochs completed', drop_last=loader.drop_last, num_workers=loader.num_workers, collate='AutoBotDataset.collate_fn'),
+226-                torch=torch.__version__, lightning=pl.__version__, device=torch.cuda.get_device_name(0),
+227-                machine_fields=dict(hostname=socket.gethostname(), pid=os.getpid(), run_dir=str(run), started_utc=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), argv=sys.argv))
+228-    (run / (f'run_meta_resume_e{epoch}.json' if a.resume else 'run_meta.json')).write_text(json.dumps(meta, indent=1, default=str))
+229-    if not a.resume: (run / 'config_final.yaml').write_text(OmegaConf.to_yaml(cfg))
+230-    timing = []; torch.cuda.reset_peak_memory_stats()
+231-    while epoch < a.epochs:
+PROGRESS.before_fu1.md
+PROMPT_ADDENDA.before_fu1.md
+addenda8.md
+apply_report_fu1.py
+closing_checks.out
+closing_checks.sh
+cmp12
+compare_native.py
+diffs
+driver.log
+finish_fu1.py
+gpu_after_probe.txt
+gpu_before_probe.txt
+make_v2_code.py
+make_v2_smoke.py
+make_v2_tests.py
+native_ref.py
+probe
+probe.log
+report.before_fu1.md
+report_supplement.md
+run_native.sh
+running_after_fu1.txt
+running_before_fu1.txt
+show_smoke.py
+show_tests.py
+smokeA_first12_vs_native.json
+snapshot_fu1.sh
+zero_sign_check.json
+
+STDERR

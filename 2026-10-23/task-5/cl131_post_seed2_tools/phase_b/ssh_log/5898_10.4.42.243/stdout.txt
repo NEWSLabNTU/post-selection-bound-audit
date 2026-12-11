@@ -1,0 +1,445 @@
+== filter self-test on this server's awk (synthetic token, not a real recording); abort unless masked
+x/<REC>_00001_00002.db
+plain line
+   [filter: dropped 1 protected-word lines; masked recording ids on 1 lines]
+SELFTEST PASS
+== clock
+2026-12-05 18:37:49 +0800
+== nvidia-smi
+0, NVIDIA GeForce RTX 5090, 15229 MiB, 32607 MiB, 92 %
+== free -g
+               total        used        free      shared  buff/cache   available
+Mem:              60          12           9           0          38          46
+Swap:              1           1           0
+== df /mnt/disk1
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/sda1        15T   12T  3.2T  78% /mnt/disk1
+== cl968_rehearsal present?
+no
+   [filter: dropped 0 protected-word lines; masked recording ids on 0 lines]
+== production_entry.py
+550cc8e04d627ceba7c83a1890421a7f3253fcaa342da9d2057679868637bfae  /mnt/disk1/thsxw/unitraj_av2_v1/code/task_C_cross_stage_ledger_v1_0/production_entry.py
+----- begin
+     1	#!/usr/bin/env python3
+     2	"""Unique production entry for scheduler control and registered 81-frame conversion."""
+     3	from __future__ import annotations
+     4	
+     5	import argparse
+     6	import hashlib
+     7	import json
+     8	import os
+     9	import pickle
+    10	import sys
+    11	from pathlib import Path
+    12	from typing import Iterable
+    13	
+    14	from anchor_81_adapter import build_converted_anchor, load_anchor_rows
+    15	from cross_stage_ledger import LedgerConfig, serve
+    16	from ledger_client import LedgerClient
+    17	from native_h5_ledger_adapter import LedgerBackedWriterSession, tree_allocated_bytes
+    18	
+    19	
+    20	THREAD_ENV = {
+    21	    "CUDA_VISIBLE_DEVICES": "",
+    22	    "OMP_NUM_THREADS": "1",
+    23	    "MKL_NUM_THREADS": "1",
+    24	    "OPENBLAS_NUM_THREADS": "1",
+    25	    "NUMEXPR_NUM_THREADS": "1",
+    26	    "VECLIB_MAXIMUM_THREADS": "1",
+    27	    "PYTHONDONTWRITEBYTECODE": "1",
+    28	}
+    29	
+    30	
+    31	def configure_process(runtime_root: Path) -> None:
+    32	    os.environ.update(THREAD_ENV)
+    33	    runtime_root.mkdir(parents=True, exist_ok=True)
+    34	    for key, name in (("TMPDIR", "tmp"), ("TMP", "tmp"), ("TEMP", "tmp"),
+    35	                      ("XDG_CACHE_HOME", "cache"), ("MPLCONFIGDIR", "mpl"),
+    36	                      ("NUMBA_CACHE_DIR", "numba")):
+    37	        value = runtime_root / name
+    38	        value.mkdir(exist_ok=True)
+    39	        os.environ[key] = str(value)
+    40	
+    41	
+    42	def sha256_file(path: Path) -> str:
+    43	    h = hashlib.sha256()
+    44	    with path.open("rb") as handle:
+    45	        for block in iter(lambda: handle.read(1024 * 1024), b""):
+    46	            h.update(block)
+    47	    return h.hexdigest()
+    48	
+    49	
+    50	def _atomic_bytes(path: Path, data: bytes) -> None:
+    51	    if path.exists() or path.is_symlink():
+    52	        raise RuntimeError(f"refuse overwrite: {path}")
+    53	    path.parent.mkdir(parents=True, exist_ok=True)
+    54	    temp = path.with_name("." + path.name + ".next.tmp")
+    55	    if temp.exists() or temp.is_symlink():
+    56	        raise RuntimeError(f"recovery residue requires review: {temp}")
+    57	    with temp.open("xb") as handle:
+    58	        handle.write(data)
+    59	        handle.flush()
+    60	        os.fsync(handle.fileno())
+    61	    os.rename(temp, path)
+    62	
+    63	
+    64	def _write_guarded(session: LedgerBackedWriterSession, path: Path, data: bytes) -> None:
+    65	    session.before_chunk(len(data))
+    66	    _atomic_bytes(path, data)
+    67	    session.checkpoint()
+    68	
+    69	
+    70	def convert_scenarios(args: argparse.Namespace, raw_config: dict) -> dict:
+    71	    if len(args.list) != len(args.list_sha256):
+    72	        raise ValueError("--list and --list-sha256 must have the same count")
+    73	    rows = []
+    74	    list_inputs = []
+    75	    identities: set[tuple[str, int]] = set()
+    76	    for path, expected in zip(args.list, args.list_sha256):
+    77	        part = load_anchor_rows(path, expected)
+    78	        list_inputs.append({"path": str(path.resolve()), "sha256": expected, "rows": len(part)})
+    79	        for row in part:
+    80	            identity = (str(row["recording_id"]), int(row["actual_anchor_timestamp_us"]))
+    81	            if identity in identities:
+    82	                raise ValueError(f"cross-list duplicate registered identity: {identity}")
+    83	            identities.add(identity)
+    84	            rows.append(row)
+    85	    config = LedgerConfig.load(args.config)
+    86	    output = Path(args.output).resolve()
+    87	    if output != config.project_root and config.project_root not in output.parents:
+    88	        raise ValueError("output escapes configured project root")
+    89	    if output.exists() and any(output.iterdir()):
+    90	        raise RuntimeError("output directory is non-empty; no overwrite/resume is implicit")
+    91	    runtime_root = Path(args.runtime_root).resolve()
+    92	    expected_runtime = output / ".runtime"
+    93	    if runtime_root != expected_runtime:
+    94	        raise ValueError(f"runtime root must be the reserved task subdirectory {expected_runtime}")
+    95	    configure_process(runtime_root)
+    96	    client = LedgerClient(raw_config["endpoint"])
+    97	    session = LedgerBackedWriterSession(
+    98	        client, args.reservation_token, output,
+    99	        config.allocation_quantum_bytes, config.per_artifact_allocation_margin_bytes,
+   100	    )
+   101	    try:
+   102	        # Charge root/runtime creation before conversion starts. Runtime, temp and indices
+   103	        # are in the same reservation, not an untracked side channel.
+   104	        session.before_chunk(config.per_artifact_allocation_margin_bytes)
+   105	        output.mkdir(parents=True, exist_ok=True)
+   106	        scenarios = output / "scenarios"
+   107	        scenarios.mkdir(exist_ok=False)
+   108	        summary = {}
+   109	        mapping = {}
+   110	        for row in rows:  # exact list order; no target selection or replacement.
+   111	            export_name, materialized = build_converted_anchor(row, args.dbroot, args.map_root)
+   112	            if export_name in summary:
+   113	                raise ValueError(f"duplicate ScenarioNet export identity: {export_name}")
+   114	            payload = pickle.dumps(materialized, protocol=pickle.HIGHEST_PROTOCOL)
+   115	            _write_guarded(session, scenarios / export_name, payload)
+   116	            summary[export_name] = materialized.get("metadata", {})
+   117	            mapping[export_name] = "scenarios"
+   118	        _write_guarded(session, output / "dataset_summary.pkl",
+   119	                       pickle.dumps(summary, protocol=pickle.HIGHEST_PROTOCOL))
+   120	        _write_guarded(session, output / "dataset_mapping.pkl",
+   121	                       pickle.dumps(mapping, protocol=pickle.HIGHEST_PROTOCOL))
+   122	        manifest = {
+   123	            "schema": "registered-anchor-81-production-manifest-v1",
+   124	            "list_inputs": list_inputs,
+   125	            "identity_key": ["recording_id", "actual_anchor_timestamp_us"],
+   126	            "identity_count": len(identities),
+   127	            "target_filtering": "NONE_IN_CONVERSION_ENTRY_DOWNSTREAM_UNITRAJ_ONLY",
+   128	            "frames": 81,
+   129	            "anchor_frame_index": 20,
+   130	            "velocity": "backward_difference_actual_sdk_timestamps_v3",
+   131	            "scenario_description_update_summaries": True,
+   132	            "logical_output_files": len(rows) + 2,
+   133	        }
+   134	        manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+   135	        _write_guarded(session, output / "production_manifest.json", manifest_bytes)
+   136	        committed = session.commit()
+   137	        return {"status": "COMMITTED", "scenarios": len(rows), "output": str(output), **committed}
+   138	    except BaseException as exc:
+   139	        try:
+   140	            session.hold(f"{type(exc).__name__}: {str(exc)[:1000]}")
+   141	        except Exception:
+   142	            pass
+   143	        raise
+   144	
+   145	
+   146	def _client_command(args: argparse.Namespace, raw: dict) -> dict:
+   147	    client = LedgerClient(raw["endpoint"])
+   148	    if args.command == "status":
+   149	        return client.status()
+   150	    if args.command == "reserve":
+   151	        return client.reserve(task_id=args.task_id, stage=args.stage, component=args.component,
+   152	                              output_root=str(args.output_root.resolve()), bytes_requested=args.bytes)
+   153	    if args.command == "extend":
+   154	        return client.extend(token=args.token, additional_bytes=args.bytes)
+   155	    if args.command == "authorize-write":
+   156	        return client.authorize_write(token=args.token, actual_written_bytes=args.actual,
+   157	                                      next_write_bytes=args.next)
+   158	    if args.command == "commit":
+   159	        return client.commit(token=args.token, actual_allocated_bytes=args.actual,
+   160	                             artifact_path=str(args.artifact.resolve()), sha256=args.sha256)
+   161	    if args.command == "hold":
+   162	        return client.hold(token=args.token, actual_written_bytes=args.actual, reason=args.reason)
+   163	    raise AssertionError(args.command)
+   164	
+   165	
+   166	def parser() -> argparse.ArgumentParser:
+   167	    ap = argparse.ArgumentParser(description=__doc__)
+   168	    ap.add_argument("--config", type=Path, required=True)
+   169	    sub = ap.add_subparsers(dest="command", required=True)
+   170	    sub.add_parser("serve")
+   171	    sub.add_parser("status")
+   172	    p = sub.add_parser("reserve")
+   173	    p.add_argument("--task-id", required=True)
+   174	    p.add_argument("--stage", choices=("scenes", "wayformer_h5", "autobot_h5"), required=True)
+   175	    p.add_argument("--component", required=True)
+   176	    p.add_argument("--output-root", type=Path, required=True)
+   177	    p.add_argument("--bytes", type=int, required=True)
+   178	    p = sub.add_parser("extend")
+   179	    p.add_argument("--token", required=True); p.add_argument("--bytes", type=int, required=True)
+   180	    p = sub.add_parser("authorize-write")
+   181	    p.add_argument("--token", required=True); p.add_argument("--actual", type=int, required=True)
+   182	    p.add_argument("--next", type=int, required=True)
+   183	    p = sub.add_parser("commit")
+   184	    p.add_argument("--token", required=True); p.add_argument("--actual", type=int, required=True)
+   185	    p.add_argument("--artifact", type=Path, required=True); p.add_argument("--sha256")
+   186	    p = sub.add_parser("hold")
+   187	    p.add_argument("--token", required=True); p.add_argument("--actual", type=int, required=True)
+   188	    p.add_argument("--reason", required=True)
+   189	    p = sub.add_parser("convert-scenarios")
+   190	    p.add_argument("--list", type=Path, action="append", required=True)
+   191	    p.add_argument("--list-sha256", action="append", required=True)
+   192	    p.add_argument("--reservation-token", required=True)
+   193	    p.add_argument("--dbroot", type=Path, required=True)
+   194	    p.add_argument("--map-root", type=Path, required=True)
+   195	    p.add_argument("--output", type=Path, required=True)
+   196	    p.add_argument("--runtime-root", type=Path, required=True)
+   197	    return ap
+   198	
+   199	
+   200	def main() -> int:
+   201	    args = parser().parse_args()
+   202	    raw = json.loads(args.config.read_text(encoding="utf-8"))
+   203	    if args.command == "serve":
+   204	        serve(LedgerConfig.load(args.config))
+   205	        return 0
+   206	    if args.command == "convert-scenarios":
+   207	        result = convert_scenarios(args, raw)
+   208	    else:
+   209	        result = _client_command(args, raw)
+   210	    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+   211	    return 0
+   212	
+   213	
+   214	if __name__ == "__main__":
+   215	    raise SystemExit(main())
+----- end
+   [filter: dropped 0 protected-word lines; masked recording ids on 0 lines]
+== anchor_81_adapter.py
+96e58bc6dfe763e1cc7248b102b98a2611af11a254264979bab3958139b60076  /mnt/disk1/thsxw/unitraj_av2_v1/code/task_C_cross_stage_ledger_v1_0/anchor_81_adapter.py
+----- begin
+     1	#!/usr/bin/env python3
+     2	"""Thin production binding around the accepted 81-frame and V3 velocity code."""
+     3	from __future__ import annotations
+     4	
+     5	import hashlib
+     6	import json
+     7	from pathlib import Path
+     8	from typing import Any, Iterable, Mapping
+     9	
+    10	
+    11	REQUIRED_FIELDS = {
+    12	    "recording_id", "actual_anchor_timestamp_us", "actual_anchor_token",
+    13	    "start_token", "start_timestamp_us", "end_timestamp_us", "member_path", "map_version",
+    14	    "expected_timestamps_sha256", "expected_tokens_sha256",
+    15	}
+    16	
+    17	
+    18	def _digest(value: object) -> str:
+    19	    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    20	    return hashlib.sha256(data).hexdigest()
+    21	
+    22	
+    23	def load_anchor_rows(path: Path, expected_sha256: str) -> list[dict[str, Any]]:
+    24	    data = Path(path).read_bytes()
+    25	    actual = hashlib.sha256(data).hexdigest()
+    26	    if actual != expected_sha256:
+    27	        raise ValueError(f"list SHA-256 mismatch: {actual}")
+    28	    parsed = json.loads(data)
+    29	    if isinstance(parsed, list):
+    30	        rows = parsed
+    31	    elif isinstance(parsed, dict):
+    32	        keys = [k for k in ("rows", "anchors", "entries", "candidates") if k in parsed]
+    33	        if len(keys) != 1:
+    34	            raise ValueError("list object must expose exactly one rows/anchors/entries/candidates array")
+    35	        rows = parsed[keys[0]]
+    36	    else:
+    37	        raise ValueError("anchor list must be a JSON array or object")
+    38	    result: list[dict[str, Any]] = []
+    39	    seen: set[tuple[str, int]] = set()
+    40	    for index, raw in enumerate(rows):
+    41	        if not isinstance(raw, dict):
+    42	            raise ValueError(f"row {index} is not an object")
+    43	        missing = REQUIRED_FIELDS - set(raw)
+    44	        if missing:
+    45	            raise ValueError(f"row {index} missing fields: {sorted(missing)}")
+    46	        row = dict(raw)
+    47	        identity = (str(row["recording_id"]), int(row["actual_anchor_timestamp_us"]))
+    48	        if identity in seen:
+    49	            raise ValueError(f"duplicate registered identity: {identity}")
+    50	        seen.add(identity)
+    51	        result.append(row)
+    52	    if not result:
+    53	        raise ValueError("empty anchor list")
+    54	    return result
+    55	
+    56	
+    57	def build_converted_anchor(row: Mapping[str, Any], dbroot: Path, map_root: Path):
+    58	    """Build exactly 81 frames, apply V3 velocity, then update ScenarioNet summaries.
+    59	
+    60	    There is intentionally no target/agent filter in this function.
+    61	    """
+    62	    from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario import NuPlanScenario
+    63	    from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import ScenarioExtractionInfo
+    64	    from nuplan.common.actor_state.vehicle_parameters import get_pacifica_parameters
+    65	    from metadrive.scenario import ScenarioDescription as SD
+    66	    from anchor_backward_velocity_adapter import convert_nuplan_scenario
+    67	
+    68	    dbroot = dbroot.resolve()
+    69	    database = (dbroot / str(row["member_path"])).resolve()
+    70	    if dbroot not in database.parents or not database.is_file():
+    71	        raise ValueError(f"DB member escapes root or is missing: {database}")
+    72	    duration = (int(row["end_timestamp_us"]) - int(row["start_timestamp_us"]) + 1) / 1e6
+    73	    info = ScenarioExtractionInfo(
+    74	        scenario_name="registered_anchor_81", scenario_duration=duration,
+    75	        extraction_offset=0.0, subsample_ratio=0.5,
+    76	    )
+    77	    scenario = NuPlanScenario(
+    78	        str(dbroot), str(database), str(row["start_token"]), int(row["start_timestamp_us"]),
+    79	        "registered_anchor_81", str(map_root.resolve()), "nuplan-maps-v1.0", str(row["map_version"]),
+    80	        info, get_pacifica_parameters(),
+    81	    )
+    82	    count = scenario.get_number_of_iterations()
+    83	    timestamps = [int(scenario.get_time_point(i).time_us) for i in range(count)]
+    84	    tokens = list(scenario._lidarpc_tokens)
+    85	    if count != 81:
+    86	        raise ValueError(f"expected 81 iterations, got {count}")
+    87	    if _digest(timestamps) != row["expected_timestamps_sha256"]:
+    88	        raise ValueError("timestamp sequence differs from registered list")
+    89	    if _digest(tokens) != row["expected_tokens_sha256"]:
+    90	        raise ValueError("token sequence differs from registered list")
+    91	    if timestamps[20] != int(row["actual_anchor_timestamp_us"]):
+    92	        raise ValueError("frame 20 is not the registered actual anchor timestamp")
+    93	    if tokens[20].lower() != str(row["actual_anchor_token"]).lower():
+    94	        raise ValueError("frame 20 is not the registered actual anchor token")
+    95	    if any(2 * abs((b - a) - 100_000) > 100_000 for a, b in zip(timestamps, timestamps[1:])):
+    96	        raise ValueError("81-frame output gap exceeds accepted native tolerance")
+    97	    converted = convert_nuplan_scenario(scenario, "v1.1")
+    98	    if int(converted["length"]) != 81:
+    99	        raise ValueError("converted scenario length is not 81")
+   100	    SD.update_summaries(converted)
+   101	    materialized = converted.to_dict()
+   102	    SD.sanity_check(materialized, check_self_type=True)
+   103	    export_name = SD.get_export_file_name("nuplan", "v1.1", converted[SD.ID])
+   104	    return export_name, materialized
+----- end
+   [filter: dropped 0 protected-word lines; masked recording ids on 0 lines]
+== anchor_backward_velocity_adapter.py
+d1f1f2fb269384ff6dd8eec9b7f577f984f62192f5cb98ea663c61f103b3d7b7  /mnt/disk1/thsxw/unitraj_av2_v1/code/task_C_cross_stage_ledger_v1_0/anchor_backward_velocity_adapter.py
+----- begin
+     1	#!/usr/bin/env python3
+     2	"""Registered deviation from ScenarioNet: causal backward ego velocity."""
+     3	import numpy as np
+     4	
+     5	MIN_DT_S = 0.05
+     6	MAX_DT_S = 0.15
+     7	
+     8	def apply_backward_ego_velocity(result, timestamps_us):
+     9	    meta = result["metadata"]
+    10	    ego_id = meta["sdc_id"]
+    11	    state = result["tracks"][ego_id]["state"]
+    12	    pos = np.asarray(state["position"])
+    13	    valid = np.asarray(state["valid"]).astype(bool)
+    14	    ts = np.asarray(timestamps_us, dtype=np.int64)
+    15	    if len(pos) != len(ts) or len(pos) < 2:
+    16	        raise ValueError("ego position/timestamp length mismatch or fewer than two frames")
+    17	    vel = np.zeros((len(pos), 2), dtype=np.asarray(state["velocity"]).dtype)
+    18	    for i in range(1, len(pos)):
+    19	        dt = (int(ts[i]) - int(ts[i - 1])) / 1e6
+    20	        if not (MIN_DT_S <= dt <= MAX_DT_S):
+    21	            raise ValueError(f"ego velocity refuses gap at {i-1}->{i}: dt={dt}")
+    22	        if not (valid[i] and valid[i - 1]):
+    23	            raise ValueError(f"ego velocity refuses invalid pair at {i-1}->{i}")
+    24	        vel[i] = (pos[i, :2] - pos[i - 1, :2]) / dt
+    25	    vel[0] = vel[1]
+    26	    state["velocity"] = vel
+    27	    meta["ego_velocity_convention"] = {
+    28	        "method": "backward_difference_actual_timestamps",
+    29	        "first_frame": "copy_frame_1_velocity",
+    30	        "dt_bounds_seconds": [MIN_DT_S, MAX_DT_S],
+    31	        "deviation_from_scenarionet": True,
+    32	    }
+    33	    return result
+    34	
+    35	def convert_nuplan_scenario(scenario, version):
+    36	    from scenarionet.converter.nuplan.utils import convert_nuplan_scenario as _standard_convert
+    37	    result = _standard_convert(scenario, version)
+    38	    ts = [int(scenario.get_time_point(i).time_us) for i in range(scenario.get_number_of_iterations())]
+    39	    return apply_backward_ego_velocity(result, ts)
+----- end
+   [filter: dropped 0 protected-word lines; masked recording ids on 0 lines]
+== dev list files in the dev conversion runtime lists/ (sha256 and size only)
+2654549 bytes
+7ac982fa92afaf9b44642db754195a5a588f55d3080c478a6ba029c729e24e9d  /mnt/disk1/thsxw/unitraj_av2_v1/runtime/task_D_dev_conversion_2026-10-23_v1/lists/dev2915.cbound.json
+15106 bytes
+4b986a12ab7d766056143906b76cb43962459d681de038c5afb6016a8aa0c99a  /mnt/disk1/thsxw/unitraj_av2_v1/runtime/task_D_dev_conversion_2026-10-23_v1/lists/smoke16.cbound.json
+39402 bytes
+f9ae63b0314e5d6692a43ffad96702d6291de69e60d0f6898b047d6c6cf90493  /mnt/disk1/thsxw/unitraj_av2_v1/runtime/task_D_dev_conversion_2026-10-23_v1/lists/task_E_32.cbound.json
+   [filter: dropped 0 protected-word lines; masked recording ids on 0 lines]
+== map tree data/raw/nuplan/maps (depth 3)
+d 4096 /mnt/disk1/thsxw/unitraj_av2_v1/data/raw/nuplan/maps
+d 4096 /mnt/disk1/thsxw/unitraj_av2_v1/data/raw/nuplan/maps/extracted
+f 25319 /mnt/disk1/thsxw/unitraj_av2_v1/data/raw/nuplan/maps/extracted/LICENSE
+d 4096 /mnt/disk1/thsxw/unitraj_av2_v1/data/raw/nuplan/maps/extracted/nuplan-maps-v1.0
+d 4096 /mnt/disk1/thsxw/unitraj_av2_v1/data/raw/nuplan/maps/extracted/nuplan-maps-v1.0/.maplocks
+f 50662 /mnt/disk1/thsxw/unitraj_av2_v1/data/raw/nuplan/maps/extracted/nuplan-maps-v1.0/nuplan-maps-v1.0.json
+d 4096 /mnt/disk1/thsxw/unitraj_av2_v1/data/raw/nuplan/maps/extracted/nuplan-maps-v1.0/sg-one-north
+d 4096 /mnt/disk1/thsxw/unitraj_av2_v1/data/raw/nuplan/maps/extracted/nuplan-maps-v1.0/us-ma-boston
+d 4096 /mnt/disk1/thsxw/unitraj_av2_v1/data/raw/nuplan/maps/extracted/nuplan-maps-v1.0/us-nv-las-vegas-strip
+d 4096 /mnt/disk1/thsxw/unitraj_av2_v1/data/raw/nuplan/maps/extracted/nuplan-maps-v1.0/us-pa-pittsburgh-hazelwood
+f 970997691 /mnt/disk1/thsxw/unitraj_av2_v1/data/raw/nuplan/maps/nuplan-maps-v1.0.zip
+   [filter: dropped 0 protected-word lines; masked recording ids on 0 lines]
+== existing dev scene dir
+entries at depth 1: 5, scenario pkl at depth 1: 0, dirs at depth 1: 2
+-- non-scenario entries at depth 1 (type, size, name)
+d 4096 .runtime
+f 116639 dataset_mapping.pkl
+f 16925519 dataset_summary.pkl
+f 685 production_manifest.json
+d 184320 scenarios
+-- 3 scenario file names
+2559448 scenarios/sd_nuplan_v1.1_001def4846295939.pkl
+2918070 scenarios/sd_nuplan_v1.1_0029d3e869bc54c7.pkl
+944047 scenarios/sd_nuplan_v1.1_0055826487a655cf.pkl
+   [filter: dropped 0 protected-word lines; masked recording ids on 0 lines]
+== scheduler socket and processes
+total 111648
+drwxr-xr-x  8 thsxw users      4096 Nov  6 13:22 .
+drwxr-xr-x 47 thsxw users      4096 Nov 11 15:05 ..
+drwxr-xr-x  3 thsxw users      4096 Oct 24 01:23 backups
+drwxr-xr-x  2 thsxw users      4096 Nov  6 13:22 cl105_restart
+-rw-r--r--  1 thsxw users 110125056 Nov 15 10:12 cross_stage_ledger.sqlite3
+-rw-r--r--  1 thsxw users     32768 Nov 16 03:53 cross_stage_ledger.sqlite3-shm
+-rw-r--r--  1 thsxw users   4128272 Nov 16 03:52 cross_stage_ledger.sqlite3-wal
+drwxr-xr-x  2 thsxw users      4096 Oct 31 23:42 d0_cl98
+drwxr-xr-x  2 thsxw users      4096 Oct 24 12:09 launch_v1_2_held_recovery_20261024_1208
+drwxr-xr-x  2 thsxw users      4096 Oct 24 12:15 launch_v1_2_held_recovery_retry1_20261024_121342
+drwxr-xr-x  3 thsxw users      4096 Oct 24 01:25 launches
+srw-------  1 thsxw users         0 Nov  6 13:22 scheduler.sock
+srw-------  1 thsxw users         0 Oct 31 23:42 scheduler.sock.stale-20261106T052247Z
+srw-------  1 thsxw users         0 Oct 24 01:25 scheduler.sock.stale_20261024T121342_plus0800
+2830719 29-05:15:03 /usr/bin/python3 -B /mnt/disk1/thsxw/unitraj_av2_v1/code/task_CL98_ledger_autobot_training/production_entry.py --config /mnt/disk1/thsxw/unitraj_av2_v1/configs/task_CL98_ledger_aut
+   [filter: dropped 0 protected-word lines; masked recording ids on 0 lines]
+== end 2026-12-05 18:37:50 +0800

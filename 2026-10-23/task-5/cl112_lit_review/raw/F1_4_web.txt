@@ -1,0 +1,302 @@
+PLMT-Net: A Physics-Aware Lightweight Network for Multi-Agent Trajectory Prediction in Interactive Driving Scenarios (https://www.mdpi.com/2504-446X/9/12/826)
+citeturn5search0 [wordlim: 200] Published: 11 months ago; Crawled: 3 weeks ago; In conventional multi-agent interaction modeling, neighboring agents are typically selected on the basics of Euclidean distance or within a fixed radius, as shown in Figure 3 a. ... To improve the effectiveness of interaction modeling, we introduce physical information, including relative distance, relative velocity, and motion direction, as constraints in the selection of neighboring agents. ... For each target agent 𝑖$i$$i$, interaction weights 𝐴 𝑖 𝑗${A}_{ij}$${A}_{ij}$ with its surrounding agents are computed (see Figure 3 b) and used to dynamically select interaction neighbors as
+In conventional multi-agent interaction modeling, neighboring agents are typically selected on the basics of Euclidean distance or within a fixed radius, as shown in Figure 3a. This approach often leads to two main issues: (1) Some nearby vehicles in the opposite lane (e.g., Vehicle 1) are unlikely to influence the target agent yet are still included as interaction neighbors. This approach results in redundant interaction modeling and introduces irrelevant information into the learning process. (2) By contrast, certain distant vehicles moving in a similar direction (e.g., Vehicle 2) may have a higher potential for future interaction but are mistakenly excluded.
+
+Image: Drones 09 00826 g003
+
+Figure 3. Interactive neighbor screening strategy. (a) Fixed radius strategy, where 𝑟$r$$r$ is the radius centered on the target agent. (b) Weighted score strategy.
+
+To improve the effectiveness of interaction modeling, we introduce physical information, including relative distance, relative velocity, and motion direction, as constraints in the selection of neighboring agents. --------------------------------------------------------------------------------
+Design: onboard motion forecasting | My Primers (https://primer.edge.bond/ml-design/5-motion-forecasting/)
+citeturn5search1 [wordlim: 200] Crawled: last month; It is the classic AV prediction problem, and the staff-level version is not “predict a trajectory” — it is “produce a calibrated, multimodal, multi-agent forecast within a hard onboard latency budget, and prove it is safe on the long tail.” ... Know the public benchmarks (so you can anchor numbers and metric definitions): the Waymo Open Motion Dataset and its Sim Agents Challenge (WOSAC), Argoverse 2 Motion Forecasting, and nuScenes prediction. ... Serving amortizes one scene encoding across a bounded set of relevant agents under a fixed latency budget.
+
+# Design: onboard motion forecasting
+
+# End-to-End Design: Onboard Motion Forecasting
+
+Section titled “End-to-End Design: Onboard Motion Forecasting”
+
+> Problem. Design the motion forecasting (prediction) system on a self-driving car. Given the perception stack’s current view of the world — ego state, tracked agents, the map, traffic lights — predict where every relevant agent will be over the next several seconds, as a distribution over futures, so the planner can choose a safe trajectory. Cover training and the onboard inference path you would own.
+
+This is one of the three specialization designs in this section. It is the classic AV prediction problem, and the staff-level version is not “predict a trajectory” — it is “produce a calibrated, multimodal, multi-agent forecast within a hard onboard latency budget, and prove it is safe on the long tail.”
+
+Walk the standard blueprint: clarify → frame → metrics → fallback → data → baseline → modeling → serving → evaluation → rollout. Narrate the trade-offs as you go.
+
+## 1. Clarify and scope
+
+Section titled “1. Clarify and scope”
+
+The first move is to nail down where this sits in the AV stack and what the consumer needs.
+    
+    `
+    
+    sensors -> perception (detection + tracking) -> PREDICTION -> planner -> control
+    
+                                                       ^you are here
+    
+    `
+
+Questions to resolve before designing:
+
+  * Consumer. The planner. It does not want one trajectory per agent — it wants a distribution it can reason about for collision risk. That single fact drives the whole design toward multimodal, probabilistic output.
+  * Horizon and rate. Typical: predict 5–8 seconds ahead at 10 Hz, refreshed every cycle (so ~100 ms budget end to end, of which prediction gets a slice — call it a 10–30 ms target).
+  * Agents. Vehicles, pedestrians, cyclists. Up to ~100 tracked agents in a dense urban scene; you predict for the ~10–30 that are relevant to the ego plan.
+  * Scale of the problem, not QPS. This is onboard, single-stream, hard-real-time inference, not a datacenter QPS problem. The constraint is worst-case latency on the densest scene, on the car’s compute, every single cycle.
+  * Failure cost. A missed mode (you didn’t predict the pedestrian might cross) is a safety failure. A spurious mode that makes the planner freeze is a comfort/availability failure. Both matter; they trade off.
+
+State the central tension up front:
+
+> Prediction must be multimodal and well-calibrated (never drop the dangerous future) yet cheap and bounded (fixed latency on the densest scene), and it must stay accurate on the long tail of rare interactions where the average metric tells you nothing.
+
+## 4. Fallback when uncertain or wrong
+
+Section titled “4. Fallback when uncertain or wrong”
+
+The system must degrade safely, not silently emit a confident wrong forecast.
+
+  * Quantify uncertainty and pass it to the planner so it widens margins rather than trusting a point estimate.
+  * Out-of-distribution / novel agent behavior (high predicted entropy, low likelihood under the model, or a track the model has never seen the kinematics of): fall back to a conservative physics-based reachable-set prediction — “this agent could be anywhere kinematically reachable” — which is over-cautious but safe.
+  * Perception is upstream and noisy. A flickering or just-appeared track has thin history. Default to a wide, conservative forecast until the track stabilizes; do not hallucinate a confident intent from two frames.
+  * Never drop a relevant agent silently. Better to over-predict and let the planner filter than to omit an agent the planner then ignores.
+
+The principle: low confidence widens the safety envelope; it does not produce a confident guess.
+The planner then double-counts risk.
+  * Joint / scene-centric predicts a single distribution over all agents’ futures so the modes are mutually coherent (if agent A yields, agent B goes). This is what interaction-heavy scenes actually need; the cost is a harder, combinatorial output space and scene-level mode representation.
+  * Ego-conditioned (reactive) prediction conditions other agents on the ego’s candidate trajectory — “if I nudge into the gap, does this driver brake or accelerate?” This is what lets the planner evaluate its own options instead of treating agents as unresponsive obstacles (which causes the frozen-robot problem). The costs are real: a circular dependency with planning (you predict to plan, but predict conditioned on the plan), a feedback-loop / self-fulfilling risk, and you must re-predict per candidate ego plan, multiplying inference cost. Note this is exactly the closed-loop simulator’s reactive sim-agent — the same model run as a policy.
+
+The pragmatic staff answer: ship joint scene-consistent prediction for the always-on forecast, and add ego-conditioned reactive prediction for a small set of the planner’s candidate maneuvers where reactivity actually changes the decision — bounded so the per-candidate re-prediction stays in budget.
+
+The head trade-off to narrate: anchor-based is fast and deterministic but its diversity is capped at K fixed modes; a diffusion head gives genuinely calibrated, diverse futures at the cost of sampling compute and a harder tail-coverage guarantee. Start with anchors; reach for the generative head when calibration and rare-mode coverage are the bottleneck.
+
+## 8. Serving and systems (go deep)
+
+Section titled “8. Serving and systems (go deep)”
+
+This is onboard, hard-real-time. The design is dominated by worst-case latency on the densest scene.
+
+Cost structure:
+    
+    `
+    
+    total cost = scene encoding (shared, once)
+    
+               + sum over relevant agents of decode cost
+    
+               + (if diffusion head) NFEs x sampler cost per agent
+    
+    `
+
+Levers, in order of leverage:
+
+  * Encode the scene once, decode many agents. The transformer scene encoding is shared across all agents in the frame — amortize it. This is the single biggest win and mirrors the latent-diffusion “encode once, denoise/decode cheaply” principle from elsewhere in this section.
+  * Bound the agent count. Don’t predict all 100 agents — gate to the ~10–30 relevant to the ego plan (in the route corridor / reachable). Hard-cap for worst-case latency; the planner doesn’t care about a car two blocks behind.
+  * Fixed compute budget, not best-effort. Real-time means the worst case must fit, so prefer architectures with deterministic cost (fixed K anchors) or cap NFEs/agents for the diffusion head. --------------------------------------------------------------------------------
+A Spatial Attention Mechanism for Motion Prediction in Autonomous Driving (https://pergamos.lib.uoa.gr/uoa/dl/object/5360173/file.pdf)
+citeturn5search12 [wordlim: 200] Published: 8 months ago; Crawled: 6 months ago; A Spatial Attention Mechanism for Motion Prediction in Autonomous Driving ... SDT aims to address this by predicting spatial densities that adapt dynamically to the scene, so that the model can keep a fixed budget of neighbors while still paying attention to regions that look important according to the learned density. ... - (a) Dense Attention: a central red agent connected by black arrows to all surrounding gray agents. ... **Figure 3.2:** Comparison of interaction selection. (a) Dense attention attends to all targets. (b) HPTR restricts neighborhoods using a fixed *k*-nearest neighbor rule in Euclidean space (here k=2). (c) SDT predicts spatial densities and selects *top-k* interactions dynamically (the densities isovalue curves are denoted by the dashed, orange-coloured lines).
+A Spatial Attention Mechanism for Motion Prediction in Autonomous Driving
+
+cues, and spatial density in order to focus attention on a smaller set of interactions.
+
+**Motivation.** Dense attention across all tokens scales quadratically with the number of scene elements. In crowded intersections or highways, this can be costly and may also overwhelm the model with interactions that have little effect on the future motion of the target agent. Existing heuristics, such as selecting a fixed set of nearest neighbors, are efficient but brittle because they may discard important but slightly more distant agents, such as a pedestrian about to cross. SDT aims to address this by predicting spatial densities that adapt dynamically to the scene, so that the model can keep a fixed budget of neighbors while still paying attention to regions that look important according to the learned density. This direction is motivated by real time constraints in autonomous vehicles, although a full system level real time evaluation is outside the scope of this thesis.
+
+<visual_element id="e1">
+Three side-by-side schematic panels showing interaction selection:
+- (a) Dense Attention: a central red agent connected by black arrows to all surrounding gray agents.
+- (b) HPTR: Fixed k-NN: a central red agent connected by a limited set of nearest neighbors, with some connections shown in gray dashed arrows and some in black.
+- (c) SDT: Density-Aware: a central red agent with orange dashed density contours around two dense regions, indicating top-k interactions selected by learned spatial density.
+</visual_element>
+
+**Figure 3.2:** Comparison of interaction selection. (a) Dense attention attends to all targets. (b) HPTR restricts neighborhoods using a fixed *k*-nearest neighbor rule in Euclidean space (here k=2). (c) SDT predicts spatial densities and selects *top-k* interactions dynamically (the densities isovalue curves are denoted by the dashed, orange-coloured lines).
+
+**Relation to HPTR and prior work.** The proposed model is most closely related to the Heterogeneous Polyline Transformer (HPTR). --------------------------------------------------------------------------------
+Beyond Fixed Goal Delivery: Online POMDP Planning for Target Interception in Crowds (https://tic-planning.github.io/)
+citeturn5search2 [wordlim: 200] Crawled: 3 months ago; Target interception in crowded environments requires reaching a moving objective while navigating among multiple uncertain human agents. ... We formulate interception in crowds as a partially observable Markov decision process and solve it online using tree search under a fixed computational budget.
+
+# Beyond Fixed-Goal Delivery: Online POMDP
+Planning for Target Interception in Crowds
+
+Himanshu Gupta, Kelvin Aladum, Nisar Ahmed, Bradley Hayes, Zachary Sunberg
+
+University of Colorado Boulder
+
+Paper Video BibTeX Code (coming soon)
+
+Abstract
+
+Target interception in crowded environments requires reaching a moving objective while navigating among multiple uncertain human agents. Since human navigation intent is not directly observable, the robot must reason over multiple possible future interaction outcomes. We formulate interception in crowds as a partially observable Markov decision process and solve it online using tree search under a fixed computational budget. In this setting, the action-space structure directly shapes the search tree and how computational effort is allocated. We compare a sequential path–speed planner, which first plans a spatial path and then modulates speed along it, and a unified planner that jointly branches over steering and speed within tree search. --------------------------------------------------------------------------------
+Improving Multi-Agent Motion Prediction With Heuristic Goals and Motion Refinement (https://openaccess.thecvf.com/content/CVPR2023W/AICity/papers/Conde_Improving_Multi-Agent_Motion_Prediction_With_Heuristic_Goals_and_Motion_Refinement_CVPRW_2023_paper.pdf)
+citeturn5search13 [wordlim: 200] Crawled: 11 months ago; *In this work, we tackle Multi-Agent Motion Prediction using an end-to-end pipeline that combines Deep Learning (DL) and heuristic scene understanding. ... Assuming the surrounding agents have been detected and tracked i.e. we have their past trajectories during a time interval, the core task of the perception layer is Motion Prediction (MP), that is, predicting the future trajectories [2–4] of the surrounding traffic agents in the environment -also known
+This CVPR workshop paper is the Open Access version, provided by the Computer Vision Foundation.  
+Except for this watermark, it is identical to the accepted version;  
+the final published version of the proceedings is available on IEEE Xplore.
+
+Improving Multi-Agent Motion Prediction with  
+Heuristic Goals and Motion Refinement
+
+Carlos Gómez-Huélamo1*, Marcos V. Conde2, Rafael Barea1, Luis M. Bergasa1  
+1Universidad de Alcalá, Spain 2University of Würzburg, Germany  
+{carlos.gomez, rafael.barea, luism.bergasa}@uah.es  
+marcos.conde@uni-wuerzburg.de
+
+## Abstract
+
+*Motion Prediction (MP) of multiple surrounding agents in physical environments, and accurate trajectory forecasting, is a crucial task for Autonomous Driving Stacks (ADS) and robots. Current methods for MP use end-to-end pipelines, where the input data is usually a HD map and the past trajectories of the most relevant agents; leveraging this information is a must to obtain optimal performance. In that sense, a reliable Autonomous Driving (AD) system must produce fast and accurate predictions to ensure traffic safety.</visual_element>
+
+## 1. Introduction
+
+Autonomous Driving (AD) is a trendy research topics in academia and industry due to its real-world impact. Assuming the surrounding agents have been detected and tracked i.e. we have their past trajectories during a time interval, the core task of the perception layer is Motion Prediction (MP), that is, predicting the future trajectories [2–4] of the surrounding traffic agents in the environment -also known
+
+*Corresponding author
+
+as actors- given the past on-board sensor and map information, taking into account the corresponding traffic rules, the scene, and social interaction among the agents. This is essential for the AV to make safe and reasonable decisions in the subsequent planning and control module.*
+
+*These predictions are typically multi-modal i.e. given the past motion of a particular vehicle and its surrounding scene, there may exist more than one possible future behaviour -also known as modes-. Therefore, MP models need to cover the different choices that a driver could make (e.g. going straight, turning, accelerate) as a possible discrete trajectory in the immediate future, or in a probabilistic manner [5, 6] (e.g. potential area of movement heatmaps).*
+
+*Traditional methods for motion forecasting [7–9] are based on physical kinematic constraints and road map information with heuristics. These approaches fail to capture*--------------------------------------------------------------------------------
+FIF: future interaction forecasted for multi-agent trajectory prediction (https://www.sciencedirect.com/science/article/abs/pii/S0968090X25001949)
+citeturn5search3 [wordlim: 200] Crawled: 3 months ago; Accurate prediction of the motion trajectories of surrounding agents is essential to ensure the safe operation of autonomous vehicles. ... Furthermore, this paper introduces a large-scale interactive trajectory prediction dataset, NETA-Tpred, designed for resea rching multi-agent interactions and motion prediction in complex urban traffic scenarios.
+
+# FIF: future interaction forecasted for multi-agent trajectory prediction
+
+Author links open overlay panel Yang Cao ^{a}, Peiqing Li ^{a} ^{b}, Xiao Ling ^{c}, Qipeng Li ^{a}
+
+Show more
+
+Cite
+
+Add to Mendeley
+
+Share
+
+10.1016/j.trc.2025.105190
+
+Access through your organizationPurchase PDF
+
+
+## Highlights
+
+  * •
+
+A future interaction-focused model is proposed to enhance prediction accuracy and efficiency.
+
+  * •
+
+A hierarchical fusion framework asynchronously updates token features for better attention use.
+
+  * •
+
+NETA-TPred, a large-scale dataset from Shanghai, China, captures complex urban traffic scenes.
+
+  * •
+
+The lightweight FIF model runs at 16 fps with 80 MiB memory, enabling real-time deployment.
+
+## Abstract
+
+Accurate prediction of the motion trajectories of surrounding agents is essential to ensure the safe operation of autonomous vehicles. At present, most trajectory prediction methods based on data-driven face significant limitations and challenges in practical deployment on autonomous vehicles due to high computational costs and poor scalability. --------------------------------------------------------------------------------
+Motion Forecasting of Surrounding Agents For (https://repository.iiitd.edu.in/xmlui/bitstream/handle/123456789/1827/MT23001_Junaid%20Fayaz%20Lone.pdf?sequence=1)
+citeturn5search14 [wordlim: 200] Published: 6 months ago; notes its future trajectory over the prediction horizon. ... raw input data, which consists of agent trajectories, interactions between agents, and
+the surrounding map context. ... sponding to an individual agent observed over a fixed historical window.
+• Position: (x, y)
+• Heading: θ
+• Semantic attributes: e.g., lane type, turn direction, traffic control information, etc.
+Given this historical information and the map context, the task is to learn a model
+that estimates the conditional probability distribution over the future trajectories of an
+agent:
+P(XTh+1:Th+Tf | X1:Th, m)
+where X1:Th denotes the observed trajectory history of an agent, and XTh+1:Th+Tf de-
+notes its future trajectory over the prediction horizon.
+This formulation is foundational in applications such as autonomous driving, where
+accurate trajectory prediction under complex scene dynamics and map constraints is
+critical for safe and efficient planning.
+3.2
+Proposed Methodology
+3.2.1
+Encoder
+The encoder module is responsible for extracting meaningful representations from the
+raw input data, which consists of agent trajectories, interactions between agents, and
+the surrounding map context. It is composed of three main components: the Trajec-
+tory Encoder, which captures the temporal dynamics of individual agent motions; the
+Agent-Agent Interaction Encoder, which models the social interactions and dependen-
+cies among agents; and the Map Encoder, which encodes the static spatial layout and
+semantic information of the environment.
+Trajectory Encoder
+A trajectory is defined as a temporal sequence of states and semantic features corre-
+sponding to an individual agent observed over a fixed historical window. Formally, each
+trajectory is represented as a tensor of shape Th × input_feats, where Th is the number
+of historical timesteps and input_feats includes both state and semantic information.
+11--------------------------------------------------------------------------------
+Object Centric Approach to Motion Prediction for (https://www.cs.utexas.edu/~yukez/cs391r_reports/files/Fall-2020/SG-PS.pdf)
+citeturn5search15 [wordlim: 200] Published: 7 months ago; 2) Agent Selection: Considering that there are multiple objects (“agents”) in any given scene, we try two methods of selecting agents to extract features for and process further based on two criteria:• Agent Masks: For this criteria we explore two choices, ... We also try a recurrent motion prediction ... nearby agents affects the motion of the focus agent.
+2) Agent Selection: Considering that there are multiple objects (“agents”) in any given scene, we try two methods of selecting agents to extract features for and process further based on two criteria:• Agent Masks: For this criteria we explore two choices,
+one where we take all the agents present in the scene
+and another when we filter agents based on the agents
+masks (see subsection II-B). See subsection IV-D3 for
+experimental results.
+• Distance from the focus agent: We choose \(N\) agents
+which are closer to the focus agent where \(N\) is a hyper-
+parameter. We explore the impact of various choices of
+\(N\) in subsection IV-D4 .Fig. 3: Our implementation of Dynamic Graph CNN.We pass the RoI features directly into a stacked LSTM and
+use the hidden state representation at the last LSTM step to
+predict trajectories and confidence values.The schematic diagram of the approach is shown in Fig-
+ure 2c. This approach is inspired from Zhang et al. [17] where
+they also pass features from regions of interest directly to an
+--------------------------------------------------------------------------------
+Motion planning (https://patents.google.com/patent/EP4330107B1/en)
+citeturn5search4 [wordlim: 200] Published: 1.6 years ago; Crawled: last month;   * However, the number of possible ego actions to be evaluated grows exponentially as the 'depth' of the prediction into the future increases, which may cause difficulties under a limited planning budget. Therefore the planner may confine the search over future actions and behaviours to some fixed depth, computing a reward based on metrics computed for each possible ego action at a given timestep based on the predicted agent behaviours and future actions computed only for the fixed number of steps into the future. ... Note that the term 'agent' as used above in the context of the definition of a multi-armed bandit problem is a general term for a decision-making entity, and not to be confused with the external agents of a driving scenario described elsewhere herein.
+  * However, the number of possible ego actions to be evaluated grows exponentially as the 'depth' of the prediction into the future increases, which may cause difficulties under a limited planning budget. Therefore the planner may confine the search over future actions and behaviours to some fixed depth, computing a reward based on metrics computed for each possible ego action at a given timestep based on the predicted agent behaviours and future actions computed only for the fixed number of steps into the future.
+
+  * A planning scheme which considers only the immediate next action of the ego vehicle and the next behaviour of the external agents of the scenario in order to compute a reward may be formulated as a multi-armed bandit to allocate planning resources to explore the ego actions with the best outcomes as much as possible before making a decision.
+
+  * A simple version of the multi-armed bandit problem may be defined as follows. An agent has to choose from among a number of choices with the goal of maximising a reward, but the agent is not initially aware of the potential loss or reward of each choice. --------------------------------------------------------------------------------
+Edge-deployed streaming real-time trajectory prediction (https://link.springer.com/article/10.1007/s00138-026-01939-1)
+citeturn5search5 [wordlim: 200] Published: 2 weeks ago; Crawled: yesterday; Our analysis focuses specifically on the single-agent forecasting setting, where scene complexity directly affects the cost of each focal agent prediction. ... The number of relevant focal agents represents an operational requirement defined by the downstream motion planning module, whereas ${N}_{a}$ $N_a$ and ${N}_{l}$ $N_l$ serve as direct, internal tuning hyperparameters of the motion forecasting model itself. ... To achieve this, we simulate a worst-case traffic scenario by fixing ${N}_{a}=70$ $N_a=70$ agents while sweeping the lane budget ${N}_{l}$ $N_l$, and conversely fixing ${N}_{l}=200$ $N_l=200$ lanes while sweeping the agent budget ${N}_{a}$ $N_a$.
+--------------------------------------------------------------------------------
+SIMMF: Semantics-aware Interactive Multiagent Motion Forecasting for Autonomous Vehicle Driving (https://arxiv.org/abs/2306.14941)
+citeturn5academia16 [wordlim: 200] Published: 3.4 years ago; Autonomous vehicles require motion forecasting of their surrounding multiagents (pedestrians and vehicles) to make optimal decisions for navigation. ... To resolve these issues, we propose the Semantics-aware Interactive Multiagent Motion Forecasting (SIMMF) method to capture semantics along with spatial information and optimally select relevant agents for motion prediction. Specifically, we achieve this by implementing a semantic-aware selection of relevant agents from the scene and passing them through an attention mechanism to extract global encodings.
+--------------------------------------------------------------------------------
+ForecastLite/doc/FORECASTLITE_SELECTOR_MANUSCRIPT_DRAFT_2026-06-14.md at master · 2XUID/ForecastLite · GitHub (https://github.com/2XUID/ForecastLite/blob/master/doc/FORECASTLITE_SELECTOR_MANUSCRIPT_DRAFT_2026-06-14.md)
+citeturn5search6 [wordlim: 200] Crawled: last month; An expanded non-Gaussian corruption grid shows that no deterministic baseline or selector is globally dominant: consecutive dropout favors the selector/last-step CV tie, Gaussian jitter favors the LOSO/fixed selectors, final-step spikes favor the motion-LOSO ablation with OLS-8 nearly tied, homography-like bias favors last-step constant velocity, quantization favors OLS-4, and timestamp jitter favors Kalman filtering in mixed means. ... The results position ForecastLite-Selector not as a state-of-the-art learned forecaster, not as evidence about all deployed pedestrian forecasting systems, but as a reproducible, transparent ETH/UCY regime audit that clarifies when simple motion assumptions are reliable, when they are brittle, and how observed-only selection can reduce mixed-corruption regret without hiding its remaining failure modes. ... Rudenko et al. (2020) reviewed human motion trajectory prediction and placed linear and model-based approaches within a broader taxonomy of motion forecasting.
+--------------------------------------------------------------------------------
+Joint Multi Agent Trajectory Prediction and Planning — Lacuna (https://lacuna.tiptreesystems.com/direction/joint-multi-agent-trajectory-prediction-and-planning/txn_f2e4f330a13045919a4bc08b15dd36a0)
+citeturn5search7 [wordlim: 200] Published: last month; Crawled: 3 weeks ago; # Joint Multi Agent Trajectory Prediction and Planning ... When driving through a crowded urban intersection, human drivers do not treat surrounding vehicles as passive, moving obstacles with fixed trajectories. ... In this paradigm, a motion forecasting module predicts the future paths of surrounding agents independently, and the ego-vehicle's planner then treats those paths as immutable constraints.
+--------------------------------------------------------------------------------
+Dynamic Intent Queries for Motion Transformer-based Trajectory Prediction — Lacuna (https://lacuna.tiptreesystems.com/work/dynamic-intent-queries-for-motion-transformer-based-trajectory-prediction/wrk_4406b7a32e07333deee10d643f3b1dda)
+citeturn5search8 [wordlim: 200] Published: 1.9 years ago; Crawled: last month; In the high-stakes domain of autonomous driving, accurately predicting the future trajectories of surrounding agents—vehicles, pedestrians, and cyclists—is a critical challenge. ... A recent study by Tobias Demmler and colleagues at Robert Bosch GmbH and the University of Augsburg introduces Dynamic Intent Queries, a method that replaces fixed anchors with map-aware, scene-specific points to significantly enhance prediction accuracy. ... Modern trajectory prediction architectures like MTR utilize "motion queries" to probe the potential future states of an agent.
+--------------------------------------------------------------------------------
+Foresight in Motion: Reinforcing Trajectory Prediction with Reward Heuristics (https://openaccess.thecvf.com/content/ICCV2025/html/Pei_Foresight_in_Motion_Reinforcing_Trajectory_Prediction_with_Reward_Heuristics_ICCV_2025_paper.html)
+citeturn5search9 [wordlim: 200] Crawled: 5 months ago; Foresight in Motion: Reinforcing Trajectory Prediction with Reward Heuristics ... Motion forecasting for on-road traffic agents presents both a significant challenge and a critical necessity for ensuring safety in autonomous driving systems. ... This enables the derivation of a reward distribution, a compact yet informative representation of the target agent's behavior within the given scene context via IRL.
+--------------------------------------------------------------------------------
+Budget Allocation Policies for Real-Time Multi-Agent Path Finding (https://www.researchgate.net/publication/393966059_Budget_Allocation_Policies_for_Real-Time_Multi-Agent_Path_Finding)
+citeturn5search10 [wordlim: 200] Published: 1.3 years ago; Crawled: 5 months ago; paths for a set of agents such that each agent reaches its ... We refer to this budget policy as the Fixed budget
+--------------------------------------------------------------------------------
+Super Agents and Confounders: Influence of surrounding agents on vehicle trajectory prediction | AI Research Paper Details (https://www.aimodels.fyi/papers/arxiv/super-agents-confounders-influence-surrounding-agents-vehicle)
+citeturn5search11 [wordlim: 200] Published: 2 weeks ago; Crawled: last week; The figure presents the impact of Confounding Agent removal, illustrating the paper’s central claim that some surrounding agents can impair prediction rather than help it. ... The analysis evaluates marginal predictors QEANet, LAformer, MTR, and EDA on nuScenes and Waymo Open Motion Dataset (WOMD), plus joint predictor BeTop on Waymo. ... The paper’s focus on selective context also connects to trajectory-prediction work on agent selection, although its proposed CIB compresses features rather than relying on the described physical methods.
+--------------------------------------------------------------------------------
+TPNet: Trajectory Proposal Network for Motion Prediction (https://arxiv.org/abs/2004.12255)
+citeturn5academia17 [wordlim: 200] Published: 6.5 years ago; Making accurate motion prediction of the surrounding traffic agents such as pedestrians, vehicles, and cyclists is crucial for autonomous driving.
+--------------------------------------------------------------------------------
+Moving-phantoms mechanism (https://en.wikipedia.org/wiki/Moving-phantoms_mechanism)
+citeturn5search18 [wordlim: 200] Crawled: 6 days ago; The task of budget-proposal aggregation involves a group of individuals who have a fixed budget, and need to decide how to divide it among several issues (e.g. government ministries, departments in a faculty, etc.). ... In addition to strategyproofness, it satisfies a property called single-minded proportionality: if all agents are single-minded (each agent's ideal budget allocates 100% of the budget to a single issue), then the rule allocates the budget among the issues proportionally to the number of their supporters.
+--------------------------------------------------------------------------------
+Deep Interactive Motion Prediction and Planning: Playing Games with Motion Prediction Models (https://arxiv.org/abs/2204.02392)
+citeturn5academia19 [wordlim: 200] Published: 4.6 years ago; Title: Deep Interactive Motion Prediction and Planning: Playing Games with Motion Prediction Models ... In our setting, the MPC planner considers all the surrounding agents by informing the multi-agent policy with the planned state sequence.
+--------------------------------------------------------------------------------
+Motion Prediction Under Multimodality with Conditional Stochastic Networks (https://arxiv.org/abs/1705.02082)
+citeturn5academia20 [wordlim: 200] Published: 9.5 years ago; Title: Motion Prediction Under Multimodality with Conditional Stochastic Networks ... We compare various training schemes that handle such marginalization through a) straightforward sampling from the prior, b) conditional variational autoencoders \cite{NIPS2015_5775,DBLP:journals/corr/WalkerDGH16}, and, c) a proposed K-best-sample loss that penalizes the best prediction under a fixed "prediction budget".
+--------------------------------------------------------------------------------
+Cake sharing (https://en.wikipedia.org/wiki/Cake_sharing)
+citeturn5search21 [wordlim: 200] Crawled: last month; Each agent i has a value-density function v_{i} over the cake. ... There is a fixed "budget" b < c. ... In multiwinner voting, a group of agents has to choose together some b candidates from a given set of c candidates (where b<c and both are integers); in cake-sharing there is effectively a continuum of candidates, represented by the interval of length c, and the agents have to choose together a subset of a fixed length b (where b<c and both are real numbers).
+--------------------------------------------------------------------------------
+Budget-proposal aggregation (https://en.wikipedia.org/wiki/Budget-proposal_aggregation)
+citeturn5search22 [wordlim: 200] Crawled: last month; (1) If an agent changes his reported peak, but all the phantoms are fixed in place, then we have a median voting rule in each issue, so the outcome in each issue either stays the same or goes farther from the agent's real peak. (2) as the phantoms move, the outcome in some issues may move nearer to the agent's real peak, but the agent's gain from this is at most the agent's loss in step 1. ... Wagner and Meir study a generalization of BPA in which each agent may propose, in addition to a budget-allocation, also an amount t of tax (positive or negative) that will be taken from all agents and added to the budget.
+--------------------------------------------------------------------------------
+Budget-feasible mechanism (https://en.wikipedia.org/wiki/Budget-feasible_mechanism)
+citeturn5search23 [wordlim: 200] Crawled: 4 months ago; Unlike standard mechanism design, which often seeks to maximize social welfare or revenue without a hard constraint on the total payment, budget-feasible mechanisms must ensure that the sum of payments to strategic agents (sellers) does not exceed a fixed budget ${\displaystyle B}$.
+--------------------------------------------------------------------------------
+Action selection (https://en.wikipedia.org/wiki/Action_selection)
+citeturn5search24 [wordlim: 200] Crawled: 2 months ago; In artificial intelligence and computational cognitive science, "the action selection problem" is typically associated with intelligent agents and animats—artificial systems that exhibit complex behavior in an agent environment. ... Typically for any one action-selection mechanism, the set of possible actions is predefined and fixed.
+--------------------------------------------------------------------------------
+Algorithm selection (https://en.wikipedia.org/wiki/Algorithm_selection)
+citeturn5search25 [wordlim: 200] Crawled: last week; * multi-agent systems ... An extension of algorithm selection is the per-instance algorithm scheduling problem, in which we do not select only one solver, but we select a time budget for each algorithm on a per-instance base. ... Given the increasing importance of parallel computation, an extension of algorithm selection for parallel computation is parallel portfolio selection, in which we select a subset of the algorithms to simultaneously run in a parallel portfolio.
+

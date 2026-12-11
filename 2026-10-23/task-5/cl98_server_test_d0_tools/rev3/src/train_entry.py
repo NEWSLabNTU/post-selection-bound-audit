@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+"""CL v0.94 AutoBot training entry: implementation candidate, DRAFT_NOT_FROZEN, not production-ready.
+
+Modes: train (fresh), resume (from a registered checkpoint in a bound parent root), segment (fixed short run for double-run
+comparison), test (local fixtures only; --test-submode picks the flow).  Every mode except test refuses while any required field
+is pending, without the launcher, and while the ledger stage is not deployed.  A formal phase is refused outright.
+
+Deviations from upstream train.py are listed in ENTRYPOINT_DEVIATION_REGISTER_v2_DRAFT.md.  No upstream file changes.
+The training path has no way to reach validation data: only build_dataset(cfg, val=False), no val loader, nothing passed
+as val_dataloaders.
+
+Order of one run: first-line registration; launcher and environment comparison; heavy imports; read-only checks and the data
+build, with events held in memory; one reservation; only then the first byte on disk.  One run identity has one fresh root.
+
+--stop-after gives the server test group its stopping points, in segment flow only: imports (T1: registers and prints; the entry writes
+and reserves nothing, builds no ledger backend, and on --mode segment takes the minimal configuration path of entry_config.resolve_imports_only;
+normal site, the .pth files and third-party imports can still have side effects), trainer (T2: one reservation, builds the real Trainer and publisher, reads no data, never fits), data
+(T3: one reservation, the read checks and the manifest, never fits).  A stopped run still settles its reservation.
+
+Run through entry_launcher.py, which starts python -B under normal site.  Exit codes: 0 done; 2 config/arguments refused;
+3 formal run refused (ledger stage not deployed or formal phase); 4 resume refused; 5 determinism refused; 6 budget stop;
+7 data membership refused; 8 launcher or environment refused; 9 environment not continuable (an environment issue with no exact
+approved entry; any real-runtime flow, before reservation, root and training; the whole report is still printed); 10 the
+reservation exists but its binding record could not be saved, so it is left open, unsettled, for a person; 1 anything else, including
+an unsupported deterministic operation, which is never downgraded."""
+import entry_env  # first statement: entry_env is standard library only, and it must see the process before anything else runs
+
+STARTUP = entry_env.capture_startup()
+
+import argparse  # noqa: E402
+import hashlib  # noqa: E402
+import importlib  # noqa: E402
+import importlib.metadata  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import platform  # noqa: E402
+import sys  # noqa: E402
+import uuid  # noqa: E402
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import entry_budget  # noqa: E402
+import entry_checkpoint  # noqa: E402
+import entry_config  # noqa: E402
+import entry_determinism  # noqa: E402
+import entry_samples  # noqa: E402
+import entry_verification  # noqa: E402
+import lineage_check  # noqa: E402
+
+BASE_DATASET_SHA256 = 'c190bd89a2dfbe9f278f4bfbd3b906810d5f37ff4bb8c66ba7ff2fa9de9701d3'
+PACKAGES = ('torch', 'pytorch-lightning', 'lightning', 'lightning-fabric', 'numpy', 'h5py', 'hydra-core', 'omegaconf',
+            'scipy', 'torchmetrics', 'metadrive-simulator', 'scenarionet')
+EXIT_CONFIG, EXIT_FORMAL, EXIT_RESUME, EXIT_DETERMINISM, EXIT_BUDGET, EXIT_MEMBERSHIP, EXIT_LAUNCH, EXIT_ENV_STOP, EXIT_BINDING = 2, 3, 4, 5, 6, 7, 8, 9, 10
+
+
+class Refused(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class Runtime:
+    pass
+
+
+def sha256_file(path):
+    return lineage_check.sha256_file(path)
+
+
+def load_runtime(values):
+    """Heavy imports happen only here, after every configuration refusal has had its chance."""
+    root = values['unitraj_root']
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    rt = Runtime()
+    rt.np = importlib.import_module('numpy')
+    rt.torch = importlib.import_module('torch')
+    rt.pl = importlib.import_module('pytorch_lightning')
+    rt.OmegaConf = importlib.import_module('omegaconf').OmegaConf
+    rt.build_dataset = importlib.import_module('unitraj.datasets').build_dataset
+    rt.build_model = importlib.import_module('unitraj.models').build_model
+    rt.CheckpointBase = importlib.import_module('pytorch_lightning.callbacks').Checkpoint
+    rt.CallbackBase = importlib.import_module('pytorch_lightning.callbacks').Callback
+    rt.CheckpointIO = importlib.import_module('pytorch_lightning.plugins.io').CheckpointIO
+    rt.DataLoader = importlib.import_module('torch.utils.data').DataLoader
+    rt.Subset = importlib.import_module('torch.utils.data').Subset
+    return rt
+
+
+def check_bound_sources(values):
+    """base_dataset must be the production-bound file; the other sources must match what the config binds."""
+    module = sys.modules.get('unitraj.datasets.base_dataset')
+    path = getattr(module, '__file__', None)
+    if not path or sha256_file(path) != BASE_DATASET_SHA256:
+        raise Refused(EXIT_CONFIG, 'loaded base_dataset is not the bound c190bd89…: %s' % path)
+    shas = {'base_dataset.py': BASE_DATASET_SHA256}
+    for rel, want in sorted(values['bound_source_sha256'].items()):
+        full = os.path.join(values['unitraj_root'], rel)
+        got = sha256_file(full) if os.path.exists(full) else None
+        if got != want:
+            raise Refused(EXIT_CONFIG, 'bound source %s: expected %s, found %s' % (rel, want, got))
+        shas[rel] = got
+    return shas
+
+
+def check_read_layout(values):
+    """Reads must use the artifact directories as they stand: base_dataset lines 47-48 must land on each bound h5_dir,
+    with file_list.pkl already there.  Otherwise lines 62-64 could rebuild a cache; no layout is created or changed."""
+    for root in values['train_roots']:
+        parts = root['train_data_path'].split('/')
+        if len(parts) < 2:
+            raise Refused(EXIT_CONFIG, '%s: train_data_path needs at least two segments' % root['root_id'])
+        phase, dataset_name = parts[-2], parts[-1]
+        resolved = os.path.join(values['cache_path'], dataset_name, phase)
+        if os.path.normcase(os.path.normpath(resolved)) != os.path.normcase(os.path.normpath(root['h5_dir'])):
+            raise Refused(EXIT_CONFIG, '%s: base_dataset would read %s, bound dir is %s' % (root['root_id'], resolved, root['h5_dir']))
+        if not os.path.exists(os.path.join(resolved, 'file_list.pkl')):
+            raise Refused(EXIT_CONFIG, '%s: no file_list.pkl in %s; the entry never builds a cache' % (root['root_id'], resolved))
+
+
+def resolve_model_config(rt, values):
+    """Upstream YAML plus the explicit overlay; the validation path is removed so nothing can read it."""
+    for name in ('upstream_config_yaml', 'method_yaml'):
+        binding = values[name]
+        if sha256_file(binding['path']) != binding['sha256']:
+            raise Refused(EXIT_CONFIG, '%s SHA differs' % name)
+    base = rt.OmegaConf.load(values['upstream_config_yaml']['path'])
+    method = rt.OmegaConf.load(values['method_yaml']['path'])
+    rt.OmegaConf.set_struct(base, False)
+    base.method = method
+    cfg = rt.OmegaConf.merge(base, method)
+    rt.OmegaConf.set_struct(cfg, False)
+    if cfg.method.max_epochs != entry_config.FIXED_MAX_EPOCHS:
+        raise Refused(EXIT_CONFIG, 'resolved max_epochs %r != fixed %d' % (cfg.method.max_epochs, entry_config.FIXED_MAX_EPOCHS))
+    if cfg.method.model_name != 'autobot':
+        raise Refused(EXIT_CONFIG, 'this entry only trains autobot, found %r' % cfg.method.model_name)
+    if not values['lr_scale_with_batch'] and float(cfg.method.learning_rate) != values['learning_rate']:
+        raise Refused(EXIT_CONFIG, 'learning_rate differs from the upstream value but scaling is declared off')
+    for key in ('val_data_path',):
+        if key in cfg:
+            del cfg[key]
+    roots = values['train_roots']
+    overlay = {'seed': values['seed'], 'exp_name': values['exp_name'], 'debug': values['debug'], 'devices': values['devices'],
+               'ckpt_path': None, 'load_num_workers': values['load_num_workers'], 'cache_path': values['cache_path'],
+               'train_data_path': [r['train_data_path'] for r in roots], 'max_data_num': [r['max_data_num'] for r in roots],
+               'starting_frame': [r['starting_frame'] for r in roots], 'use_cache': values['use_cache'],
+               'overwrite_cache': False, 'remove_outliers': False, 'train_batch_size': values['train_batch_size'],
+               'learning_rate': values['learning_rate']}
+    for key, value in overlay.items():
+        cfg[key] = value
+    cfg.method.train_batch_size = values['train_batch_size']
+    cfg.method.learning_rate = values['learning_rate']
+    return cfg
+
+
+def per_device_batch(values):
+    return max(values['train_batch_size'] // len(values['devices']), 1)  # upstream train.py line 27
+
+
+def build_loader(rt, values, tracking, sample_indices, generator):
+    dataset = tracking if sample_indices is None else rt.Subset(tracking, sample_indices)
+    # persistent_workers stays off: worker RNG is rebuilt from the generator-drawn base seed at each iterator.
+    return rt.DataLoader(dataset, batch_size=per_device_batch(values), num_workers=values['load_num_workers'],
+                         shuffle=values['train_shuffle'], drop_last=values['drop_last'], collate_fn=tracking.collate,
+                         generator=generator, persistent_workers=False)
+
+
+def build_trainer_kwargs(rt, values, callbacks, plugin, max_epochs, run_dir):
+    """default_root_dir stays inside the reserved root, so a writer nobody expected would still be measured there."""
+    return {'max_epochs': max_epochs, 'logger': False, 'devices': values['devices'], 'accelerator': values['accelerator'],
+            'strategy': values['strategy'], 'precision': values['precision'], 'deterministic': True, 'benchmark': False,
+            'num_sanity_val_steps': values['num_sanity_val_steps'], 'enable_checkpointing': True, 'callbacks': callbacks,
+            'plugins': [plugin], 'profiler': None if values['profiler'] == 'none' else values['profiler'],
+            'gradient_clip_val': None, 'accumulate_grad_batches': values['accumulate_grad_batches'], 'default_root_dir': run_dir}
+
+
+def check_built_trainer(trainer, values, publisher):
+    """What the Trainer resolved, against what the application asked for.  precision is not inferred: read it, register it, stop
+    if it differs.  Exactly one checkpoint callback may exist, ours; T2 reads the same thing on the real version."""
+    actual = {'precision': str(getattr(trainer, 'precision', None)),
+              'accumulate_grad_batches': getattr(trainer, 'accumulate_grad_batches', None),
+              'checkpoint_callbacks': [type(c).__name__ for c in getattr(trainer, 'checkpoint_callbacks', [])]}
+    problems = []
+    if actual['precision'] != values['precision']:
+        problems.append('precision resolved to %s, the application says %s' % (actual['precision'], values['precision']))
+    if actual['accumulate_grad_batches'] != values['accumulate_grad_batches']:
+        problems.append('accumulate_grad_batches resolved to %r' % (actual['accumulate_grad_batches'],))
+    if list(getattr(trainer, 'checkpoint_callbacks', [])) != [publisher]:
+        problems.append('unexpected checkpoint callbacks: %s' % actual['checkpoint_callbacks'])
+    return actual, problems
+
+
+def run_fit(trainer, model, loader, ckpt_path):
+    """No val_dataloaders argument exists on this path."""
+    trainer.fit(model=model, train_dataloaders=loader, ckpt_path=ckpt_path)
+
+
+def package_versions():
+    out = {}
+    for name in PACKAGES:
+        try:
+            out[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            out[name] = None
+    return out
+
+
+def write_run_record(files, run_dir, args, config_sha, binding_sha, values, source_shas, launch, startup, imports, reservation):
+    """Identity fields a later registration needs: run identity, seed, manifest SHA in the events, chain in the lineage (section 5)."""
+    record = {'schema': 'cl94-run-record-v2', 'status': 'implementation candidate; not a verified environment',
+              'mode': args.mode, 'test_submode': args.test_submode, 'argv': list(sys.argv), 'config_file_sha256': config_sha,
+              'binding_config_sha256': binding_sha, 'interpreter': sys.executable, 'python_version': sys.version,
+              'platform': platform.platform(), 'packages': package_versions(), 'source_sha256': source_shas,
+              'env_whitelist': entry_determinism.snapshot_env(), 'launch_record': launch,
+              'startup': {k: v for k, v in startup.items() if k != 'launch_record_raw'}, 'import_report': imports,
+              'reservation': reservation, 'run_identity': values['run_identity'], 'seed': values['seed'],
+              'values': {k: v for k, v in values.items()}}
+    data = json.dumps(record, ensure_ascii=False, indent=1, sort_keys=True).encode('utf-8')
+    files.write_new(os.path.join(run_dir, 'run_record.json'), data)
+    return record
+
+
+def canonical_state(value):
+    """A scheduler state as plain JSON with exact floats: the whole state, comparable step by step; nothing is rounded."""
+    if isinstance(value, float):
+        return {'float_hex': value.hex()}
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, dict):  # Counter included, keys sorted by the JSON writer
+        return {str(k): canonical_state(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [canonical_state(v) for v in value]
+    return {'unsupported_type': type(value).__name__, 'repr': repr(value)}
+
+
+def scheduler_states(trainer):
+    return [canonical_state(c.scheduler.state_dict()) for c in trainer.lr_scheduler_configs]
+
+
+def build_recorder(rt, ctx, values, run_dir, files):
+    """Per-step records: what the step consumed, its exact loss, lr and scheduler state, the sampler actually used, the coverage facts."""
+
+    class EntryRecorder(rt.CallbackBase):
+        def __init__(self):
+            self.exposure = None
+            self.step_path = None
+            self.shapes = set()
+            self.tail_sizes = set()
+            self.optimizer_first = None
+            self.optimizer_was_empty = None
+
+        def on_train_start(self, trainer, pl_module):
+            entry_determinism.assert_strict(rt.torch)
+            rank = getattr(trainer, 'global_rank', 0)
+            self.exposure = entry_samples.ExposureRecorder(run_dir, rank, files)
+            self.step_path = os.path.join(run_dir, 'step_log_rank%d.jsonl' % rank)
+            loader = trainer.train_dataloader
+            ctx.events(dict(entry_samples.describe_sampler(loader), kind='sampler_record', strategy=values['strategy']))
+            sampler = getattr(loader, 'sampler', None)
+            if callable(getattr(sampler, 'set_epoch', None)):
+                real = sampler.set_epoch
+
+                def probe(epoch):
+                    ctx.events({'kind': 'set_epoch', 'epoch': epoch})
+                    return real(epoch)
+
+                sampler.set_epoch = probe
+            ctx.events({'kind': 'optimizer_resolved', 'defaults': [{k: repr(v) for k, v in o.defaults.items()} for o in trainer.optimizers],
+                        'optimizer_class': [type(o).__name__ for o in trainer.optimizers]})
+            if _on_cuda(pl_module):
+                ctx.events({'kind': 'device', 'torch_cuda': rt.torch.version.cuda, 'cudnn': rt.torch.backends.cudnn.version(),
+                            'gpu': rt.torch.cuda.get_device_name(pl_module.device)})
+
+        def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+            indices = batch['cl89_sample_indices']
+            self.exposure.record(ctx.completed + 1, batch_idx, trainer.global_step, indices)
+            for key, value in batch['input_dict'].items():
+                shape = getattr(value, 'shape', None)
+                if shape is not None:
+                    self.shapes.add('%s:%s' % (key, list(shape)[1:]))
+            if len(indices) < per_device_batch(values):
+                self.tail_sizes.add(len(indices))
+            if self.optimizer_was_empty is None:
+                self.optimizer_was_empty = not any(o.state for o in trainer.optimizers)
+
+        def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+            loss = outputs['loss'] if isinstance(outputs, dict) else outputs
+            data = loss.detach().cpu()
+            row = {'epoch': ctx.completed + 1, 'batch_idx': batch_idx, 'global_step': trainer.global_step,
+                   'loss_dtype': str(data.dtype), 'loss_hex': data.numpy().tobytes().hex(),
+                   'lr_hex': [float(g['lr']).hex() for o in trainer.optimizers for g in o.param_groups],
+                   'scheduler_states': scheduler_states(trainer), 'indices_count': len(batch['cl89_sample_indices'])}
+            files.append_row(self.step_path, row)
+            if self.optimizer_first is None and self.optimizer_was_empty and any(o.state for o in trainer.optimizers):
+                self.optimizer_first = {'epoch': ctx.completed + 1, 'batch_idx': batch_idx}
+
+        def on_train_end(self, trainer, pl_module):
+            coverage = {'input_shapes': sorted(self.shapes), 'optimizer_state_first_created': self.optimizer_first,
+                        'checkpoint_save_restore': {'saved_epochs': ctx.saved_epochs, 'resumed_from_epoch': ctx.origin['epoch'] if ctx.origin else None},
+                        'tail_batch': {'sizes': sorted(self.tail_sizes)} if self.tail_sizes else None}
+            files.write_new(os.path.join(run_dir, 'coverage.json'), json.dumps(coverage, sort_keys=True).encode('utf-8'))
+
+        def on_exception(self, trainer, pl_module, exception):
+            ctx.events({'kind': 'exception', 'type': type(exception).__name__, 'message': str(exception)[:500]}, budget='failure')
+
+    return EntryRecorder()
+
+
+def _on_cuda(pl_module):
+    return getattr(getattr(pl_module, 'device', None), 'type', None) == 'cuda'
+
+
+def build_data(rt, values, cfg, events):
+    """One training dataset, nothing else.  Seeds were set by the caller; the shuffle trace binds the call order."""
+    numpy_before = entry_determinism.numpy_state_sha(rt.np)
+    with entry_determinism.ShuffleTrace(rt.np) as trace:
+        dataset = rt.build_dataset(cfg, val=False)
+    expected = [r['h_count'] for r in values['train_roots']]
+    problems = entry_determinism.verify_shuffle_trace(trace.calls, expected)
+    events({'kind': 'shuffle_trace', 'numpy_state_before_build': numpy_before, 'calls': trace.calls, 'problems': problems})
+    if problems:
+        raise Refused(EXIT_MEMBERSHIP, 'shuffle order not bound: %s' % '; '.join(problems))
+    rows = entry_samples.build_manifest(dataset, values['train_roots'])
+    binding = values['frozen_h_manifest']
+    if sha256_file(binding['path']) != binding['sha256']:
+        raise Refused(EXIT_MEMBERSHIP, 'frozen H manifest SHA differs')
+    with open(binding['path'], 'rb') as handle:
+        frozen = entry_samples.parse_manifest(handle.read())
+    problems = entry_samples.check_membership(rows, frozen, values['train_roots'])
+    if problems:
+        raise Refused(EXIT_MEMBERSHIP, 'membership: %s' % '; '.join(problems[:20]))
+    binding = values['frozen_root_record']
+    if sha256_file(binding['path']) != binding['sha256']:
+        raise Refused(EXIT_MEMBERSHIP, 'frozen root record SHA differs')
+    with open(binding['path'], encoding='utf-8') as handle:
+        frozen_roots = json.load(handle)['roots']
+    problems = entry_samples.check_read_binding(dataset, values['train_roots'], frozen_roots, sha256_file)
+    if problems:
+        raise Refused(EXIT_MEMBERSHIP, 'read binding: %s' % '; '.join(problems[:20]))
+    return dataset, rows
+
+
+def load_segment_indices(values):
+    binding = values['segment']['sample_indices_file']
+    if sha256_file(binding['path']) != binding['sha256']:
+        raise Refused(EXIT_CONFIG, 'segment sample_indices_file SHA differs')
+    with open(binding['path'], encoding='utf-8') as handle:
+        indices = json.load(handle)
+    if not isinstance(indices, list) or not indices or not all(type(i) is int and i >= 0 for i in indices):
+        raise Refused(EXIT_CONFIG, 'segment indices must be a nonempty list of dataset indices')
+    return indices
+
+
+class EventBuffer:
+    """Events are held in memory until the reservation exists, then written in order through the controlled path."""
+
+    def __init__(self):
+        self.pending = []
+        self.files = None
+        self.path = None
+
+    def __call__(self, row, budget='log'):
+        if self.files is None:
+            self.pending.append(row)
+        else:
+            self.files.append_row(self.path, row, budget=budget)
+
+    def attach(self, files, path):
+        self.files, self.path = files, path
+        for row in self.pending:
+            files.append_row(path, row)
+        self.pending = []
+
+
+def check_fresh_root(values, flow):
+    """Never reopen: the output root must not exist, and must stay clear of every parent root (23:14, 23:20)."""
+    output = os.path.abspath(values['output_dir'])
+    if os.path.lexists(output):
+        raise Refused(EXIT_BUDGET, 'output root already exists, a run never writes into an existing root: %s' % output)
+    if flow == 'resume':
+        for parent in values['parent_roots']:
+            base = os.path.normcase(os.path.abspath(parent['path']))
+            if os.path.normcase(output) == base or os.path.normcase(output).startswith(base + os.sep) or base.startswith(os.path.normcase(output) + os.sep):
+                raise Refused(EXIT_RESUME, 'output root overlaps parent root %s' % parent['root_id'])
+
+
+def load_parents(values, args, backend):
+    """Read-only.  Settled billing is required and proves nothing further; each checkpoint is judged later on its own."""
+    view = lineage_check.load_bound_roots(values['parent_roots'])
+    status = backend.status() if hasattr(backend, 'status') else None
+    if status is not None:
+        import entry_ledger
+        for parent in values['parent_roots']:
+            entry_ledger.parent_state(status, parent['path'])
+    origin = entry_checkpoint.resolve_resume(view, args.resume_root_id, args.resume_checkpoint, args.resume_sha256, args.resume_run_id)
+    return view, origin
+
+
+class BindingNotSaved(RuntimeError):
+    """The reservation exists and its binding record does not.  Nothing settles it: it stays open for a person to rule on."""
+
+
+def run_inner(args, values, config_sha, flow, backend, startup, launch):
+    rt = load_runtime(values)
+    source_shas = check_bound_sources(values)
+    imports = entry_env.import_report(sys.modules, values['bound_import_sha256'], values['site_pth_bindings']['purelib'],
+                                      values['unitraj_root'], rt.torch, values['accelerator'] == 'gpu', startup['heavy_modules_at_first_line'])
+    if imports['sha_problems']:
+        raise Refused(EXIT_CONFIG, 'imported files differ from the T0 binding: %s' % '; '.join(imports['sha_problems']))
+    environment = entry_env.evaluate_environment(imports['issues'], values['approved_environment_exceptions'])
+    imports['environment'] = environment
+    reasons = {'unmatched': environment['unmatched']} if environment['unmatched'] else {}
+    # Every flow that enters the real runtime, with or without an earlier T1 pass.  Test mode runs on stand-ins, which only its own
+    # imports stop point judges; it cannot leave the fixture root or reach the ledger.
+    if args.stop_after == 'imports' or (reasons and args.mode != 'test'):
+        return {'status': 'not_continuable' if reasons else 'stopped_after_imports', 'not_continuable': bool(reasons), 'stop_reasons': reasons,
+                'environment': environment, 'source_sha256': source_shas, 'launch_record': launch, 'import_report': imports,
+                'startup': {k: v for k, v in startup.items() if k != 'launch_record_raw'}, 'notice': 'the entry wrote and reserved nothing; site, the four .pth files and third-party imports may have side effects of their own'}
+    if args.stop_after != 'trainer':
+        check_read_layout(values)
+    check_fresh_root(values, flow)
+    run_id = uuid.uuid4().hex
+    branch_id = 'b' + run_id[:16]
+    root_id = values['run_identity']
+    output = values['output_dir']
+    run_dir = os.path.join(output, 'runs', run_id)
+    checkpoint_dir = os.path.join(output, 'checkpoints')
+    lineage_path = os.path.join(output, lineage_check.LINEAGE_FILE)
+    events = EventBuffer()
+
+    view, origin = None, None
+    if flow == 'resume':
+        view, origin = load_parents(values, args, backend)
+    binding_sha = entry_checkpoint.binding_config_sha256(values)
+
+    entry_determinism.enable_strict_determinism(rt.torch)
+    rt.torch.set_float32_matmul_precision(values['float32_matmul_precision'])
+    seeded = entry_determinism.seed_all(values['seed'], rt.torch, rt.np, rt.pl)
+    events(dict(seeded, kind='seeded'))
+
+    cfg = resolve_model_config(rt, values)
+    model = dataset = None
+    rows = []
+    if args.stop_after != 'trainer':  # T2 comes before the first data read of the test group
+        model = rt.build_model(cfg)
+        dataset, rows = build_data(rt, values, cfg, events)
+    manifest = entry_samples.manifest_bytes(rows)
+    manifest_sha = hashlib.sha256(manifest).hexdigest()
+    events({'kind': 'dataset_built', 'manifest_sha256': manifest_sha, 'samples': len(rows)})
+    binding = {'binding_config_sha256': binding_sha, 'manifest_sha256': manifest_sha,
+               'source_sha256': hashlib.sha256(json.dumps(source_shas, sort_keys=True).encode()).hexdigest(), 'seed': values['seed']}
+
+    short_flow = entry_config.is_short_test_flow(values, flow)
+    sample_indices = load_segment_indices(values) if short_flow and args.stop_after != 'trainer' else None
+    if sample_indices is not None and max(sample_indices) >= len(rows):
+        raise Refused(EXIT_CONFIG, 'segment index beyond the dataset')
+    records = entry_verification.load_records(values['verification_roots']) if flow == 'resume' else []
+    generator = rt.torch.Generator()
+    generator.manual_seed(values['seed'])
+    loader = None
+    if dataset is not None:
+        tracking = entry_samples.IdentityTrackingDataset(dataset)
+        loader = build_loader(rt, values, tracking, sample_indices, generator)
+
+    # Every refusal so far left the disk untouched.  From here on a failure leaves a root that must be settled.
+    limits = entry_budget.BudgetLimits.from_values(values)
+    guard = entry_budget.BudgetGuard(limits, backend, os.path.join(output, 'runs', run_id, 'budget_log.jsonl'))
+    files = entry_budget.ControlledFiles(output, guard)
+    reservation = guard.open(files)
+    state = {'guard': guard, 'reservation': reservation, 'settled': False}
+    try:
+        return _reserved_run(args, values, config_sha, flow, rt, cfg, model, loader, generator, files, guard, events, state, startup, launch, imports,
+                             source_shas, binding, binding_sha, manifest, sample_indices, view, origin, records,
+                             run_id, branch_id, root_id, output, run_dir, checkpoint_dir, lineage_path, limits)
+    except BaseException as exc:
+        settled = _settle_failure(backend, events, state, exc)
+        if isinstance(exc, Exception):
+            exc.settlement = settled
+        raise
+
+
+def save_binding_record(files, output, state, root_id, run_id):
+    """First bytes of the run: <root>/reservation.json, created exclusively through the controlled path, inside the reservation, read back.
+    The ledger takes no worker identity, so this file is the only place token, run and worker are tied together."""
+    record = dict(state['reservation'], schema='cl94-reservation-binding-v1', run_identity=root_id, run_id=run_id)
+    data = json.dumps(record, sort_keys=True).encode('utf-8')
+    path = os.path.join(output, 'reservation.json')
+    try:
+        files.make_root()
+        files.write_new(path, data)
+        with open(path, 'rb') as handle:
+            if handle.read() != data:
+                raise OSError('binding record reads back differently')
+    except (OSError, entry_budget.BudgetStop) as exc:
+        state['settled'] = True  # not settled: nothing may hold or close this reservation on its own
+        error = BindingNotSaved('binding record not saved (%s): %s' % (type(exc).__name__, exc))
+        error.binding = record
+        raise error
+
+
+def _settle_failure(backend, events, state, exc):
+    """Stop rows first, then hold; after the hold nothing more is written, and close_held waits for exit proof from outside."""
+    if state['settled']:
+        return None
+    state['settled'] = True
+    try:
+        events({'kind': 'run_failed', 'type': type(exc).__name__, 'message': str(exc)[:500]}, budget='failure')
+    except entry_budget.BudgetStop:
+        pass  # the failure reserve is spent; the reason still reaches the ledger and stdout
+    try:
+        return backend.settle_failure('%s: %s' % (type(exc).__name__, exc))
+    except entry_budget.BudgetStop as hold_error:
+        return {'state': 'HOLD_REFUSED', 'message': str(hold_error)}
+
+
+def _settle_stopped(guard, state, events, lineage_path, run_id, root_id, run_dir, where):
+    events({'kind': 'run_end', 'stopped_after': where})
+    settlement = guard.backend.settle_success(lineage_check.sha256_file(lineage_path))
+    state['settled'] = True
+    return {'status': 'stopped_after_' + where, 'run_id': run_id, 'root_id': root_id, 'run_dir': run_dir, 'lineage': lineage_path,
+            'settlement': settlement, 'notice': 'a stopping point is no verified environment and no trained run'}
+
+
+def _reserved_run(args, values, config_sha, flow, rt, cfg, model, loader, generator, files, guard, events, state, startup, launch, imports,
+                  source_shas, binding, binding_sha, manifest, sample_indices, view, origin, records,
+                  run_id, branch_id, root_id, output, run_dir, checkpoint_dir, lineage_path, limits):
+    save_binding_record(files, output, state, root_id, run_id)
+    files.makedirs(os.path.join(output, 'runs'))
+    files.makedirs(run_dir)
+    files.makedirs(checkpoint_dir)
+    events.attach(files, os.path.join(run_dir, 'run_events.jsonl'))
+    write_run_record(files, run_dir, args, config_sha, binding_sha, values, source_shas, launch, startup, imports, state['reservation'])
+    files.write_new(os.path.join(run_dir, 'sample_manifest.jsonl'), manifest)
+
+    parent_rows = []
+    if flow == 'resume':
+        store = entry_verification.VerificationStore(os.path.join(output, 'verification_records.jsonl'), files,
+                                                     [p['path'] for p in values['parent_roots']])
+        check_state = entry_checkpoint.recovery_state_problems(
+            lambda path: rt.torch.load(path, map_location='cpu', weights_only=False))
+        verified = entry_checkpoint.verify_parent_chain(view, origin, binding, records, values['approved_verification_rule_version'], store, check_state)
+        events(dict(verified, kind='parent_chain_verified'))
+        parent_rows = [{k: v for k, v in r.items() if k not in ('_line', '_root_id')} for r in view['rows']]
+
+    ctx = entry_checkpoint.PublishContext(rt.torch, rt.np, generator, lineage_path, checkpoint_dir, run_id, branch_id, guard,
+                                          binding, origin, events, files, root_id)
+    ctx.parent_rows = parent_rows
+    if parent_rows:
+        first_reasons = lineage_check.registered_reasons(parent_rows)
+        if first_reasons != values['preregistered_recovery_reasons']:
+            raise Refused(EXIT_CONFIG, 'preregistered recovery reasons differ from the first run_start line')
+    files.append_row(lineage_path, {
+        'kind': 'run_start', 'schema': 'cl94-run-lineage-v2', 'run_id': run_id, 'root_id': root_id, 'branch_id': branch_id, 'mode': args.mode,
+        'resume_origin': entry_checkpoint._origin_ref(origin), 'recovery_reasons': values['preregistered_recovery_reasons'],
+        'binding_config_sha256': binding_sha, 'manifest_sha256': binding['manifest_sha256']})
+
+    if args.stop_after == 'data':
+        return _settle_stopped(guard, state, events, lineage_path, run_id, root_id, run_dir, 'data')
+    short_flow = entry_config.is_short_test_flow(values, flow)
+    max_epochs = values['segment']['max_epochs'] if short_flow else cfg.method.max_epochs
+    plugin = entry_checkpoint.build_checkpoint_io(rt.CheckpointIO, rt.torch, limits.save_hard_limit_bytes,
+                                                  entry_checkpoint.recheck_callback(guard))
+    recorder = build_recorder(rt, ctx, values, run_dir, files)
+    publisher = entry_checkpoint.build_publisher(rt.CheckpointBase, ctx)
+    kwargs = build_trainer_kwargs(rt, values, [recorder, publisher], plugin, max_epochs, run_dir)
+    kwargs['gradient_clip_val'] = cfg.method.grad_clip_norm
+    events({'kind': 'trainer_kwargs', 'kwargs': {k: repr(v) for k, v in kwargs.items() if k not in ('callbacks', 'plugins')}})
+    trainer = rt.pl.Trainer(**kwargs)
+    resolved, problems = check_built_trainer(trainer, values, publisher)
+    events(dict(resolved, kind='trainer_resolved', problems=problems))
+    if problems:
+        raise Refused(EXIT_CONFIG, 'trainer differs from the application: %s' % '; '.join(problems))
+    entry_determinism.assert_strict(rt.torch)
+    if args.stop_after == 'trainer':
+        return _settle_stopped(guard, state, events, lineage_path, run_id, root_id, run_dir, 'trainer')
+    if flow == 'segment':
+        initial = os.path.join(run_dir, 'initial_model_state.pt')
+        guard.before_save('initial_state', needed=limits.save_hard_limit_bytes)
+        entry_budget.save_state_bounded(rt.torch, model.state_dict(), initial, limits.save_hard_limit_bytes,
+                                        entry_checkpoint.recheck_callback(guard))
+        guard.after_save(initial, 'initial_state', lineage_check.sha256_file(initial))
+    ckpt_path = origin['checkpoint_path'] if origin else None  # a fresh run passes None explicitly (1357 line 15)
+    run_fit(trainer, model, loader, ckpt_path)
+    entry_determinism.assert_strict(rt.torch)
+    events({'kind': 'run_end', 'completed_epochs': ctx.completed, 'saved_epochs': ctx.saved_epochs})
+    # Last on purpose: nothing more is written after the commit, and COMMITTED is billing, not acceptance of anything inside.
+    settlement = guard.backend.settle_success(lineage_check.sha256_file(lineage_path))
+    state['settled'] = True
+    return {'status': 'finished', 'run_id': run_id, 'branch_id': branch_id, 'root_id': root_id, 'run_dir': run_dir, 'lineage': lineage_path,
+            'completed_epochs': ctx.completed, 'settlement': settlement, 'notice': 'finishing a run is not a verified environment'}
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description='CL v0.94 training entry (candidate)')
+    parser.add_argument('--mode', required=True, choices=entry_config.MODES)
+    parser.add_argument('--config', required=True)
+    parser.add_argument('--config-sha256', required=True)
+    parser.add_argument('--test-submode', choices=('train', 'resume', 'segment'))
+    parser.add_argument('--resume-checkpoint')
+    parser.add_argument('--resume-sha256')
+    parser.add_argument('--resume-run-id')
+    parser.add_argument('--resume-root-id')
+    parser.add_argument('--stop-after', choices=('imports', 'trainer', 'data'))
+    return parser.parse_args(argv)
+
+
+def _with_settlement(payload, exc):
+    settlement = getattr(exc, 'settlement', None)
+    return dict(payload, settlement=settlement) if settlement else payload
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    code, payload = 1, {}
+    try:
+        flow = args.test_submode if args.mode == 'test' else args.mode
+        if args.mode == 'test' and not flow:
+            raise Refused(EXIT_CONFIG, 'test mode needs --test-submode')
+        if args.mode != 'test' and args.test_submode:
+            raise Refused(EXIT_CONFIG, '--test-submode is only for test mode')
+        supplied = [args.resume_checkpoint, args.resume_sha256, args.resume_run_id, args.resume_root_id]
+        if flow == 'resume' and not all(supplied):
+            raise Refused(EXIT_RESUME, 'resume needs --resume-checkpoint, --resume-sha256, --resume-run-id and --resume-root-id')
+        if flow != 'resume' and any(supplied):
+            raise Refused(EXIT_CONFIG, 'resume arguments are only for resume')
+        config_sha = sha256_file(args.config)
+        if config_sha != args.config_sha256:
+            raise Refused(EXIT_CONFIG, 'config SHA %s differs from --config-sha256' % config_sha)
+        with open(args.config, encoding='utf-8') as handle:
+            doc = json.load(handle)
+        imports_only = args.mode == 'segment' and args.stop_after == 'imports'  # 18:11 point 3: only what T1 really uses; T2 onward stays on the full path
+        if imports_only:
+            values = entry_config.resolve_imports_only(doc)
+        else:
+            values = entry_config.resolve(doc, args.mode)
+            entry_config.check_flow(values, flow, args.mode)
+        if args.stop_after and flow != 'segment':
+            raise Refused(EXIT_CONFIG, '--stop-after is only for the segment flow')
+        # Launcher and environment come before every heavy import; run_inner holds the first one (13:20 point 4).
+        launch = {'state': 'not_used: test mode without the launcher'}
+        if args.mode != 'test' or STARTUP['launch_record_raw'] is not None:
+            launch = entry_env.check_startup(STARTUP, config_sha, values['required_process_env'], args.mode)
+        entry_determinism.check_required_env(values['required_process_env'])
+        fixture = (doc.get('synthetic_test_values') or {}).get('fixture_budget') if args.mode == 'test' else None
+        backend = None if imports_only else entry_budget.backend_for(args.mode, values, values['output_dir'], fixture)  # run_inner stops before it would use one
+        payload = run_inner(args, values, config_sha, flow, backend, STARTUP, launch)
+        code = EXIT_ENV_STOP if payload.get('not_continuable') else 0
+    except entry_config.FormalRefused as exc:
+        code, payload = EXIT_FORMAL, {'refused': exc.problems}
+    except entry_config.ConfigRefused as exc:
+        code, payload = EXIT_CONFIG, {'refused': exc.problems}
+    except entry_env.LauncherMismatch as exc:
+        code, payload = EXIT_LAUNCH, {'refused': exc.problems}
+    except BindingNotSaved as exc:
+        code, payload = EXIT_BINDING, {'stopped': str(exc), 'binding': exc.binding, 'settlement': 'none: the reservation is left open and unsettled'}
+    except entry_budget.LedgerNotClosed as exc:
+        code, payload = EXIT_FORMAL, {'refused': str(exc)}
+    except Refused as exc:
+        code, payload = exc.code, _with_settlement({'refused': str(exc)}, exc)
+    except (entry_checkpoint.ResumeRefused, lineage_check.LineageError, entry_verification.VerificationRefused) as exc:
+        code, payload = EXIT_RESUME, _with_settlement({'refused': str(exc)}, exc)
+    except entry_determinism.DeterminismRefused as exc:
+        code, payload = EXIT_DETERMINISM, _with_settlement({'refused': str(exc)}, exc)
+    except entry_budget.BudgetStop as exc:
+        code, payload = EXIT_BUDGET, _with_settlement({'stopped': str(exc)}, exc)
+    print(json.dumps(dict(payload, exit_code=code), ensure_ascii=False, sort_keys=True))
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())

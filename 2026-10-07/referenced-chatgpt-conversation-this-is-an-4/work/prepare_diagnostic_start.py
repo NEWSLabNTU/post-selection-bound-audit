@@ -1,0 +1,8 @@
+import json
+from pathlib import Path
+root=Path(__file__).absolute().parents[1];package=root/'outputs/wf_diagnostics';remote='/root/autodl-tmp/wf_diagnostics_code_v1'
+jobs=[dict(action='exec',command="/root/autodl-tmp/envs/confirmation/bin/python - <<'PY'\nfrom pathlib import Path\nimport torch\nPath('/root/autodl-tmp/wf_diagnostics_code_v1').mkdir(exist_ok=True)\nPath('/root/autodl-tmp/wf_selector_diagnostics_v1').mkdir(exist_ok=True)\nprint('GPU_AVAILABLE',torch.cuda.is_available(),'COUNT',torch.cuda.device_count())\nif torch.cuda.is_available():print('DEVICE',torch.cuda.get_device_name(0))\nPY")]
+for name in ('metrics.py','test_metrics.py','learnability.py'):jobs.append(dict(action='put',local=str(package/name),remote=remote+'/'+name))
+jobs.append(dict(action='exec',command="/root/autodl-tmp/envs/confirmation/bin/python - <<'PY'\nimport subprocess,os,json\nfrom pathlib import Path\nroot=Path('/root/autodl-tmp/wf_diagnostics_code_v1');out=Path('/root/autodl-tmp/wf_selector_diagnostics_v1')\nenv=dict(os.environ,OMP_NUM_THREADS='4',MKL_NUM_THREADS='4')\ncheck=subprocess.run(['/root/autodl-tmp/envs/confirmation/bin/python','-m','unittest','discover','-s',str(root),'-p','test_metrics.py','-v'],cwd=root,env=env)\nassert check.returncode==0\nwith (out/'learnability.log').open('w') as log:\n p=subprocess.Popen(['/root/autodl-tmp/envs/confirmation/bin/python','-u','learnability.py','--out',str(out)],cwd=root,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)\n(out/'learnability_pid.json').write_text(json.dumps(dict(pid=p.pid)))\nprint('LEARNABILITY_PID',p.pid)\nPY"))
+jobs.append(dict(action='close'))
+(root/'work/diagnostic_start_jobs.jsonl').write_text(''.join(json.dumps(j)+'\n' for j in jobs),encoding='utf-8')

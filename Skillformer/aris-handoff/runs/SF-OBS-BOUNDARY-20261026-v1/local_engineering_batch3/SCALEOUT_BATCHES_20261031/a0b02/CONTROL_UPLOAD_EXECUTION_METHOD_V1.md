@@ -1,0 +1,11 @@
+# a0b02 control-upload 执行方式记录 v1
+
+- 动作：`scaleout_batch_a0b02 / control-upload / attempt 1`。
+- 固定命令：`& 'C:\Users\12254\AppData\Local\Programs\Python\Python39\python.exe' '-I' '-B' 'D:\Codex\Skillformer\aris-handoff\tools\scaleout_batch_runner_v4.py' 'a0b02' 'control-upload'`。
+- 仅上述 runner 命令使用 `sandbox_permissions=require_escalated`；理由为“仅用于用户已批准的 a0b02 control-upload 一次”。本地 policy 的 open 和 close 均未提权。
+- 提权请求已发出并获准，固定 runner 实际启动一次；是否向用户显示了独立宿主确认界面：无法确定。
+- approval 文件完成时间：`2026-11-02T15:04:25.4516138+08:00`；SSH 起止：`2026-11-02T15:04:42.145334+08:00` 至 `2026-11-02T15:04:43.802301+08:00`，从 approval 完成到 SSH 启动约 `16.694 s < 600 s`。
+- runner 外层返回后先执行 gate close；close 记录时间为 `2026-11-02T15:04:49.501325+08:00`，随后才读取 attempt 证据。
+- runner 只运行一次，returncode `0`，没有重试、清理或自动重连；SSH 使用固定 Windows OpenSSH、`shell=false`，本记录不写入私钥路径。
+- approval/open/close audit SHA：`79f68f29fe48dc91d407e1faa282d7429edc4ea37c6e8875d61c188e4252530c` / `8f5875e8e871978be87b77eca73fc580f3ce7992c49adde12d82642dda5f80b4` / `d3285688929639775520c5c5e813cef07aed93df6d352d3c289898107b8791ee`。
+

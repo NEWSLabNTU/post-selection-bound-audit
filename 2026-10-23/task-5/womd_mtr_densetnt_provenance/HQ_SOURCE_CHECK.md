@@ -1,0 +1,5 @@
+# Source check accompanying the independent Opus report
+
+The public file page at https://huggingface.co/Student-Xiaoji/LLM-Augmented-MTR-models/blob/main/100_percent/MTR/checkpoint_epoch_30.pth identifies the baseline artifact at revision addbf21, displayed size 777 MB and publisher pointer SHA-256 f14858a1ce6b4098eef8230db39f014b337ef5e158b591e0febe722d7ae4667a. This narrows the external review's uncertainty about file availability. Exact split, matching source/configuration and intention points, strict loading and ego-intervention equivalence remain unverified. The file was not downloaded. For the M2I marginal artifact, retain the author README claim and mark actual archive access, loading and nondefault ego support unresolved. The separate conditional M2I predictor is outside the comparison. No scientific candidate lock.
+
+Opus 5.5 high completed one standard global call with 573913 input tokens, 13495 output tokens and 13 hosted searches. The answer ends with END OF REVIEW and stop_reason end_turn. Estimated USD 2.695552, budget USD 30.

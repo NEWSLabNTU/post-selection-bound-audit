@@ -1,0 +1,3 @@
+while [ ! -e /home/thsxw/cl131/cl449_blindfit/rehearsal_v4/queue.done ]; do sleep 60; done
+cd /home/thsxw/cl131/cl449_blindfit/v4
+env -i PATH=/usr/bin:/bin HOME=/home/thsxw/cl131/cl449_blindfit/evidence_v4 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 nice -n 19 ionice -c2 -n7   /mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python -B tests/obs_driver.py /home/thsxw/cl131/cl449_blindfit/v4 /home/thsxw/cl131/cl449_blindfit/evidence_v4/fixtures_rerun F08_partial_write F08b_relaunch_after_partial < /dev/null > /home/thsxw/cl131/cl449_blindfit/evidence_v4/rerun.log 2>&1; echo $? > /home/thsxw/cl131/cl449_blindfit/evidence_v4/rerun.rc

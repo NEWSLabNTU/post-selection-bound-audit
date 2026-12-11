@@ -1,0 +1,13 @@
+# g07_code_in_fence.md
+Tier 1 - if this is wrong we lose one round; recovered by rerun.
+Action: approve run.sh
+Written 2026-11-30 13:21 by the reviewer.
+Sending this file approves running run.sh once [C04].
+命令如下。
+```text
+N_w > 14 时否则无删除
+```
+```claims
+C01 | line | T5\cl1\f.txt | 2 | contains "hello"
+C04 | exec | T5\cl1\run.sh | 73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac
+```

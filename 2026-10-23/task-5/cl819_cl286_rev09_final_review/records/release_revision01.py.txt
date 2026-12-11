@@ -1,0 +1,89 @@
+cl286_noise_controls_execution\amendment04_revision09_candidate_r1\amendment04\tests\release_revision01.py
+   1  """Future authorized release only. Not executed by CL391 and never included in deployment."""
+   2  import argparse
+   3  import copy
+   4  from datetime import datetime, timezone
+   5  import hashlib
+   6  import io
+   7  import json
+   8  from pathlib import Path, PurePosixPath
+   9  import tarfile
+  10  
+  11  TASK=Path(__file__).resolve().parents[2]
+  12  def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+  13  def encoded(value):return (json.dumps(value,ensure_ascii=False,sort_keys=True,indent=2)+'\n').encode()
+  14  def checked(p,want):
+  15      if sha(p)!=want:raise ValueError('unreviewed/different bytes: '+str(p))
+  16      return Path(p)
+  17  def deployed_sources():
+  18      files={}
+  19      for p in (TASK/'amendment04').rglob('*'):
+  20          rel=p.relative_to(TASK/'amendment04')
+  21          if p.is_file() and rel.parts[0] not in ('tests','__pycache__') and p.name!='manifest.json' and p.suffix!='.pyc':
+  22              files[p.relative_to(TASK).as_posix()]=sha(p)
+  23      for p in sorted((TASK/'amendment04_authority').glob('*.md')):files[p.relative_to(TASK).as_posix()]=sha(p)
+  24      return files
+  25  def main():
+  26      ap=argparse.ArgumentParser(description=__doc__)
+  27      for name in ('approval','approval-sha','snapshot','snapshot-sha','v2','v2-sha','output'):ap.add_argument('--'+name,required=True)
+  28      a=ap.parse_args()
+  29      approval=json.loads(checked(a.approval,a.approval_sha).read_text(encoding='utf-8'))
+  30      snapshot=json.loads(checked(a.snapshot,a.snapshot_sha).read_text(encoding='utf-8'))
+  31      if (approval.get('approved') is not True or approval.get('source_snapshot_sha256')!=a.snapshot_sha or
+  32          approval.get('builder_script_sha256')!=sha(__file__) or
+  33          approval.get('verifier_script_sha256')!=sha(Path(__file__).with_name('verify_release_revision01.py')) or
+  34          not all(approval.get(k) for k in ('builder','reviewer','approved_by','review_reference','signed_at'))):
+  35          raise ValueError('missing independent signed release approval or wrong builder identity')
+  36      approval_time = datetime.fromisoformat(approval['signed_at'].replace('Z', '+00:00'))
+  37      if approval_time.tzinfo is None or approval_time > datetime.now(timezone.utc):
+  38          raise ValueError('source approval time is not a valid past timezone-aware time')
+  39      if snapshot['builder_script_sha256']!=sha(__file__):
+  40          raise ValueError('builder changed after source review')
+  41      if deployed_sources()!=snapshot['deployed_sources']:
+  42          raise ValueError('source set or bytes changed after review')
+  43      if snapshot['verifier_script_sha256']!=sha(Path(__file__).with_name('verify_release_revision01.py')):
+  44          raise ValueError('release verifier changed after review')
+  45      v2=json.loads(checked(a.v2,a.v2_sha).read_text(encoding='utf-8'))
+  46      out=Path(a.output).resolve()
+  47      if not out.is_relative_to(TASK.resolve()):raise ValueError('release output outside this task')
+  48      out.mkdir(parents=True,exist_ok=False)
+  49      manifest={name[len('amendment04/'):]:value for name,value in snapshot['deployed_sources'].items() if name.startswith('amendment04/')}
+  50      manifest_bytes=encoded(manifest)
+  51      members={name:(TASK/name).read_bytes() for name in snapshot['deployed_sources']}
+  52      members['amendment04/manifest.json']=manifest_bytes
+  53      (out/'manifest.json').write_bytes(manifest_bytes)
+  54      archive=out/'amendment04_deploy.tar'
+  55      with tarfile.open(archive,'w',format=tarfile.USTAR_FORMAT) as tar:
+  56          for name,body in sorted(members.items()):
+  57              if PurePosixPath(name).is_absolute() or '..' in PurePosixPath(name).parts:raise ValueError(name)
+  58              info=tarfile.TarInfo(name);info.size=len(body);info.mode=0o644;info.mtime=0;info.uid=info.gid=0;info.uname=info.gname=''
+  59              tar.addfile(info,io.BytesIO(body))
+  60      # Independently reopen before recording the signed freeze; no extraction in the builder.
+  61      with tarfile.open(archive) as tar:
+  62          rows=tar.getmembers()
+  63          if len(rows)!=len(members) or {r.name for r in rows}!=set(members):raise ValueError('tar membership differs')
+  64          for row in rows:
+  65              if not row.isfile() or tar.extractfile(row).read()!=members[row.name]:raise ValueError('tar bytes differ')
+  66      identity=dict(manifest_sha256=sha(out/'manifest.json'),package_sha256=sha(archive),
+  67                    signed_at=datetime.now(timezone.utc).isoformat(),source_approved_at=approval['signed_at'],
+  68                    builder=approval['builder'],reviewer=approval['reviewer'],approved_by=approval['approved_by'],
+  69                    review_reference=approval['review_reference'],approval_sha256=a.approval_sha,
+  70                    source_snapshot_sha256=a.snapshot_sha,builder_script_sha256=sha(__file__),
+  71                    verifier_script_sha256=snapshot['verifier_script_sha256'])
+  72      freeze=(f"# CL286 Amendment 04 signed code freeze\n\nBuilder: {approval['builder']}\nReviewer: {approval['reviewer']}\n"
+  73              f"Approved by: {approval['approved_by']}\nSigned at: {identity['signed_at']}\nSource approved at: {approval['signed_at']}\nReview reference: {approval['review_reference']}\n"
+  74              f"Approval SHA-256: {a.approval_sha}\nApproved source snapshot SHA-256: {a.snapshot_sha}\n"
+  75              f"Builder script SHA-256: {sha(__file__)}\nVerifier script SHA-256: {snapshot['verifier_script_sha256']}\n"
+  76              "\n```json\n"+json.dumps(identity,sort_keys=True,indent=2)+"\n```\n").encode()
+  77      freeze_path=out/'CODE_FREEZE_CL286_AMENDMENT_04.md';freeze_path.write_bytes(freeze)
+  78      v3=copy.deepcopy(v2);v3['freeze_sha256']=sha(freeze_path)
+  79      cfg=json.loads((TASK/'amendment04/config.json').read_text(encoding='utf-8'))
+  80      for key,row in zip(('authority_amendment04_dispatch','authority_amendment04_transport'),cfg['access_authorities'][-2:]):
+  81          local=TASK/'amendment04_authority'/Path(row['path']).name
+  82          checked(local,row['sha256'])
+  83          if key in v3['files']:raise ValueError('v3 authority key unexpectedly exists')
+  84          v3['files'][key]={k:row[k] for k in ('path','sha256')}
+  85      (out/'BINDINGS_CL286_TRUTH_v3.json').write_bytes(encoded(v3))
+  86      (out/'RELEASE_INPUTS.json').write_bytes(encoded(dict(approval_sha256=a.approval_sha,snapshot_sha256=a.snapshot_sha,v2_sha256=a.v2_sha,builder=approval['builder'],reviewer=approval['reviewer'],freeze_identity=identity,members={n:hashlib.sha256(b).hexdigest() for n,b in members.items()})))
+  87      print(json.dumps({p.name:sha(p) for p in sorted(out.iterdir())},sort_keys=True))
+  88  if __name__=='__main__':main()

@@ -1,0 +1,68 @@
+date -Iseconds
+nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits
+vmstat 1 2
+ps -u thsxw -o pid,comm,pcpu --sort=-pcpu | sed -n '1,17p'
+set -eu
+cd -- /home/thsxw/mtr_formal_241/womd_accept_20261202_01
+/usr/bin/python3 -I -S -B - <<'CL829_TIMING'
+import json
+import statistics
+from pathlib import Path
+
+def read(run, name):
+    path, = (Path(run) / 'runs').glob('*/'+name)
+    return [json.loads(row) for row in path.read_text().splitlines()]
+
+def step_summary(timing):
+    return {'microbatches': len(timing),
+            'mean_ms_per_microbatch': 1000*statistics.mean(row['batch_s'] for row in timing),
+            'median_ms_per_microbatch': 1000*statistics.median(row['batch_s'] for row in timing),
+            'mean_wait_ms': 1000*statistics.mean(row['before_batch_s'] for row in timing),
+            'mean_ms_with_wait': 1000*statistics.mean(row['batch_s']+row['before_batch_s'] for row in timing)}
+
+def evidence(*runs):
+    timing = [row for run in runs for row in read(run, 'timing_rank0.jsonl')]
+    assert len(timing) == 16
+    assert [(row['epoch'], row['batch_idx']) for row in timing] == [(epoch, batch) for epoch in (1, 2) for batch in range(8)]
+    peaks = [row for run in runs for row in read(run, 'run_events.jsonl') if row.get('kind') == 'gpu_memory_peak']
+    assert len(peaks) == len(runs) or (len(runs) == 2 and len(peaks) == 1)
+    summary = step_summary(timing)
+    summary.update(peak_allocated_bytes=max(row['max_memory_allocated'] for row in peaks),
+                   peak_reserved_bytes=max(row['max_memory_reserved'] for row in peaks))
+    summary['by_epoch'] = {epoch: step_summary([row for row in timing if row['epoch'] == epoch]) for epoch in (1, 2)}
+    return {'summary': summary, 'rows': timing, 'source_runs': runs, 'source_peaks': peaks, 'recovery_peak_available': len(peaks) == len(runs)}
+
+def manifest(run):
+    path, = (Path(run) / 'runs').glob('*/sample_manifest.jsonl')
+    return path.read_bytes()
+
+strict = 'native_a'
+non_strict = ('timing_non_strict', 'timing_non_strict_recovery')
+print('CL829_NATIVE_INPUTS', json.dumps({
+    'sample_manifest_equal': all(manifest(strict) == manifest(run) for run in non_strict),
+    'exposure_equal': read(strict, 'exposure_rank0.jsonl') == [row for run in non_strict for row in read(run, 'exposure_rank0.jsonl')]}, sort_keys=True))
+print('CL829_NATIVE_TIMING', strict, json.dumps(evidence(strict), sort_keys=True))
+print('CL829_NATIVE_TIMING', non_strict[0], json.dumps(evidence(*non_strict), sort_keys=True))
+CL829_TIMING
+
+/usr/bin/python3 -I -S -B - <<'CL829_READY'
+import base64
+import hashlib
+import json
+from pathlib import Path
+
+root = Path('/home/thsxw/mtr_formal_241/womd_accept_20261202_01')
+for marker in sorted((root / 'archive_requests').glob('epoch=002-*.ckpt.archive_request.json.ready')):
+    request = marker.with_name(marker.name.removesuffix('.ready'))
+    ack = root / 'archive_acks' / request.name.replace('.archive_request.', '.archive_ack.')
+    if ack.exists():
+        continue
+    raw = request.read_bytes()
+    data = json.loads(raw)
+    if data['root_id'] != 'cl829-womd-241-timing-non-strict-timing_non_strict_recovery':
+        continue
+    digest = hashlib.sha256(raw).hexdigest()
+    assert json.loads(marker.read_bytes())['request_sha256'] == digest
+    print('CL829_NON_STRICT_ARCHIVE_PENDING', json.dumps({'request':str(request),'sha256':digest, 'checkpoint':data['checkpoint'], 'run_id':data['run_id']}))
+    print('CL829_ARCHIVE_REQUEST_BASE64', base64.b64encode(raw).decode())
+CL829_READY

@@ -1,0 +1,323 @@
+controller 96 def append_receipt(path, receipt, idempotent=False, existing_ack=None):
+controller 97     with exclusive_writer(path) as stream:
+controller 98         previous = recover_pending_append(path, stream)
+controller 99         before = hashlib.sha256(previous).hexdigest()
+controller 100         number = last_number(previous) + 1
+controller 101         key = f"CL286-amendment04/{receipt['freeze_sha256']}/{receipt['role']}"
+controller 102         if key.encode() in previous:
+controller 103             if not idempotent:
+controller 104                 raise ValueError(f'duplicate access receipt {key}')
+controller 105             found = existing_receipt(previous, receipt)
+controller 106             if existing_ack is not None and existing_ack != found:
+controller 107                 raise ValueError('remote acknowledgement differs from authoritative entry')
+controller 108             return found
+controller 109         if existing_ack is not None:
+controller 110             raise ValueError('remote acknowledgement has no matching authoritative entry')
+controller 111         local_time = now()
+controller 112         entry = receipt_entry(previous, number, receipt, local_time if idempotent else None)
+controller 113         pending = dict(original_length=len(previous), original_sha256=before, number=number,
+controller 114                        local_time=local_time, entry_base64=base64.b64encode(entry).decode('ascii'),
+controller 115                        entry_sha256=hashlib.sha256(entry).hexdigest())
+controller 116         durable_local_record(pending_directory(path) / ('%06d.json' % number), pending)
+controller 117         stream.seek(len(previous))
+controller 118         stream.write(entry)
+controller 119         stream.flush()
+controller 120         os.fsync(stream.fileno())
+controller 121         return {'role': receipt['role'], 'number': number, 'before_sha256': before,
+controller 122                 'after_sha256': hashlib.sha256(previous + entry).hexdigest(), 'local_time': local_time}
+controller 125 def durable_local_record(path, value):
+controller 126     """Publish an immutable fsynced transaction before touching the authoritative tail."""
+controller 127     path = Path(path)
+controller 128     allowed = Path(__file__).resolve().parent.parent / 'access_log_pending'
+controller 129     if not path.resolve().is_relative_to(allowed.resolve()):
+controller 130         raise ValueError('pending record outside task access_log_pending')
+controller 131     body = (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode('utf-8')
+controller 132     path.parent.mkdir(parents=True, exist_ok=True)
+controller 133     temporary = path.with_name('.' + path.name + '.' + uuid.uuid4().hex + '.tmp')
+controller 134     try:
+controller 135         with temporary.open('xb') as stream:
+controller 136             stream.write(body)
+controller 137             stream.flush()
+controller 138             os.fsync(stream.fileno())
+controller 139         if path.exists():
+controller 140             if path.read_bytes() != body:
+controller 141                 raise ValueError('conflicting pending journal transaction')
+controller 142         elif os.name == 'nt':
+controller 143             kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+controller 144             move = kernel.MoveFileExW
+controller 145             move.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32)
+controller 146             move.restype = ctypes.c_int
+controller 147             if not move(str(temporary), str(path), 8):  # WRITE_THROUGH; never replace an existing record
+controller 148                 raise ctypes.WinError(ctypes.get_last_error())
+controller 149         else:
+controller 150             os.link(temporary, path)
+controller 151             descriptor = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY)
+controller 152             try:
+controller 153                 os.fsync(descriptor)
+controller 154             finally:
+controller 155                 os.close(descriptor)
+controller 156         with path.open('r+b') as stream:
+controller 157             os.fsync(stream.fileno())
+controller 158     finally:
+controller 159         temporary.unlink(missing_ok=True)
+controller 160 
+controller 161 
+controller 162 def recover_pending_append(path, stream):
+controller 163     """Called with the native writer lock; only a uniquely proved missing suffix is appended."""
+controller 164     stream.seek(0)
+controller 165     data = stream.read()
+controller 166     folder = pending_directory(path)
+controller 167     for record in sorted(folder.glob('*.json')):
+controller 168         pending = load(record)
+controller 169         offset = pending['original_length']
+controller 170         entry = base64.b64decode(pending['entry_base64'], validate=True)
+controller 171         if (type(offset) is not int or offset < 0 or offset > len(data) or
+controller 172                 hashlib.sha256(data[:offset]).hexdigest() != pending['original_sha256'] or
+controller 173                 hashlib.sha256(entry).hexdigest() != pending['entry_sha256'] or
+controller 174                 record.name != '%06d.json' % pending['number'] or
+controller 175                 last_number(data[:offset]) + 1 != pending['number']):
+controller 176             raise ValueError('pending journal prefix/identity conflict; no bytes changed')
+controller 177         tail = data[offset:offset + len(entry)]
+controller 178         if not entry.startswith(tail):
+controller 179             raise ValueError('pending journal tail conflict; no bytes changed')
+controller 180         if len(tail) < len(entry):
+controller 181             stream.seek(len(data))
+controller 182             stream.write(entry[len(tail):])
+controller 183             stream.flush()
+controller 184             os.fsync(stream.fileno())
+controller 185             data += entry[len(tail):]
+controller 186     return data
+controller 465 def acknowledge_snapshot(snapshot, connection, identity, log, initial_sha, desktop, evidence):
+controller 466     roles = ['A1', 'A2', 'A3'] + [r + str(i) for i in range(1, 7) for r in ('B', 'C')]
+controller 467     for index, item in enumerate(snapshot['receipts'], 1):
+controller 468         envelope = item['receipt']
+controller 469         if any(envelope.get(k) != v for k, v in identity.items()):
+controller 470             raise ValueError('receipt belongs to another run/freeze/binding')
+controller 471         role = 'PREFLIGHT' if identity['mode'] == 'preflight' else roles[index - 1] if index <= 15 else None
+controller 472         if envelope['sequence'] != index or envelope['role'] != role or item['stem'] != '%03d_%s' % (index, role):
+controller 473             raise ValueError('receipt sequence/role differs')
+controller 474         payload = envelope['payload']
+controller 475         raw = (json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2) + '\n').encode('utf-8')
+controller 476         if hashlib.sha256(raw).hexdigest() != envelope['payload_sha256']:
+controller 477             raise ValueError('receipt payload digest differs')
+controller 478         remote_ack = item['ack']
+controller 479         keys = ('run_id', 'freeze_sha256', 'bindings_sha256', 'mode', 'sequence', 'role', 'payload_sha256')
+controller 480         if remote_ack is not None and any(remote_ack.get(k) != envelope[k] for k in keys):
+controller 481             raise ValueError('persisted remote acknowledgement identity differs')
+controller 482         old_ack = remote_ack['acknowledgement'] if remote_ack is not None else None
+controller 483         if identity['mode'] == 'preflight':
+controller 484             current = inspect_journal(log)
+controller 485             if current['sha256'] != initial_sha or payload.get('id') != identity['run_id']:
+controller 486                 raise ValueError('preflight journal changed or receipt id differs')
+controller 487             ack = old_ack or dict(id=payload['id'], nonce=payload['nonce'], desktop_sha256=digest(desktop),
+controller 488                                   desktop_checks_passed=True, **current)
+controller 489             if (ack.get('id'), ack.get('nonce'), ack.get('sha256')) != (payload['id'], payload['nonce'], initial_sha):
+controller 490                 raise ValueError('persisted preflight acknowledgement differs')
+controller 491             local_record(Path(evidence) / 'preflight_ack.json', ack)
+controller 492         else:
+controller 493             if payload.get('freeze_sha256') != identity['freeze_sha256'] or payload.get('source_sha256') != identity['bindings_sha256']:
+controller 494                 raise ValueError('access payload is not from this freeze/binding')
+controller 495             ack = append_receipt(log, payload, idempotent=True, existing_ack=old_ack)
+controller 496             local_record(Path(evidence) / (role + '.json'), ack)
+controller 497         response = dict((k, envelope[k]) for k in keys)
+controller 498         response['acknowledgement'] = ack
+controller 499         proof = Path(evidence) / (item['stem'] + '.ack_confirmed.json')
+controller 500         if remote_ack == response and proof.exists():
+controller 501             if load(proof)['ack'] != response:
+controller 502                 raise ValueError('local acknowledgement proof differs')
+controller 503             continue
+controller 504         actual = connection.rpc('ack', dict(identity, stem=item['stem'], ack=response))
+controller 505         body = (json.dumps(response, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2) + '\n').encode('utf-8')
+controller 506         if actual.get('ack') != response or actual.get('sha256') != hashlib.sha256(body).hexdigest():
+controller 507             raise ValueError('acknowledgement was not durably confirmed')
+controller 631             fetched = fetch_reports(ssh, py, remote_dir, evidence, a.preflight,
+controller 632                                     runner=lambda argv, unused, label: connection.connected(argv, label))
+controller 633             expected_report = 'PREFLIGHT_REPORT_CL286.md' if a.preflight else 'REPORT_CL286.md'
+controller 634             if status.get('terminal') is None:
+controller 635                 complete = False
+controller 636                 if expected_report in fetched:
+controller 637                     body = (evidence / expected_report).read_text(encoding='utf-8')
+controller 638                     complete = json.loads(body.split('\n\n', 1)[1]).get('passed') is True if a.preflight else True
+controller 639                 rc = 0 if complete else 1
+controller 640                 if not complete:
+controller 641                     save_new(evidence / 'CONTROLLER_STOP_REPORT.md', '# CL286 controller stopped\n\nRemote process is absent without a completed report. Evidence retained; no new process or role opened.\n')
+controller 642             if not a.preflight and rc == 0 and 'REPORT_CL286.md' in fetched:
+controller 643                 appended = append_success(task / 'REPORT_CL286.md', (evidence / 'REPORT_CL286.md').read_bytes())
+controller 644                 write_json(evidence / 'publication.json', dict(appended=appended, sha256=fetched['REPORT_CL286.md']))
+controller 645             return rc
+controller 646         except BaseException as exc:
+controller 647             if not (evidence / 'CONTROLLER_STOP_REPORT.md').exists():
+controller 648                 save_new(evidence / 'CONTROLLER_STOP_REPORT.md', '# CL286 controller stopped\n\n' + str(exc) + '\nRemote process was not signalled.\n')
+roles 54     def roster(self, seed):
+roles 55         windows = AN.keyed(csv_rows(self.seed(seed)['windows']), seed)
+roles 56         if len(windows) != self.cfg['windows'] or sum(int(r['L_w']) > 0 for r in windows.values()) != self.cfg['replaceable']:
+roles 57             raise ValueError(f'{seed}: invalid registered window counts')
+roles 58         if any(r['scorable'] != 'True' for r in windows.values()):
+roles 59             raise ValueError(f'{seed}: unscorable registered window')
+roles 60         return windows
+roles 61 
+roles 75         for seed in AN.SEEDS:
+roles 76             src = self.seed(seed)
+roles 77             checked(Path(src['ledger']) / 'HEADER.json', self.cfg['ledger_headers'][seed])
+roles 78             for field, expected in self.cfg['input_sha256'][seed].items():
+roles 79                 checked(src[field], expected)
+roles 80             for field in ('actions', 'windows', 't1', 'unlock', 'u32', 'support_windows'):
+roles 81                 require(src[field])
+roles 82             for field in ('actions', 'windows'):
+roles 83                 spec = src[field + '_spec']
+roles 84                 for path in spec.split('::')[1:-1:2] if spec.startswith('json::') else [spec.split('::')[1]]:
+roles 85                     require(path)
+roles 86                 checked_spec(self.W, spec, src[field])
+roles 193     def search(self, seed, access, windows):
+roles 194         formal = self.seed(seed)['ledger']
+roles 195         formal_rows = self.L._ledger_rows(formal)
+roles 196         if formal_rows.keys() != windows.keys():
+roles 197             raise ValueError(f'{seed}: formal/search support')
+roles 198         indexes, results = {}, {}
+roles 199         positive = {wid for wid, w in windows.items() if int(w['L_w']) > 0}
+roles 200         order = sorted(windows, key=AN.utf8)
+roles 201         self.raw_gains = {'windows': [wid for wid in order if wid in positive], 'shares': {}}
+roles 202         for method in AN.METHODS:
+roles 203             for ai, amp in enumerate(self.F.AMPS[method]):
+roles 204                 directory = self.data / method / seed / str(ai)
+roles 205                 rows = AN.keyed(self.common.read_jsonl(directory / 'INDEX.jsonl'), str(directory))
+roles 206                 if rows.keys() != positive:
+roles 207                     raise ValueError(f'{directory}: wrong search index support')
+roles 208                 indexes[method, ai] = directory, rows
+roles 209                 results[method, ai] = []
+roles 210                 self.raw_gains['shares'][method, ai] = {'chunks': [], 'offsets': [0], 'amplitude': amp}
+roles 211         access.acquire(*self.open_args(seed))
+roles 212         for wi, wid in enumerate(order):
+roles 213             w = windows[wid]
+roles 214             Lw, k = int(w['L_w']), int(w['n_occ'])
+roles 215             if Lw:
+roles 216                 arr, side = self.L.load_shard(formal, formal_rows[wid])
+roles 217                 if side['window_id'] != wid:
+roles 218                     raise ValueError(f'{wid}: wrong formal shard')
+roles 219                 gt, mask = access.get(wid)
+roles 220             for (method, ai), (directory, idx) in indexes.items():
+roles 221                 gains = []
+roles 222                 if Lw:
+roles 223                     noise, side = self.F.read_noise_shard(directory, idx[wid])
+roles 224                     if (side['window_id'], str(side['seed']), side['method'], side['a'], side['w'], side['k'], side['L_w']) != (wid, seed, method, ai, wi, k, Lw):
+roles 225                         raise ValueError(f'{wid}: wrong noise shard {directory}')
+roles 226                     score = AN.score_draws(self.ES, arr, noise, gt, mask)
+roles 227                     if score is None or abs(score[0] - float(w['J_S0_mm'])) > 1e-6:
+roles 228                         raise ValueError(f'{wid}: formal baseline mismatch')
+roles 229                     gains = score[1]
+roles 230                     raw = self.raw_gains['shares'][method, ai]
+roles 231                     raw['chunks'].append(gains)
+roles 232                     raw['offsets'].append(raw['offsets'][-1] + len(gains))
+roles 233                 reduced = AN.reduce_draws(gains, method, k, Lw)
+roles 234                 results[method, ai].append(dict(reduced, window_id=wid, vehicle_day=w['vehicle_day'],
+roles 235                                                 recording_id=w['recording_id'], L_w=Lw, H=float(w['H_w_mm'])))
+roles 236         return results
+S3 checker 1 """Read-only checks; the returned-child digest is independently reconstructed."""
+S3 checker 2 import hashlib,json
+S3 checker 3 def digest(b):return hashlib.sha256(b).hexdigest()
+S3 checker 4 def canonical(x):return (json.dumps(x,sort_keys=True,ensure_ascii=False,allow_nan=False,indent=2)+'\n').encode('utf8')
+S3 checker 5 def verify_b(spawns,role,status,exitcode,number_added,published,continued,refusal):
+S3 checker 6     expected=('A1','stopped',1,1,False,False)
+S3 checker 7     if (role,status,exitcode,number_added,published,continued)!=expected or spawns!=['A1'] or not refusal:
+S3 checker 8         raise ValueError('F2b: one acknowledged stopped A1 and a rejected remote launch required')
+S3 checker 9 def verify_c(fault,actual_after,reconstructed):
+S3 checker 10     if fault['changed_bytes']!=1 or fault['original_sha256']==fault['disk_sha256'] or fault['original_sha256']!=reconstructed or fault['disk_sha256']!=actual_after or not fault['delivered'] or fault['role']!='A1' or fault['exitcode']!=1:
+S3 checker 11         raise ValueError('F2c: one byte and two independent matching digest bindings required')
+S3 run 1 """Drive F2 only; the native CL822 case driver and candidate are unmodified."""
+S3 run 2 from pathlib import Path
+S3 run 3 import base64, hashlib, json, shlex, sys, time
+S3 run 4 import p14_small_native_cl562 as d
+S3 run 5 from check import verify_b,verify_c,canonical,digest
+S3 run 6 D=Path(__file__).resolve().parent
+S3 run 7 PREPARE="""import sys,os
+S3 run 8 from pathlib import Path
+S3 run 9 root=Path(os.environ['CL286_P14_BUNDLE']);sys.path.insert(0,str(root))
+S3 run 10 import p14_prepare_remote as p
+S3 run 11 p.approval(starting=True);p.install_io_guard(root);(root/'preparation_records').mkdir();cases=root/'cases';cases.mkdir()
+S3 run 12 case=cases/'F2';case.mkdir();(case/'data').mkdir()
+S3 run 13 cfg,binding=p.build_small(case);p.enforce_resources(cfg);p.publish_case(case,cfg,binding)
+S3 run 14 """
+S3 run 15 READ="""import sys,base64,hashlib,json
+S3 run 16 from pathlib import Path
+S3 run 17 run=Path(sys.argv[1])/'truth_run_01'
+S3 run 18 source=(run/'CL822_FAULT.json').read_bytes()
+S3 run 19 actual=(run/'A1.actual.json').read_bytes()
+S3 run 20 print('CL822_PRECONTINUE '+json.dumps(dict(source_base64=base64.b64encode(source).decode(),source_sha256=hashlib.sha256(source).hexdigest(),after_sha256=hashlib.sha256(actual).hexdigest(),last_byte=actual[-1],restored_sha256=hashlib.sha256(actual[:-1]+b'\\n').hexdigest())))
+S3 run 21 """
+S3 run 22 def remote(plan,a,code,extra=()):
+S3 run 23     return d.remote_command(plan,a,'-c',[code,*extra])
+S3 run 24 def main():
+S3 run 25     approval=D/'APPROVAL.json';a,plan=d.gate(approval,starting=True)
+S3 run 26     rec=D/'run_records';rec.mkdir();key=d.sha(approval);host=d.ssh_argv(plan)
+S3 run 27     d.run_saved(host+['nvidia-smi'],'00_nvidia_smi',rec)
+S3 run 28     d.gate(approval,starting=True)
+S3 run 29     cmd=d.remote_command(plan,key,'-',[base64.b64encode(approval.read_bytes()).decode()])
+S3 run 30     d.run_saved(host+[cmd],'01_upload',rec,(D/'p14_upload_small_cl562.py').read_bytes())
+S3 run 31     d.gate(approval,starting=True)
+S3 run 32     raw=d.run_saved(host+[remote(plan,key,PREPARE)],'02_prepare_F2_only',rec)
+S3 run 33     info=d.parsed(raw,'P14_PREPARED ');assert info['case']=='F2'
+S3 run 34     d.local_case(info,plan,a)
+S3 run 35     local=Path(plan['local_roots']['F2']);task=local/'task';records=local/'records'
+S3 run 36     def before_continue(frame,event,arg):
+S3 run 37         if event=='call' and frame.f_code.co_name=='main' and Path(frame.f_code.co_filename)==task/'amendment04/cl286_controller.py' and '--continue' in (frame.f_locals.get('argv') or []):
+S3 run 38             sys.setprofile(None)
+S3 run 39             final=d.load(task/'truth_run_01/remote_final_status.json');returned=dict(final['receipts'][0]['receipt']['payload'])
+S3 run 40             assert returned.pop('status')=='stopped' and returned.pop('child_exitcode')==1 and returned.pop('error')=='; child exit 1'
+S3 run 41             returned['status']='completed';from_envelope=digest(canonical(returned))
+S3 run 42             raw=d.run_saved(host+[remote(plan,key,READ,[info['root']])],'03_precontinue_fault_readonly',rec)
+S3 run 43             j=d.parsed(raw,'CL822_PRECONTINUE ');source=base64.b64decode(j['source_base64'],validate=True)
+S3 run 44             assert digest(source)==j['source_sha256']
+S3 run 45             with (rec/'CL822_FAULT_original.json').open('xb') as f:f.write(source)
+S3 run 46             fault=json.loads(source)
+S3 run 47             verify_c(fault,j['after_sha256'],from_envelope)
+S3 run 48             assert j['last_byte']==32 and j['restored_sha256']==from_envelope
+S3 run 49             d.save(rec/'F2c_verified.json',dict(observed=fault,expected=dict(changed_bytes=1,original_sha256=from_envelope,disk_sha256=j['after_sha256']),restored_sha256=j['restored_sha256'],time_before_continue=time.time()))
+S3 run 50     sys.setprofile(before_continue)
+S3 run 51     try:d.case_main('F2',approval)
+S3 run 52     finally:sys.setprofile(None)
+S3 run 53     result=d.load(records/'NATIVE_RESULT.json'); final=d.load(task/'truth_run_01/remote_final_status.json')
+S3 run 54     assert (rec/'F2c_verified.json').is_file()
+S3 run 55     p=final['receipts'][0]['receipt']['payload'];error=result['continuation_error']
+S3 run 56     assert 'remote launch failed:' in error and any(x in error for x in ['incomplete logged role cannot continue','completed/failed run cannot continue','every attempted role must be completed and reconciled before continuation'])
+S3 run 57     calls=d.load(records/'native_calls.json'); launch=[x for x in calls if x['label']=='launch']
+S3 run 58     assert len(launch)==2
+S3 run 59     log=local/'cl149_seed2_usability_gate/DEV_TRUTH_ACCESS_LOG.md';C=sys.modules['cl286_controller'];n=C.last_number(log.read_bytes())-d.load(records/'initial_copy.json')['number']
+S3 run 60     verify_b(result['result']['spawns'],p['role'],p['status'],p['child_exitcode'],n,(task/'truth_run_01/publication.json').exists(),False,True)
+S3 run 61     d.save(rec/'F2ab_verified.json',dict(first_terminal=final['terminal'],a1=dict(status=p['status'],code=p['child_exitcode']),copy_entries_added=n,publication=False,remote_denial=error,spawns=result['result']['spawns'],expected=dict(status='stopped',code=1,added=1,publication=False,spawns=['A1'],continue_denied=True),launch_requests=len(launch)))
+S3 run 62 if __name__=='__main__':main()
+S3 fault 1 """CL822 harness: hand back the actual completed receipt, then exit nonzero."""
+S3 fault 2 from pathlib import Path
+S3 fault 3 import hashlib,json,os
+S3 fault 4 def completed_then_exit(send,auth_args,create_roles,role,seed,epsilon,run_dir):
+S3 fault 5     import cl286_truth as T
+S3 fault 6     assert role=='A1'
+S3 fault 7     class Channel:
+S3 fault 8         def send(self,message):
+S3 fault 9             receipt,_=message
+S3 fault 10             assert receipt['status']=='completed'
+S3 fault 11             path=Path(run_dir)/(role+'.actual.json')
+S3 fault 12             initial=path.read_bytes()
+S3 fault 13             assert initial==T.document_bytes(receipt)
+S3 fault 14             send.send(message)
+S3 fault 15             case=Path(__file__).resolve().parent.name
+S3 fault 16             if case=='F2':
+S3 fault 17                 changed=initial[:-1]+b' ' if initial.endswith(b'\n') else None
+S3 fault 18                 assert changed and json.loads(changed)==receipt
+S3 fault 19                 with path.open('r+b') as f:
+S3 fault 20                     f.seek(-1,2);f.write(b' ');f.flush();os.fsync(f.fileno())
+S3 fault 21             evidence=dict(delivered=True,case=case,role=role,original_sha256=hashlib.sha256(initial).hexdigest(),disk_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),changed_bytes=sum(a!=b for a,b in zip(initial,path.read_bytes())),exitcode=1)
+S3 fault 22             with (path.parent/'CL822_FAULT.json').open('x') as f:json.dump(evidence,f)
+S3 fault 23         def close(self):send.close()
+S3 fault 24     T.run_role(Channel(),auth_args,create_roles,role,seed,epsilon,run_dir)
+S3 fault 25     os._exit(1)
+F1 publication 1 {
+F1 publication 2   "appended": true,
+F1 publication 3   "sha256": "27b213cb3df6d3f1b1348fbbea93f36c9c9aec25671e9cb305673fce000e15c6"
+F1 publication 4 }
+N conditional 5 CL635 active / v4。核实 r1 报告及清单的指定摘要，清单 25 项逐件相符，报告回执 PASS。报告第 8 节沿用旧清单名，本裁定以 C03 的 r1 清单为准。[C02][C03][C04]
+N conditional 6 
+N conditional 7 接受 P1 计划断点与无 C1 应答、P2 同一运行分代完成和返回观察、P3 两个拒绝反例；P4 依据已保存的逐切片比较与各种子输出接受；P5 接受前后摘要不变，结束编号 46 由相同字节推出。演练计算与比较完成。全历史审计的未覆盖部分限制整体合规签收，目前没有发现与上述五项直接矛盾的证据。[C02][C05][C06][C09][C10]
+N conditional 8 
+N conditional 9 P6 维持 UNKNOWN。以 C07 已登记的 Python 守卫范围作判据；原生结果所报零次是输出字段，不能补齐时段和进程覆盖。C08 中的 runner.stderr.txt 与 stderr.txt 标为零字节，不能单凭文件名认定覆盖准备 stderr 和完整运行日志。下一步有价值的核查是从本次保存的生成与重定向记录对应每一阶段的日志、起止与拒绝事件。能证明覆盖才按原口径裁定；缺失则留明缺失段，无需事后追加系统级跟踪。工具审计单独列出已覆盖会话分片、嵌套调用、关键词命中实际动作和未知区段。既存证据能补则只补附件，无法恢复则保留限制。[C07][C08][C09][C10]
+N conditional 10 
+N conditional 11 本件仅有条件接收演练报告，不放行正式真值访问、不触发重跑。此前统筹交接中的零打开应读为原生结果自报；关于受守卫范围内的实测保证，以本裁定为准。[C01][C02][C07][C10]

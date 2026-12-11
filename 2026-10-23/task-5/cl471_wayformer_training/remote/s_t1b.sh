@@ -1,0 +1,32 @@
+nvidia-smi -L >/dev/null
+base64 -d > /home/thsxw/wf_train/configs/approved_env_exceptions_142.json <<'B64EOF'
+Ww0KIHsNCiAgImtpbmQiOiAibWV0YWRhdGFfbWlzc2luZyIsDQogICJtZXRhZGF0YV92ZXJzaW9u
+IjogbnVsbCwNCiAgIm1vZHVsZSI6ICJsaWdodG5pbmdfZmFicmljIiwNCiAgInJlYWxfcGF0aCI6
+ICIvaG9tZS90aHN4dy9jbDQ2NC92ZW52MzEwL2xpYi9weXRob24zLjEwL3NpdGUtcGFja2FnZXMv
+bGlnaHRuaW5nX2ZhYnJpYy9fX2luaXRfXy5weSIsDQogICJzaGEyNTYiOiAiNTQ4MzAwZWYzNWE0
+YzRjZmRlMTM0NDFhZmUyMjU5MmE5MGNhZjg5YmVlNjAzMDU5NWJjMjk5ZDI2NzkxNjgzNSIsDQog
+ICJ2ZXJzaW9uX2F0dHJpYnV0ZSI6ICIyLjYuNiINCiB9LA0KIHsNCiAgImtpbmQiOiAidmVyc2lv
+bl9hdHRyaWJ1dGVfbWlzc2luZyIsDQogICJtZXRhZGF0YV92ZXJzaW9uIjogIjAuNC4zIiwNCiAg
+Im1vZHVsZSI6ICJtZXRhZHJpdmUiLA0KICAicmVhbF9wYXRoIjogIi9ob21lL3Roc3h3L2NsNDY0
+L3NyYy9NZXRhRHJpdmUvbWV0YWRyaXZlL19faW5pdF9fLnB5IiwNCiAgInNoYTI1NiI6ICJjYTcw
+NzUzMWNlMzZmMDU0NDdlNWM4OWY0NTA3Mzk4YmZjYjExYzkwN2I4ZjYxM2Y1ODQ5MjEyYmEzYjUw
+NTI0IiwNCiAgInZlcnNpb25fYXR0cmlidXRlIjogbnVsbA0KIH0sDQogew0KICAia2luZCI6ICJv
+dXRzaWRlX3B1cmVsaWIiLA0KICAibW9kdWxlIjogIm1ldGFkcml2ZSIsDQogICJyZWFsX3BhdGgi
+OiAiL2hvbWUvdGhzeHcvY2w0NjQvc3JjL01ldGFEcml2ZS9tZXRhZHJpdmUvX19pbml0X18ucHki
+LA0KICAic2hhMjU2IjogImNhNzA3NTMxY2UzNmYwNTQ0N2U1Yzg5ZjQ1MDczOThiZmNiMTFjOTA3
+YjhmNjEzZjU4NDkyMTJiYTNiNTA1MjQiDQogfSwNCiB7DQogICJraW5kIjogInZlcnNpb25fYXR0
+cmlidXRlX21pc3NpbmciLA0KICAibWV0YWRhdGFfdmVyc2lvbiI6ICIwLjAuMSIsDQogICJtb2R1
+bGUiOiAic2NlbmFyaW9uZXQiLA0KICAicmVhbF9wYXRoIjogIi9ob21lL3Roc3h3L2NsNDY0L3Ny
+Yy9TY2VuYXJpb05ldC9zY2VuYXJpb25ldC9fX2luaXRfXy5weSIsDQogICJzaGEyNTYiOiAiOTU5
+MmM1MWUzZWM1ZGE3YzI4ZTA3MzlhODQ4OWFhNWQzMzA4ZTAyNTlmMjI2Yzg5MmU3YmJmZDY0NDMx
+OTIyOCIsDQogICJ2ZXJzaW9uX2F0dHJpYnV0ZSI6IG51bGwNCiB9LA0KIHsNCiAgImtpbmQiOiAi
+b3V0c2lkZV9wdXJlbGliIiwNCiAgIm1vZHVsZSI6ICJzY2VuYXJpb25ldCIsDQogICJyZWFsX3Bh
+dGgiOiAiL2hvbWUvdGhzeHcvY2w0NjQvc3JjL1NjZW5hcmlvTmV0L3NjZW5hcmlvbmV0L19faW5p
+dF9fLnB5IiwNCiAgInNoYTI1NiI6ICI5NTkyYzUxZTNlYzVkYTdjMjhlMDczOWE4NDg5YWE1ZDMz
+MDhlMDI1OWYyMjZjODkyZTdiYmZkNjQ0MzE5MjI4Ig0KIH0NCl0=
+B64EOF
+cd /home/thsxw/wf_train; V=/home/thsxw/cl464/venv310/bin/python
+$V -B tools/make_config.py imports configs/t1_imports_b.json run_identity=t1-imports exceptions=configs/approved_env_exceptions_142.json | tail -1
+C=configs/t1_imports_b.json; S=$(sha256sum $C | cut -c1-64)
+cd entry && /usr/bin/python3 -B -I -S entry_launcher.py --config /home/thsxw/wf_train/$C --config-sha256 $S --mode segment --stop-after imports > ../logs/t1b.out 2> ../logs/t1b.err; echo "rc=$?"
+/usr/bin/python3 -c "import json;d=json.loads(open('/home/thsxw/wf_train/logs/t1b.out').read().strip().splitlines()[-1]);print(d.get('status'),d.get('exit_code'),json.dumps(d.get('environment',{}).get('unmatched'))[:500], str(d.get('refused'))[:500])"

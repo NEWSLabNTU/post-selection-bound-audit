@@ -1,0 +1,7 @@
+CL510 authorizes a new formal-log check, not adoption of a new baseline. Keep all CL507 failures unchanged. Verify the first 94,234 bytes against PROTECTION_BEFORE.json; the suffix must not contain CL286 case-insensitively. After completion repeat these and require the entire resume-start log to remain an unchanged prefix. Retain only lengths/digests, not log text. The prior 20 local comparisons retain their expectations. Verify CL510 SHA 42da687786e6646da8f9205b90609bb28a70a49c7758deb02edfba80dcb638e9.
+
+Saved scripts only. All Python sources here are ASCII. record_run.py pins scripts before/after, keeps immutable raw output in records, and stops on nonzero status or changed bytes. New script files are prepared before running this wrapper. No old output or script is overwritten.
+
+Precheck original package, live identity and receipt deadline, then documented same-ID ATTACH with a new controller job label. First remote command nvidia-smi. Native SSH/SCP helpers stage saved check scripts only below root03/engineering_rev07/resume_20261122_2053; all remote Python uses -B, nice19/BE7. No prediction/H5 payloads read by checks.
+
+Finish receipt reconciliation, full syscall audit, scope/protections, real-mode wait source analysis, loss-detection proposal and a new final report. Stop on count mismatch. The tool-call scan uses the prior-delivery digest message boundary, or the authorized 2026-11-22 20:30+08 time fallback. Do not implement detection, freeze, deploy or access truth.

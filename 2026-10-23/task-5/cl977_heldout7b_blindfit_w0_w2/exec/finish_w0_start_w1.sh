@@ -1,0 +1,126 @@
+nvidia-smi
+free -g
+set -eu
+umask 077
+code=/home/thsxw/cl131/cl449_blindfit/code_v5
+base=/home/thsxw/cl131/cl977_w1
+run=/home/thsxw/cl131/cl977_w1/s20261006
+launch=CL977_W1_s20261006
+py=/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python
+cd "$base/w0"
+test "$(wc -l < SHA256SUMS_deploy_v5.txt)" -eq 48
+(cd "$code" && nice -n 19 sha256sum -c "$base/w0/SHA256SUMS_deploy_v5.txt")
+nice -n 19 "$py" -I -B - "$code" 8bc12a071cfb9083279758c8e36c1e683a6b35cdc5700e327380e37dc65ec1b2 "$base/w0/SHA256SUMS_deploy_v5.txt" <<'PYTHON'
+import hashlib
+from pathlib import Path
+import sys
+
+code, expected, sums = sys.argv[1:]
+sys.path.insert(0, code)
+from cl449 import codefiles
+
+digest, table = codefiles.manifest(code)
+assert digest == expected
+print('P1_PASS files=48 executable_files=%d manifest=%s' % (len(table), digest))
+expected_file, name = next(line.split() for line in Path(sums).read_text().splitlines()
+                           if line.split()[1] == "cl449/codefiles.py")
+raw = (Path(code) / name).read_bytes()
+copy = bytearray(raw)
+copy[0] ^= 1
+assert hashlib.sha256(raw).hexdigest() == expected_file
+assert hashlib.sha256(copy).hexdigest() != expected_file
+print('P1_FAIL_CASE=REFUSED', name)
+PYTHON
+r1=/home/thsxw/cl131/cl965_apply_entry/r1/s20261006/public/CL965_R1_s20261006/RECEIPT.json
+prior=/home/thsxw/cl131/cl965_apply_entry/stage1_r2/input/handoff_20261006.bin
+nice -n 19 "$py" -I -B - "$r1" "$prior" <<'PYTHON'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+receipt, artifact = map(Path, sys.argv[1:])
+record = json.loads(receipt.read_bytes())
+assert (record['status'], record['system'], record['h5_sha256']) == ('SUCCESS', 20261006, None)
+assert hashlib.sha256(artifact.read_bytes()).hexdigest() == record['handoff_sha256']
+print('P3_REFERENCE_MATCH', record['handoff_sha256'])
+PYTHON
+df -h /home
+pgrep -af '[n]vidia-cuda-mps-server' || test "$?" -eq 1
+nvidia-smi pmon -c 1
+base64 -d > "$base/sample_w1.py" <<'PAYLOAD'
+IiIiU2FtcGxlIG9ubHkgdGhlIGZyb3plbiBXMSB3b3JrZXIsIGluY2x1ZGluZyBpdHMgd2FpdCBm
+b3IgcHVibGljYXRpb24uIiIiCmltcG9ydCBjc3YKaW1wb3J0IGRhdGV0aW1lIGFzIGR0CmltcG9y
+dCBqc29uCmltcG9ydCBvcwpmcm9tIHBhdGhsaWIgaW1wb3J0IFBhdGgKaW1wb3J0IHN1YnByb2Nl
+c3MKaW1wb3J0IHN5cwppbXBvcnQgdGltZQoKCmRlZiBzbWkoKmFyZ3MpOgogICAgcmV0dXJuIHN1
+YnByb2Nlc3MuY2hlY2tfb3V0cHV0KFsnbnZpZGlhLXNtaScsICphcmdzXSwgdGV4dD1UcnVlKQoK
+CmRlZiBtZW1vcnlfZm9yKHRleHQsIHBpZCk6CiAgICByb3dzID0gW3JvdyBmb3Igcm93IGluIGNz
+di5yZWFkZXIodGV4dC5zcGxpdGxpbmVzKCksIHNraXBpbml0aWFsc3BhY2U9VHJ1ZSkKICAgICAg
+ICAgICAgaWYgbGVuKHJvdykgPT0gMyBhbmQgcm93WzFdID09IHN0cihwaWQpXQogICAgaWYgbGVu
+KHJvd3MpID4gMToKICAgICAgICByYWlzZSBWYWx1ZUVycm9yKCd3b3JrZXIgaGFzIG1vcmUgdGhh
+biBvbmUgR1BVIHJlY29yZCcpCiAgICByZXR1cm4gKHJvd3NbMF1bMF0sIHJvd3NbMF1bMl0pIGlm
+IHJvd3MgZWxzZSAoJycsICdOT19SRUNPUkQnKQoKCmRlZiBmaW5kX3dvcmtlcihzY3JpcHQsIHJ1
+biwgbGF1bmNoKToKICAgIGZvciBlbnRyeSBpbiBQYXRoKCcvcHJvYycpLml0ZXJkaXIoKToKICAg
+ICAgICBpZiBub3QgZW50cnkubmFtZS5pc2RlY2ltYWwoKToKICAgICAgICAgICAgY29udGludWUK
+ICAgICAgICB0cnk6CiAgICAgICAgICAgIGFyZ3YgPSAoZW50cnkgLyAnY21kbGluZScpLnJlYWRf
+Ynl0ZXMoKS5zcGxpdChiJ1wwJykKICAgICAgICBleGNlcHQgKEZpbGVOb3RGb3VuZEVycm9yLCBQ
+ZXJtaXNzaW9uRXJyb3IsIFByb2Nlc3NMb29rdXBFcnJvcik6CiAgICAgICAgICAgIGNvbnRpbnVl
+CiAgICAgICAgaWYgYXJndlszOjddID09IFtvcy5mc2VuY29kZShzY3JpcHQpLCBvcy5mc2VuY29k
+ZShydW4pLCBsYXVuY2guZW5jb2RlKCksIGInMjAyNjEwMDYnXToKICAgICAgICAgICAgcmV0dXJu
+IGVudHJ5LCBhcmd2CiAgICByZXR1cm4gTm9uZSwgTm9uZQoKCmRlZiBtYWluKCk6CiAgICBjb2Rl
+LCBydW4sIGxhdW5jaCA9IHN5cy5hcmd2WzE6XQogICAgcm9vdCA9IFBhdGgocnVuKQogICAgcmVj
+ZWlwdCA9IHJvb3QgLyAncHVibGljJyAvIGxhdW5jaCAvICdSRUNFSVBULmpzb24nCiAgICBjb21w
+dXRlX2FyZ3MgPSAoJy0tcXVlcnktY29tcHV0ZS1hcHBzPWdwdV91dWlkLHBpZCx1c2VkX21lbW9y
+eScsICctLWZvcm1hdD1jc3Ysbm9oZWFkZXIsbm91bml0cycpCiAgICBhc3NlcnQgbWVtb3J5X2Zv
+cihzbWkoKmNvbXB1dGVfYXJncyksIG9zLmdldHBpZCgpKSA9PSAoJycsICdOT19SRUNPUkQnKQog
+ICAgcHJpbnQoJ1A0X0ZBSUxfQ0FTRT1OT19SRUNPUkQnLCBmbHVzaD1UcnVlKQogICAgZ3B1LCAq
+XyA9IG5leHQoY3N2LnJlYWRlcihzbWkoJy1pJywgJzAnLCAnLS1xdWVyeS1ncHU9dXVpZCxtZW1v
+cnkudG90YWwnLAogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAnLS1mb3JtYXQ9Y3N2
+LG5vaGVhZGVyLG5vdW5pdHMnKS5zcGxpdGxpbmVzKCkpKQogICAgd2l0aCAocm9vdCAvICdzYW1w
+bGVzLmNzdicpLm9wZW4oJ3gnLCBidWZmZXJpbmc9MSkgYXMgb3V0cHV0OgogICAgICAgIHdyaXRl
+ciA9IGNzdi53cml0ZXIob3V0cHV0KQogICAgICAgIHdyaXRlci53cml0ZXJvdyhbJ3V0YycsICdt
+b25vdG9uaWNfcycsICd3b3JrZXJfcGlkJywgJ3dvcmtlcl9ncHVfbWliJywgJ2dwdTBfdG90YWxf
+bWliJywKICAgICAgICAgICAgICAgICAgICAgICAgICdncHUwX3VzZWRfbWliJywgJ3dvcmtlcl92
+bWh3bV9raWInLCAnd29ya2VyX3djaGFuJ10pCiAgICAgICAgKHJvb3QgLyAnU0FNUExFUl9SRUFE
+WScpLnRvdWNoKCkKICAgICAgICB1bnRpbCA9IHRpbWUubW9ub3RvbmljKCkgKyAyODgwMAogICAg
+ICAgIHdoaWxlIHRpbWUubW9ub3RvbmljKCkgPCB1bnRpbCBhbmQgbm90IHJlY2VpcHQuZXhpc3Rz
+KCk6CiAgICAgICAgICAgIHByb2MsIGFyZ3YgPSBmaW5kX3dvcmtlcihQYXRoKGNvZGUpIC8gJ2Ns
+NDQ5L3dvcmtlci5weScsIHJvb3QsIGxhdW5jaCkKICAgICAgICAgICAgaWYgcHJvYzoKICAgICAg
+ICAgICAgICAgIGJyZWFrCiAgICAgICAgICAgIHRpbWUuc2xlZXAoMC41KQogICAgICAgIGVsc2U6
+CiAgICAgICAgICAgIHJldHVybgogICAgICAgIHBpZCA9IGludChwcm9jLm5hbWUpCiAgICAgICAg
+KHJvb3QgLyAnd29ya2VyLmpzb24nKS53cml0ZV90ZXh0KGpzb24uZHVtcHMoeydwaWQnOiBwaWQs
+ICd0MCc6IGludChhcmd2WzExXSksCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+ICAgICAgICAgICAgICAgICAgJ2RlbGF5JzogaW50KGFyZ3ZbMTJdKSwgJ3BlcmlvZCc6IGludChh
+cmd2WzEzXSl9KSkKICAgICAgICB3aGlsZSBUcnVlOgogICAgICAgICAgICBzdGFydGVkID0gdGlt
+ZS5tb25vdG9uaWMoKQogICAgICAgICAgICB1dGMgPSBkdC5kYXRldGltZS5ub3coZHQudGltZXpv
+bmUudXRjKS5pc29mb3JtYXQodGltZXNwZWM9J21pbGxpc2Vjb25kcycpCiAgICAgICAgICAgIHRy
+eToKICAgICAgICAgICAgICAgIHN0YXR1cyA9IGRpY3QobGluZS5zcGxpdCgnOicsIDEpIGZvciBs
+aW5lIGluIChwcm9jIC8gJ3N0YXR1cycpLnJlYWRfdGV4dCgpLnNwbGl0bGluZXMoKSkKICAgICAg
+ICAgICAgICAgIGlmIHN0YXR1c1snU3RhdGUnXS5zdHJpcCgpLnN0YXJ0c3dpdGgoJ1onKToKICAg
+ICAgICAgICAgICAgICAgICBicmVhawogICAgICAgICAgICAgICAgd2NoYW4gPSAocHJvYyAvICd3
+Y2hhbicpLnJlYWRfdGV4dCgpLnN0cmlwKCkKICAgICAgICAgICAgZXhjZXB0IChGaWxlTm90Rm91
+bmRFcnJvciwgUHJvY2Vzc0xvb2t1cEVycm9yKToKICAgICAgICAgICAgICAgIGJyZWFrCiAgICAg
+ICAgICAgIGdwdV91dWlkLCB1c2VkID0gbWVtb3J5X2ZvcihzbWkoKmNvbXB1dGVfYXJncyksIHBp
+ZCkKICAgICAgICAgICAgaWYgZ3B1X3V1aWQgYW5kIGdwdV91dWlkICE9IGdwdToKICAgICAgICAg
+ICAgICAgIHJhaXNlIFZhbHVlRXJyb3IoJ3dvcmtlciBHUFUgZGlmZmVycyBmcm9tIEdQVSAwJykK
+ICAgICAgICAgICAgdG90YWwsIGNhcmRfdXNlZCA9IG5leHQoY3N2LnJlYWRlcihzbWkoJy1pJywg
+JzAnLCAnLS1xdWVyeS1ncHU9bWVtb3J5LnRvdGFsLG1lbW9yeS51c2VkJywKICAgICAgICAgICAg
+ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAnLS1mb3JtYXQ9Y3N2LG5vaGVh
+ZGVyLG5vdW5pdHMnKS5zcGxpdGxpbmVzKCksCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+ICAgICAgICAgICAgICAgICAgIHNraXBpbml0aWFsc3BhY2U9VHJ1ZSkpCiAgICAgICAgICAgIHZt
+aHdtID0gc3RhdHVzLmdldCgnVm1IV00nLCAnJykuc3BsaXQoKQogICAgICAgICAgICB3cml0ZXIu
+d3JpdGVyb3coW3V0YywgZid7c3RhcnRlZDouNmZ9JywgcGlkLCB1c2VkLCB0b3RhbCwgY2FyZF91
+c2VkLAogICAgICAgICAgICAgICAgICAgICAgICAgICAgIHZtaHdtWzBdIGlmIHZtaHdtIGVsc2Ug
+J05PX1JFQ09SRCcsIHdjaGFuXSkKICAgICAgICAgICAgdGltZS5zbGVlcChtYXgoMC4wLCAxLjUg
+LSAodGltZS5tb25vdG9uaWMoKSAtIHN0YXJ0ZWQpKSkKCgppZiBfX25hbWVfXyA9PSAnX19tYWlu
+X18nOgogICAgbWFpbigpCg==
+PAYLOAD
+
+nice -n 19 "$py" -I -B "$code/tests/make_binding.py" "$code" 20261006 "$run/binding.json" standin A 1 10800 1800 28800
+nohup setsid nice -n 19 "$py" -I -B "$base/sample_w1.py" "$code" "$run" "$launch" </dev/null >"$run/sampler.log" 2>&1 &
+for attempt in $(seq 1 20); do
+    test ! -f "$run/SAMPLER_READY" || break
+    sleep 0.5
+done
+test -f "$run/SAMPLER_READY"
+bash "$code/launch/blindfit_launch.sh" "$code" "$run/binding.json" "$run" "$launch" 20261006

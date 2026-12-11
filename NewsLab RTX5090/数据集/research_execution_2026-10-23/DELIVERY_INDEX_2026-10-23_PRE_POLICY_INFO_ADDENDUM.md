@@ -1,0 +1,142 @@
+# Research execution delivery index — 2026-10-23
+
+Root: `D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23`
+
+Status: **CURRENT / PARTIAL RESULTS CLEARLY MARKED**. This index is based only on files verified to exist locally. It does not modify frozen material or claim that ongoing GPU collection or the same-anchor comparison has completed.
+
+## 1. Anchor-81 engineering trial
+
+Directory: `D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\server_audits\anchor_81_trial`
+
+Verified state: the bounded trial published 30/30 items with zero failures. These are 15 overlap plus 15 stress trial items. The subsequent fixed 15-overlap comparison completed and **did not pass equivalence**.
+
+Under the approved multi-target AutoBot configuration (`only_train_on_ego=false`), comparison was blocked before numerical comparison because the real anchor payloads lack both `tracks_to_predict` and `object_summary`; real UniTraj preprocessing raised `KeyError: object_summary`. The external summary mapping does not inject these fields, and nothing was synthesized. Formal multi-target compatibility therefore remains unpassed.
+
+In the separately declared ego-only diagnostic, history trajectories and masks were equal in 15/15 cases. The original aggregate result reported `center_gt_trajs` equality in 0/15, but the retained attribution supplement localizes every difference to exactly two velocity components at future index 59, the final future step; all future positions and all preceding velocity steps agree within `atol=1e-5`. This is consistent with the converter's terminal forward-difference/copy rule when the new scene ends at `anchor+6s` but the old scene continues. It must be handled explicitly in any formal cache contract, not silently tuned here.
+
+Map polylines are equal in only 1/15 cases; 14/15 tensors differ and one mask differs. Different iteration-0 centers can change candidate crop membership and Top-K ordering, while processed tensors lack source polyline IDs. The result establishes that actual map input tensors are generally not identical, but does not justify calling every difference a change in underlying road geometry. Raw agent sets differed in every case, but that fact alone does not prove the final selected/padded input differs—the diagnostic 15-agent history tensor was identical in all 15.
+
+Trial-category coverage: 15/30 are missing-goal stress selections; 18/30 carry the DB first/last diagnostic label (`edge_scene`). Empty-route and route-`None` candidates were absent (0) and remain untested.
+
+Key files:
+
+- `ANCHOR_81_TRIAL_COMPLETION_REPORT_2026-10-23.md` — execution summary.
+- `ANCHOR_81_TRIAL_FULL_RESULT.json` — 30-item result (`published=30`, `failed=0`).
+- `ANCHOR_81_TIME_AUDIT.json` — sequence/time audit.
+- `ANCHOR_81_TRIAL_MANIFEST_V0_1.json` — frozen engineering trial identities.
+- `ANCHOR_81_TRIAL_SMOKE_V1_FAILURE.json` through `V4_FAILURE.json`, and `V5_RESULT.json` — retained failure/fix history.
+- `ANCHOR_81_AND_H5_EXECUTION_ADDENDUM_2026-10-23.md` — combined execution addendum.
+- `SHA256SUMS.txt` — directory evidence checksum list.
+- `overlap_comparison_v0_1/UNITRAJ_OVERLAP_COMPARISON_REPORT_2026-10-23.md` — authoritative non-equivalence result and interpretation limits.
+- `overlap_comparison_v0_1/UNITRAJ_OVERLAP_COMPARISON_EGO_ONLY.json` — 15-case diagnostic details.
+- `overlap_comparison_v0_1/UNITRAJ_OVERLAP_ATTRIBUTION_SUPPLEMENT_2026-10-23.md` — refined terminal-velocity and map attribution; preserves rather than replaces the original report.
+- `overlap_comparison_v0_1/UNITRAJ_OVERLAP_DIAGNOSTIC_V2.json` and `SHA256SUMS_V2.txt` — difference-index evidence and updated checksums.
+- `overlap_comparison_v0_1/OVERLAP_OLD_FRAME_INDEX.json`, comparison scripts, and `SHA256SUMS.txt` — fixed old-frame identities and reproducibility evidence.
+
+Acceptance-revision audit: the deployed bounded writer calls `ScenarioDescription.update_summaries(value)` before materialization, but the original anchor trial harness omitted that call. Applying the same call to old/new payload copies made real UniTraj multi-target preprocessing succeed in 15/15 cases. The earlier `object_summary` blocker was therefore a trial-tool contract omission, not a formal-writer defect. Old scenes selected 165 targets, new 81-frame scenes 125, with 89 shared identities; this is a real full-window `trajectory_filter` population difference and is not expected to reproduce the old target set.
+
+Status: the finite tool-contract omission is repaired, but the overall formal method is **not accepted yet**. Converter source confirms velocity at frame `t` uses position at `t+1`; an 82nd derivative-guard frame could repair terminal velocity, but `update_summaries` over all 82 frames could also change eligibility. Summaries must be defined against the registered 81-frame window and target-ID invariance tested. Per-target map crop containment, semantic identity/topology, and processed-tensor coverage also remain to be defined and verified. This is not permission to regenerate the formal dataset or change the registered population.
+
+Additional evidence files: `acceptance_revision_audit/ANCHOR_ACCEPTANCE_REVISION_AUDIT_2026-10-23.md`, `UNITRAJ_OVERLAP_SUMMARY_CONTRACT_TEST.json`, `compare_overlap_unitraj.py`, and `SHA256SUMS.txt`.
+
+Backward-velocity adapter evidence: `backward_velocity_adapter_v0_1` contains the adapter source, bounded runner, unit tests, 30-scenario result, report, and deviation draft. The actual-`dt` 81-frame backward-difference adapter passed the finite conversion regression for 30/30 fixed trial scenes (15 overlap plus 15 stress), with 3/3 unit tests passing. This is **not** proof that real model history tensors are free of future perturbation or that per-target map containment passes; the two corresponding scripts are only prepared and were not run on the server. The 82-frame proposal is withdrawn. The 81-frame actual-`dt` backward-difference direction has user support, but the formal population and configuration remain unfrozen.
+
+Key files: `backward_velocity_adapter_v0_1/ANCHOR_BACKWARD_VELOCITY_ADAPTER_REPORT_2026-10-23.md`, `anchor_backward_velocity_adapter.py`, `run_anchor_81_backward_trial.py`, `test_anchor_backward_velocity_adapter.py`, `anchor_backward_trial_result.json`, and `ANCHOR_BACKWARD_VELOCITY_DEVIATION_DRAFT_V0_1.md`.
+
+## 2. Native UniTraj HDF5 CPU baseline
+
+Directory: `D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\native_h5_baseline`
+
+Verified state from local execution evidence:
+
+- 96 source scenarios processed into 1,334 native target samples.
+- Fixed timed-read manifest contains 1,024 samples.
+- Three native HDF5 files; cache tree logical size 914,648,715 bytes and allocated size 914,673,664 bytes (about 914.65 MB decimal).
+- Advisory-cold runs: 136.71, 129.43, and 142.51 samples/s.
+- Repeat runs: 496.62, 503.78, and 496.95 samples/s.
+
+This is a CPU-only, small-scale, concentrated-file native-layout baseline. `POSIX_FADV_DONTNEED` is advisory, so “cold” is not proven. These rates are not a GPU benchmark and must not be converted directly into a model-training duration.
+
+Key files:
+
+- `ANCHOR_81_AND_H5_EXECUTION_ADDENDUM_2026-10-23.md` — combined supplemental report.
+- `execution_results/reports/writer_complete.json` — writer counts, HDF5 layout and sizes.
+- `execution_results/reports/benchmark_complete.json` — three read pairs.
+- `execution_results/reports/reads/pair_01_cold_request.json`
+- `execution_results/reports/reads/pair_01_repeat.json`
+- `execution_results/reports/reads/pair_02_cold_request.json`
+- `execution_results/reports/reads/pair_02_repeat.json`
+- `execution_results/reports/reads/pair_03_cold_request.json`
+- `execution_results/reports/reads/pair_03_repeat.json`
+- `execution_results/manifests/fixed_read_manifest.json`
+- `execution_results/manifests/resolved_source_manifest.json`
+- `native_h5_baseline.py` and `native_h5_baseline_executed_namespace_loader.py` — reviewed harness and executed namespace-loader variant.
+- `autobot_native_config.json`, `engineering_input_manifest.json`, `EXECUTION_PLAN.md`.
+- `SHA256SUMS_EXECUTION.txt` — execution evidence checksums.
+
+## 3. Future16 donor reuse audit
+
+Directory: `D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\donor_audit`
+
+Verified state: **HOLD**. The local call path supports that labels are not directly passed into the donor observation, but the complete donor training/validation/tuning/checkpoint-selection identities are unavailable. Confirmation overlap therefore cannot be excluded.
+
+Files:
+
+- `FUTURE16_DONOR_REUSE_AUDIT_2026-10-23.md`
+- `FUTURE16_DONOR_REUSE_AUDIT_SHA256SUMS_2026-10-23.txt`
+
+## 4. Bounded local archive and revision history
+
+Directory: `D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\archive_snapshot_2026-10-23`
+
+Primary navigation and controls:
+
+- `ARCHIVE_INDEX_V2.md` — latest archive index, including authoritative log links.
+- `ARCHIVE_SUPPLEMENT_MANIFEST.json` — rev3/rev4/rev4_final2 revision-history manifest.
+- `ARCHIVE_SUPPLEMENT_SHA256.txt` — 138 revision-history file checksums.
+- `ARCHIVE_SUPPLEMENT_CONTROL_SHA256.txt` — hashes for V2 index/manifest/list.
+- `ARCHIVE_INDEX.md`, `ARCHIVE_MANIFEST.json`, `ARCHIVED_FILES_SHA256.txt`, `ARCHIVE_CONTROL_SHA256.txt` — preserved first snapshot controls.
+- `SUPPLEMENT_REVISION_HISTORY_2026-10-23` — version-specific source/report/test history; temporary test trees, pycache, model data and caches are excluded.
+
+## 5. Training-budget and clean-donor candidate design
+
+Directory: `D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\policy_design`
+
+- `TRAINING_BUDGET_AND_CLEAN_DONOR_CANDIDATE_2026-10-23.md`
+- `TRAINING_BUDGET_AND_CLEAN_DONOR_CANDIDATE_2026-10-23.sha256`
+- `INTERNAL_MILESTONES_2026-10-23.md` — conditional Taipei-date early-warning milestones, not schedule promises or execution authorization.
+- `INTERNAL_MILESTONES_2026-10-23.sha256`
+- `INTERNAL_MILESTONES_V2_2026-10-23.md` and its `.sha256` �� interpretation correction: predictor selection uses train-internal grouped validation; deterministic CV is the default motion16 candidate; learned donor is optional rather than a default blocker. The previous milestone file remains preserved as history.
+- `TRAINING_BUDGET_AND_DETERMINISTIC_MOTION16_CANDIDATE_V2_2026-10-23.md` — V2 candidate: independent fully scheduled traversal-budget runs, train-internal selection, and deterministic CV motion16 before any learned donor.
+- `TRAINING_BUDGET_AND_DETERMINISTIC_MOTION16_CANDIDATE_V2_2026-10-23.sha256`
+
+Status: **candidate, not frozen and not executed**. It proposes exposure/traversal-based finite learning curves, train-only donor fitting and train-OOF descriptors while retaining the old donor HOLD. It does not authorize GPU use, training, new hyperparameters or a protocol change.
+
+## 6. GPU occupancy evidence (ongoing collection)
+
+Directory: `D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\server_audits\gpu_occupancy`
+
+Verified current snapshot:
+
+- Eight samples are present.
+- Latest included server time is `2026-10-23T04:16:02Z` (slot 7).
+- The collector status is `running`; the planned 72-hour collection has not completed.
+- The latest sample was not an idle candidate under the predefined rule.
+
+Files: `GPU_SNAPSHOT_REPORT_2026-10-23.md`, `launch_receipt.json`, `metadata.json`, `samples.jsonl`, `status.json`, and `SHA256SUMS.txt`.
+
+This is interim evidence only and must not be described as the final three-day GPU availability statistic.
+
+## 7. Ongoing or unresolved evidence
+
+- **Anchor acceptance:** the missing-summary tool omission is fixed and 15/15 multi-target preprocessing succeeds after the real writer call. Formal acceptance still awaits the 81-frame population/summary rule, derivative-guard decision, and per-target map validation.
+- **Backward-velocity acceptance:** 30/30 finite conversion regression passed, but real-model history-tensor perturbation and per-target map-containment checks have not run. The 82-frame proposal is withdrawn; 81-frame actual-`dt` backward difference is directionally approved but not formally frozen.
+- **Future16 donor:** HOLD until complete donor training identities and split isolation are established.
+- **GPU collection:** eight samples are archived, but the planned 72-hour statistic remains ongoing.
+
+## 8. Authoritative logs (links only)
+
+- Research log: https://docs.google.com/document/d/13OvjsBpRcafXCryYniaprs05XfaFgGQOw8pL8etjHjk/edit — latest verified additions include §39 stop/coverage and §38 second-round mode results.
+- Data log: https://docs.google.com/document/d/1jdg-eRN-tp7-cEwqMXCtAbfDXeORJulXuwrO9g5VHjA/edit — latest verified additions include 2026-10-23 stop acceptance and V3/V4 records.
+
+The corresponding `DELIVERY_INDEX_2026-10-23_SHA256.txt` hashes this index and each key file listed above. Existing per-directory checksum manifests remain the authoritative exhaustive lists for their directories.

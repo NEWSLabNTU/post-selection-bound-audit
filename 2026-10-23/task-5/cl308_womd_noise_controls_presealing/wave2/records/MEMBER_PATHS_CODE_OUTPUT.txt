@@ -1,0 +1,225 @@
+script show_paths_code.py sha256 before c1e8c97cc36df4e30a0940c14260a50250047ad01a3ad62b34bb951a9239a5f2
+runner sha256 5ce01e6c6811fce6c611dfc841c47e14871324622748af76e780fe31f86669b6
+start 2026-11-22 16:48:32 +0800
+===== output
+## cl308_womd_noise_controls_presealing/wave1/code/cl308_common.py 7704c4ad89f2a63edbba22792ef21d18c709abfce561bd731e9f6d8583947faa
+ 192 def write_new(path, data):
+ 193     """Private temp file, flush + fsync, atomic rename on the same filesystem; refuses to overwrite."""
+ 194     if os.path.exists(path):
+ 195         raise Stop('refusing to overwrite %s' % path)
+ 196     tmp = path + '.part'
+ 197     if os.path.exists(tmp):
+ 198         os.remove(tmp)                       # an orphan private temp file of this task's own writer
+ 199     with open(tmp, 'xb') as f:
+ 200         f.write(data)
+ 201         f.flush()
+ 202         os.fsync(f.fileno())
+ 203     os.rename(tmp, path)
+ 204     return sha256_bytes(data)
+ 205 
+ 207 def write_json_new(path, obj):
+ 208     return write_new(path, (json.dumps(obj, indent=1, sort_keys=True, default=str) + '\n').encode('utf-8'))
+ 209 
+ 210 
+## cl308_womd_noise_controls_presealing/wave1/code/cl308_consumer.py 2a59b539503ee48a7c54b2dd6d8ab9218bb85adb8f2361ae955759a15f04a6dd
+  23 def accept(seed, gates_dir, data_dir):
+  24     seal = json.load(open(os.path.join(gates_dir, 'SEED_SEAL_%s.json' % seed), encoding='utf-8'))
+  25     man = os.path.join(gates_dir, 'SEED_MANIFEST_%s.jsonl' % seed)
+  26     fails = []
+  27 
+  28     def fail(msg):
+  29         if len(fails) < 50:
+  30             fails.append(msg)
+  31 
+  32     if not seal.get('passed') or C.sha256_file(man) != seal['manifest_sha256']:
+  33         fail('seal record / manifest digest')
+  34     imap_p = os.path.join(C.WORK, 'gates', 'IDENTITY_MAP.jsonl')
+  35     if seal.get('identity_map_sha256') and C.sha256_file(imap_p) != seal['identity_map_sha256']:
+  36         fail('identity map digest')
+  37     imap = {}
+  38     for line in open(imap_p, encoding='utf-8'):
+  39         x = json.loads(line)
+  40         imap[x['scenario_id']] = x
+  41     for name, digest in C.LEDGER_SHA[seed].items():          # original references mounted by digest
+  42         if C.sha256_file(os.path.join(C.ledger_dir(seed), name)) != digest:
+  43             fail('formal ledger %s digest' % name)
+  44     lines = [json.loads(l) for l in open(man, encoding='utf-8')]
+  45     by_part = collections.defaultdict(list)
+  46     for l in lines:
+  47         by_part[(l['method'], l['a'])].append(l)
+  48     out = {}
+  49     for method, ai in C.PARTITIONS:
+  50         part = by_part.get((method, ai), [])
+  51         st = collections.Counter()
+  52         kinds = [l['kind'] for l in part if l['kind'] != 'shard']
+  53         if sorted(kinds) != ['HEADER.json', 'INDEX.jsonl', 'LAUNCHES.jsonl', 'RUNS.jsonl']:
+  54             fail('%s %d metadata files %s' % (method, ai, kinds))
+  55         idx_line = [l for l in part if l['kind'] == 'INDEX.jsonl'][0]
+  56         idx_bytes = open(os.path.join(data_dir, idx_line['path']), 'rb').read()
+  57         if C.sha256_bytes(idx_bytes) != idx_line['sha256']:
+  58             fail('%s %d index digest' % (method, ai))
+  59         index = [json.loads(x) for x in idx_bytes.decode('utf-8').splitlines() if x.strip()]
+  60         shards = {l['scenario_id']: l for l in part if l['kind'] == 'shard'}
+  61         if [r['scenario_id'] for r in index] != sorted(imap, key=lambda s: imap[s]['w']):
+  62             fail('%s %d index order / coverage' % (method, ai))
+  63         for r in index:
+  64             sid = r['scenario_id']
+  65             x = imap[sid]
+  66             k, L = x['k'], x['L']
+  67             n = (1 + k + k * L) if method == 'N2' else k * L
+  68             if r['n_rows'] != n or r['w'] != x['w']:
+  69                 fail('%s %d %s counts' % (method, ai, sid))
+  70                 continue
+  71             if n == 0:
+  72                 st['zero_count_support'] += 1
+  73                 if sid in shards:
+  74                     fail('%s %d %s zero-count window has a shard' % (method, ai, sid))
+  75                 continue
+  76             l = shards.get(sid)
+  77             if l is None:
+  78                 fail('%s %d %s missing shard' % (method, ai, sid))
+  79                 continue
+  80             data = open(os.path.join(data_dir, l['path']), 'rb').read()
+  81             if len(data) != l['bytes'] or C.sha256_bytes(data) != l['sha256'] or l['sha256'] != r['sha256']:
+  82                 fail('%s %d %s shard digest' % (method, ai, sid))
+  83                 continue
+  84             arr = _load_npz(data)
+  85             if arr['traj'].shape != (n, 6, 30, 2) or arr['traj'].dtype != np.float32 or \
+  86                     arr['probs'].dtype != np.float32 or arr['top1'].dtype != np.int16:
+  87                 fail('%s %d %s dtype / shape' % (method, ai, sid))
+  88             st['rows'] += n
+  89             st['files'] += 1
+  90             if method == 'N2':
+  91                 keys = list(zip(arr['a_type'].tolist(), arr['o_slot'].tolist(), arr['i_index'].tolist()))
+  92                 if keys != R.ref_actions(x['slot_ids'], x['cand_ids']):
+  93                     fail('%s %d %s keys' % (method, ai, sid))
+  94                 for t_, o, i in keys:
+  95                     st['kind_%d' % t_] += 1
+  96                     if t_ == 2:                        # outgoing / incoming Track IDs recoverable
+  97                         if x['slot_ids'][o] is None or x['cand_ids'][i] in x['slot_ids']:
+  98                             fail('%s %d %s identity join' % (method, ai, sid))
+  99                 if keys[0] != (0, -1, -1):
+ 100                     fail('%s %d %s native row is not first' % (method, ai, sid))
+ 101             else:
+ 102                 q = np.arange(n)
+ 103                 o, rr = q // L + 1, q % L
+ 104                 if method == 'N1' and (o.max() != k or rr.max() != L - 1):
+ 105                     fail('%s %d %s (o, r) recovery' % (method, ai, sid))
+ 106                 m = R.ref_prefix_mask(method, k, L)
+ 107                 if m is not None:
+ 108                     st['aligned_rows'] += int(m.sum())
+ 109                     st['aligned_windows'] += 1
+ 110         exp_rows = C.EXPECT['n2_actions'] if method == 'N2' else C.EXPECT['sum_kL']
+ 111         ok = st['rows'] == exp_rows and st['zero_count_support'] == (0 if method == 'N2' else C.EXPECT['zero_draw_windows'])
+ 112         if method == 'N2':
+ 113             ok = ok and st['kind_0'] == C.EXPECT['windows'] and st['kind_1'] == C.EXPECT['sum_k'] and st['kind_2'] == C.EXPECT['sum_kL']
+ 114         else:
+ 115             ok = ok and st['aligned_rows'] == C.EXPECT['aligned_rows'] and st['aligned_windows'] == C.EXPECT['L_ge_32']
+ 116         if not ok:
+ 117             fail('%s %d totals %r' % (method, ai, dict(st)))
+ 118         out['%s|%d' % (method, ai)] = dict(st)
+ 119     return {'seed': seed, 'consumer': 'cl308_consumer.accept', 'manifest_sha256': seal.get('manifest_sha256'),
+ 120             'partitions': out, 'files_listed': len(lines), 'failures': len(fails), 'fail_samples': fails,
+ 121             'checked': C.now(), 'passed': not fails and len(out) == 10}
+## cl436_womd_reader_implementation/code/womdr/noise.py 04893cf42616e07dc81c50da9dc3d6e415b245f96fb5220a57f7ee91c40c8a33
+  94 os.path.realpath(w['cfg']['gates_dir']) == os.path.realpath(os.path.dirname(sp))]
+  98 self.gates, self.data = wave['cfg']['gates_dir'], wave['cfg']['data_dir']
+## cl436_womd_reader_implementation/code/womdr/receipts.py 458b06fa1ab63321b2df452a2af9a51f667c79f14226aa6df0fae993b9fa36d0
+ 300 need = ('gates_dir', 'data_dir', 'code_pin', 'identity_map') + tuple(SEED_FILES.values()) + \
+## cl436_womd_reader_implementation/code/womdr/release.py f3de8ad3142fe4b6be520d7fc45d9ecfe9383bb5251b2b4abd3e3291cfedba4e
+ 283 for d, _, files in os.walk(pkg_root):
+## s62 archive script
+nvidia-smi --query-gpu=index,memory.free --format=csv,noheader
+# CL477 step 1 (plan section 3.1 steps 2-4): archive wave 1.  Copy work/gates -> work/gates_wave1 (byte copy, per-file
+# digest check), copy the three wave-1 seed files -> work/gates_wave1/code_wave1, move the five files the wave-2 stages
+# rewrite -> work/gates_wave1_moved (mv, no delete), rename work/ktest -> work/ktest_wave1, write work/ARCHIVE_WAVE1.json,
+# make gates_wave1 read-only.  Refuses unless the re-listing matches exactly.
+set -u
+T=/home/thsxw/cl131/cl308_womd_noise_w1; W=$T/work; G=$W/gates; S=$W/status; A=$W/gates_wave1; M=$W/gates_wave1_moved
+P=/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python
+date -Ins
+ps -o pid,args -u thsxw --no-headers | grep -E "cl308_(cpu|gpu)|chain.sh" | grep -v grep && { echo "STOP: a cl308 process is running"; exit 3; }
+ls $S | grep -qE "^STOP|^YIELD" && { echo "STOP: STOP / YIELD present"; exit 3; }
+[ -e "$A" ] || [ -e "$M" ] || [ -e "$W/ktest_wave1" ] && { echo "STOP: archive target exists"; exit 3; }
+$P -I - <<'PY' || exit 3
+import hashlib, json, os, sys
+G = '/home/thsxw/cl131/cl308_womd_noise_w1/work/gates'
+exp = {}
+for line in """3723f7f27f3721b7dfb655f2cacdb4ae037806cb2d8e4e48044069da7d332682  ACCEPT_20261006.json
+4da65dcd043aed70c9ec25833b75127c058dc5a4e5aa6d3116c83146387a6a30  CODE_PIN.json
+44d9ee2ddad59aea27d7511bac5bf13a3bd8190b183f8f3530bd74d414dd0048  DENIAL_TEST.json
+e72a4b205066a95b044558896bd3896467f8abe3cbce7280b3057d1f4da4519e  GATE_K.json
+1756636cd3ec506af6a83e27d8c62613b81b484781ea9c254957ca80ab3c74c3  GATE_P.json
+b8aec9547000e72bcaf37c7e3bc86fe240be4c897bfabfaf7b9a24ff913d1659  GATE_PSEUDOTRUTH.json
+284c31d299024dd4f66aae70124673d10c17e7437d59a474255522000f21893b  GATE_ROSTER.json
+ef62b5069c2cea759eb5796aa505025d748a67bb627206bbf1a674742fd774e1  GATE_R_20261006.json
+9128af7907a66a906b1242f37a5c7d9308d2047cfd9b44043ecdbe090d0fb8be  GATE_R_20261007.json
+166b758b2f358db19c37c9049298551f3d9cd81e988227d6b6c0a211e4588623  GATE_T.json
+0d2361457eedee52d757ce74baf70b22a8dd0d9cf563ba99802d4a0bf300207b  GATE_U.json
+e7e710f0d9b55e9ae8e29eb0fc34165cf599f92c61d5874296ca06d478fe3b11  GATE_V_20261006.json
+118c61a3bf8a47e0acc25062c6a435e376a95fb15807885ac5ae506975b0f537  GATE_V_20261007.json
+6dc2126f381c172260e6fb06c16e65d8d0cb97d33aad3693540dcb248bdb7b1b  GUARD_CHANGE_RECORD.json
+844bae602b8460739c72a05308284c06734e75b20baadac2572ddcd060e850b7  IDENTITY_MAP.jsonl
+e42277d414bdad5f22ddefb99653ea752590b45939157eaf2f06ff2baae7ca6f  INSPECT_ROSTER.json
+48dff7403e9a3895604281c71503143367da27a8372b10679c1b86653a67e7d8  SEED_MANIFEST_20261006.jsonl
+7d791fd8919039bde1728613bf69f70fb9d87d47195900a66a7504e5b5686c8f  SEED_SEAL_20261006.json
+f087e25dffaaaad3f718af9aa8b0f529e38c077ee0f85f947e54b6816e0b825d  V_20261006.jsonl
+df414dd389923ed787186841b4fc6116d4de7c34230039f06eb13fb5e52ced11  V_20261007.jsonl""".strip().splitlines():
+    h, n = line.split('  ', 1)
+    exp[n] = h
+want = sorted(list(exp) + ['SEED_MANIFEST_20261007.jsonl', 'SEED_SEAL_20261007.json', 'ACCEPT_20261007.json'])
+have = sorted(os.listdir(G))
+bad = have != want or any(hashlib.sha256(open(os.path.join(G, n), 'rb').read()).hexdigest() != h for n, h in exp.items())
+bad = bad or not all(json.load(open(os.path.join(G, n))).get('passed') is True for n in ('SEED_SEAL_20261007.json', 'ACCEPT_20261007.json'))
+print('re-listing', 'MISMATCH' if bad else 'MATCH')
+sys.exit(1 if bad else 0)
+PY
+mkdir "$A" "$A/code_wave1" "$M"
+cp -p $G/* "$A/"
+cp -p $T/code/cl308_common.py $T/code/cl308_config.json $T/code/sandbox.sh "$A/code_wave1/"
+for f in GATE_ROSTER.json IDENTITY_MAP.jsonl GATE_K.json GATE_PSEUDOTRUTH.json CODE_PIN.json; do mv "$G/$f" "$M/$f"; done
+mv "$W/ktest" "$W/ktest_wave1"
+$P -I - <<'PY' || exit 3
+import hashlib, json, os, time
+W = '/home/thsxw/cl131/cl308_womd_noise_w1/work'
+h = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest()
+A, M, G = W + '/gates_wave1', W + '/gates_wave1_moved', W + '/gates'
+rows, ok = [], True
+for n in sorted(os.listdir(A)):
+    p = os.path.join(A, n)
+    if os.path.isdir(p):
+        continue
+    src = os.path.join(G, n) if os.path.exists(os.path.join(G, n)) else os.path.join(M, n)
+    a, s = h(p), h(src)
+    rows.append({'file': n, 'archived_sha256': a, 'source': os.path.relpath(src, W), 'source_sha256': s, 'equal': a == s,
+                 'bytes': os.path.getsize(p)})
+    ok = ok and a == s
+code = {f: h(A + '/code_wave1/' + f) for f in ('cl308_common.py', 'cl308_config.json', 'sandbox.sh')}
+pinned = {'cl308_common.py': '7704c4ad89f2a63edbba22792ef21d18c709abfce561bd731e9f6d8583947faa',
+          'cl308_config.json': 'e713eff6c7cceb4bf08a84ecca01d1dd757ceab3513f3157a4b10de6c2a20cb7',
+          'sandbox.sh': '83e468adb4dc21057428fcb3cee2f118747cd763aecee78c40bdf2f7fba708d0'}
+ok = ok and code == pinned
+moved = {n: h(os.path.join(M, n)) for n in sorted(os.listdir(M))}
+rec = {'record': 'CL308 wave-1 archive before wave 2 (dispatch CL477 95765d1a...; plan WAVE2_RUN_PLAN.md 0dfcb4ea... section 3.1)',
+       'time': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'gates_wave1': rows, 'code_wave1': code, 'code_wave1_equals_wave1_pin': code == pinned,
+       'moved_to_gates_wave1_moved': moved, 'ktest_renamed': 'work/ktest -> work/ktest_wave1',
+       'remaining_in_gates': sorted(os.listdir(G)), 'all_equal': ok}
+fd = os.open(W + '/ARCHIVE_WAVE1.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
+os.write(fd, (json.dumps(rec, indent=1, sort_keys=True) + '\n').encode()); os.fsync(fd); os.close(fd)
+print('archive files', len(rows), 'all_equal', ok, 'code_wave1 == pin', code == pinned)
+print('ARCHIVE_WAVE1', h(W + '/ARCHIVE_WAVE1.json'))
+import sys; sys.exit(0 if ok else 1)
+PY
+chmod -R a-w "$A"
+echo "$(date -Ins) CL477 step 1: wave-1 gates archived to work/gates_wave1 (read-only), five files moved to work/gates_wave1_moved, ktest -> ktest_wave1" >> $S/stages.log
+ls -la "$A" | head -5; ls "$M"; ls $G; du -sb $W/ktest_wave1
+date -Ins
+echo === end
+
+## ARCHIVE_WAVE1.json 034c80588aa1608846393d0f7016ae79dca715e560524242d7ed9d4e693099bc
+keys ['all_equal', 'code_wave1', 'code_wave1_equals_wave1_pin', 'gates_wave1', 'ktest_renamed', 'moved_to_gates_wave1_moved', 'record', 'remaining_in_gates', 'time']
+   ,  "code_wave1_equals_wave1_pin": true,  "gates_wave1": [   {    "archived_sha256": "3723f7f27f3721b7dfb655f2cacdb4ae037806cb2d8e4e48044069da7d332682",    "bytes": 1712,    "equal": true,    "file": "ACCEPT_20261006.json",    "source": "gates/ACCEPT_20261006.json",    "source_sha256": "3723f7f27f3721b7dfb655f2cacdb4ae037806cb2d8e4e48044069da7d332682"   },   {    "archived_sha256": "0b1efe94c24a2d5d62266100865dbc
+   ates_wave1": [   {    "archived_sha256": "3723f7f27f3721b7dfb655f2cacdb4ae037806cb2d8e4e48044069da7d332682",    "bytes": 1712,    "equal": true,    "file": "ACCEPT_20261006.json",    "source": "gates/ACCEPT_20261006.json",    "source_sha256": "3723f7f27f3721b7dfb655f2cacdb4ae037806cb2d8e4e48044069da7d332682"   },   {    "archived_sha256": "0b1efe94c24a2d5d62266100865dbc04dfbb96eecca93d03cb69cb8139b59d6f",    "by
+   08284c06734e75b20baadac2572ddcd060e850b7"  },  "record": "CL308 wave-1 archive before wave 2 (dispatch CL477 95765d1a...; plan WAVE2_RUN_PLAN.md 0dfcb4ea... section 3.1)",  "remaining_in_gates": [   "ACCEPT_20261006.json",   "ACCEPT_20261007.json",   "DENIAL_TEST.json",   "GATE_P.json",   "GATE_R_20261006.json",   "GATE_R_20261007.json",   "GATE_T.json",   "GATE_U.json",   "GATE_V_20261006.json",   "GATE_V_20261
+===== end rc 0 2026-11-22 16:48:33 +0800
+script sha256 after c1e8c97cc36df4e30a0940c14260a50250047ad01a3ad62b34bb951a9239a5f2

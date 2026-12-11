@@ -1,0 +1,4 @@
+A cd rehearsal_relay_r3_v2/src &&  tar -cf - 00000 | tee >(sha256sum | cut -c1-64 >&2); wait
+B G=$(python -I -B D:/Codex/2026-10-23/task-5/cl992_wayformer_womd_training_package/s3_exec/phase_b/scripts/s3_throttle_r3.py gate --proc rehearsal_relay_r3_v2/proc 2>&1); case "$G" in *'"running": false'*) ;; *'"running": true'*) echo GATE_HOLD; exit 9;; *) echo GATE_ERROR; exit 10;; esac; mkdir -p rehearsal_relay_r3_v2/dst/.staging && mkdir rehearsal_relay_r3_v2/dst/.staging/00000.a1 && tee >(sha256sum | cut -c1-64 > rehearsal_relay_r3_v2/dst/.staging/00000.a1.sha) |  tar -C rehearsal_relay_r3_v2/dst/.staging/00000.a1 -xf -; r=${PIPESTATUS[*]}; sleep 1; echo $(cat rehearsal_relay_r3_v2/dst/.staging/00000.a1.sha) $r
+T 2026-12-07T05:26:52+08:00
+M test ! -e rehearsal_relay_r3_v2/dst/00000 && mv rehearsal_relay_r3_v2/dst/.staging/00000.a1/00000 rehearsal_relay_r3_v2/dst/00000

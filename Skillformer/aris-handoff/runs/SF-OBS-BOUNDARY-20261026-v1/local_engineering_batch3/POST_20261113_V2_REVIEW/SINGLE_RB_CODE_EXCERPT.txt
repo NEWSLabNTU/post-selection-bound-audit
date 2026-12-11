@@ -1,0 +1,168 @@
+# a4_action_common_v24.py (sha 166932ddca429812e8bab14e100928aa685c94896114f15ce43e9a57209b532c), lines 837-886
+  837  def check_rerun_approval(record, plan, plan_sha, *, at=None):
+  838      """The single validator of the per-rerun user approval, used by the executor, the gate, the runner and the
+  839      monitor: the exact action set and its plan SHAs, bound to run, reservation and manifest; the reply equal to the
+  840      token of the exact request body; the review response and its request record pinned and named in that body,
+  841      the review a strict PASS covering every plan; request and reply times."""
+  842      if isinstance(record, dict) and record.get("schema") == BATCH_MEMBER_SCHEMA:  # amendment v5.2
+  843          return check_batch_member(record, plan, plan_sha, at=at)
+  844      exact(record, {"schema", "run_id", "k", "manifest_sha256", "plan_sha256", "request_verbatim",
+  845                     "user_reply_verbatim", "requested_at_utc", "replied_at_utc", "review_response", "review_request",
+  846                     "reviewer"}, "rerun approval")
+  847      require(record["schema"] == RERUN_APPROVAL_SCHEMA and valid_sha(record["manifest_sha256"]), "rerun approval differs")
+  848      shas = record["plan_sha256"]
+  849      require(isinstance(shas, dict) and set(shas) <= set(ACTION_KEYS) and {"launch", "readback1", "readback2",
+  850                                                                              "readback3"} <= set(shas)
+  851              and all(valid_sha(v) for v in shas.values()), "the approval must name the launch and its three readbacks")
+  852      key = action_key(plan)
+  853      require(shas.get(key) == plan_sha, "the approval names another plan for %s" % key)
+  854      if key == "upload":
+  855          launch_plan = None
+  856      elif key == "launch":
+  857          launch_plan = plan
+  858      else:
+  859          launch_plan = json_pin(plan["payload"]["target_plan"])
+  860          require(plan["payload"]["target_plan_sha256"] == shas["launch"], "readback targets another launch plan")
+  861      if launch_plan is not None:
+  862          identity = task_entry_identity(launch_plan["entry"])
+  863          require(identity["run_id"] == record["run_id"] and identity["k"] == record["k"]
+  864                  and launch_plan["payload"]["manifest"]["sha256"] == record["manifest_sha256"],
+  865                  "the approval binds another run, reservation or manifest")
+  866      text = record["request_verbatim"]
+  867      body = approval_body(text)
+  868      token = approval_token(body)
+  869      review_raw = read_pin(record["review_response"])
+  870      request_raw = read_pin(record["review_request"])
+  871      require(all(v in body for v in shas.values()) and record["manifest_sha256"] in body
+  872              and record["review_response"]["sha256"] in body and record["review_request"]["sha256"] in body
+  873              and token in text.split(APPROVAL_MARKER)[1],
+  874              "the approval request body does not name these plans, the manifest and the review, or lacks the token")
+  875      for scope in (SIGNAL_SCOPE, UNKNOWN_SCOPE, PROC_SCOPE, RERUN_EVIDENCE_SCOPE, MONITOR_SCOPE):
+  876          require(scope in body, "the approval request lacks a required scope")
+  877      reply = record["user_reply_verbatim"].strip().rstrip("。.!！ ")
+  878      require(reply == token, "the reply is not the affirmative token %r" % token)
+  879      asked, replied = instant(record["requested_at_utc"]), instant(record["replied_at_utc"])
+  880      require(asked < replied <= (at or now()), "request and reply times differ")
+  881      require(review_passes(review_raw), "per-action review is not a strict PASS")
+  882      require(reviewed_request(review_raw) == record["review_request"]["sha256"],
+  883              "the review response names another request record than the one this approval pins")  # round 3 item 3
+  884      covered = json.loads(request_raw)["files"]
+  885      require(all(v in covered.values() for v in shas.values()), "the review does not cover every approved plan")
+  886      require(isinstance(record["reviewer"], str) and record["reviewer"].strip(), "reviewer identity missing")
+
+# execute_delegated_action_v14.py (sha 5c2e78d106f0043d3e67acca7a1545f655815229df128dcf29919502ac25fa66), lines 636-700
+  636          ex.refuse("inputs", "the live policy accepts only real probes under SERVER_PROBES, real VPN checks under "
+  637                              "VPN_CHECKS and real clock entries under CLOCK_GENERIC_V1")
+  638      bindings = ctx["bindings"]
+  639      approval_path, window_path = (bindings / RERUN_APPROVAL).resolve(), (bindings / WINDOW_FILE).resolve()
+  640      record_raw = guarded(ex, "approval_record", lambda: approval_path.read_bytes())
+  641      window_raw = guarded(ex, "window", lambda: window_path.read_bytes())
+  642      rerun = guarded(ex, "approval_record", lambda: c.check_rerun_approval(json.loads(record_raw), plan, plan_pin["sha256"]))
+  643      window = guarded(ex, "window", lambda: json.loads(window_raw))
+  644      guarded(ex, "review", lambda: c.require(
+  645          Path(review_path).resolve() == Path(rerun["review_response"]["path"]).resolve()
+  646          and c.sha(review_path) == rerun["review_response"]["sha256"], "review differs from the approval's review pin"))
+  647      records = guarded(ex, "coexistence", lambda: coexistence_records(window, bindings))
+  648      manifest_pin = plan["payload"].get("manifest") if plan["action"] == "task-launch" else None
+  649      required = {str(Path(__file__).resolve()): c.sha(__file__), request_pin["path"]: request_pin["sha256"],
+  650                  plan_pin["path"]: plan_pin["sha256"], str(window_path): digest(window_raw),
+  651                  **{str(path.resolve()): c.sha(path) for path in (GATE, RUNNER)},
+  652                  **{item[key]["path"]: item[key]["sha256"] for item in records.values() for key in ("decision", "reply")}}
+  653      if manifest_pin is not None:
+  654          manifest = guarded(ex, "manifest", lambda: c.json_pin(manifest_pin))
+  655          required.update({manifest_pin["path"]: manifest_pin["sha256"],
+  656                           manifest["amended_state"]["path"]: manifest["amended_state"]["sha256"]})
+  657      if rerun.get("batch_spec") is not None:  # amendment v5.2: a batch member
+  658          guarded(ex, "window", lambda: c.check_batch_window(rerun["batch_spec"], digest(window_raw), records))
+  659          required = {rerun["spec"]["path"]: rerun["spec"]["sha256"]}
+  660      review = guarded(ex, "review", lambda: check_review(review_path, required, rerun["review_request"]))
+  661      ex.note("review", "OK", review=review, plan=plan_pin, approval_record=pin(approval_path))
+  662      if os.path.lexists(ctx["claim"]):  # checked before any input is claimed; the exclusive create below is the guard
+  663          ex.refuse("init_claim", "init was already claimed for this entry (%s); no second init, ever" % ctx["claim"])
+  664      gpu_needed = 10240 if plan["action"] == "task-launch" else None  # launch only with cap + margin free
+  665      folder = guarded(ex, "probe", lambda: input_dir(probe_root, probe_label, "probe"))
+  666      vfolder = guarded(ex, "vpn", lambda: input_dir(vpn_root, vpn_label, "VPN check"))
+  667      cfolder = guarded(ex, "clock", lambda: input_dir(ctx["clock_root"], ctx["clock_label"], "clock"))
+  668      if rerun.get("batch_spec") is not None:  # amendment v5.2 [R3-1]: the member's fixed call slots
+  669          import batch_call_v1 as batch_call
+  670          guarded(ex, "batch_calls", lambda: (
+  671              batch_call.check_evidence(bindings, plan_pin, "probe", probe_label, folder / "PROBE.json", ctx["calls_root"]),
+  672              batch_call.check_evidence(bindings, plan_pin, "clock", ctx["clock_label"], cfolder / "CLOCK_RECORD.json",
+  673                                        ctx["calls_root"])))
+  674      for path, kind in ((folder, "probe"), (vfolder, "vpn"), (cfolder, "clock")):
+  675          if (path / "USED_BY.json").exists():
+  676              ex.refuse(kind, "%s already used by another action (single use)" % kind)
+  677      own_root = None
+  678      if plan["action"] == "task-readback":  # only the authorized target's own tree, by verified identity (round 2)
+  679          target_plan = c.json_pin(plan["payload"]["target_plan"])
+  680          launch_result = (c.read_policy(policy_path)[0].get(plan["payload"]["target_entry"]) or {}).get("launch_result")
+  681          own_root = {"identity": c.action_kind(plan)[1][0],
+  682                      "spec_sha": target_plan["payload"]["files"]["task_spec.json"]["sha256"],
+  683                      "launch_sha": (launch_result or {}).get("launch_sha256")}
+  684      record, finished, summary, inspection = guarded(ex, "probe", lambda: check_probe(folder, probe_label, gpu_needed,
+  685                                                                                      True, own_root))
+  686      probe_stdout = (folder / "stdout.txt").read_bytes()
+  687      processes = coexist.classify(*coexist.parse_rows(probe_stdout.decode("utf-8", "strict")))  # same as the gate's
+  688      monitor_pin, monitor_not_before = None, None
+  689      if plan["action"] == "task-readback":
+  690          monitor_pin, monitor_not_before = guarded(ex, "monitor", lambda: monitor_evidence(ctx, plan))
+  691      vpn_record, observed, vpn_pin = guarded(ex, "vpn", lambda: check_vpn(vfolder, vpn_label))
+  692      ctx.update(probe_finished=finished, vpn_observed=observed)
+  693      fresh(ex, ctx, "before_init")
+  694      claim = canonical({"entry": plan["entry"], "at_utc": now().isoformat(), "out": str(ex.out)})
+  695      for path, kind in ((folder, "probe_claim"), (vfolder, "vpn_claim"), (cfolder, "clock_claim")):
+  696          guarded(ex, kind, lambda path=path: new_file(path / "USED_BY.json", claim))
+  697      ex.note("inputs", "OK", probe_label=probe_label, probe_summary={k: v for k, v in summary.items() if k != "rows"},
+  698              inspection=inspection, vpn_label=vpn_label, vpn_escalated_call=vpn_record["escalated_call"],
+  699              vpn_evidence=vpn_pin, other_mainline=processes)
+  700  
+
+# execute_delegated_action_v14.py (sha 5c2e78d106f0043d3e67acca7a1545f655815229df128dcf29919502ac25fa66), lines 803-818
+  803  def monitor_evidence(ctx, plan):
+  804      """The monitor record timing this readback (design §5.2; round 2 item 6). `_r1` may go without one after the
+  805      launch window has ended (validate_approval's readback_timing decides); otherwise the record must be the exact
+  806      monitor of this task after the policy-pinned predecessor finished, showing its own state."""
+  807      identity, index = c.action_kind(plan)[1]
+  808      if ctx["monitor_label"] is None:
+  809          c.require(index == 1, "_r2 and _r3 need --monitor <label>")
+  810          return None, None
+  811      c.require(c.vpn_label_ok(ctx["monitor_label"]), "monitor label differs")
+  812      policy, _ = c.read_policy(ctx["policy_path"])
+  813      before = identity["entry"] if index == 1 else identity["readbacks"][index - 2]
+  814      summary = c.predecessor_summary(policy, before, ctx["record"].parent.parent)
+  815      not_before = utc(summary["local_finished_at"])
+  816      folder = ctx["monitor_root"] / identity["entry"] / ctx["monitor_label"]
+  817      c.check_monitor(folder, identity, not_before, utcnow(), policy[identity["entry"]]["task_marker"])
+  818      return pin(folder / "MONITOR.json"), not_before.isoformat()
+
+# RERUN_BATCH_APPROVAL_DESIGN_V4.md (sha 237cd367af27352b4c2699786832934f542829e1ec1a4cc8683da87b13134121), lines 168-191 (section 3.7)
+  168  4. Claims the call's fixed slot [R3-1]. The slot is `(action entry, attempt number 1, kind)`, in the fixed production ledger `BATCH_CALLS/` of this profile:
+  169     - The folder is `BATCH_CALLS/<plan entry>/a1_<kind>/`, created with exclusive creation.
+  170     - The plan entry is the one §3.5 rebuilt from the member's (run, k): the launch entry, the readback entry `<task>_r<i>`, or the bundle entry for item 1's upload. So the label, the bindings folder and the member file's path cannot change the slot.
+  171     - Each action invocation has attempt number 1 (the approval schema fixes `attempt_number == 1`). Distinct actions keep their own slots.
+  172     - `CALL.json` holds: schema, slot, kind, label, action key, entry; member pin, plan pin, batch approval pin; `authorized_at_utc` and the derived validity (audit).
+  173     - An existing slot folder refuses, whatever its state. Concurrent claims race on the exclusive creation, and exactly one wins.
+  174     - The production entry point always uses the fixed ledger. Only a test entry point takes another ledger, and it refuses the real tools (they must be injected), as with the monitor's `test_main`.
+  175  5. Immediately before invoking the tool, reads the clock again and requires `batch_call_window`. If this fails, it writes `RESULT.json` with `called: false`, and the tool is never invoked. The slot stays used.
+  176  6. Invokes the tool's `main(label)` in-process (tests inject the SSH runner). It then writes `RESULT.json` with `called: true`, the tool's exit code (or the error), and the SHA of the record the tool wrote (`PROBE.json` or `CLOCK_RECORD.json`).
+  177  
+  178  **Failed or uncertain calls [R3-1].** A slot is never released or replaced:
+  179  - a failed, timed-out or uncertain call keeps its slot (with `RESULT.json` missing if the wrapper itself was interrupted);
+  180  - the wrapper never retries.
+  181  
+  182  A second probe or clock measurement for the same action needs an explicitly authorized replacement procedure. This design provides none: that action of that item does not run under the batch, and the next step is reported to the user.
+  183  
+  184  **Executor binding.** For a member, the executor reads the two slots of its own plan entry, `a1_probe` and `a1_clock`, and requires for each, with `batch_call_v1.check_evidence(...)`:
+  185  - the slot exists and its `CALL.json` names the same kind, entry and action key as this plan;
+  186  - the label equals the label the executor was given;
+  187  - the member pin equals the executor's bindings `RERUN_APPROVAL.json` (path and SHA), and the plan pin equals the executor's plan pin;
+  188  - `RESULT.json` says `called: true` and exit 0;
+  189  - the recorded SHA equals the record the executor reads.
+  190  
+  191  The existing `USED_BY.json` single use of probe and clock stays. Probes or clocks made outside the wrapper have no slot and are refused for members. In live mode the executor accepts only the fixed ledger.
+
+# RERUN_BATCH_APPROVAL_DESIGN_V4.md lines 45-48 (actions outside the spec)
+   45     - 用户对这一份规格批准一次，覆盖规格内每一项的上传（仅首次）、启动和三次 readback，以及这些动作所需的只读探针、时钟测量和监控调用。
+   46     - 每一项只在 amended_state 于当时的实时账本上恰好给出 NEXT_ATTEMPT(该 run, 该 k) 时才启动。§3.4 的顺序、"Q 只在 L 出局后决定"、"用尽即停"、选择表和门槛一律不变；规格里的条件项按规则不该跑的，就不跑。
+   47     - k 是预留号。规格以外的任何动作仍须单独的计划、复审和用户批准，包括：同一 run 的更高预留号（单独批准更高的预留号，并不意味着允许另一次可能已经开始的训练）、批次有效期之外的动作和远程调用、规格或已钉代码的任何改变。
+   48  2. **不变：**

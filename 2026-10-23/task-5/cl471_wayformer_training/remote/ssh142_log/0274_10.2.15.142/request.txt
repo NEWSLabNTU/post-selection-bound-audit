@@ -1,0 +1,124 @@
+set -eu
+/usr/bin/nice -n 19 /usr/bin/ionice -c 3 /usr/bin/python3 -ISB - <<'CL812'
+JOB = {'op': 'read', 'previous': {'inode': 147861876, 'offset': 77896391, 'window': [0.38075775699689984, 0.42265838105231524, 0.398973373696208, 0.40423500165343285, 0.4205093691125512, 0.4424018859863281, 0.39528415398672223, 0.36727804504334927, 0.39858209202066064, 0.4435594519600272, 0.37076682318001986, 0.38523994013667107, 0.4294547769241035, 0.4030711962841451, 0.3615627340041101, 0.3637338252738118, 0.3950343928299844, 0.3894674829207361, 0.39189193630591035, 0.3883641567081213, 0.42270450107753277, 0.4093065890483558, 0.38422185461968184, 0.36564631620422006, 0.4296027380041778, 0.39282558113336563, 0.41519985999912024, 0.36070600990206003, 0.4086612253449857, 0.38003715174272656, 0.3842836548574269, 0.4035778781399131, 0.4081505029462278, 0.4007985442876816, 0.38884063996374607, 0.38911636127159, 0.4071630178950727, 0.3881609560921788, 0.40893446700647473, 0.365985756739974, 0.4132569311186671, 0.4169222698546946, 0.4063011729158461, 0.37559164874255657, 0.40242059202864766, 0.4481052360497415, 0.3994328170083463, 0.4132394501939416, 0.3949794718064368, 0.38918816205114126, 0.3838516529649496, 0.3656192752532661, 0.39353062491863966, 0.40640001371502876, 0.42877301294356585, 0.37949127005413175, 0.42778588831424713, 0.38761187298223376, 0.40073806419968605, 0.40391184017062187], 'baseline': 0.39266232028603554, 'threshold': 0.4319285523146391, 'peak': 0.3987777328584343, 'count': 83, 'time': '2026-12-01T00:06:35.048+08:00', 'started': '2026-12-01T00:06:00.327+08:00'}, 'pieces': [('pair_certificate', '266960b1b11821393af6bbea06885e251d563557991b571df7c3851e485c10f2.json', 0, 337258, 337258, 1796010807678584193), ('pair_certificate', '266960b1b11821393af6bbea06885e251d563557991b571df7c3851e485c10f2.npz', 0, 13448354, 13448354, 1796010807578583632), ('pair_certificate', '298784bfb6b5a050c0b127107902a38ff2ffe2903c09db4e63932dc2cc01aaac.json', 0, 591722, 591722, 1796010593605383608), ('pair_certificate', '298784bfb6b5a050c0b127107902a38ff2ffe2903c09db4e63932dc2cc01aaac.npz', 0, 10788490, 23528624, 1796010593449382733)]}
+"""Read-only remote component. A request supplies the previous timing offset and 60 batches."""
+import base64
+import collections
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import statistics
+import time
+import zlib
+from datetime import datetime
+
+BASE = Path('/tmp3/thsxw_wf/cl788')
+FULL = BASE/'full02_20261130_r6/seed_20261006'
+PAIR = BASE/'rehearsal01_20261130_r4/rehearsal'
+ROOTS = dict(pair_formal=PAIR/'formal', pair_certificate=PAIR/'certificate',
+             formal=FULL/'formal', partial=FULL/'certificate_r7_a01/ledger')
+TIMING = Path('/tmp3/thsxw_wf/train/formal-s20261008-v1/runs/38af0583069d4375a18e7f356c61f25f/timing_rank0.jsonl')
+PER_SECOND = 8 * 1024 * 1024
+
+
+def now():
+    return datetime.now().astimezone().isoformat(timespec='milliseconds')
+
+
+class Guard:
+    def __init__(self, previous):
+        self.f = TIMING.open('rb')
+        ino = os.fstat(self.f.fileno()).st_ino
+        if previous is None:
+            self.f.seek(max(0, TIMING.stat().st_size-65536))
+            self.f.readline()
+            rows = list(self.new_rows())
+            self.window = collections.deque((row['batch_s'] for row in rows[-60:]), maxlen=60)
+            assert len(self.window) == 60
+            self.baseline = statistics.median(self.window)
+            self.count, self.peak = 0, self.baseline
+            self.started = now()
+        else:
+            assert ino == previous['inode'] and TIMING.stat().st_size >= previous['offset']
+            self.f.seek(previous['offset'])
+            self.window = collections.deque(previous['window'], maxlen=60)
+            self.baseline = previous['baseline']
+            self.count, self.peak = previous['count'], previous['peak']
+            self.started = previous['started']
+        self.inode = ino
+        self.check()
+
+    def new_rows(self):
+        while True:
+            start = self.f.tell()
+            line = self.f.readline()
+            if not line.endswith(b'\n'):
+                self.f.seek(start)
+                return
+            row = json.loads(line)
+            assert 0 < row['batch_s'] < float('inf')
+            yield row
+
+    def check(self):
+        for row in self.new_rows():
+            self.window.append(row['batch_s'])
+            value = statistics.median(self.window)
+            self.count += 1
+            self.peak = max(self.peak, value)
+            if value >= self.baseline * 1.10:
+                print("GUARD_STOP", json.dumps(dict(time=now(), base=self.baseline, line=self.baseline*1.10,
+                      observed=value, peak=self.peak, epoch=row['epoch'], batch=row['batch_idx'],
+                      checks=self.count, started=self.started)), flush=True)
+                raise SystemExit(41)
+
+    def state(self):
+        return dict(inode=self.inode, offset=self.f.tell(), window=list(self.window), baseline=self.baseline,
+                    threshold=self.baseline*1.10, peak=self.peak, count=self.count, time=now(), started=self.started)
+
+
+def inventory():
+    entries = []
+    for role, root in ROOTS.items():
+        assert root.resolve() == root
+        for p in sorted(root.iterdir()):
+            assert not p.is_symlink() and p.is_file()
+            st = p.stat()
+            entries.append(dict(role=role, name=p.name, size=st.st_size, mtime_ns=st.st_mtime_ns))
+    return entries
+
+
+if JOB['op'] == 'inventory':
+    print('INVENTORY', json.dumps(inventory(), separators=(',', ':')))
+else:
+    guard = Guard(JOB.get('previous'))
+    if JOB['op'] == 'read':
+        encoded = bytearray()
+        start = time.monotonic()
+        total = 0
+        compressor = zlib.compressobj(1)
+        for role, name, offset, length, size, mtime in JOB['pieces']:
+            path = ROOTS[role] / name
+            assert path.parent == ROOTS[role] and path.resolve() == path
+            with path.open('rb') as source:
+                st = os.fstat(source.fileno())
+                assert stat.S_ISREG(st.st_mode) and (st.st_size, st.st_mtime_ns) == (size, mtime)
+                source.seek(offset)
+                remaining = length
+                while remaining:
+                    guard.check()
+                    block = source.read(min(remaining, 128*1024))
+                    assert block
+                    encoded.extend(compressor.compress(block))
+                    remaining -= len(block)
+                    total += len(block)
+                    time.sleep(max(0, start+total/PER_SECOND-time.monotonic()))
+                assert os.fstat(source.fileno()).st_mtime_ns == mtime
+        encoded.extend(compressor.flush())
+        guard.check()
+        print('DATA', base64.b64encode(encoded).decode('ascii'), flush=True)
+    guard.check()
+    print('GUARD', json.dumps(guard.state(), separators=(',', ':')), flush=True)
+
+CL812

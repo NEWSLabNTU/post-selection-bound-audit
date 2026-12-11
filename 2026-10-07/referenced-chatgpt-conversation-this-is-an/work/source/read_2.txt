@@ -1,0 +1,1327 @@
+TURN fae3805b-510f-422a-9df3-3b846551b836 TIME 2026-10-07T03:54:10.109Z
+USER
+好的，那请你来设计下一轮的这个实验以及代码实现。
+精炼回答
+ASSISTANT
+对，下一轮我建议做一个**真正的 Set-Conditional Marginal Relevance ablation**。核心不再问“incoming 车本身危险不危险”，而是：
+
+\[
+\boxed{\text{相对于当前 }S_0\setminus\{o\}\text{，加入 }i\text{ 到底新增了多少信息？}}
+\]
+
+固定不变：现有 184D、BCE2RankNet、100 scenes/5-fold、SkillFormer 和 motion predictor 全冻结。
+
+只比较 4 个版本：
+
+- `BASE`：当前 184D；
+- `NOVELTY`：incoming 相对保留的 17 辆车是否**重复/新颖**；
+- `COVERAGE`：swap 前后是否改变了 selected-set 对 ego future interaction 的**覆盖范围**；
+- `ALL`：NOVELTY + COVERAGE。
+
+这比上一轮更有意义，因为 feature 是 **swap-conditioned / set-conditioned**，而不是对单辆车做额外统计。
+
+在第二台直接创建脚本：
+
+```bash
+cat > /root/autodl-tmp/run_set_conditional_ablation.py <<'PY'
+import json, random
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from skill_context_selector_v2.data import scene_gains
+
+ROOT=Path("/root/autodl-tmp/skill_context_selector_workspace_v2")
+FOLDS=range(5)
+VARIANTS=["BASE","NOVELTY","COVERAGE","ALL"]
+
+SEED=20261006
+UPDATES=100
+PAIRS=512
+EPS=1e-5
+DEVICE="cuda:0"
+
+random.seed(SEED)
+np.random.seed(SEED)
+
+
+def load_raw(fold,sid,train):
+    part="train" if train else "test"
+    X=np.load(
+        ROOT/"folds"/str(fold)/"features"/part/f"{sid}.npz"
+    )["X"].astype(np.float32)
+
+    g=scene_gains(ROOT,sid)
+    y=np.asarray(g["D"]).ravel().astype(np.float32)
+
+    return X,y,float(g["J0"])
+
+
+def unpack_future(X):
+    """
+    X[:,120:184] =
+      outgoing F16 | incoming F16 | diff F16 | absdiff F16
+    """
+    M=len(X)//18
+    R=X.reshape(18,M,-1)
+
+    fs=R[:,0,120:136].copy()
+    fi=R[0,:,136:152].copy()
+
+    # sanity: outgoing/incoming agent features must repeat correctly
+    assert np.max(np.abs(
+        R[:,:,120:136]-fs[:,None,:]
+    )) < 1e-5
+
+    assert np.max(np.abs(
+        R[:,:,136:152]-fi[None,:,:]
+    )) < 1e-5
+
+    return fs,fi
+
+
+def fit_descriptor_stats(train_raw):
+    agents=[]
+
+    for X,_,_ in train_raw:
+        fs,fi=unpack_future(X)
+        agents.extend([fs,fi])
+
+    A=np.concatenate(agents,axis=0)
+
+    mu=A.mean(0)
+    sd=A.std(0)
+    sd[sd<1e-6]=1.
+
+    return mu,sd
+
+
+def novelty_features(X,desc_mu,desc_sd):
+    fs,fi=unpack_future(X)
+
+    zs=(fs-desc_mu)/desc_sd
+    zi=(fi-desc_mu)/desc_sd
+
+    M=len(fi)
+    rows=[]
+
+    for o in range(18):
+        keep=np.arange(18)!=o
+        retained=zs[keep]
+
+        # outgoing uniqueness inside original selected set
+        do=np.linalg.norm(
+            retained-zs[o][None,:],axis=1
+        )
+
+        out_min=do.min()
+        out_mean=do.mean()
+        out_k3=np.sort(do)[:3].mean()
+
+        for j in range(M):
+            di=np.linalg.norm(
+                retained-zi[j][None,:],axis=1
+            )
+
+            in_min=di.min()
+            in_mean=di.mean()
+            in_k3=np.sort(di)[:3].mean()
+
+            rows.append([
+                in_min,in_mean,in_k3,
+                out_min,out_mean,out_k3,
+                in_min-out_min,
+                in_mean-out_mean,
+                in_k3-out_k3,
+            ])
+
+    return np.asarray(rows,dtype=np.float32)
+
+
+def coverage_features(X):
+    fs,fi=unpack_future(X)
+
+    # Existing F16:
+    # 0:6   future ego distance
+    # 6:12  distance reduction
+    ds=fs[:,:6]
+    cs=fs[:,6:12]
+
+    di=fi[:,:6]
+    ci=fi[:,6:12]
+
+    old_min_d=ds.min(0)
+    old_max_c=cs.max(0)
+
+    M=len(fi)
+    rows=[]
+
+    for o in range(18):
+        keep=np.arange(18)!=o
+
+        retained_min_d=ds[keep].min(0)
+        retained_max_c=cs[keep].max(0)
+
+        # information lost by removing outgoing
+        remove_d=retained_min_d-old_min_d
+        remove_c=old_max_c-retained_max_c
+
+        for j in range(M):
+
+            new_min_d=np.minimum(
+                retained_min_d,di[j]
+            )
+
+            new_max_c=np.maximum(
+                retained_max_c,ci[j]
+            )
+
+            # information newly supplied by incoming
+            add_d=retained_min_d-new_min_d
+            add_c=new_max_c-retained_max_c
+
+            # net set-level change after complete swap
+            net_d=old_min_d-new_min_d
+            net_c=new_max_c-old_max_c
+
+            rows.append(np.r_[
+                add_d,remove_d,net_d,
+                add_c,remove_c,net_c
+            ])
+
+    return np.asarray(rows,dtype=np.float32)
+
+
+def make_extra(X,variant,dm,ds):
+    if variant=="BASE":
+        return np.empty((len(X),0),np.float32)
+
+    if variant=="NOVELTY":
+        return novelty_features(X,dm,ds)
+
+    if variant=="COVERAGE":
+        return coverage_features(X)
+
+    if variant=="ALL":
+        return np.column_stack([
+            novelty_features(X,dm,ds),
+            coverage_features(X)
+        ]).astype(np.float32)
+
+    raise ValueError(variant)
+
+
+class Net(nn.Module):
+    def __init__(self,d):
+        super().__init__()
+
+        self.net=nn.Sequential(
+            nn.LayerNorm(d),
+            nn.Linear(d,64),
+            nn.SiLU(),
+            nn.Linear(64,32),
+            nn.SiLU(),
+            nn.Linear(32,1),
+        )
+
+    def forward(self,x):
+        return self.net(x).squeeze(-1)
+
+
+def loss_fn(model,X,gain,rng):
+    score=model(X)
+
+    valid=gain.abs()>EPS
+
+    target=(gain[valid]>0).float()
+
+    bce=F.binary_cross_entropy_with_logits(
+        score[valid],target
+    )
+
+    n=len(gain)
+
+    ia=torch.from_numpy(
+        rng.integers(0,n,PAIRS)
+    ).long().to(DEVICE)
+
+    ib=torch.from_numpy(
+        rng.integers(0,n,PAIRS)
+    ).long().to(DEVICE)
+
+    delta=gain[ia]-gain[ib]
+
+    keep=delta.abs()>EPS
+
+    rank=F.softplus(
+        -torch.sign(delta[keep])*
+        (score[ia[keep]]-score[ib[keep]])
+    ).mean()
+
+    # Current best method = BCE2RankNet
+    return 2*bce + rank
+
+
+def run(variant):
+    allrows=[]
+
+    print("\n"+"#"*68)
+    print("VARIANT",variant)
+    print("#"*68)
+
+    for fold in FOLDS:
+
+        split=json.load(open(
+            ROOT/"folds"/str(fold)/"splits.json"
+        ))
+
+        train_raw=[
+            load_raw(fold,sid,True)
+            for sid in split["outer_train"]
+        ]
+
+        # train-fold-only statistics
+        dm,ds=fit_descriptor_stats(train_raw)
+
+        extras=[
+            make_extra(X,variant,dm,ds)
+            for X,_,_ in train_raw
+        ]
+
+        if variant!="BASE":
+            cat=np.concatenate(extras)
+
+            em=cat.mean(0)
+            es=cat.std(0)
+            es[es<1e-6]=1.
+        else:
+            em=es=None
+
+        def augment(X):
+            E=make_extra(X,variant,dm,ds)
+
+            if variant=="BASE":
+                return X
+
+            return np.column_stack([
+                X,(E-em)/es
+            ]).astype(np.float32)
+
+        train=[
+            (
+                torch.from_numpy(
+                    augment(X)
+                ).to(DEVICE),
+
+                torch.from_numpy(
+                    y
+                ).to(DEVICE)
+            )
+            for X,y,_ in train_raw
+        ]
+
+        torch.manual_seed(SEED+fold)
+
+        model=Net(
+            train[0][0].shape[1]
+        ).to(DEVICE)
+
+        opt=torch.optim.AdamW(
+            model.parameters(),
+            lr=1e-3,
+            weight_decay=1e-4
+        )
+
+        rng=np.random.default_rng(
+            SEED+fold
+        )
+
+        for _ in range(UPDATES):
+
+            model.train()
+            opt.zero_grad()
+
+            L=0.
+
+            for X,y in train:
+                L += loss_fn(
+                    model,X,y,rng
+                )/len(train)
+
+            L.backward()
+
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(),5.
+            )
+
+            opt.step()
+
+        rows=[]
+
+        model.eval()
+
+        with torch.no_grad():
+
+            for sid in split["outer_test"]:
+
+                X,y,j0=load_raw(
+                    fold,sid,False
+                )
+
+                score=model(
+                    torch.from_numpy(
+                        augment(X)
+                    ).to(DEVICE)
+                ).cpu().numpy()
+
+                ix=int(score.argmax())
+
+                if score[ix] <= 0:
+                    U=E=0.
+                    swap=False
+                else:
+                    U=float(y[ix])
+                    E=U-float(y.mean())
+                    swap=True
+
+                rows.append((
+                    U,E,j0,
+                    max(0.,float(y.max())),
+                    swap
+                ))
+
+        allrows.extend(rows)
+
+        U=np.array([r[0] for r in rows])
+        E=np.array([r[1] for r in rows])
+
+        print(
+            f"Fold {fold}: "
+            f"U={U.mean():+.6f} "
+            f"E={E.mean():+.6f}"
+        )
+
+    U=np.array([r[0] for r in allrows])
+    E=np.array([r[1] for r in allrows])
+    J=np.array([r[2] for r in allrows])
+    G=np.array([r[3] for r in allrows])
+    SW=np.array([r[4] for r in allrows])
+
+    print(
+        f"SUMMARY {variant}: "
+        f"U={U.mean():+.6f} | "
+        f"E={E.mean():+.6f} | "
+        f"ADE improve="
+        f"{100*U.mean()/J.mean():+.3f}% | "
+        f"capture="
+        f"{100*U.mean()/G.mean():+.2f}% | "
+        f"beneficial="
+        f"{100*(U[SW]>EPS).mean():.1f}%"
+    )
+
+
+for variant in VARIANTS:
+    run(variant)
+PY
+```
+
+然后运行：
+
+```bash
+cd /root/autodl-tmp
+
+CUDA_VISIBLE_DEVICES=0 \
+/root/autodl-tmp/envs/confirmation/bin/python -u \
+run_set_conditional_ablation.py \
+| tee set_conditional_ablation.log
+```
+
+这轮最重要的判断很简单：
+
+> 如果 `NOVELTY / COVERAGE / ALL` 能稳定超过现在的  
+> **BASE：U≈0.00816m，ADE≈+1.77%**，尤其 `ALL` 在 ≥4/5 folds 为正且明显提高 oracle capture，那么 **set-conditioned marginal relevance** 就值得继续发展成主方法。
+
+如果仍然不超过 BASE，就说明“简单手工 set-statistics”也不够，下一步应该改成**learned set encoder / attention-based marginal relevance**，而不是继续堆人工 feature。
+
+TURN 6911e76c-619e-46d0-9a45-b8462ca9c275 TIME 2026-10-07T03:52:10.094Z
+USER
+好的，这轮实验的结果是：
+```
+#################################################################
+VARIANT BASE
+#################################################################
+Fold 0: U=+0.009859 E=+0.013648
+Fold 1: U=-0.005279 E=-0.001494
+Fold 2: U=+0.010794 E=-0.000450
+Fold 3: U=+0.019691 E=+0.020757
+Fold 4: U=+0.005756 E=+0.012612
+SUMMARY BASE: U=+0.008164 | E=+0.009015 | ADE improve=+1.770% | capture=+8.11% | beneficial=61.2% | positive folds pending above
+
+#################################################################
+VARIANT RATE
+#################################################################
+Fold 0: U=+0.006625 E=+0.010414
+Fold 1: U=+0.005412 E=+0.009196
+Fold 2: U=+0.016204 E=+0.004960
+Fold 3: U=+0.018179 E=+0.019246
+Fold 4: U=-0.009947 E=-0.003091
+SUMMARY RATE: U=+0.007295 | E=+0.008145 | ADE improve=+1.582% | capture=+7.24% | beneficial=60.2% | positive folds pending above
+
+#################################################################
+VARIANT EXPOSURE
+#################################################################
+Fold 0: U=+0.005240 E=+0.009029
+Fold 1: U=-0.009693 E=-0.005908
+Fold 2: U=+0.004376 E=-0.006867
+Fold 3: U=+0.009967 E=+0.011034
+Fold 4: U=-0.008132 E=-0.001276
+SUMMARY EXPOSURE: U=+0.000352 | E=+0.001202 | ADE improve=+0.076% | capture=+0.35% | beneficial=55.1% | positive folds pending above
+
+#################################################################
+VARIANT SHAPE
+#################################################################
+Fold 0: U=+0.002812 E=+0.006601
+Fold 1: U=+0.002618 E=+0.006403
+Fold 2: U=+0.009981 E=-0.001263
+Fold 3: U=+0.012906 E=+0.013973
+Fold 4: U=-0.008231 E=-0.001376
+SUMMARY SHAPE: U=+0.004017 | E=+0.004867 | ADE improve=+0.871% | capture=+3.99% | beneficial=60.2% | positive folds pending above
+
+#################################################################
+VARIANT ALL
+#################################################################
+Fold 0: U=+0.003448 E=+0.007237
+Fold 1: U=-0.000208 E=+0.003576
+Fold 2: U=+0.005828 E=-0.005416
+Fold 3: U=+0.016924 E=+0.017991
+Fold 4: U=-0.004420 E=+0.002436
+SUMMARY ALL: U=+0.004314 | E=+0.005165 | ADE improve=+0.935% | capture=+4.28% | beneficial=58.2% | positive folds pending above
+```
+
+请分析并精简回答
+ASSISTANT
+结论很明确：
+
+> **这轮 future-conflict feature engineering 没有带来提升，BASE 仍然最好。**
+
+对比：
+
+- **BASE**：\(U=+0.00816\)，ADE +1.77%，capture 8.11%
+- RATE：\(U=+0.00730\)，略低
+- SHAPE：\(U=+0.00402\)，明显下降
+- ALL：\(U=+0.00431\)，明显下降
+- EXPOSURE：几乎失效，\(U=+0.00035\)
+
+这说明当前这些 feature 本质上都是从**已有 6 个 future distance samples 再做统计变换**，新增信息有限，反而可能增加冗余和噪声。
+
+所以现在**不用做 leave-one-out**，因为 `ALL` 本身都没超过 BASE。
+
+下一步我建议直接进入我们之前更看好的方向：
+
+\[
+\boxed{\text{Set-Conditional Marginal Relevance}}
+\]
+
+也就是不再问“这辆车自身危险不危险”，而问：
+
+> **相对于当前已经选中的 18 辆车，加入这个 incoming agent、移除这个 outgoing agent，究竟增加了什么新的交互信息？**
+
+这一步比继续堆 future-distance feature 更值得做，也更有潜在 novelty。
+
+TURN efdfbc54-1ecd-4eb9-a6ff-e4af2c8fd93b TIME 2026-10-07T03:49:10.418Z
+USER
+那假设我们实验成功后，找到在offline上提升显著的selector，是不是还要放到online上面测试？
+精简回答
+ASSISTANT
+对，**如果 offline selector 明显有效，后面最好做 online / end-to-end replay 验证**。
+
+原因是 offline 现在证明的是：
+
+> 在固定缓存、冻结下游条件下，这个 selector 更会选 swap。
+
+但真正上线后还要确认：
+
+- selector 实时运行时还能保持收益；
+- 没有因为数据流、时延、排序变化导致效果掉；
+- 完整 pipeline 延迟能接受；
+- 最终 ego ADE / planning 结果仍然改善。
+
+所以流程应是：
+
+\[
+\boxed{\text{offline筛选方法} \rightarrow \text{online/end-to-end replay验证}}
+\]
+
+offline 用来快速迭代，online 用来做最终可信验证。
+
+TURN 211f0861-2379-4026-8c67-091c3eb2b703 TIME 2026-10-07T03:46:54.417Z
+USER
+这里需要踩一下刹车，我想问下我这里实际的BCE2RankNet和你预设的BCERankNet有什么区别？
+另外，我们现在做的消融实验都是offline的是吗，就是冻结所有下游，只更改上游的selector？
+精简回答
+ASSISTANT
+对。
+
+**1. BCE2RankNet 和原本 BCE+RankNet 的区别**
+
+原本预设：
+
+\[
+L=L_{\text{BCE}}+L_{\text{Rank}}
+\]
+
+你实际的 `BCE_RANK_NOOP` 因为那个 `noop_loss` 与 BCE 数学上等价，所以其实是：
+
+\[
+\boxed{L=2L_{\text{BCE}}+L_{\text{Rank}}}
+\]
+
+也就是说它**不是多了一个真正独立的 no-op supervision**，而只是把“swap 是否值得做”的分类权重加倍了。
+
+所以更准确地叫：
+
+> **BCE2RankNet = classification-weighted RankNet**
+
+它比普通 BCE+RankNet 更强调“该不该换”，而不是只强调 swap 间排序。
+
+**2. 现在这些消融是不是 offline？**
+
+是的。
+
+目前都是：
+
+> **冻结 SkillFormer、冻结 motion predictor、固定 exact r=1 gains，只训练/修改 selector。**
+
+也就是说下游模型完全不变，我们只在上游 selector 上测试：
+- loss 怎么设计；
+- feature 怎么设计；
+- swap 怎么排序。
+
+这是很干净的 **offline selector ablation**。
+
+TURN f9360c58-94e0-427a-882b-4c1084dd0315 TIME 2026-10-07T03:42:09.612Z
+USER
+```
+134:def future_features(inputs, trajectories, static=False):
+135-    p = inputs['present']; t = np.asarray(PROTOCOL['forecast_times_s'])
+136-    ego = inputs['ego_present']; d0 = np.linalg.norm(p[:, :2]-ego[:2], axis=1)
+137-    if static:
+138-        d = np.tile(d0[:, None], (1, 6)); lateral = p[:, 0]-ego[0]
+139-        when = np.zeros(len(p)); change = np.zeros_like(d)
+140-    else:
+141-        rel = trajectories[:, [4, 9, 14, 19, 24, 29]] - (ego[None, None, :2] +
+142-                        t[None, :, None]*ego[None, None, 3:5])
+143-        d = np.linalg.norm(rel, axis=-1); lateral = rel[:, -1, 0]
+144-        when = t[d.argmin(1)]; change = d0[:, None]-d
+145-    result = np.column_stack([d, change, d.min(1), when, change.max(1), lateral])
+146-    return result.astype(np.float32)
+147-
+148-def selection_features(inputs, trajectories, static=False):
+149-    x = np.column_stack([inputs['shared'], pairs(future_features(inputs, trajectories, static))])
+150-    require(x.shape[1] == 184 and np.isfinite(x).all(), 'Bad selector features')
+151-    return x.astype(np.float32)
+152-
+153-def action(pred, n):
+154-    pred = np.asarray(pred).reshape(-1)
+155-    require(pred.size == 18*(n-18) and np.isfinite(pred).all(), 'Invalid action scores')
+156-    j = int(pred.argmax())
+157-    if pred[j] <= 0:
+158-        return None, tuple(range(18))
+159-    out, col = divmod(j, n-18)
+160-    subset = tuple(sorted(set(range(18)) - {out} | {18+col}))
+161-    require(len(subset) == len(set(subset)) == 18, 'Budget violation')
+162-    return j, subset
+163-
+164-def interval(values, draws):
+165-    x = np.asarray(values, dtype=float)
+166-    require(np.isfinite(x).all(), 'Nonfinite statistic')
+167-    q = np.quantile(x[draws].mean(1), [.025, .975])
+168-    return dict(mean=float(x.mean()), descriptive_ci95=q.tolist(), n=len(x))
+root@autodl-container-3qpgehnrj1-d02e8493:~/autodl-tmp# grep -n -A80 "def pairs" \
+/root/autodl-tmp/skill_future_selector_v1_1/core.py
+93:def pairs(features):
+94-    o, i = action_axes(len(features))
+95-    return np.column_stack([features[o], features[i], features[i]-features[o],
+96-                            np.abs(features[i]-features[o])])
+97-
+98-def rotate(xy, angle):
+99-    c, s = np.cos(angle), np.sin(angle)
+100-    return np.asarray(xy) @ np.array([[c, s], [-s, c]])
+101-
+102-def motion_inputs(pool, present, history_times):
+103-    # present: x,y,heading,vx,vy,available,vehicle (all observable at t0).
+104-    answer = []
+105-    for a, p in zip(pool, present):
+106-        valid = valid_rows(a)
+107-        q = np.zeros((20, 7), dtype=np.float32)
+108-        q[valid, :2] = rotate(a[valid, :2]-p[:2], np.pi/2-p[2])/20
+109-        h = a[valid, 2]-p[2]
+110-        q[valid, 2] = np.sin(h); q[valid, 3] = np.cos(h)
+111-        q[valid, 4] = a[valid, 3]/20
+112-        q[:, 5] = history_times/2; q[:, 6] = valid
+113-        context = np.r_[p[:2]/20, p[3:5]/20, np.sin(p[2]), np.cos(p[2])]
+114-        answer.append(np.r_[q.ravel(), context])
+115-    answer = np.asarray(answer, dtype=np.float32)
+116-    require(answer.shape == (len(pool), 146) and np.isfinite(answer).all(), 'Bad motion features')
+117-    return answer
+118-
+119-def shared_features(pool, ego, present):
+120-    # All arms see identical current measurements and availability/type flags.
+121-    q = np.column_stack([present[:, :2], present[:, 3:5], np.sin(present[:, 2]),
+122-                         np.cos(present[:, 2]), present[:, 5:7]])
+123-    x = np.column_stack([history_features(pool, ego), pairs(q)])
+124-    require(x.shape[1] == 120 and np.isfinite(x).all(), 'Bad shared features')
+125-    return x.astype(np.float32)
+126-
+127-def cv_predictions(inputs):
+128-    p = inputs['present']; t = np.arange(1, 31, dtype=float)/10
+129-    return p[:, None, :2] + p[:, None, 3:5]*t[None, :, None]
+130-
+131-def skill_to_world(local, present):
+132-    return np.stack([rotate(y, p[2]-np.pi/2)+p[:2] for y, p in zip(local, present)])
+133-
+134-def future_features(inputs, trajectories, static=False):
+135-    p = inputs['present']; t = np.asarray(PROTOCOL['forecast_times_s'])
+136-    ego = inputs['ego_present']; d0 = np.linalg.norm(p[:, :2]-ego[:2], axis=1)
+137-    if static:
+138-        d = np.tile(d0[:, None], (1, 6)); lateral = p[:, 0]-ego[0]
+139-        when = np.zeros(len(p)); change = np.zeros_like(d)
+140-    else:
+141-        rel = trajectories[:, [4, 9, 14, 19, 24, 29]] - (ego[None, None, :2] +
+142-                        t[None, :, None]*ego[None, None, 3:5])
+143-        d = np.linalg.norm(rel, axis=-1); lateral = rel[:, -1, 0]
+144-        when = t[d.argmin(1)]; change = d0[:, None]-d
+145-    result = np.column_stack([d, change, d.min(1), when, change.max(1), lateral])
+146-    return result.astype(np.float32)
+147-
+148-def selection_features(inputs, trajectories, static=False):
+149-    x = np.column_stack([inputs['shared'], pairs(future_features(inputs, trajectories, static))])
+150-    require(x.shape[1] == 184 and np.isfinite(x).all(), 'Bad selector features')
+151-    return x.astype(np.float32)
+152-
+153-def action(pred, n):
+154-    pred = np.asarray(pred).reshape(-1)
+155-    require(pred.size == 18*(n-18) and np.isfinite(pred).all(), 'Invalid action scores')
+156-    j = int(pred.argmax())
+157-    if pred[j] <= 0:
+158-        return None, tuple(range(18))
+159-    out, col = divmod(j, n-18)
+160-    subset = tuple(sorted(set(range(18)) - {out} | {18+col}))
+161-    require(len(subset) == len(set(subset)) == 18, 'Budget violation')
+162-    return j, subset
+163-
+164-def interval(values, draws):
+165-    x = np.asarray(values, dtype=float)
+166-    require(np.isfinite(x).all(), 'Nonfinite statistic')
+167-    q = np.quantile(x[draws].mean(1), [.025, .975])
+168-    return dict(mean=float(x.mean()), descriptive_ci95=q.tolist(), n=len(x))
+```
+ASSISTANT
+可以，但我先纠正一个关键点：
+
+> 你之前的 `BCE_RANK_NOOP` 代码里，`noop_loss` 和 BCE 在数学上其实是同一个二分类损失，所以它本质是  
+> \[
+> \boxed{2\times BCE + RankNet}
+> \]
+> 而不是一个独立的新 no-op loss。
+
+因此后面先把它固定称为 **BCE2_RANK**，避免论文里解释错。
+
+另外你现有 184D 已经包含：
+- 6 个 future distance；
+- 6 个 distance change；
+- min distance；
+- time-to-min-distance；
+- max distance reduction；
+- final lateral offset。
+
+所以这些不能再当“新增 feature”。
+
+### 第一轮 Future-Conflict Ablation
+
+只增加目前没有显式表达的非线性冲突摘要：
+
+| Variant | 新增 feature |
+|---|---|
+| BASE | 原 184D |
+| RATE | 最大 closing rate、平均正 closing rate、末段 closing rate |
+| EXPOSURE | future 中距离 <5m / <10m / <20m 比例、inverse-distance risk |
+| SHAPE | approach depth、recovery depth、valley strength、distance range |
+| ALL | RATE + EXPOSURE + SHAPE |
+
+这里全部只使用 **predicted future**，不使用 future GT。
+
+在第二台创建：
+
+```bash
+cat > /root/autodl-tmp/run_future_conflict_ablation.py <<'PY'
+import json, random
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from skill_context_selector_v2.data import scene_gains
+from skill_future_selector_v1_1.core import PROTOCOL
+
+ROOT=Path("/root/autodl-tmp/skill_context_selector_workspace_v2")
+FOLDS=range(5)
+VARIANTS=["BASE","RATE","EXPOSURE","SHAPE","ALL"]
+
+SEED=20261006
+UPDATES=100
+PAIRS=512
+EPS=1e-5
+DEVICE="cuda:0"
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+torch.cuda.manual_seed_all(SEED)
+
+T=np.asarray(PROTOCOL["forecast_times_s"],dtype=np.float32)
+DT=np.diff(T)
+
+
+def agent_extra(F,variant):
+    # existing future_features:
+    # 0:6 distance
+    # 6:12 distance change
+    # 12 min distance
+    # 13 time-to-min
+    # 14 max distance reduction
+    # 15 final lateral
+    d=F[:,:6]
+
+    closing=-(np.diff(d,axis=1)/DT[None,:])
+
+    rate=np.column_stack([
+        closing.max(1),
+        np.maximum(closing,0).mean(1),
+        closing[:,-1],
+    ])
+
+    exposure=np.column_stack([
+        (d<5).mean(1),
+        (d<10).mean(1),
+        (d<20).mean(1),
+        (1/(1+d)).mean(1),
+    ])
+
+    dmin=d.min(1)
+    approach=d[:,0]-dmin
+    recovery=d[:,-1]-dmin
+
+    shape=np.column_stack([
+        approach,
+        recovery,
+        np.minimum(approach,recovery),
+        np.ptp(d,axis=1),
+    ])
+
+    if variant=="RATE": return rate
+    if variant=="EXPOSURE": return exposure
+    if variant=="SHAPE": return shape
+    if variant=="ALL":
+        return np.column_stack([rate,exposure,shape])
+
+    return np.empty((len(F),0),np.float32)
+
+
+def extra_action(X,variant):
+    if variant=="BASE":
+        return np.empty((len(X),0),np.float32)
+
+    # pairs(future_features):
+    # outgoing 16 | incoming 16 | diff 16 | absdiff 16
+    fo=X[:,120:136]
+    fi=X[:,136:152]
+
+    go=agent_extra(fo,variant)
+    gi=agent_extra(fi,variant)
+
+    return np.column_stack([
+        go,gi,gi-go,np.abs(gi-go)
+    ]).astype(np.float32)
+
+
+def load_raw(fold,sid,train):
+    part="train" if train else "test"
+    X=np.load(
+        ROOT/"folds"/str(fold)/"features"/part/f"{sid}.npz"
+    )["X"].astype(np.float32)
+
+    g=scene_gains(ROOT,sid)
+    y=np.asarray(g["D"]).ravel().astype(np.float32)
+    return X,y,float(g["J0"])
+
+
+class Net(nn.Module):
+    def __init__(self,d):
+        super().__init__()
+        self.net=nn.Sequential(
+            nn.LayerNorm(d),
+            nn.Linear(d,64),nn.SiLU(),
+            nn.Linear(64,32),nn.SiLU(),
+            nn.Linear(32,1)
+        )
+
+    def forward(self,x):
+        return self.net(x).squeeze(-1)
+
+
+def scene_loss(model,X,gain,rng):
+    score=model(X)
+    valid=gain.abs()>EPS
+
+    target=(gain[valid]>0).float()
+    bce=F.binary_cross_entropy_with_logits(
+        score[valid],target
+    )
+
+    n=len(gain)
+    ia=torch.from_numpy(rng.integers(0,n,PAIRS)).long().to(DEVICE)
+    ib=torch.from_numpy(rng.integers(0,n,PAIRS)).long().to(DEVICE)
+
+    delta=gain[ia]-gain[ib]
+    keep=delta.abs()>EPS
+
+    rank=F.softplus(
+        -torch.sign(delta[keep])*
+        (score[ia[keep]]-score[ib[keep]])
+    ).mean()
+
+    # reproduces previous BCE_RANK_NOOP exactly:
+    return 2*bce + rank
+
+
+def run(variant):
+    allrows=[]
+
+    print("\n"+"#"*65)
+    print("VARIANT",variant)
+    print("#"*65)
+
+    for fold in FOLDS:
+        sp=json.load(open(
+            ROOT/"folds"/str(fold)/"splits.json"
+        ))
+
+        train_raw=[
+            load_raw(fold,sid,True)
+            for sid in sp["outer_train"]
+        ]
+
+        # train-only normalization for new features
+        extras=[
+            extra_action(X,variant)
+            for X,_,_ in train_raw
+        ]
+
+        if variant!="BASE":
+            cat=np.concatenate(extras)
+            mu=cat.mean(0)
+            sd=cat.std(0)
+            sd[sd<1e-6]=1
+        else:
+            mu=sd=None
+
+        def aug(X):
+            E=extra_action(X,variant)
+            if variant=="BASE":
+                return X
+            return np.column_stack([
+                X,(E-mu)/sd
+            ]).astype(np.float32)
+
+        train=[
+            (
+                torch.from_numpy(aug(X)).to(DEVICE),
+                torch.from_numpy(y).to(DEVICE)
+            )
+            for X,y,_ in train_raw
+        ]
+
+        torch.manual_seed(SEED+fold)
+        model=Net(train[0][0].shape[1]).to(DEVICE)
+
+        opt=torch.optim.AdamW(
+            model.parameters(),
+            lr=1e-3,
+            weight_decay=1e-4
+        )
+
+        rng=np.random.default_rng(SEED+fold)
+
+        for _ in range(UPDATES):
+            model.train()
+            opt.zero_grad()
+            loss=0
+
+            for X,y in train:
+                loss += scene_loss(
+                    model,X,y,rng
+                )/len(train)
+
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(),5
+            )
+            opt.step()
+
+        rows=[]
+
+        model.eval()
+        with torch.no_grad():
+            for sid in sp["outer_test"]:
+                X,y,j0=load_raw(fold,sid,False)
+
+                score=model(
+                    torch.from_numpy(aug(X)).to(DEVICE)
+                ).cpu().numpy()
+
+                ix=int(score.argmax())
+
+                if score[ix] <= 0:
+                    U=E=0.
+                    chosen=False
+                else:
+                    U=float(y[ix])
+                    E=U-float(y.mean())
+                    chosen=True
+
+                rows.append((U,E,j0,max(0,float(y.max())),chosen))
+
+        allrows.extend(rows)
+
+        U=np.array([r[0] for r in rows])
+        E=np.array([r[1] for r in rows])
+
+        print(
+            f"Fold {fold}: "
+            f"U={U.mean():+.6f} "
+            f"E={E.mean():+.6f}"
+        )
+
+    U=np.array([r[0] for r in allrows])
+    E=np.array([r[1] for r in allrows])
+    J=np.array([r[2] for r in allrows])
+    G=np.array([r[3] for r in allrows])
+    sw=np.array([r[4] for r in allrows])
+
+    print(
+        f"SUMMARY {variant}: "
+        f"U={U.mean():+.6f} | "
+        f"E={E.mean():+.6f} | "
+        f"ADE improve={100*U.mean()/J.mean():+.3f}% | "
+        f"capture={100*U.mean()/G.mean():+.2f}% | "
+        f"beneficial={100*(U[sw]>EPS).mean():.1f}% | "
+        f"positive folds pending above"
+    )
+
+
+for v in VARIANTS:
+    run(v)
+PY
+```
+
+运行：
+
+```bash
+cd /root/autodl-tmp
+
+CUDA_VISIBLE_DEVICES=0 \
+/root/autodl-tmp/envs/confirmation/bin/python -u \
+run_future_conflict_ablation.py \
+| tee future_conflict_ablation.log
+```
+
+### 怎么判断
+
+最关键看：
+
+\[
+\boxed{U,\ E,\ 5\text{-fold consistency}}
+\]
+
+如果 `ALL` 明显高于 `BASE`，再做 **leave-one-group-out**：
+
+- ALL − RATE
+- ALL − EXPOSURE
+- ALL − SHAPE
+
+这样才能判断真正贡献来自哪类 conflict information。
+
+另外要注意：这一轮只是利用现有 6 个 predicted-distance samples 做**显式冲突摘要**。如果它效果有限，下一阶段才值得重新保存 raw predicted trajectories，加入真正的 **crossing angle / path intersection / temporal conflict**。
+
+TURN cb1ad1e0-748f-4769-a315-20093f6518b6 TIME 2026-10-07T03:40:54.415Z
+USER
+```
+def selection_features(inputs, trajectories, static=False):
+    x = np.column_stack([inputs['shared'], pairs(future_features(inputs, trajectories, static))])
+    require(x.shape[1] == 184 and np.isfinite(x).all(), 'Bad selector features')
+    return x.astype(np.float32)
+
+def action(pred, n):
+    pred = np.asarray(pred).reshape(-1)
+    require(pred.size == 18*(n-18) and np.isfinite(pred).all(), 'Invalid action scores')
+    j = int(pred.argmax())
+    if pred[j] <= 0:
+        return None, tuple(range(18))
+    out, col = divmod(j, n-18)
+    subset = tuple(sorted(set(range(18)) - {out} | {18+col}))
+    require(len(subset) == len(set(subset)) == 18, 'Budget violation')
+    return j, subset
+
+def interval(values, draws):
+    x = np.asarray(values, dtype=float)
+    require(np.isfinite(x).all(), 'Nonfinite statistic')
+    q = np.quantile(x[draws].mean(1), [.025, .975])
+    return dict(mean=float(x.mean()), descriptive_ci95=q.tolist(), n=len(x))
+```
+ASSISTANT
+这下关键点明确了：
+
+> 当前 184D = **120D shared history/context + 64D future pair features**。
+
+所以我们不能直接再加“future min distance / relative speed”等，得先确认这 64D 里已经有什么，否则会重复。
+
+请再跑：
+
+```bash
+grep -n -A120 "def future_features" \
+/root/autodl-tmp/skill_future_selector_v1_1/core.py
+```
+
+以及：
+
+```bash
+grep -n -A80 "def pairs" \
+/root/autodl-tmp/skill_future_selector_v1_1/core.py
+```
+
+把输出贴给我。
+
+拿到后我就能精确区分：
+
+- 已有 future feature；
+- 真正缺失的 conflict feature；
+- 哪些该做单项 ablation；
+- 哪些适合组成 `+ALL`。
+
+这一步很重要，因为现在看起来你们现有 184D 里**已经有一部分 future interaction 表达**了。
+
+TURN a34a4b02-dcd8-4434-8cad-05d9b9d39147 TIME 2026-10-07T03:40:23.086Z
+USER
+```
+root@autodl-container-3qpgehnrj1-d02e8493:~/autodl-tmp# grep -Rni "def selection_features\|selection_features =" \
+/root/autodl-tmp/skill_context_selector_v2 \
+/root/autodl-tmp/skill_future_selector_v1_1
+/root/autodl-tmp/skill_future_selector_v1_1/core.py:148:def selection_features(inputs, trajectories, static=False):
+root@autodl-container-3qpgehnrj1-d02e8493:~/autodl-tmp# sed -n '120,220p' /root/autodl-tmp/skill_context_selector_v2/data.py
+root@autodl-container-3qpgehnrj1-d02e8493:~/autodl-tmp# 
+```
+
+精简回答
+ASSISTANT
+对，刚才 `sed` 打错文件了。真正函数在：
+
+```text
+/root/autodl-tmp/skill_future_selector_v1_1/core.py
+```
+
+请运行：
+
+```bash
+sed -n '148,240p' \
+/root/autodl-tmp/skill_future_selector_v1_1/core.py
+```
+
+把输出贴给我。
+
+我重点要看 184D 里现在已经包含哪些 future trajectory statistics，然后再决定：
+- 哪些 conflict feature 是真正新增；
+- 哪些已经重复；
+- ablation 应该怎么分组。
+
+TURN 5cc713f6-02bb-4649-9b52-9b883f44bc58 TIME 2026-10-07T03:38:25.612Z
+USER
+```
+root@autodl-container-3qpgehnrj1-d02e8493:~/autodl-tmp# grep -n -A120 "def selection_features" \
+/root/autodl-tmp/skill_context_selector_v2/core.py \
+/root/autodl-tmp/skill_context_selector_v2/context.py
+root@autodl-container-3qpgehnrj1-d02e8493:~/autodl-tmp# grep -nE "ego|pool|present|heading|velocity|vx|vy|position|future" \
+/root/autodl-tmp/skill_context_selector_v2/context.py | head -n 120
+3:Frames follow the frozen prepared data: current ego anchor, +Y forward. Candidate
+4:history rows are x,y,heading,speed,track_index,type[3],rounded_time. Ego columns
+5:3/4 are longitudinal body velocity/acceleration, NOT world vx/vy. Vector dynamics
+6:below therefore come from positions and exact history_times, never those columns.
+7:The corrected current ego velocity is read exclusively from ego_present.
+15:    'local_x_over20', 'local_y_over20', 'local_vx_over20', 'local_vy_over20',
+17:    'sin_relative_heading', 'cos_relative_heading',
+19:    'pedestrian', 'vehicle', 'bicycle', 'ego', 'current_available',
+20:    'velocity_observed', 'acceleration_observed')
+21:CURRENT_FIELDS = ('x_over20', 'y_over20', 'vx_over20', 'vy_over20',
+22:                  'sin_heading', 'cos_heading', 'current_available', 'ego')
+23:EDGE_FIELDS = ('local_dx_over20', 'local_dy_over20', 'local_dvx_over20',
+24:               'local_dvy_over20', 'sin_heading_difference',
+25:               'cos_heading_difference', 'query_available', 'peer_available')
+32:def _causal_dynamics(xy, heading, times, observed, current_velocity=None):
+34:    velocity = np.zeros_like(xy, dtype=np.float64)
+43:        velocity[row] = (xy[row]-xy[previous])/dt[:,None]
+44:        if valid[-1] == len(times)-1 and current_velocity is not None:
+45:            velocity[valid[-1]] = current_velocity
+46:        yaw[row] = _angle(heading[row]-heading[previous])/dt
+50:            acceleration[row] = (velocity[row]-velocity[previous])/(
+53:    return velocity, acceleration, yaw, vm, am
+59:    Token zero is ego; tokens 1..N are all candidates, in caller order. The nine
+60:    peer slots are ego plus up to eight currently observed other candidates.
+61:    Empty peer slots reference ego but are masked. Exact distance ties are broken
+65:    pool = np.asarray(inputs['pool'], dtype=np.float64)
+66:    ego = np.asarray(inputs['ego'], dtype=np.float64)
+67:    present = np.asarray(inputs['present'], dtype=np.float64)
+68:    ep = np.asarray(inputs['ego_present'], dtype=np.float64)
+70:    n = len(pool)
+71:    require(pool.shape == (n, 20, 9) and ego.shape == (20, 9), 'Bad frozen history schema')
+72:    require(present.shape == (n, 7) and ep.shape == (5,), 'Bad current-state schema')
+75:    require(np.isfinite(pool).all() and np.isfinite(ego).all() and
+76:            np.isfinite(present).all() and np.isfinite(ep).all(), 'Nonfinite observable input')
+81:    state[1:] = present
+85:        a = ego if k == 0 else pool[k-1]
+89:        heading = np.r_[a[:, 2], state[k, 2]]
+90:        v, acc, yaw, vm, am = _causal_dynamics(xy, heading, clock, observed,
+97:        h[:, 6] = np.sin(heading-state[k, 2]); h[:, 7] = np.cos(heading-state[k, 2])
+115:    observed_peers = np.flatnonzero(present[:, 5] == 1) + 1
+120:    # without learning a cutoff from observed outcomes or GT futures. Canonical
+173:        # A padded query has an ego edge to keep softmax finite; output is masked.
+```
+
+精简回答
+ASSISTANT
+这个输出已经确认一件重要事：
+
+> 当前 history/context 已经包含相对位置、速度、加速度、heading difference 等，**所以不能再把这些当“新 feature”重复加入**。
+
+现在还差定位 **184D 最终 action feature 是怎么拼出来的**。请在第二台运行：
+
+```bash
+grep -Rni "def selection_features\|selection_features =" \
+/root/autodl-tmp/skill_context_selector_v2 \
+/root/autodl-tmp/skill_future_selector_v1_1
+```
+
+然后再把命中的函数完整打印出来，例如如果显示在 `data.py:120`：
+
+```bash
+sed -n '120,220p' /root/autodl-tmp/skill_context_selector_v2/data.py
+```
+
+拿到这个之后，我就能确定哪些 future-conflict 信息**尚未包含在 184D 里**，再给你正式的 ablation 代码，避免重复特征和信息泄漏。
+
+TURN 08e83f6d-9b61-4317-8224-65aa7d351364 TIME 2026-10-07T03:35:38.159Z
+USER
+好的，那请你来设计接下来这个future-conflict feature ablation的实验吧，包括代码实现。
+精炼回答
+ASSISTANT
+可以。这个阶段我建议先做一个**很克制的 future-conflict ablation**，先回答一个问题：
+
+> **候选 agent 的未来冲突信息，是否真的能让 BCE_RANK_NOOP 更好地识别 relevance？**
+
+实验固定不变的部分：
+- 100 scenes / 5-fold；
+- 当前 `BCE_RANK_NOOP`；
+- 同一 seed、100 updates；
+- 原 184D features；
+- frozen motion predictor / frozen SkillFormer；
+- 不使用 future GT，只允许 **history + predicted future**。
+
+第一轮只测试 5 类 future-conflict 信息：
+
+| Variant | 新增信息 |
+|---|---|
+| BASE | 当前 184D |
+| +DIST | future minimum distance |
+| +TIME | time-to-min-distance |
+| +RELVEL | closest-approach relative velocity |
+| +ANGLE | future crossing/heading angle |
+| +ALL | 上述全部 |
+
+主要比较仍然是：
+
+\[
+U,\ E,\ \text{5-fold consistency},\ \text{oracle capture},\ \text{beneficial rate}
+\]
+
+如果 `+ALL` 明显优于 BASE，再做 leave-one-out，判断真正贡献来自哪一类 feature。
+
+不过**代码现在不能直接盲写**。有两个信息必须先确认：
+
+1. 当前 184D 里是否已经包含这些量，否则会重复 feature；
+2. `ego/pool` 的各列到底分别是什么，不能猜 nuPlan tensor 的列定义，否则 future conflict 会算错。
+
+请在第二台运行这两条：
+
+```bash
+grep -n -A120 "def selection_features" \
+/root/autodl-tmp/skill_context_selector_v2/core.py \
+/root/autodl-tmp/skill_context_selector_v2/context.py
+```
+
+以及：
+
+```bash
+grep -nE "ego|pool|present|heading|velocity|vx|vy|position|future" \
+/root/autodl-tmp/skill_context_selector_v2/context.py | head -n 120
+```
+
+把输出贴给我。
+
+拿到这两个定义后，我就能给你一份**直接在第二台 4090 上运行的完整 future-conflict ablation 脚本**，而且确保没有 feature 重复、没有 GT leakage、action 顺序和现有 \(D\) 完全对齐。
+
+TURN 7e844e63-9dfd-4abe-90a4-40f889030f3f TIME 2026-10-07T03:33:55.216Z
+USER
+加入feature的时候还要考量到我们现在用的数据集，我们用的是nuplan数据集。
+
+加入feature测试之后，我们是不是还需要做消融实验，去看到底是加入的哪一个feature使我们的表现提升？
+
+我觉得可以先尝试做**future-conflict feature ablation**，确认它是否真的提升当前 BCE_RANK_NOOP，再进入 set-conditional 设计  。
+
+精简回答
+ASSISTANT
+对，你这个思路是对的，而且要结合 **nuPlan 实际能稳定提供/推导的信息** 来设计 feature，不能为了“丰富”而加数据集里不可靠的字段。
+
+先做 **future-conflict feature ablation**，我建议只加那些能从现有 predicted future trajectory 稳定计算出来的：
+
+- future minimum distance
+- time-to-min-distance
+- relative speed at closest approach
+- future crossing angle / heading difference
+- path-overlap / conflict intensity
+
+然后做消融，但不要一开始组合爆炸。建议：
+
+1. Baseline：当前 `BCE_RANK_NOOP`
+2. Baseline + min-distance
+3. Baseline + time-to-min-distance
+4. Baseline + relative-speed
+5. Baseline + crossing/conflict
+6. Baseline + 全部 future-conflict features
+
+如果“全部”明显更好，再做 **leave-one-out**：
+
+> 全部 − 某一个 feature
+
+这样就能回答：
+
+> **到底是哪类 future interaction 信息真正贡献了提升。**
+
+所以我们下一步的目标很明确：
+
+\[
+\boxed{\text{先证明 future-conflict information 有效，再研究 set-conditional relevance}}
+\]
+
+这样实验逻辑也比较像论文，而不是不断堆 feature。

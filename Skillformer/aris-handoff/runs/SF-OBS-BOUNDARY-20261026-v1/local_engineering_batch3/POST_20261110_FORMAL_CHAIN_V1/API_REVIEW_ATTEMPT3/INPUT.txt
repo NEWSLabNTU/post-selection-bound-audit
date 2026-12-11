@@ -1,0 +1,1938 @@
+Review the following experiment implementation for correctness.
+
+## Experiment Plan
+===== FILE AMENDMENT_V54_ORIGINAL_CERTIFICATION_V1.md (sha256 2bcb49e270849826c9646feb4371db56e95fb59a4a692a010634ee4140229899) =====
+# Amendment v5.4 (2026-11-12): certified completion of the original batch's readback
+
+中文摘要：
+- **起因：** 原批次 a4_diagb_task_1109 在服务器端已正常结束：监督进程终态为 COMPLETE，批次终态为 BATCH_TERMINAL，批次结果文件已写出，18 条证据都已取回。但 readback 判为 UNRESOLVED，原因有两点：
+  - 旧版 v14 看门狗在 term 截止时没能写出 watchdog.json，它的写入时限已过；
+  - readback 自己的进程清点中有 2 个无法归类的进程。
+
+  远端规则要求 watchdog.json 存在，所以以后任何 readback 都不可能得到 COMPLETE。
+- **修订：** 新增"认证验收"。验收器 COMPLETE 路径上的其余检查原样执行，包括监督进程自己的清理清点；只把两项证明换成 readback 之后新做的一次只读探测：
+  - 看门狗记录 → 探测中已没有看门狗进程；
+  - 清点为空 → 探测中没有该任务的任何进程。
+- **影响范围：** 分类器只在认证记录存在、且全部检查通过时，才把原批次 readback 当作 COMPLETE。amended_state 和启动前提相应接受"已认证"。用户已授权（"1"，2026-11-12 约 08:30 台北时间）。
+- **实测：** 认证通过。分类结果：L 出局（lraw1003 非有限梯度；lout1003 超出输出预算），Q 待定（qraw1001 PASS），下一步为 NEXT_ATTEMPT(qraw1002, 1)。
+- **一个先前的错误：** 第一版认证没有补上验收器生成的逐条核验行，分类器因此对每条 run 报证据错误，曾一度得出 STOP_3_4_3。已修正，原错误结果保留为 STATE1_BEFORE_FIX.json。
+
+## Change
+
+- `original_certification_v1.py` (new; RERUN_V1, copied byte-equal into RERUN_V1_241):
+  - `full_check(ctx)`: the conditions listed in its docstring;
+  - `light_check(policy)`;
+  - `certified_acceptance(ctx)`: the v14 acceptor's COMPLETE path with the two proofs replaced;
+  - `create <probe>`: writes `POST_20261108_DIAG_BATCH_V1/ORIGINAL_READBACK_CERTIFICATION_V1.json` once.
+- `classify_attempt_v1.py`, for the original readback only: if the outcome is not COMPLETE and a record exists, `certified_acceptance` must pass. The classifier then uses its verified rows and per-run files, and reports outcome COMPLETE with `certified_completion`. Otherwise the code path is unchanged.
+- `amended_state_v1.py`: the original-readback prerequisite also accepts `light_check(policy)`. The full check then runs inside the classification, before any decision.
+- `a4_action_common_v24.py`, `dependencies` (launch prerequisite): "original readback COMPLETE and task RELEASED" or `light_check(policy)`. The inventory lists the new module in both namespaces.
+
+## Not changed
+
+Run classes, gates, selection rule, §3.4, the preregistration, the contract, every other acceptance check, and the policy entries. The original readback entry stays as recorded (UNRESOLVED) and the original task's occupancy stays as recorded. The certification is a separate pinned record checked at each use.
+
+## Evidence
+
+- `POST_20261108_DIAG_BATCH_V1/ORIGINAL_READBACK_CERTIFICATION_V1.json`: `a84c8379…1d47`; post-readback probe `s243p_cert1` (no `a4_diagb` process).
+- `RERUN_V1/BATCH_CLASSIFY_ORIGINAL_20261112.json`: the original-site classification.
+- `RERUN_V1_241/BATCH_LIVE/STATE1.json`: the live mixed-site amended_state, NEXT_ATTEMPT(qraw1002, 1). The earlier wrong output is `STATE1_BEFORE_FIX.json`.
+
+
+## Method Description
+===== FILE a4_detached_accept_v14.py (sha256 e6aaa6b75ccb2eba4a515228dccf117bd1b74a9c81388ecb2c1041d5d8a23cb6) =====
+# -*- coding: utf-8 -*-
+"""Verify the diagnostic batch's detached receipts locally (accept v14, chain v23). Transport success is never
+promoted to run success.
+
+Derived from accept v13; the batch is one detached task whose terminal is the scheduler's.
+- Launch: LAUNCHED means the batch state RUNNING, with no single-run startup observation (the runs make their own).
+  The remaining launch outcomes are as in v13.
+- Readback:
+  - The census, watchdog and supervisor clearance, launch-receipt binding and terminal-result SHA are checked as
+    in v13.
+  - The terminal result must be the supervisor v14 batch envelope, holding the scheduler's status and one
+    certified class per run with each file's size and SHA.
+  - Per run, the returned gzip evidence is decoded under caps and must equal those pins.
+  - A COMPLETE run is checked as deeply as a v13 success, using the provenance summary (record-ID lists replaced
+    by count and SHA, bound to the full provenance's SHA) and the receipt's checkpoint SHA (the checkpoint stays
+    on the server).
+  - A FAILED run's evidence is checked by artifacts v6 (trainer6=True); evidence that does not validate is kept
+    as raw bytes and marked invalid; it never changes the run's class.
+  - Every run with a complete V0 grid is put through the amendment's per-run gates (section 3.4). The
+    pre-registered selection is then computed mechanically:
+    - a candidate (L or Q) passes only if all six of its runs pass;
+    - L is preferred when both pass;
+    - when neither passes, nothing is selected.
+    The seed-1001 runs of the selected candidate are named as the A4 calibration runs (pre-registered reuse).
+- Returned artifacts are saved under short flat names `<run_id>/<name>` (Windows path limit).
+"""
+from __future__ import annotations
+
+import base64
+import json
+import re
+import zlib
+from pathlib import Path
+
+import a4_action_common_v23 as c
+import a4_action_remote_v7 as sync_remote
+import a4_action_runner_v7 as sync_runner
+import a4_detached_process_v3 as proc
+import a4_detached_remote_v15 as remote
+import a4_detached_supervisor_v14 as sup
+from formal_s6_diag_record_v1 import diagnostic_gates
+from stabilization_artifacts_v6 import (CURVE, HEADS, LOG, validate_curve, validate_log, validate_prefix_failure,
+                                        validate_prefix_success)
+from a4_action_wire_v3 import (GPU_OBSERVATION_CAP, GPU_PHASES, canonical, digest, instant, require, timeouts,
+                               validate_gpu_observation)
+
+SUMMARY_CAP = 32 << 20
+RUN_CAPS = {**remote.BATCH_RUN_FILES, remote.PROVENANCE_SUMMARY: SUMMARY_CAP}
+require(all(RUN_CAPS["training/diagnostics/" + name] >= c.DIAGNOSTIC_BLOCK["recorder_byte_cap"]
+            for name in ("steps.jsonl", "diagnostics.jsonl")), "readback caps must cover the recorder cap")
+SHORT = {"training/completion.json": "completion.json", "training/gradient_norm_rescaled.jsonl": LOG,
+         "training/prefix/prefix_curve.json": "prefix_curve.json",
+         "training/prefix/failure_record.json": "failure_record.json",
+         "training/diagnostics/steps.jsonl": "steps.jsonl", "training/diagnostics/diagnostics.jsonl": "diagnostics.jsonl",
+         "training/diagnostics/TRUNCATED.json": "TRUNCATED.json", remote.PROVENANCE_SUMMARY: "provenance_summary.json"}
+BATCH_FILES = {"stdout.bin": remote.LOG_CAP, "stderr.bin": remote.LOG_CAP,
+               "batch/batch_state.json": remote.BATCH_STATE_CAP, "batch/batch_result.json": remote.BATCH_STATE_CAP}
+RUN_CLASSES = {"COMPLETE", "FAILED", "NOT_STARTED_GPU", "NOT_STARTED_DEADLINE", "UNKNOWN"}
+
+
+def decode(items, allowed):
+    require(isinstance(items, dict) and set(items) <= allowed.keys(), "unapproved evidence file")
+    raw = {}
+    for name, item in items.items():
+        c.exact(item, {"size_bytes", "sha256", "b64"}, "detached evidence pin")
+        size = item["size_bytes"]
+        require(type(size) is int and 0 <= size <= allowed[name]
+                and len(item["b64"]) == 4 * ((size + 2) // 3), "detached evidence cap or encoding differs")
+        data = base64.b64decode(item["b64"], validate=True)
+        require(len(data) == size and digest(data) == item["sha256"], "detached evidence SHA differs: " + name)
+        raw[name] = data
+    return raw
+
+
+def run_caps(name):
+    if name in RUN_CAPS:
+        return RUN_CAPS[name]
+    if re.fullmatch(r"gpu_checks_a[1-5]/(startup|post_load)\.json", name):
+        return GPU_OBSERVATION_CAP
+    if re.fullmatch(r"child_a[1-5]_std(out|err)\.bin", name):
+        return remote.BATCH_LOG_CAP
+    return None
+
+
+def decode_gz(items):
+    """gzip evidence: size-limited decompression, original size and SHA."""
+    require(isinstance(items, dict), "run evidence differs")
+    raw = {}
+    for name, item in items.items():
+        cap = run_caps(name)
+        require(cap is not None, "unapproved run evidence file: " + name)
+        c.exact(item, {"size_bytes", "sha256", "gzip_b64"}, "run evidence pin")
+        size = item["size_bytes"]
+        require(type(size) is int and 0 <= size <= cap, "run evidence cap differs: " + name)
+        inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        data = inflater.decompress(base64.b64decode(item["gzip_b64"], validate=True), size + 1)
+        require(inflater.eof and not inflater.unconsumed_tail and len(data) == size and digest(data) == item["sha256"],
+                "run evidence SHA, size or stream differs: " + name)
+        raw[name] = data
+    return raw
+
+
+def validate_state(state, target):
+    remote.bind(state, target)
+    require(state["schema"] == sup.STATE_SCHEMA and type(state["seq"]) is int and state["seq"] >= 1
+            and state["watchdog"]["pid"] == state["watchdog"]["session"] == state["supervisor"]["session"],
+            "detached state identity differs")
+    instant(state["written_at_utc"])
+
+
+def validate_census(census):
+    c.exact(census, {"matches", "unreadable", "unknown", "excluded"}, "process census")
+    require(all(type(census[key]) is int and census[key] >= 0 for key in ("unreadable", "unknown"))
+            and isinstance(census["matches"], list) and isinstance(census["excluded"], list),
+            "process census counters differ")
+    for row in census["excluded"]:
+        c.exact(row, proc.EXCLUDED_FIELDS, "excluded process stat fields")
+        require(type(row["pid"]) is int and row["pid"] > 0 and type(row["ppid"]) is int and row["ppid"] >= 0
+                and type(row["starttime"]) is int and row["starttime"] >= 0 and isinstance(row["comm"], str),
+                "excluded process stat types differ")
+    return proc.clear(census)
+
+
+def validate_cleanup_scan(row):
+    validate_census(row["census"])
+    details = row["unknown_details"]
+    require(isinstance(details, list) and len(details) <= 128
+            and type(row["unknown_details_omitted"]) is int
+            and row["unknown_details_omitted"] == row["census"]["unknown"] - len(details)
+            and row["unknown_details_omitted"] >= 0, "unknown process count differs")
+    for item in details:
+        c.exact(item, proc.EXCLUDED_FIELDS, "unknown process stat fields")
+        require(all(item[key] is None or type(item[key]) is int and item[key] >= 0
+                    for key in ("pid", "ppid", "starttime"))
+                and (item["comm"] is None or isinstance(item["comm"], str)), "unknown process stat types differ")
+
+
+def accept_launch(value, target, ssh_exit, target_plan):
+    outcome = value["outcome"]
+    require(outcome in {"LAUNCHED", "LAUNCH_TERMINAL", "LAUNCH_UNKNOWN", "LAUNCH_REFUSED"}, "launch outcome differs")
+    if outcome == "LAUNCH_REFUSED":
+        require(ssh_exit == 2 and isinstance(value["error"], str) and value["error"],
+                "refused launch transport code differs")
+        result = {"outcome": outcome}
+        if "never_started" in value:
+            c.exact(value, {"schema", "entry", "action", "plan_sha256", "target", "started_at_utc",
+                            "finished_at_utc", "outcome", "error", "never_started"}, "nonstart envelope")
+            proof = value["never_started"]
+            c.exact(proof, {"schema", "phase", "task_root_absent", "marker_child_spawned"}, "nonstart proof")
+            require(proof["schema"] == remote.NEVER_STARTED_SCHEMA and proof["phase"] == "PIDFD_PREFLIGHT"
+                    and proof["task_root_absent"] is True and proof["marker_child_spawned"] is False,
+                    "preflight never-started evidence differs")
+            result["never_started"] = proof
+        return result, {}
+    require("never_started" not in value, "nonstart proof requires preflight refusal")
+    if outcome == "LAUNCH_UNKNOWN":
+        require(ssh_exit == 0, "unknown launch transport code differs")
+        sha = value.get("launch_sha256")
+        require(sha is None or c.valid_sha(sha), "unknown launch SHA differs")
+        return {"outcome": outcome, "launch_sha256": sha}, {}
+    state = value["state"]
+    validate_state(state, target)
+    for scan in state.get("cleanup", []):
+        validate_cleanup_scan(scan)
+    require(value["state_sha256"] == digest(canonical(state)) and c.valid_sha(value["launch_sha256"]),
+            "launch state SHA differs")
+    require((outcome == "LAUNCHED" and state["status"] == "RUNNING") or (
+        outcome == "LAUNCH_TERMINAL" and state["status"] in sup.TERMINAL | {"CLEANUP_UNVERIFIED"}),
+        "launch state differs")
+    require(ssh_exit == 0 and state["status"] != "GPU_INSUFFICIENT", "batch launch exit or state differs")
+    require(value["evidence"] == {}, "batch launch returns no single-run GPU evidence")
+    if outcome == "LAUNCHED":
+        require(state["startup"] is None and state["stage"]["session"] == state["supervisor"]["session"],
+                "batch running state differs")
+    return {"outcome": outcome, "state": state["status"], "state_sha256": value["state_sha256"],
+            "launch_sha256": value["launch_sha256"]}, {}
+
+
+def admission_decision(observations):
+    """The deciding observation of one admission, by phase (never by dictionary order): post_load when present (its
+    startup must then have passed), otherwise startup."""
+    if "post_load" in observations:
+        require(set(observations) == set(GPU_PHASES) and observations["startup"]["decision"] == "PASS",
+                "a post-load observation requires a passing startup observation")
+        return observations["post_load"]["decision"]
+    require(set(observations) == {"startup"}, "admission observations differ")
+    return observations["startup"]["decision"]
+
+
+def check_returned(run_id, files, pins):
+    """The returned files equal the supervisor's existing records (checkpoint and full provenance stay on the server;
+    the provenance summary is bound to the pinned provenance by complete_run)."""
+    expected = {**pins["files"], **pins["gpu_evidence"], **pins["child_logs"]}
+    expected.pop("training/checkpoint.pt", None)
+    provenance = expected.pop("training/provenance.json", None)
+    returned = {name: {"size_bytes": len(raw), "sha256": digest(raw)} for name, raw in files.items()
+                if name != remote.PROVENANCE_SUMMARY}
+    require(returned == expected, "returned evidence differs from the supervisor's records: " + run_id)
+    require((provenance is None) == (remote.PROVENANCE_SUMMARY not in files),
+            "provenance summary present without a pinned provenance, or missing: " + run_id)
+
+
+def last_admission_gpu(files, cap):
+    """GPU observations of each admission; returns (observations by admission, the last admission number)."""
+    admissions = {}
+    for name, raw in files.items():
+        match = re.fullmatch(r"gpu_checks_a([1-5])/(startup|post_load)\.json", name)
+        if match:
+            obs = json.loads(raw)
+            require(raw == canonical(obs), "noncanonical GPU observation")
+            admissions.setdefault(int(match.group(1)), {})[match.group(2)] = validate_gpu_observation(
+                obs, match.group(2), cap)
+    return admissions, (max(admissions) if admissions else None)
+
+
+def complete_run(run_id, files, pins, request, spec, run_row):
+    """A COMPLETE run, checked as deeply as a v13 success without its checkpoint bytes."""
+    completion = json.loads(files["training/completion.json"])
+    summary = json.loads(files[remote.PROVENANCE_SUMMARY])
+    body = summary["provenance_without_record_ids"]
+    checkpoint_sha = pins["files"]["training/checkpoint.pt"]["sha256"]
+    require(files["training/completion.json"] == canonical(completion)
+            and completion["schema"] == "skillformer_training_completion_v3" and completion["contract_id"] == c.CONTRACT
+            and completion["status"] == "ACCEPTED_BY_PARENT_SUPERVISOR" and completion["parent_supervision"] == "SUCCESS"
+            and type(completion["child_exit_code"]) is int and completion["child_exit_code"] == 0
+            and completion["attempt_id"] == request["attempt_id"]
+            and completion["request_sha256"] == run_row["request"]["sha256"]
+            and completion["freeze_sha256"] == spec["shared"]["freeze"]["sha256"]
+            and completion["checkpoint_sha256"] == checkpoint_sha
+            and completion["provenance_sha256"] == pins["files"]["training/provenance.json"]["sha256"]
+            == summary["full_provenance_sha256"], "completion does not bind the run's checkpoint and provenance")
+    controls = dict({k: v["sha256"] for k, v in spec["shared"].items()},
+                    policy=run_row["policy"]["sha256"], request=run_row["request"]["sha256"])
+    require(summary["schema"] == "skillformer_a4_provenance_summary_v1"
+            and summary["full_provenance_bytes"] == pins["files"]["training/provenance.json"]["size_bytes"]
+            and set(summary["record_ids"]) == {"D0", "V0"}
+            and body["schema"] == "skillformer_training_provenance_v3" and body["status"] == "PENDING_PARENT_ACCEPTANCE"
+            and body["authorization_key"] == "calibration_pilot"
+            and all(body[key] == completion[key] for key in
+                    ("attempt_id", "request_sha256", "contract_id", "freeze_sha256", "checkpoint_sha256"))
+            and body["input_control_sha256"] == controls and body["training_request"] == request["training"]
+            and body["code_sha256"] == request["training_code_sha256"] and body["R03_code_sha256"] == request["code_sha256"]
+            and body["model_sources"] == request["model_sources"]
+            and body["data_sha256"] == {role: {kind: pin["sha256"] for kind, pin in group.items()}
+                                        for role, group in request["data_artifacts"].items()},
+            "run provenance/data/code binding differs: " + run_id)
+    cap = request["limits"]["gpu_memory_cap_mib"]
+    admissions, last = last_admission_gpu(files, cap)
+    require(last is not None and set(admissions[last]) == set(GPU_PHASES)
+            and all(obs["decision"] == "PASS" for obs in admissions[last].values())
+            and body["gpu_checks"] == admissions[last] and body["gpu_memory_cap_mib"] == cap
+            and type(body["peak_allocated_bytes"]) is int and type(body["peak_reserved_bytes"]) is int
+            and 0 <= body["peak_allocated_bytes"] <= body["peak_reserved_bytes"] <= cap * (1 << 20)
+            and body["shared_resource_timing"] is True, "run GPU evidence differs: " + run_id)
+    stage = {head: name for name, head in HEADS.items()}[request["training"]["head"]]
+    validate_log(body, files.get("training/gradient_norm_rescaled.jsonl"))
+    validate_curve(body["result"], request["training"], stage)
+    require(body["input_control_sha256"]["preregistration"] == c.PREREG_SHA, "run preregistration differs")
+    validate_prefix_success(body, files.get("training/prefix/prefix_curve.json"), checkpoint_sha, c.PREREG_SHA)
+    return body["result"], admissions
+
+
+def diagnostics_check(run_id, files, result_like, summary_ids, *, complete=False, request=None):
+    """The diagnostic files of a run: step rows, step-0 row with the D0 order SHA, validations.
+
+    For a COMPLETE run the records are mandatory: no recorder truncation, exactly `actual_updates` step rows with a
+    32-index batch each, and a step-0 row that matches the result (update 0, V0 ADE, variant, attention).
+    """
+    steps_raw = files.get("training/diagnostics/steps.jsonl", b"")
+    diag_raw = files.get("training/diagnostics/diagnostics.jsonl", b"")
+    steps = [json.loads(line) for line in steps_raw.splitlines() if line.strip()]
+    diags = [json.loads(line) for line in diag_raw.splitlines() if line.strip()]
+    require([row["update"] for row in steps] == list(range(1, len(steps) + 1)), "step rows are not consecutive: " + run_id)
+    require(diags and diags[0]["kind"] == "step0_V0", "step-0 row missing: " + run_id)
+    step0 = diags[0]
+    if complete:
+        variant = request["training"]["diagnostic_variant"]
+        require("training/diagnostics/TRUNCATED.json" not in files, "recorder truncated a complete run: " + run_id)
+        require(len(steps) == result_like["actual_updates"]
+                and all(isinstance(row.get("batch"), list) and len(row["batch"]) == 32
+                        and all(type(i) is int and i >= 0 for i in row["batch"]) for row in steps),
+                "step rows do not cover every update with its batch: " + run_id)
+        require(step0["update"] == 0 and step0["V0_ADE"] == result_like["step0_V0_ADE"]
+                and step0["variant"] == result_like["diagnostic_variant"] == variant
+                and step0["attention"] == result_like["attention"], "step-0 row differs from the result: " + run_id)
+    if summary_ids is not None:
+        require(step0["d0_record_ids"] == summary_ids["D0"], "D0 record order differs from the provenance: " + run_id)
+    validations = [{"update": row["update"], "V0_ADE": row["V0_ADE"]} for row in diags if row["kind"] == "validation"]
+    if result_like is not None:
+        require(validations == result_like["validations"], "diagnostic validations differ from the result: " + run_id)
+    return step0, validations, steps
+
+
+def failure_evidence(files, request):
+    names = ("training/prefix/prefix_curve.json", "training/prefix/failure_record.json",
+             "training/gradient_norm_rescaled.jsonl")
+    try:
+        summary = validate_prefix_failure(files.get(names[0]), files.get(names[1]), files.get(names[2]),
+                                          request["training"], request["preregistration_sha256"],
+                                          request["attempt_id"], request.get("codec"), trainer6=True)
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, StopIteration) as exc:
+        return {"status": "FAILURE_PREFIX_EVIDENCE_INVALID", "error": (str(exc) or type(exc).__name__)[:512],
+                "sha256": {name: digest(files[name]) for name in names if name in files}}
+    return dict(summary, status="FAILURE_PREFIX_EVIDENCE")
+
+
+def accept_runs(value, plan, terminal):
+    """Per-run classes, evidence checks, gates and the pre-registered selection."""
+    spec, requests, _ = c.task_config(plan)
+    pinned = terminal["task"]["details"]["runs"] if terminal is not None else None
+    require(isinstance(value.get("run_evidence"), dict) and set(value["run_evidence"]) == set(c.RUN_IDS),
+            "batch run evidence differs")
+    rows, saved = {}, {}
+    for run_row in spec["runs"]:
+        run_id = run_row["run_id"]
+        request = requests[run_id]
+        files = decode_gz(value["run_evidence"][run_id])
+        for name, raw in files.items():
+            saved[run_id + "/" + SHORT.get(name, name.replace("/", "_"))] = raw
+        klass = pinned[run_id]["status"] if pinned is not None else None
+        require(klass is None or klass in RUN_CLASSES, "run class differs")
+        row = {"class": klass, "evidence_sha256": {name: digest(raw) for name, raw in files.items()}}
+        if pinned is not None:
+            check_returned(run_id, files, pinned[run_id])
+        cap = request["limits"]["gpu_memory_cap_mib"]
+        if klass == "COMPLETE":
+            result, _ = complete_run(run_id, files, pinned[run_id], request, spec, run_row)
+            try:
+                step0, validations, _ = diagnostics_check(
+                    run_id, files, result, json.loads(files[remote.PROVENANCE_SUMMARY])["record_ids"],
+                    complete=True, request=request)
+            except (ValueError, KeyError, TypeError, IndexError) as exc:  # evidence failure: the run cannot pass
+                row["evidence_failure"] = (str(exc) or type(exc).__name__)[:512]
+            else:
+                row["gate"] = diagnostic_gates(step0["V0_ADE"], validations, result["actual_updates"], c.UPDATES,
+                                               result["gradient_norm_rescaled_count"], 0, True)
+                row["validations"] = validations
+        elif klass == "FAILED" or (klass is None and "training/prefix/failure_record.json" in files):
+            row["prefix_evidence"] = failure_evidence(files, request)
+            if "training/diagnostics/diagnostics.jsonl" in files:
+                try:
+                    step0, validations, steps = diagnostics_check(run_id, files, None, None)
+                    row["gate"] = diagnostic_gates(step0["V0_ADE"], validations, len(steps), c.UPDATES, None, None,
+                                                   False)
+                except (ValueError, KeyError, TypeError, IndexError) as exc:
+                    row["diagnostics_invalid"] = (str(exc) or type(exc).__name__)[:512]
+        elif klass in {"NOT_STARTED_GPU", "NOT_STARTED_DEADLINE"}:
+            admissions, _ = last_admission_gpu(files, cap)
+            require(not any(name.startswith("training/") for name in files)
+                    and all(admission_decision(obs) in {"INSUFFICIENT", "UNKNOWN"} for obs in admissions.values())
+                    and (klass == "NOT_STARTED_DEADLINE" or admissions), "not-started run evidence differs: " + run_id)
+        rows[run_id] = row
+    return rows, saved, selection(rows)
+
+
+def selection(rows):
+    """Amendment section 3.4: all six runs of a candidate must pass; L preferred; nothing chosen otherwise."""
+    passed = {}
+    for variant in ("L", "Q", "B"):
+        ids = [r for r, (v, _, _) in c.RUN_GRID.items() if v == variant]
+        passed[variant] = all(rows[r].get("gate", {}).get("pass") is True for r in ids)
+    chosen = "L" if passed["L"] else ("Q" if passed["Q"] else None)
+    a4 = None
+    if chosen is not None:
+        a4 = {head: next(r for r, (v, h, s) in c.RUN_GRID.items() if v == chosen and h == head and s == 1001)
+              for head in ("raw_waypoint", "output_only_frozen_D")}
+    return {"candidates_passed": passed, "selected": chosen, "a4_calibration_runs": a4,
+            "rule": "all six runs of a candidate pass both gates; L preferred when both pass; none otherwise"}
+
+
+def detached_terminal(value, target, plan):
+    outcome, watchdog = value["outcome"], value["watchdog"]
+    require(target["marker"] is not None and watchdog["schema"] == sup.WATCHDOG_SCHEMA,
+            "detached terminal missing watchdog proof")
+    remote.bind(watchdog, target)
+    launch = value["launch"]
+    remote.bind(launch, target)
+    require(launch["schema"] == remote.LAUNCH_SCHEMA and launch["remote_root"] == target["remote_root"]
+            and value["launch_sha256"] == digest(canonical(launch)) and launch["stage"] == c.STAGE
+            and launch["limits"] == plan["limits"] and launch["timeouts"] == timeouts(plan["limits"])
+            and launch["files"] == c.file_shas(plan["payload"]["files"])
+            and launch["verified_files"] == c.file_shas(plan["payload"]["bundle"]["files"]),
+            "detached launch receipt does not bind the batch")
+    deadlines = proc.times(launch["origin"], launch["timeouts"])
+    require(launch["origin"] <= watchdog["written_monotonic"] < deadlines["hard"],
+            "watchdog evidence is outside the original budget")
+    status = watchdog["status"]
+    require(status in {"CLEARED", "NOT_NEEDED"} and watchdog["scans"], "watchdog clear evidence differs")
+    proof = watchdog["scans"][-1]["census"]
+    validate_census(proof)
+    identity = watchdog["watchdog"]
+    require(proc.clear(proof, (identity,)) and identity["pid"] == identity["session"],
+            "watchdog census did not prove clearance")
+    if outcome == "WATCHDOG_KILLED":
+        require(status == "CLEARED" and value["terminal"] is None and value["failure_schema"] == sup.FAILURE_SCHEMA
+                and remote.watchdog_signaled(watchdog), "watchdog failure evidence differs")
+        return None
+    state, body = value["state"], value["terminal"]
+    validate_state(state, target)
+    require(state["status"] == outcome and digest(canonical(state)) == value["state_sha256"]
+            and digest(canonical(body)) == value["terminal_sha256"] == state["result_sha256"]
+            and proc.same_instance(state["watchdog"], identity) and body["schema"] == sup.RESULT_SCHEMA,
+            "detached terminal SHA or identity differs")
+    require(body["cleanup"] == state["cleanup"] and body["cleanup"]
+            and proc.clear(body["cleanup"][-1]["census"], (state["supervisor"], identity)),
+            "supervisor did not prove clearance")
+    task = body["task"]
+    require(task["schema"] == sync_remote.RESULT_SCHEMA and task["entry"] == target["entry"]
+            and task["plan_sha256"] == target["plan_sha256"] and task["remote_root"] == target["remote_root"]
+            and task["action"] == "task", "original task envelope identity differs")
+    sync_runner.validate_interval(task, plan)
+    require(task["verified_files"] == c.file_shas(plan["payload"]["bundle"]["files"]), "task bundle evidence differs")
+    if outcome == "COMPLETE":
+        details = task["details"]
+        require(task["status"] == "BATCH_TERMINAL" and task["child_exit"] == 0 and task["error"] is None
+                and task["artifacts"] == {} and task["task_stderr"] is None
+                and set(details) == {"scheduler", "batch_result_sha256", "batch_state_sha256", "runs"}
+                and details["scheduler"]["status"] == "BATCH_SCHEDULER_COMPLETE"
+                and set(details["runs"]) == set(c.RUN_IDS)
+                and all(row["status"] in RUN_CLASSES for row in details["runs"].values()),
+                "batch terminal envelope differs")
+        return body
+    require(outcome != "GPU_INSUFFICIENT", "a batch never ends GPU_INSUFFICIENT as a whole")
+    require(body["failure_schema"] == sup.FAILURE_SCHEMA and task["status"] == sync_remote.FAILURE
+            and task["task_stderr"] is None and isinstance(task["error"], str) and task["error"],
+            "batch failure evidence differs")
+    return None
+
+
+def accept_readback(value, target, plan, ssh_exit):
+    require(ssh_exit == 0, "readback transport failed")
+    outcome = value["outcome"]
+    if "census" in value:
+        validate_census(value["census"])
+    for scan in (value.get("watchdog") or {}).get("scans", []):
+        validate_census(scan["census"])
+    for scan in (value.get("state") or {}).get("cleanup", []):
+        validate_cleanup_scan(scan)
+    allowed = dict(BATCH_FILES, **{name: 64 << 10 for name in plan["payload"]["files"]})
+    if outcome == "UNRESOLVED":
+        return {"outcome": outcome}, decode(value.get("evidence", {}), allowed)
+    require(outcome in c.RELEASE_OUTCOMES | {"RUNNING_BY_READBACK"}, "readback outcome differs")
+    data = decode(value["evidence"], allowed)
+    require(all(name in data and digest(data[name]) == item["sha256"]
+                for name, item in plan["payload"]["files"].items()), "readback batch controls differ")
+    empty = validate_census(value["census"])
+    if outcome == "RUNNING_BY_READBACK":
+        validate_state(value["state"], target)
+        require(value["state_sha256"] == digest(canonical(value["state"]))
+                and remote.stage_running(value["state"], value["census"]), "readback running claim is unproven")
+        return {"outcome": outcome}, data
+    require(empty, "readback terminal process absence unproven")
+    require(outcome != "FAILED_CONFIRMED_BY_READBACK", "the batch has no legacy attempt")
+    terminal = detached_terminal(value, target, plan)
+    if terminal is not None:
+        require(digest(data["batch/batch_result.json"]) == terminal["task"]["details"]["batch_result_sha256"]
+                and digest(data["batch/batch_state.json"]) == terminal["task"]["details"]["batch_state_sha256"],
+                "batch scheduler files differ from the terminal")
+    rows, saved, chosen = accept_runs(value, plan, terminal)
+    data.update(saved)
+    result = {"outcome": outcome, "diagnostic_observation": True, "eligible_for_u": False,
+              "runs": rows, "selection": chosen if outcome == "COMPLETE" else None}
+    return result, data
+
+
+def verify_wire(raw, plan, plan_sha, target, target_plan, ssh_exit, *, launch_sha=None):
+    value = json.loads(raw)
+    require(raw == canonical(value) and value["schema"] == remote.WIRE_SCHEMA
+            and value["entry"] == plan["entry"] and value["action"] == plan["action"]
+            and value["plan_sha256"] == plan_sha and value["target"] == target, "detached return identity differs")
+    require(0 <= (instant(value["finished_at_utc"]) - instant(value["started_at_utc"])).total_seconds()
+            <= c.transport_seconds(plan), "detached transport interval differs")
+    if plan["action"] == "task-launch":
+        return accept_launch(value, target, ssh_exit, target_plan)
+    if launch_sha is not None and value.get("launch") is not None:
+        require(value["launch_sha256"] == launch_sha, "readback differs from the original launch acknowledgement")
+    return accept_readback(value, target, target_plan, ssh_exit)
+
+
+## Implementation
+===== FILE original_certification_v1.py (sha256 d1ceb863f8154c31559d668946c59878c9add7affa61cd92e2bf20f9f6aafde2) =====
+# -*- coding: utf-8 -*-
+"""Certified completion of the original batch's readback (amendment v5.4, 2026-11-12; local only, no SSH, no writes
+except `create`'s one record file).
+
+Why: the original batch a4_diagb_task_1109 ended normally (supervisor terminal COMPLETE, BATCH_TERMINAL with its
+batch_result), and its readback a4_diagb_readback_1109 returned every file, but the readback's outcome is UNRESOLVED:
+the batch's v14 watchdog never wrote watchdog.json (its final receipt fell after its own write limit at the term
+deadline), and the readback's own census counted 2 unknown processes. The remote rule needs watchdog.json for COMPLETE,
+so no later readback can ever return COMPLETE.
+
+Certification (all must hold, checked by `full_check` on the authenticated readback context of classify_attempt_v1):
+1. the readback entry is closed READBACK_PASS with readback_result outcome UNRESOLVED, and its summary/stdout are the
+   pinned ones (classify's reverify already re-runs the runner's acceptor on them);
+2. in the returned envelope: state.status == COMPLETE; terminal present and terminal_sha256 == state.result_sha256;
+   terminal.task.status == BATCH_TERMINAL; the returned batch/batch_result.json SHA equals the terminal's
+   batch_result_sha256; run evidence for every run of the spec; watchdog is None (the known defect); the census found
+   no process of the task (matches empty);
+3. a read-only probe taken AFTER the readback finished (PROBE.json outcome COMPLETED, the 243 probe command) shows no
+   process whose command line names the task root or its bundle, and neither the watchdog's nor the supervisor's PID;
+4. the certification record names exactly this readback (entry, summary SHA, stdout SHA) and this probe.
+`light_check(policy)` is the quick form for amended_state and the launch prerequisite: the record exists and names
+the closed readback entry with outcome UNRESOLVED and the same summary SHA; classify's full check runs later on the
+same policy before any decision is used.
+usage: python -I -B original_certification_v1.py create <probe label>     (run from RERUN_V1; writes the record once)
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+B3 = HERE.parents[1]
+DIAG = B3 / "POST_20261108_DIAG_BATCH_V1"
+PROBES = B3 / "POST_20261108_STABILIZED_DEPLOY_V1" / "SERVER_PROBES"
+RECORD = DIAG / "ORIGINAL_READBACK_CERTIFICATION_V1.json"
+SCHEMA = "skillformer_original_readback_certification_v1"
+ENTRY, TASK, BUNDLE = "a4_diagb_readback_1109", "a4_diagb_task_1109", "a4_diagb_bundle_1109"
+
+
+class CertificationRefused(ValueError):
+    pass
+
+
+def require(ok, reason):
+    if not ok:
+        raise CertificationRefused("original readback certification: " + reason)
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def load_record():
+    if not RECORD.is_file():
+        return None
+    return json.loads(RECORD.read_bytes())
+
+
+def light_check(policy):
+    """The record exists and names the closed original readback (UNRESOLVED) with the policy's summary SHA."""
+    record = load_record()
+    if record is None:
+        return False
+    row = policy.get(ENTRY) or {}
+    return (record.get("schema") == SCHEMA and record.get("readback_entry") == ENTRY
+            and row.get("status") == "READBACK_PASS" and row.get("execution_forbidden") is True
+            and (row.get("readback_result") or {}).get("outcome") == "UNRESOLVED"
+            and record.get("readback_summary_sha256") == row.get("result_summary_sha256"))
+
+
+def probe_ok(record, wire, finished_after):
+    folder = PROBES / record["probe_label"]
+    probe_raw = (folder / "PROBE.json").read_bytes()
+    stdout = (folder / "stdout.txt").read_bytes()
+    probe = json.loads(probe_raw)
+    require(sha(probe_raw) == record["probe_sha256"] and sha(stdout) == probe.get("stdout_sha256")
+            and probe.get("outcome") == "COMPLETED" and probe.get("exit_code") == 0,
+            "the probe record differs or did not complete")
+    require(probe.get("started_at_utc", "") > finished_after, "the probe was not taken after the readback")
+    text = stdout.decode("utf-8", "strict")
+    require(TASK not in text and BUNDLE not in text, "the probe still shows a process of the original task")
+    state = wire["state"]
+    pids = {str(state[k]["pid"]) for k in ("watchdog", "supervisor") if isinstance(state.get(k), dict)}
+    rows = [line.split(None, 1)[0] for line in text.split("===GPU")[0].splitlines()[1:] if line.strip()]
+    require(not pids & set(rows), "the probe still shows the original watchdog or supervisor PID")
+
+
+def full_check(ctx, record=None):
+    """The certification on classify's authenticated readback context (reverify of the original readback)."""
+    record = record if record is not None else load_record()
+    require(record is not None and record.get("schema") == SCHEMA, "no certification record")
+    policy, wire = ctx["policy"], ctx["wire"]
+    row = policy.get(ENTRY) or {}
+    require(record.get("readback_entry") == ENTRY and row.get("status") == "READBACK_PASS"
+            and row.get("execution_forbidden") is True
+            and (row.get("readback_result") or {}).get("outcome") == "UNRESOLVED"
+            and record.get("readback_summary_sha256") == row.get("result_summary_sha256"),
+            "the record does not match the closed original readback in the policy")
+    summary_raw = Path(ctx["record"]).joinpath("SUMMARY.json").read_bytes()
+    stdout_raw = Path(ctx["record"]).joinpath("stdout.bin").read_bytes()
+    require(sha(summary_raw) == record["readback_summary_sha256"] and sha(stdout_raw) == record["stdout_sha256"],
+            "the record names another readback")
+    require(ctx["verified"].get("outcome") == "UNRESOLVED", "the readback outcome is not UNRESOLVED")
+    state, terminal = wire.get("state") or {}, wire.get("terminal")
+    require(state.get("status") == "COMPLETE" and terminal is not None
+            and wire.get("terminal_sha256") == state.get("result_sha256"), "the supervisor terminal is not COMPLETE")
+    details = terminal["task"]["details"]
+    require(terminal["task"]["status"] == "BATCH_TERMINAL"
+            and (wire["evidence"].get("batch/batch_result.json") or {}).get("sha256") == details["batch_result_sha256"],
+            "the batch terminal or its result differs")
+    spec, _, _ = ctx["c"].task_config(ctx["target"])
+    require(set(wire.get("run_evidence") or {}) == {row["run_id"] for row in spec["runs"]},
+            "run evidence is not complete")
+    require(wire.get("watchdog") is None, "watchdog.json exists: use the normal readback rule")
+    require((wire.get("census") or {}).get("matches") == [], "the readback census found a process of the task")
+    summary = json.loads(summary_raw)
+    probe_ok(record, wire, summary["local_finished_at"])
+    return True
+
+
+def certified_acceptance(ctx):
+    """The v14 acceptor's COMPLETE path on the authenticated envelope, with exactly two proofs replaced by full_check:
+    the watchdog record (absent: watchdog gone in the later probe) and the readback census emptiness (unknown != 0:
+    no task process in the later probe). Everything else is the acceptor's own code or a line-for-line copy of
+    detached_terminal without its watchdog lines: launch binding, state/terminal SHAs, the supervisor's own clearance
+    census, the task envelope, interval, bundle evidence, the COMPLETE envelope, the batch files, accept_runs (every
+    per-run check) and the pre-registered selection. Returns (verified, per-run files) as the acceptor would."""
+    full_check(ctx)
+    import a4_action_runner_v23 as runner
+    accept = runner.accept
+    value, plan, target_plan, policy = ctx["wire"], ctx["plan"], ctx["target"], ctx["policy"]
+    plan_sha = policy[ENTRY]["plan"]["sha256"]
+    target = runner.target_identity(plan, target_plan, plan_sha, policy[TASK]["task_marker"])
+    require(value["target"] == target, "readback target identity differs")
+    for scan in (value.get("state") or {}).get("cleanup", []):
+        accept.validate_cleanup_scan(scan)
+    allowed = dict(accept.BATCH_FILES, **{name: 64 << 10 for name in target_plan["payload"]["files"]})
+    data = accept.decode(value["evidence"], allowed)
+    require(all(name in data and accept.digest(data[name]) == item["sha256"]
+                for name, item in target_plan["payload"]["files"].items()), "readback batch controls differ")
+    # detached_terminal without its watchdog lines
+    launch = value["launch"]
+    accept.remote.bind(launch, target)
+    require(launch["schema"] == accept.remote.LAUNCH_SCHEMA and launch["remote_root"] == target["remote_root"]
+            and value["launch_sha256"] == accept.digest(accept.canonical(launch)) and launch["stage"] == accept.c.STAGE
+            and launch["limits"] == target_plan["limits"] and launch["timeouts"] == accept.timeouts(target_plan["limits"])
+            and launch["files"] == accept.c.file_shas(target_plan["payload"]["files"])
+            and launch["verified_files"] == accept.c.file_shas(target_plan["payload"]["bundle"]["files"]),
+            "detached launch receipt does not bind the batch")
+    state, body = value["state"], value["terminal"]
+    accept.validate_state(state, target)
+    require(state["status"] == "COMPLETE" and accept.digest(accept.canonical(state)) == value["state_sha256"]
+            and accept.digest(accept.canonical(body)) == value["terminal_sha256"] == state["result_sha256"]
+            and body["schema"] == accept.sup.RESULT_SCHEMA, "detached terminal SHA or identity differs")
+    require(body["cleanup"] == state["cleanup"] and body["cleanup"]
+            and accept.proc.clear(body["cleanup"][-1]["census"], (state["supervisor"], state["watchdog"])),
+            "supervisor did not prove clearance")
+    task = body["task"]
+    require(task["schema"] == accept.sync_remote.RESULT_SCHEMA and task["entry"] == target["entry"]
+            and task["plan_sha256"] == target["plan_sha256"] and task["remote_root"] == target["remote_root"]
+            and task["action"] == "task", "original task envelope identity differs")
+    accept.sync_runner.validate_interval(task, target_plan)
+    require(task["verified_files"] == accept.c.file_shas(target_plan["payload"]["bundle"]["files"]),
+            "task bundle evidence differs")
+    details = task["details"]
+    require(task["status"] == "BATCH_TERMINAL" and task["child_exit"] == 0 and task["error"] is None
+            and task["artifacts"] == {} and task["task_stderr"] is None
+            and set(details) == {"scheduler", "batch_result_sha256", "batch_state_sha256", "runs"}
+            and details["scheduler"]["status"] == "BATCH_SCHEDULER_COMPLETE"
+            and set(details["runs"]) == set(accept.c.RUN_IDS)
+            and all(row["status"] in accept.RUN_CLASSES for row in details["runs"].values()),
+            "batch terminal envelope differs")
+    require(accept.digest(data["batch/batch_result.json"]) == details["batch_result_sha256"]
+            and accept.digest(data["batch/batch_state.json"]) == details["batch_state_sha256"],
+            "batch scheduler files differ from the terminal")
+    rows, saved, chosen = accept.accept_runs(value, target_plan, body)
+    data.update(saved)
+    return ({"outcome": "COMPLETE", "diagnostic_observation": True, "eligible_for_u": False, "runs": rows,
+             "selection": chosen, "certified": True}, data)
+
+
+def create(probe_label):
+    sys.path.insert(0, str(HERE))
+    import classify_attempt_v1 as classify
+    import a4_action_common_v24 as c
+    ctx = classify.reverify(c.LIVE_POLICY, ENTRY)
+    folder = PROBES / probe_label
+    record = {"schema": SCHEMA, "readback_entry": ENTRY,
+              "readback_summary_sha256": ctx["policy"][ENTRY]["result_summary_sha256"],
+              "stdout_sha256": sha(Path(ctx["record"]).joinpath("stdout.bin").read_bytes()),
+              "probe_label": probe_label, "probe_sha256": sha((folder / "PROBE.json").read_bytes()),
+              "amendment": "v5.4 (AMENDMENT_V54_ORIGINAL_CERTIFICATION_V1.md)",
+              "certified_by": "Claude Opus 5.5, by full_check on the live policy",
+              "created_at_utc": datetime.now(timezone.utc).isoformat()}
+    full_check(ctx, record)
+    raw = (json.dumps(record, sort_keys=True, indent=1) + "\n").encode("utf-8")
+    with RECORD.open("xb") as stream:
+        stream.write(raw)
+    print(json.dumps({"record": str(RECORD), "sha256": sha(raw)}))
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] != ["create"] or len(sys.argv) != 3:
+        raise SystemExit(__doc__)
+    raise SystemExit(create(sys.argv[2]))
+
+
+===== FILE classify_attempt_v1.py (sha256 d7f2b56ff161f9a597d906833df889bcec5d8c2a46e356a970832eca1947129d) =====
+# -*- coding: utf-8 -*-
+"""Classify every run of one accepted readback under the time-limit amendment v5 §2 (design RERUN_CHAIN_DESIGN_V10_1.md
+§4, Codex design review round 10 PASS; addendum v5.1).
+
+Inputs: the live policy (or a copy) and one readback entry: the original batch's `a4_diagb_readback_1109` (chain v23,
+accept v14) or a rerun readback `a4_dr_<run>[_k<j>]_r<i>` (chain v24, accept v15).
+
+1. Re-verification (§4.1): the policy entry and record are closed with READBACK_PASS; the chain's own runner re-runs
+   the reviewed acceptor over the saved stdout.bin and compares every artifact with RETURNED/.
+2. Outcome: COMPLETE (BATCH_TERMINAL) -> per-run classification; WATCHDOG_KILLED / FAILED / CHILD_HARD_KILLED ->
+   class (四) for every run (certified terminal without run evidence); anything else -> UNRESOLVED (not a class).
+3. Per run (§4.2-4.4, amendment §2): operand binding, status consistency, the clock-stop branch (reruns), the
+   final-admission linkage, then D, "H reached", (一)/(二)/(三), (四), with the explicit re-parsing of progress,
+   agreement (G) and step-0 evidence.
+Code review round 1:
+- item 7: evidence is read only from the acceptor's own artifact map; RETURNED/ must hold exactly those files; a
+  terminal readback must be the target's registered `terminal_by_readback` (entry, summary SHA, outcome);
+- item 8: B counts validated step, diagnostic and verified-validation rows at update >= 1; F(ii) needs an actual
+  last step row; the failure record and the curve count only when the acceptor's prefix evidence verified them
+  (status FAILURE_PREFIX_EVIDENCE and matching SHA); a returned but unverified one gives (四);
+- item 9: every rerun admission guard and the stop sample are replayed from the authenticated deadlines and their
+  own paired sample (values within float round-off, decision and failed set from the replayed values); exit 5 binds
+  status, admission number, expiry, D_mono, A_mono (derived) and all four recomputed values.
+Output: one JSON per readback with each run's class, reasons, N_c, tail estimate and REPORT_USER flags.
+It decides nothing beyond the registered rules; U, budget and rulings stay with the user.
+usage: python -I -B classify_attempt_v1.py <policy.json> <readback_entry> <output.json (new file)>
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+B3 = HERE.parents[1]
+DIAG = B3 / "POST_20261108_DIAG_BATCH_V1"
+sys.path[:0] = [str(HERE), str(DIAG)]
+
+H = 19200
+BUDGET_ERROR = "training time budget exceeded"
+CHILD_TERMINATED = "extraction time budget exceeded; child terminated"
+TRAINING_PHASES_BEFORE = {"setup", "flops_measurement", "step0_evaluation"}
+H_PHASES = {"finalization", "worker_finalization", "parent_acceptance"}
+NOT_STARTED = {"NOT_STARTED_GPU", "NOT_STARTED_DEADLINE", "NOT_STARTED_SPAWN_LATE", "CLOCK_INCONSISTENT_NOT_SPAWNED"}
+ALLOWED_PAIRS = {"CHILD_EXIT0": {"COMPLETE"}, "CHILD_FAILED": {"COMPLETE", "FAILED", "UNKNOWN"},
+                 "TERMINATED_AT_BATCH_DEADLINE": {"COMPLETE", "FAILED", "UNKNOWN"},
+                 "NOT_STARTED_GPU": {"NOT_STARTED_GPU"}, "NOT_STARTED_DEADLINE": {"NOT_STARTED_DEADLINE"},
+                 "NOT_STARTED_SPAWN_LATE": {"NOT_STARTED_SPAWN_LATE"},
+                 "CLOCK_INCONSISTENT_NOT_SPAWNED": {"CLOCK_INCONSISTENT_NOT_SPAWNED"}}
+CERTIFIED_NO_RUN_EVIDENCE = {"WATCHDOG_KILLED", "FAILED", "CHILD_HARD_KILLED"}
+READBACK_ORIGINAL = "a4_diagb_readback_1109"
+# Code review round 3, item 1: the original batch was launched on the original site (243) with its own WORK. A site
+# profile (RERUN_V1_241) imports its own wire first, so its a4_action_common_v23 would carry the site WORK and refuse
+# the original plans. The original readback is therefore always re-verified in its own process by these same reviewed
+# classifier bytes, rooted at the original-site chain folder below, whose modules carry the original WORK.
+ORIGINAL_SITE = HERE.parent / "RERUN_V1"
+ORIGINAL_FLAG = "--original-process"
+_IN_ORIGINAL_PROCESS = False
+
+
+class Missing(ValueError):
+    """Evidence missing or contradictory for the purpose at hand -> class (四) unless D also applies."""
+
+
+def need(ok, message):
+    if not ok:
+        raise Missing(message)
+
+
+def when(text):
+    value = datetime.fromisoformat(text)
+    need(value.tzinfo is not None, "timestamp without timezone")
+    return value
+
+
+def finite(x):
+    return type(x) in (int, float) and math.isfinite(x)
+
+
+def chain_for(entry):
+    if entry == READBACK_ORIGINAL:
+        import a4_action_common_v23 as c
+        import a4_action_runner_v23 as runner
+        return c, runner, False, 21600
+    import a4_action_common_v24 as c
+    import a4_action_runner_v24 as runner
+    return c, runner, True, 57600
+
+
+# ------------------------------------------------------------------------------------------- 1. re-verification
+def reverify(policy_path, entry):
+    c, runner, rerun, cap = chain_for(entry)
+    policy, _ = c.read_policy(Path(policy_path))
+    row = policy.get(entry, {})
+    c.require(row.get("status") == "READBACK_PASS" and row.get("completed_action") == "task-readback"
+              and row.get("execution_forbidden") is True, "readback entry is not closed with READBACK_PASS")
+    plan = c.json_pin(row["plan"])
+    record = c.record_path(plan, row["plan"], Path(policy_path).resolve())
+    summary_raw = (record / "SUMMARY.json").read_bytes()
+    c.require(c.digest(summary_raw) == row["result_summary_sha256"], "readback summary differs from its entry")
+    summary = json.loads(summary_raw)
+    target, marker = (c.readback_plan(plan), None)
+    target_row = policy.get(target["entry"], {})
+    marker = target_row.get("task_marker")
+    launch_sha = (target_row.get("launch_result") or {}).get("launch_sha256")
+    verified = runner.record_result(record, plan, row["plan"], summary, target_plan=target, marker=marker,
+                                    launch_sha=launch_sha)["readback_result"]
+    c.require(verified == row["readback_result"], "re-verified readback differs from the recorded result")
+    raw = (record / "stdout.bin").read_bytes()
+    # code review round 1, item 7: classify only from the acceptor's own artifact map, and RETURNED/ must hold exactly
+    # those files (an extra local file can neither supply nor change evidence)
+    _, _, artifacts, _ = runner.validate(raw, plan, row["plan"]["sha256"], target, marker, summary["ssh_exit"],
+                                         launch_sha=launch_sha)
+    base = record / "RETURNED"
+    present = {p.relative_to(base).as_posix() for p in base.rglob("*") if not p.is_dir()} if base.is_dir() else set()
+    c.require(present == set(artifacts), "RETURNED/ differs from the verified artifact set")
+    c.require(all((base / name).read_bytes() == data for name, data in artifacts.items()),
+              "RETURNED/ bytes differ from the verified artifacts")
+    if verified.get("outcome") in c.RELEASE_OUTCOMES:  # the target was released by exactly this readback
+        c.require(target_row.get("remote_occupancy") == "RELEASED" and target_row.get("terminal_by_readback") == {
+            "readback_entry": entry, "summary_sha256": row["result_summary_sha256"], **verified},
+            "the target's terminal registration is not this readback")
+    wire = json.loads(raw)
+    return {"c": c, "rerun": rerun, "cap": cap, "policy": policy, "plan": plan, "target": target, "record": record,
+            "verified": verified, "wire": wire, "artifacts": dict(artifacts)}
+
+
+def returned(ctx, name):
+    """Bytes of one verified artifact, or None when the acceptor returned no such artifact."""
+    return ctx["artifacts"].get(name)
+
+
+# -------------------------------------------------------------------------------------- 3. per-run operands
+def parse_jsonl(raw, label):
+    """Strict parse: UTF-8, one JSON object per line, final newline; a zero-byte file is a complete empty file.
+    Returns (rows, complete) where complete is False when the last line is partial."""
+    if raw is None:
+        return None, False
+    if raw == b"":
+        return [], True
+    text = raw.decode("utf-8")
+    complete = text.endswith("\n")
+    lines = text.split("\n")
+    body = lines[:-1] if complete else lines[:-1]
+    rows = []
+    for line in body:
+        value = json.loads(line)
+        need(isinstance(value, dict), label + " row is not an object")
+        rows.append(value)
+    return rows, complete
+
+
+def run_files(ctx, run_id):
+    names = {"steps": "steps.jsonl", "diag": "diagnostics.jsonl", "truncated": "TRUNCATED.json",
+             "failure": "failure_record.json", "curve": "prefix_curve.json", "log": "gradient_norm_rescaled.jsonl",
+             "completion": "completion.json"}
+    return {k: returned(ctx, run_id + "/" + v) for k, v in names.items()}
+
+
+def admission_rows(state, run_id):
+    rows = state["runs"][run_id]["admissions"]
+    need(isinstance(rows, list) and [a.get("admission") for a in rows] == list(range(1, len(rows) + 1)),
+         "admissions are not numbered 1..n")
+    return rows
+
+
+def classify_run(ctx, run_id, state, result_file, terminal_runs, scheduler_runs, request, auth, launch):
+    c, rerun, T = ctx["c"], ctx["rerun"], ctx["cap"]
+    out = {"run_id": run_id, "class": None, "reasons": [], "report_user": [], "N_c": None, "tail": None}
+    need(request["limits"]["seconds"] == T, "approved cap differs for this chain")
+    sched = state["runs"][run_id]["status"]
+    need(result_file["runs"][run_id]["status"] == sched == scheduler_runs[run_id], "scheduler statuses disagree")
+    klass = terminal_runs[run_id]["status"]
+    need(klass in ALLOWED_PAIRS.get(sched, set()), "supervisor class %s not allowed with %s" % (klass, sched))
+    pins = terminal_runs[run_id]
+    admissions = admission_rows(state, run_id)
+    n = len(admissions)
+    if rerun:  # code review round 1, item 9: every admission guard and the stop sample are replayed, not compared
+        ctx["deadlines"] = deadlines(ctx, state, auth, launch)
+        for admission in admissions:
+            replay_admission(ctx, admission)
+        replay_stop(ctx, state, sched, admissions)
+    # clock-evidence stop (reruns): outside the four-way classifier
+    if sched == "CLOCK_INCONSISTENT_NOT_SPAWNED":
+        need(rerun, "clock stop outside the rerun chain")
+        check_earlier_admissions(ctx, run_id, admissions, n + 1, pins)
+        need(pins.get("training_dir_present") is False, "training/ not attested absent at a clock stop")
+        out["class"] = "UNCLASSIFIED_CLOCK_STOP"
+        out["report_user"].append("clock-evidence stop: extra attempt used; any further attempt is the user's decision")
+        return out
+    if n == 0:
+        need(sched == "NOT_STARTED_DEADLINE" and not pins["files"] and not pins["gpu_evidence"]
+             and not pins["child_logs"], "zero-admission evidence differs")
+        need(not rerun or (pins.get("training_dir_present") is False and pins.get("gpu_checks_dir_present") == {}),
+             "zero-admission run without the positive absence attestation")  # round 2 item 8
+        out["class"] = "三"
+        out["reasons"].append("never admitted (NOT_STARTED_DEADLINE)")
+        return out
+    final = admissions[-1]
+    need(final.get("finished_at_utc") is not None and final.get("exit_code") == state["runs"][run_id]["exit_code"],
+         "final admission row differs")
+    logs = sorted(pins["child_logs"])
+    need(logs == sorted("child_a%d_%s.bin" % (m, s) for m in range(1, n + 1) for s in ("stderr", "stdout")),
+         "child logs do not match admissions 1..n")
+    need(all(int(re.match(r"gpu_checks_a(\d+)/", k).group(1)) <= n for k in pins["gpu_evidence"]),
+         "GPU evidence beyond the final admission")
+    check_earlier_admissions(ctx, run_id, admissions, n, pins)
+    files = run_files(ctx, run_id)
+    # not-started statuses
+    if sched in {"NOT_STARTED_GPU", "NOT_STARTED_DEADLINE", "NOT_STARTED_SPAWN_LATE"}:
+        need(not any(files[k] for k in files), "training files present for a not-started run")
+        need(not rerun or pins.get("training_dir_present") is False,
+             "not-started run without the positive training/ absence attestation")  # round 2 item 8
+        kind = refusal_kind(ctx, run_id, final, n, pins)
+        if sched == "NOT_STARTED_GPU":
+            need(kind == "gpu" and n == 5, "NOT_STARTED_GPU evidence differs")
+            out["class"] = "三"
+        elif sched == "NOT_STARTED_SPAWN_LATE":
+            need(kind == "late" and n == 5, "NOT_STARTED_SPAWN_LATE evidence differs")
+            out["class"] = "四"
+            out["reasons"].append("NOT_STARTED_SPAWN_LATE: neither a verified GPU refusal nor the deadline")
+        else:
+            need(kind in {"gpu", "late"}, "NOT_STARTED_DEADLINE evidence differs")
+            out["class"] = "三"
+        return out
+    return classify_started(ctx, out, run_id, files, final, admissions, pins, klass, request, auth, launch, state)
+
+
+EPS = 1e-6  # float round-off only: the stage computes the same expressions on the same JSON-exact operands
+STOP_STATUSES = {"NOT_STARTED_DEADLINE": "DEADLINE", "CLOCK_INCONSISTENT_NOT_SPAWNED": "CLOCK_STOP"}
+
+
+def close(saved, value):
+    return finite(saved) and abs(saved - value) <= EPS
+
+
+def deadlines(ctx, state, auth, launch):
+    """Operand binding (design §4.0): D_mono = origin + timeouts.inner, D_utc from the receipt's paired sample, the
+    expiry from the policy, T from the chain; the scheduler's state must carry exactly these."""
+    import a4_detached_supervisor_v15 as sup
+    d_mono = launch["origin"] + launch["timeouts"]["inner"]
+    d_utc = sup.supervised_deadline_utc(launch, d_mono)
+    expiry = when(auth["expires_at"])
+    need(state["supervised_deadline_monotonic"] == d_mono, "D_mono differs from origin + timeouts.inner")
+    need(when(state["supervised_deadline_utc"]) == d_utc, "D_utc differs from the receipt's paired sample")
+    need(when(state["auth_expires_at"]) == expiry, "expiry differs from the policy")
+    need(state["T"] == ctx["cap"], "T differs from the chain's cap")
+    return d_mono, d_utc, expiry
+
+
+def replay_guard(ctx, guard):
+    """Recompute one guard sample from the authenticated deadlines and its own paired sample, then derive the decision
+    and the failed-check set from the recomputed values only (code review round 1, item 9)."""
+    import a4_remote_stage_v17r as stage
+    d_mono, d_utc, expiry = ctx["deadlines"]
+    required = ctx["cap"] + stage.GUARD_MARGIN
+    need(guard["supervised_deadline_monotonic"] == d_mono and when(guard["supervised_deadline_utc"]) == d_utc
+         and when(guard["auth_expires_at"]) == expiry and guard["required_s"] == required,
+         "guard operands differ from the authenticated deadlines")
+    mono, utc = guard["sampled_monotonic"], when(guard["sampled_at_utc"])
+    need(finite(mono), "guard sample is not finite")
+    rm, ru, ra = d_mono - mono, (d_utc - utc).total_seconds(), (expiry - utc).total_seconds()
+    need(close(guard["remaining_supervised_s"], rm) and close(guard["remaining_supervised_utc_s"], ru)
+         and close(guard["remaining_auth_s"], ra), "guard remainders differ from their recomputation")
+    checks = {"clock": abs(ru - rm) <= stage.CLOCK_TOLERANCE, "supervised_mono": rm >= required,
+              "supervised_utc": ru >= required, "auth": ra >= required}
+    outcome = "CLOCK_STOP" if not checks["clock"] else ("PASS" if all(checks.values()) else "DEADLINE")
+    failed = sorted(k for k, ok in checks.items() if not ok)
+    need(guard.get("outcome") == outcome and guard.get("failed") == failed,
+         "saved guard decision differs from its replay")
+    return {"outcome": outcome, "failed": failed, "mono": mono, "utc": utc, "auth_mono": mono + ra}
+
+
+def replay_admission(ctx, admission):
+    """An admission is its own guard sample, replayed as PASS, with A_mono derived from that sample."""
+    g = replay_guard(ctx, admission["guard"])
+    need(g["outcome"] == "PASS", "admission %s was made on a failing guard" % admission.get("admission"))
+    need(admission["started_monotonic"] == g["mono"] and when(admission["started_at_utc"]) == g["utc"],
+         "admission start is not its guard sample")
+    need(close(admission["guard"]["auth_deadline_monotonic"], g["auth_mono"]), "A_mono differs from its derivation")
+    return g
+
+
+def replay_stop(ctx, state, sched, admissions):
+    """A stop status needs a stop sample whose replayed decision is that stop, taken after the last admission ended;
+    any other status needs none."""
+    stop = state.get("stop_sample")
+    if sched not in STOP_STATUSES:
+        need(stop is None, "stop sample present for status " + str(sched))
+        return None
+    need(isinstance(stop, dict), "stop status without its stop sample")
+    g = replay_guard(ctx, stop)
+    need(g["outcome"] == STOP_STATUSES[sched], "replayed stop decision %s differs from %s" % (g["outcome"], sched))
+    if admissions:
+        need(type(admissions[-1].get("finished_monotonic")) is float and g["mono"] >= admissions[-1]["finished_monotonic"],
+             "stop sample precedes the end of the last admission")
+    return g
+
+
+def refusal_kind(ctx, run_id, admission, m, pins):
+    """'gpu' for a verified exit-3 GPU refusal, 'late' for a verified exit-5 late-spawn refusal, else raise."""
+    stdout = returned(ctx, "%s/child_a%d_stdout.bin" % (run_id, m)) or b""
+    lines = [line for line in stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+    need(lines, "refusal without its stdout record")
+    record = json.loads(lines[-1])
+    if admission.get("exit_code") == 3:
+        need(record.get("status") == "INSUFFICIENT_GPU_MEMORY_DO_NOT_START", "exit 3 without the GPU refusal line")
+        phases = [k for k in pins["gpu_evidence"] if k.startswith("gpu_checks_a%d/" % m)]
+        need(phases, "exit 3 without a GPU observation")
+        decision_name = "gpu_checks_a%d/post_load.json" % m if any(p.endswith("post_load.json") for p in phases) \
+            else "gpu_checks_a%d/startup.json" % m
+        obs = json.loads(returned(ctx, run_id + "/" + decision_name.replace("/", "_")))
+        need(obs.get("decision") in {"INSUFFICIENT", "UNKNOWN"}, "GPU observation does not refuse")
+        return "gpu"
+    if admission.get("exit_code") == 5:
+        import a4_remote_stage_v17r as stage
+        need(ctx["rerun"], "exit 5 outside the rerun chain")
+        need(pins.get("gpu_checks_dir_present", {}).get(str(m)) is False, "exit 5 with a GPU-check directory")
+        need(record.get("status") == stage.SPAWN_LATE and record.get("admission") == m == admission.get("admission"),
+             "exit 5 without its refusal status for this admission")
+        d_mono, _, expiry = ctx["deadlines"]
+        a_mono = admission["guard"]["auth_deadline_monotonic"]  # replayed against its derivation (replay_admission)
+        need(when(record["auth_expires_at"]) == expiry, "exit-5 expiry differs from the policy")
+        need(record["admitted_monotonic"] == admission["started_monotonic"]
+             and record["supervised_deadline_monotonic"] == d_mono and record["auth_deadline_monotonic"] == a_mono,
+             "exit-5 inputs differ from the authenticated admission")
+        now_mono, now_utc = record["now_monotonic"], when(record["now_utc"])
+        need(finite(now_mono) and type(admission.get("finished_monotonic")) is float
+             and admission["started_monotonic"] <= now_mono <= admission["finished_monotonic"],
+             "exit-5 sample outside its admission")
+        values = {"elapsed_s": now_mono - admission["started_monotonic"], "remaining_supervised_s": d_mono - now_mono,
+                  "remaining_auth_monotonic_s": a_mono - now_mono,
+                  "remaining_auth_wall_s": (expiry - now_utc).total_seconds()}
+        need(all(close(record.get(k), v) for k, v in values.items()), "exit-5 values differ from recomputation")
+        limit = ctx["cap"] + stage.ENTRY_MARGIN
+        failing = [k for k, ok in (("elapsed", 0 <= values["elapsed_s"] <= stage.SPAWN_LIMIT),
+                                   ("supervised", values["remaining_supervised_s"] >= limit),
+                                   ("auth_monotonic", values["remaining_auth_monotonic_s"] >= limit),
+                                   ("auth_wall", values["remaining_auth_wall_s"] >= limit)) if not ok]
+        need(failing and record.get("failed_checks") == failing, "exit-5 failed_checks differ from the replay")
+        return "late"
+    raise Missing("admission %d is not a pre-training refusal" % m)
+
+
+def check_earlier_admissions(ctx, run_id, admissions, n, pins):
+    for m in range(1, n):
+        refusal_kind(ctx, run_id, admissions[m - 1], m, pins)
+
+
+def classify_started(ctx, out, run_id, files, final, admissions, pins, klass, request, auth, launch, state):
+    c, rerun, T = ctx["c"], ctx["rerun"], ctx["cap"]
+    steps, steps_complete = parse_jsonl(files["steps"], "steps")
+    diags, diag_complete = parse_jsonl(files["diag"], "diagnostics")
+    progress_rows, failure_rows = recorder_rows(steps, diags)  # round 2 item 2: typed recorder rows only
+    if klass == "COMPLETE":
+        # round 2 item 1: the success contract. The acceptor's complete_run verified completion, provenance, GPU
+        # evidence, the log and the committed curve (validate_prefix_success) before the readback was accepted;
+        # a failure record beside a completed run is contradictory
+        need(files["failure"] is None, "failure record beside a COMPLETE run")
+        failure, unverified = None, []
+        curve = json.loads(files["curve"]) if files["curve"] is not None else None
+    else:  # round 2 item 2: the prefix is verified here for every non-complete class, UNKNOWN included
+        failure, curve, unverified = prefix_pieces(ctx, run_id, files, request)
+    validations = (curve or {}).get("validations", [])
+    need(all(type(v.get("update")) is int and 1 <= v["update"] <= H for v in validations),
+         "committed validations without a valid update index")
+    # N_c
+    updates = [r["update"] for r in (steps or [])] + [r["update"] for r in progress_rows]
+    updates += [v["update"] for v in validations]
+    out["N_c"] = max(updates) if updates else None
+    if failure is not None and out["N_c"] is not None and type(failure.get("last_completed_update")) is int:
+        out["tail"] = {"completed_unwritten_updates": failure["last_completed_update"] - out["N_c"]}
+    else:
+        out["tail"] = {"bound_updates": 51, "note": "no failure record: at most 49 buffered + 1 completed + 1 in flight"}
+    # D
+    d = []
+    errors = [r.get("error") for r in failure_rows] + ([failure.get("error")] if failure else [])
+    if any(e != BUDGET_ERROR for e in errors):
+        d.append("D1 non-budget error: %s" % sorted({str(e)[:80] for e in errors if e != BUDGET_ERROR}))
+    vals = [v.get("V0_ADE") for v in validations]
+    if any(not finite(v) for v in vals) or any(not finite(r["V0_ADE"]) for r in progress_rows
+                                               if r["kind"] in {"validation", "step0_V0"}):
+        d.append("D2 non-finite V0")
+    elif len(vals) >= 3:
+        ups = [v["update"] for v in validations]
+        for i in range(2, len(vals)):
+            if ups[i - 1] > 3840 and vals[i - 1] > 3 * min(vals[:i - 1]) and vals[i] > 3 * min(vals[:i - 1]):
+                d.append("D2 degradation alarm at %d" % ups[i])
+                break
+    if files["log"] is not None and len(files["log"]) > 0:
+        d.append("D3 rescale log has bytes")
+    if steps and any(not finite(r.get("loss")) for r in steps):
+        d.append("D4 non-finite step loss")
+    if d:
+        out["class"], out["reasons"] = "DEFINITE_FAIL", d
+        return out
+    if unverified:  # contradictory, wrong-attempt or invalid prefix records cannot support any exception
+        out["class"] = "四"
+        out["reasons"] = ["returned but not verified: " + "; ".join(unverified)]
+        return out
+    # H reached
+    reached = (klass == "COMPLETE" or out["N_c"] == H
+               or (failure is not None and (failure.get("last_completed_update") == H or failure.get("phase") in H_PHASES)))
+    if reached:
+        verified_row = ctx["verified"]["runs"][run_id]
+        gate = verified_row.get("gate") or {}
+        passed = klass == "COMPLETE" and "evidence_failure" not in verified_row and gate.get("pass") is True
+        out["class"] = "PASS" if passed else "DEFINITE_FAIL"
+        out["reasons"].append("H reached; completion and §3.4 gates %s" % ("pass" if passed else "do not pass"))
+        return out
+    # G agreement
+    try:
+        g_agreement(failure, failure_rows, steps, diags, validations)
+    except Missing as exc:
+        out["class"], out["reasons"] = "四", ["G: " + str(exc)]
+        return out
+    # C: cutoff by this attempt's own cap
+    try:
+        cutoff = c_cutoff(ctx, run_id, final, admissions, failure, launch, auth, state)
+    except Missing as exc:
+        out["class"], out["reasons"] = "四", ["C: " + str(exc)]
+        if "MARGIN" in str(exc) or "gap" in str(exc):
+            out["report_user"].append("original-batch margin unproved or admission gap: " + str(exc))
+        return out
+    # (二) or (一)
+    no_training = (not steps and not progress_rows and not validations)
+    if no_training:
+        dir_absent = rerun and pins.get("training_dir_present") is False
+        diag_route = (diags is not None and diag_complete and files["truncated"] is None
+                      and all(r.get("kind") == "failure" for r in diags)
+                      and (failure is None or failure.get("phase") in TRAINING_PHASES_BEFORE))
+        if (dir_absent or diag_route) and cutoff["evidence"] != "failure_record_training":
+            out["class"] = "二"
+            out["reasons"].append("cutoff before training (%s)" % ("directory absent" if dir_absent else "diagnostics"))
+            return out
+        out["class"], out["reasons"] = "四", ["no positive evidence that training never started"]
+        return out
+    # B: any validated row at update >= 1 (step, diagnostic or verified committed validation)
+    b_ok = any(r["update"] >= 1 for r in (steps or []) + progress_rows) or bool(validations)
+    if not b_ok:
+        out["class"], out["reasons"] = "四", ["B: no evidence of a parameter update"]
+        return out
+    f_ok = False
+    if failure is not None and failure.get("error") == BUDGET_ERROR and failure.get("phase") == "training" \
+            and type(failure.get("last_completed_update")) is int and failure["last_completed_update"] < H:
+        f_ok = True
+    elif steps and steps_complete and files["truncated"] is None and len(steps) + 50 < H:
+        # F(ii): an actual last step row (complete, untruncated, 1..n), and no verified progress source beyond the
+        # bound it claims (round 2 item 2)
+        bound = len(steps) + 50
+        beyond = [u for u in [r["update"] for r in progress_rows] + [v["update"] for v in validations] if u > bound]
+        if beyond:
+            out["class"], out["reasons"] = "四", ["F: progress %d beyond the step file's bound %d" % (max(beyond), bound)]
+            return out
+        f_ok = True
+    if not f_ok:
+        out["class"], out["reasons"] = "四", ["F: H not provably unfinished"]
+        return out
+    out["class"] = "一"
+    out["reasons"].append("cutoff by the attempt's own cap (%s)" % cutoff["evidence"])
+    return out
+
+
+RECORDER_KINDS = {"step0_V0", "scheduled", "anomaly", "validation", "failure"}  # formal_s6_train_v6's recorder
+
+
+def recorder_rows(steps, diags):
+    """Typed recorder rows (round 2 item 2): step rows numbered exactly 1..n; diagnostic rows of the recorder's own
+    kinds only, step-0 at update 0, the others at 1..H in order, validations carrying a value. Returns (progress rows,
+    failure rows); anything else is contradictory evidence."""
+    for row in steps or []:
+        need(type(row.get("update")) is int, "step row without an integer update")
+    need([r["update"] for r in steps or []] == list(range(1, len(steps or []) + 1)), "step rows are not 1..n")
+    progress, failures = [], []
+    for row in diags or []:
+        kind = row.get("kind")
+        need(kind in RECORDER_KINDS, "unknown recorder row kind %r" % (kind,))
+        if kind == "failure":
+            failures.append(row)
+            continue
+        update = row.get("update")
+        need(type(update) is int and (update == 0 if kind == "step0_V0" else 1 <= update <= H),
+             "recorder %s row update differs" % kind)
+        if kind in {"validation", "step0_V0"}:
+            need(type(row.get("V0_ADE")) in (int, float), "recorder %s row without a V0 value" % kind)
+        progress.append(row)
+    need(sum(1 for r in progress if r["kind"] == "step0_V0") <= 1, "more than one step-0 row")
+    ups = [r["update"] for r in progress if r["kind"] != "step0_V0"]
+    need(ups == sorted(ups), "recorder progress rows out of order")
+    return progress, failures
+
+
+def verify_prefix(curve_raw, failure_raw, log_raw, request):
+    """The acceptors' own prefix validator (stabilization_artifacts_v6), applied by the classifier itself."""
+    from stabilization_artifacts_v6 import validate_prefix_failure
+    return validate_prefix_failure(curve_raw, failure_raw, log_raw, request["training"],
+                                   request["preregistration_sha256"], request["attempt_id"], request.get("codec"),
+                                   trainer6=True)
+
+
+def prefix_pieces(ctx, run_id, files, request):
+    """Round 2 item 2: the committed curve and the failure record of a non-complete run are verified here with the
+    acceptors' validator, whatever the acceptor attached (it attaches nothing for UNKNOWN); where it did attach
+    prefix evidence, both verdicts and SHAs must agree. Returns (failure, curve, unverified reasons)."""
+    names = [name for name, key in (("failure record", "failure"), ("prefix curve", "curve")) if files[key] is not None]
+    if not names:
+        return None, None, []
+    try:
+        summary = verify_prefix(files["curve"], files["failure"], files["log"], request)
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, StopIteration) as exc:
+        return None, None, ["%s (%s)" % (", ".join(names), (str(exc) or type(exc).__name__)[:120])]
+    attached = ctx["verified"]["runs"][run_id].get("prefix_evidence")
+    if attached is not None and not (attached.get("status") == "FAILURE_PREFIX_EVIDENCE" and all(
+            (attached.get(key) or {}).get("sha256") == (summary.get(key) or {}).get("sha256")
+            for key in ("failure_record", "prefix_curve"))):
+        return None, None, ["%s (the acceptor's verdict differs: %s)" % (", ".join(names), attached.get("status"))]
+    return (json.loads(files["failure"]) if files["failure"] is not None else None,
+            json.loads(files["curve"]) if files["curve"] is not None else None, [])
+
+
+def g_agreement(failure, failure_rows, steps, diags, validations):
+    if failure is not None:
+        for row in failure_rows:
+            need(all(row.get(k) == failure.get(k) for k in ("error", "phase", "last_completed_update")),
+                 "failure record and recorder failure row disagree")
+        last = failure.get("last_completed_update")
+        later = [r["update"] for r in (steps or [])] + [r["update"] for r in (diags or []) if r.get("kind") != "failure"]
+        later += [v["update"] for v in validations]
+        need(type(last) is int and all(u <= last for u in later), "progress beyond the failure record")
+    elif failure_rows:
+        raise Missing("recorder failure row without a failure record")
+
+
+def c_cutoff(ctx, run_id, final, admissions, failure, launch, auth, state):
+    T = ctx["cap"]
+    start = when(final["started_at_utc"])
+    t_cap = start + timedelta(seconds=T)
+    expiry = when(auth["expires_at"])
+    need(t_cap + timedelta(seconds=600) <= expiry, "T_cap + 600 s after the authorization expiry")
+    if ctx["rerun"]:
+        need(when(state["supervised_deadline_utc"]) >= t_cap + timedelta(seconds=600), "T_cap + 600 s after D")
+        duration = final["finished_monotonic"] - final["started_monotonic"]
+        need(T <= duration <= T + 600, "end window (monotonic) outside [T, T + 600]")
+        overdue = final.get("overdue_terminated") is True
+    else:
+        s, inner = when(launch["server_started_at"]), launch["timeouts"]["inner"]
+        lower, upper = s + timedelta(seconds=inner - 300), s + timedelta(seconds=inner)
+        if t_cap + timedelta(seconds=600) > upper:
+            raise Missing("MARGIN proved too short (admission gap)")
+        if t_cap + timedelta(seconds=600) > lower:
+            raise Missing("MARGIN_UNPROVED: T_cap + 600 s inside the receipt interval")
+        end = when(final["finished_at_utc"])
+        need(t_cap <= end <= t_cap + timedelta(seconds=600), "end outside [T_cap, T_cap + 600 s]")
+        flag = state["runs"][run_id].get("overdue_terminated") is True
+        earlier_short = all((when(a["finished_at_utc"]) - when(a["started_at_utc"])).total_seconds() < T + 60
+                            for a in admissions[:-1])
+        overdue = flag and earlier_short
+    stderr = returned(ctx, "%s/child_a%d_stderr.bin" % (run_id, final["admission"])) or b""
+    lines = [line for line in stderr.decode("utf-8", "replace").splitlines() if line.strip()]
+    if lines and lines[-1].strip() == CHILD_TERMINATED:
+        return {"evidence": "stderr_child_terminated"}
+    if overdue:
+        return {"evidence": "overdue_terminated"}
+    if failure is not None and failure.get("error") == BUDGET_ERROR:
+        if failure.get("phase") == "training":
+            return {"evidence": "failure_record_training"}
+        if failure.get("phase") in TRAINING_PHASES_BEFORE:
+            return {"evidence": "failure_record_before_training"}
+    raise Missing("no termination evidence for the cap")
+
+
+def original_in_own_process(policy_path, entry):
+    """Round 3 item 1: classify the original readback in the original-site namespace (a separate process)."""
+    verifier = ORIGINAL_SITE / "classify_attempt_v1.py"
+    mine, theirs = Path(__file__).resolve().read_bytes(), verifier.resolve().read_bytes()
+    if hashlib.sha256(mine).digest() != hashlib.sha256(theirs).digest():
+        raise ValueError("the original-site classifier differs from these reviewed bytes")
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "original_report.json"
+        done = subprocess.run([sys.executable, "-I", "-B", str(verifier), ORIGINAL_FLAG, str(Path(policy_path).resolve()),
+                               entry, str(out)], capture_output=True, timeout=900, cwd=str(ORIGINAL_SITE))
+        if done.returncode != 0:
+            raise ValueError("original-site re-verification failed: "
+                             + done.stderr.decode("utf-8", "replace")[-1500:])
+        return json.loads(out.read_bytes())
+
+
+def classify(policy_path, entry):
+    if entry == READBACK_ORIGINAL and not _IN_ORIGINAL_PROCESS:
+        return original_in_own_process(policy_path, entry)
+    ctx = reverify(policy_path, entry)
+    c, verified, wire = ctx["c"], ctx["verified"], ctx["wire"]
+    report = {"schema": "skillformer_rerun_classification_v1", "readback_entry": entry,
+              "readback_summary_sha256": ctx["policy"][entry]["result_summary_sha256"],
+              "outcome": verified["outcome"], "runs": {}}
+    if verified["outcome"] in CERTIFIED_NO_RUN_EVIDENCE:
+        spec, _, _ = c.task_config(ctx["target"])
+        for row in spec["runs"]:
+            report["runs"][row["run_id"]] = {"run_id": row["run_id"], "class": "四",
+                                             "reasons": ["certified terminal without run evidence: " + verified["outcome"]],
+                                             "report_user": []}
+        return report
+    certified = False
+    if verified["outcome"] != "COMPLETE" and entry == READBACK_ORIGINAL:  # amendment v5.4: certified completion
+        import original_certification_v1 as certification
+        if certification.load_record() is not None:  # raises when any condition fails
+            ctx["verified"], certified_files = certification.certified_acceptance(ctx)
+            ctx["artifacts"] = dict(ctx["artifacts"], **certified_files)
+            verified, certified = ctx["verified"], True
+    if verified["outcome"] != "COMPLETE" and not certified:
+        report["outcome_note"] = "UNRESOLVED: not a classification"
+        return report
+    if certified:
+        report["outcome"] = "COMPLETE"
+        report["certified_completion"] = {"record_sha256": hashlib.sha256(certification.RECORD.read_bytes()).hexdigest(),
+                                          "readback_outcome": "UNRESOLVED (amendment v5.4 certified acceptance)"}
+    spec, requests, auths = c.task_config(ctx["target"])
+    state = json.loads(returned(ctx, "batch/batch_state.json"))
+    result_file = json.loads(returned(ctx, "batch/batch_result.json"))
+    details = wire["terminal"]["task"]["details"]
+    launch = wire["launch"]
+    for row in spec["runs"]:
+        run_id = row["run_id"]
+        try:
+            report["runs"][run_id] = classify_run(ctx, run_id, state, result_file, details["runs"],
+                                                  details["scheduler"]["runs"], requests[run_id], auths[run_id], launch)
+        except (Missing, KeyError, TypeError, ValueError) as exc:
+            report["runs"][run_id] = {"run_id": run_id, "class": "四", "reasons": ["evidence: " + str(exc)[:300]],
+                                      "report_user": []}
+    return report
+
+
+def main(argv):
+    global _IN_ORIGINAL_PROCESS
+    if argv and argv[0] == ORIGINAL_FLAG:  # round 3 item 1: the original-site process itself
+        if HERE != ORIGINAL_SITE.resolve() or argv[2] != READBACK_ORIGINAL:
+            raise SystemExit("the original-process mode runs only from the original-site folder, for the original readback")
+        _IN_ORIGINAL_PROCESS = True
+        argv = argv[1:]
+    policy, entry, out = argv
+    target = Path(out)
+    report = classify(policy, entry)
+    raw = (json.dumps(report, sort_keys=True, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+    with target.open("xb") as stream:
+        stream.write(raw)
+    print(json.dumps({k: v["class"] for k, v in report["runs"].items()}, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+
+
+===== FILE amended_state_v1.py (sha256 84825ec5f16c198391ded65f8cf29cdd2ff9893ab1e2df8914d05bc2b02f9886) =====
+# -*- coding: utf-8 -*-
+"""The next step of the diagnostic rerun sequence (design RERUN_CHAIN_DESIGN_V10_1.md §3.1, §3.2; time-limit
+amendment v5 §3-§4 with addendum v5.1).
+
+Inputs: the policy (live or a copy). It classifies the original readback and every rerun attempt with an accepted
+terminal readback (classify_attempt_v1), accounts for every rerun ledger entry by state, applies amendment §4 (run
+states, candidate states, selection table) and outputs exactly one of:
+  NEXT_ATTEMPT(R, k) | AWAIT_READBACK(entry, i) | SELECT_L | SELECT_Q | STOP_3_4_3 | STOPPED_EXHAUSTED | REPORT_USER
+together with the per-run table and the ledger view SHA the launch manifest must pin.
+Run states (amendment §4.1): pass / definite_fail / pending / exhausted. Candidate (§4.2): out > stopped > pass >
+pending. Order (§3.4): lraw1001-1003, lout1001-1003, qraw1001-1003, qout1001-1003; Q is decided only after L is out.
+Code review round 1, item 6: every ledger-view entry must belong to a task reservation with contiguous readbacks;
+a reservation of a run whose original class allows none, a locked or open readback, a readback chain the gate's
+predecessor rule would not have admitted, or a terminal release by anything but the last readback -> REPORT_USER;
+AWAIT_READBACK(i >= 2) is announced only when `predecessor_eligible` (the gate's own check) accepts it.
+It decides nothing beyond the registered rules.
+usage: python -I -B amended_state_v1.py <policy.json> <output.json (new file)>
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import a4_action_common_v24 as c  # noqa: E402
+import classify_attempt_v1 as classify  # noqa: E402
+
+ORDER = {"L": [r for r in c.LQ_RUN_IDS if r[0] == "l"], "Q": [r for r in c.LQ_RUN_IDS if r[0] == "q"]}
+EXCEPTION = {"一", "二", "三"}
+
+
+def run_state_from_class(klass):
+    if klass == "PASS":
+        return "pass"
+    if klass in {"DEFINITE_FAIL", "四"}:
+        return "definite_fail"
+    if klass in EXCEPTION:
+        return "exception"
+    raise ValueError("unexpected class " + str(klass))
+
+
+def account(policy):
+    """Every rerun ledger entry (design §3.1 view) belongs to a task reservation, and each task's readbacks are
+    exactly r1..rn (code review round 1, item 6). Returns ({task: [readback names]}, reason or None)."""
+    tasks = {}
+    for name in policy:
+        if c.TASK_PATTERN.fullmatch(name):
+            tasks[name] = []
+    for name in sorted(policy):
+        match = c.READBACK_PATTERN.fullmatch(name)
+        if match:
+            if match.group(1) not in tasks:
+                return tasks, "readback %s has no task entry" % name
+            tasks[match.group(1)].append(int(match.group(2)))
+        elif c.VIEW_PATTERN.fullmatch(name) and name not in tasks:
+            return tasks, "ledger entry %s is outside the table" % name
+    out = {}
+    for task, indices in tasks.items():
+        if sorted(indices) != list(range(1, len(indices) + 1)):
+            return tasks, "readbacks of %s are not contiguous from r1" % task
+        out[task] = c.task_entry_identity(task)["readbacks"][:len(indices)]
+    return out, None
+
+
+def readback_chain_ok(policy, entry, names, record_root):
+    """Each readback after the first was admitted under the gate's own predecessor rule; returns a reason or None."""
+    identity = c.task_entry_identity(entry)
+    target_plan = policy[entry].get("plan")
+    for index in range(2, len(names) + 1):
+        try:
+            c.predecessor_eligible(policy, identity, index, target_plan, record_root)
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            return "%s: %s" % (names[index - 1], exc)
+    return None
+
+
+def decide(policy_path, record_root=None):
+    """record_root: the rerun chain's A4_ACTIONS folder; required for a policy copy."""
+    policy_path = Path(policy_path).resolve()
+    policy, _ = c.read_policy(policy_path)
+    if record_root is None:
+        c.require(policy_path == c.LIVE_POLICY.resolve(), "a policy copy needs its record root")
+        record_root = c.HERE / "A4_ACTIONS"
+    record_root = Path(record_root)
+    out = {"schema": "skillformer_rerun_amended_state_v1", "view_sha256": c.ledger_view_sha(policy),
+           "runs": {}, "report": []}
+
+    def finish(outcome, **extra):
+        out.update(outcome=outcome, **extra)
+        return out
+    original = policy.get(c.ORIGINAL_READBACK, {})
+    import original_certification_v1 as certification  # amendment v5.4: or a certified completion
+    if not (original.get("status") == "READBACK_PASS"
+            and ((original.get("readback_result") or {}).get("outcome") == "COMPLETE"
+                 or certification.light_check(policy))):
+        return finish("REPORT_USER", reason="the original readback has not completed with COMPLETE")
+    tasks, problem = account(policy)
+    if problem:
+        return finish("REPORT_USER", reason=problem)
+    base = classify.classify(policy_path, c.ORIGINAL_READBACK)
+    out["original_classification"] = {"readback_summary_sha256": base["readback_summary_sha256"],
+                                      "runs": {k: v["class"] for k, v in base["runs"].items()}}
+    flags = [(k, f) for k, v in base["runs"].items() if k in c.LQ_RUN_IDS for f in v.get("report_user", [])]
+    if flags:
+        return finish("REPORT_USER", reason="original-batch evidence needs the user before use", flags=flags)
+    active = []
+    for run in c.LQ_RUN_IDS:
+        klass = base["runs"][run]["class"]
+        row = {"original_class": klass, "original_state": run_state_from_class(klass), "attempt": None}
+        found = c.reservations(policy, run, record_root)
+        if any(state is None for _, state in found.values()):
+            return finish("REPORT_USER", reason="a reservation of %s is in a state outside the ledger table" % run)
+        if found and row["original_state"] != "exception":
+            return finish("REPORT_USER", reason="%s has a reservation but its original class %s allows none"
+                          % (run, klass))
+        for entry, state in found.values():
+            if state in c.NO_CONTACT and tasks[entry]:
+                return finish("REPORT_USER", reason="no-contact reservation %s has readbacks" % entry)
+            if state == "IN_PROGRESS":
+                return finish("REPORT_USER", reason="an action is in progress: " + entry)
+        if row["original_state"] == "exception":
+            contact = {k: v for k, v in found.items() if v[1] in c.CONTACT}
+            if len(contact) > 1:
+                return finish("REPORT_USER", reason="more than one contact reservation for " + run)
+            if contact:
+                k, (entry, state) = next(iter(contact.items()))
+                if k != max(found):
+                    return finish("REPORT_USER", reason="a reservation after the contact one exists for " + run)
+                names = tasks[entry]
+                broken = readback_chain_ok(policy, entry, names, record_root)
+                if broken:
+                    return finish("REPORT_USER", reason="readback sequence not admissible under the gate rule: "
+                                  + broken)
+                if state == "LAUNCH_ACTIVE":
+                    active.append((run, entry, names))
+                    row["state"] = "pending"
+                else:
+                    released = (policy[entry].get("terminal_by_readback") or {}).get("readback_entry")
+                    if not names or released != names[-1]:
+                        return finish("REPORT_USER", reason="%s was released by %s, not by its last readback"
+                                      % (entry, released))
+                    # both terminal states go through the classifier's re-verification of the releasing readback
+                    # (closed READBACK_PASS, pinned summary, re-run acceptor, exact artifacts, the target's terminal
+                    # registration); any failure or a different outcome stops selection (round 2 item 7)
+                    try:
+                        report = classify.classify(policy_path, released)
+                        klass2 = report["runs"][run]["class"]
+                    except (ValueError, KeyError, TypeError, OSError) as exc:
+                        return finish("REPORT_USER", reason="terminal readback %s does not re-verify: %s"
+                                      % (released, str(exc)[:200]))
+                    expected = (policy[entry].get("terminal_by_readback") or {}).get("outcome")
+                    if report.get("outcome") != expected or (
+                            state == "TERMINAL_CERTIFIED_NO_RUN_EVIDENCE" and klass2 != "四"):
+                        return finish("REPORT_USER", reason="terminal registration of %s differs from its readback"
+                                      % entry)
+                    row["attempt"] = {"entry": entry, "readback": released, "class": klass2,
+                                      "report_user": report["runs"][run].get("report_user", [])}
+                    if klass2 == "UNCLASSIFIED_CLOCK_STOP" or row["attempt"]["report_user"]:
+                        out["runs"][run] = row
+                        return finish("REPORT_USER", reason="evidence of %s needs the user" % entry,
+                                      runs=out["runs"])
+                    s = run_state_from_class(klass2)
+                    row["state"] = "exhausted" if s == "exception" else s
+            else:
+                row["state"] = "pending"
+                row["next_k"] = (max(found) + 1) if found else 1
+        else:
+            row["state"] = row["original_state"]
+        out["runs"][run] = row
+    if len(active) > 1:
+        return finish("REPORT_USER", reason="more than one launch is active: " + ", ".join(e for _, e, _ in active))
+    if active:
+        run, entry, names = active[0]
+        if names:
+            last = policy[names[-1]]
+            if not (last.get("execution_forbidden") is True and last.get("active_action") is None
+                    and last.get("completed_action") == "task-readback"):
+                return finish("REPORT_USER", reason="readback %s is locked or open but not closed" % names[-1])
+        nxt = len(names) + 1
+        if nxt > 3:
+            return finish("REPORT_USER", reason="three readbacks without terminal acceptance: " + entry)
+        if nxt >= 2:
+            try:  # the gate's own rule: the next readback must be admissible before it is announced
+                c.predecessor_eligible(policy, c.task_entry_identity(entry), nxt, policy[entry].get("plan"),
+                                       record_root)
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                return finish("REPORT_USER", reason="%s would be refused by the gate: %s" % (names[-1], exc))
+        return finish("AWAIT_READBACK", entry=entry, readback_index=nxt)
+
+    def candidate(name):
+        states = [out["runs"][r]["state"] for r in ORDER[name]]
+        if "definite_fail" in states:
+            return "out"
+        if "exhausted" in states:
+            return "stopped"
+        if all(s == "pass" for s in states):
+            return "pass"
+        return "pending"
+    cand = {"L": candidate("L"), "Q": candidate("Q")}
+    out["candidates"] = cand
+
+    def next_attempt(name):
+        run = next(r for r in ORDER[name] if out["runs"][r]["state"] == "pending")
+        k = out["runs"][run]["next_k"]
+        if k > 3:
+            return finish("REPORT_USER", reason="a fourth reservation would be needed for " + run)
+        return finish("NEXT_ATTEMPT", run_id=run, k=k)
+    if cand["L"] == "pass":
+        return finish("SELECT_L", handoff=handoff(out, "L"))
+    if cand["L"] == "stopped":
+        return finish("STOPPED_EXHAUSTED", reason="L stopped (an extra attempt exhausted)")
+    if cand["L"] == "pending":
+        return next_attempt("L")
+    if cand["Q"] == "pass":
+        return finish("SELECT_Q", handoff=handoff(out, "Q"))
+    if cand["Q"] == "out":
+        return finish("STOP_3_4_3", reason="both candidates out")
+    if cand["Q"] == "stopped":
+        return finish("STOPPED_EXHAUSTED", reason="L out and Q stopped")
+    return next_attempt("Q")
+
+
+def handoff(out, name):
+    """Amendment §5.2: the accepted attempt of each run; the seed-1001 raw and output_only runs for U."""
+    rows = {r: out["runs"][r] for r in ORDER[name]}
+    return {"candidate": name,
+            "accepted_attempts": {r: (row["attempt"] or {"entry": "original", "class": row["original_class"]})
+                                  for r, row in rows.items()},
+            "u_runs": {"raw_waypoint": name.lower() + "raw1001", "output_only_frozen_D": name.lower() + "out1001"}}
+
+
+def main(argv):
+    policy, target = argv
+    result = decide(policy)
+    raw = (json.dumps(result, sort_keys=True, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+    with Path(target).open("xb") as stream:
+        stream.write(raw)
+    print(result["outcome"], {k: result[k] for k in ("run_id", "k", "entry", "readback_index", "reason") if k in result})
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+
+
+===== FILE ORIGINAL_READBACK_CERTIFICATION_V1.json (sha256 a84c8379a22ccc2ae85e445cbbb6c5f39b64efcbd994d4b461cd72fa41551d47) =====
+{
+ "amendment": "v5.4 (AMENDMENT_V54_ORIGINAL_CERTIFICATION_V1.md)",
+ "certified_by": "Claude Opus 5.5, by full_check on the live policy",
+ "created_at_utc": "2026-11-12T00:08:53.141122+00:00",
+ "probe_label": "s243p_cert1",
+ "probe_sha256": "d8394febbc76c889cdf2dcdc3810e7b1dfb6522fe30ef317778c86faf4a628fb",
+ "readback_entry": "a4_diagb_readback_1109",
+ "readback_summary_sha256": "1df03b9585d1664cd94bd2b806e2f7fce9062c6f423b5000c4ea214354608c37",
+ "schema": "skillformer_original_readback_certification_v1",
+ "stdout_sha256": "55fd1ea3b8fa9dc53b2e15fe25a13df70c8e0a621527d99c27239f780f5ca0eb"
+}
+
+
+===== FILE BATCH_CLASSIFY_ORIGINAL_20261112.json (sha256 0d227dea3d44dd137e9a21951a02b77444f004db38b39436cdcfde7902819332) =====
+{
+ "certified_completion": {
+  "readback_outcome": "UNRESOLVED (amendment v5.4 certified acceptance)",
+  "record_sha256": "a84c8379a22ccc2ae85e445cbbb6c5f39b64efcbd994d4b461cd72fa41551d47"
+ },
+ "outcome": "COMPLETE",
+ "readback_entry": "a4_diagb_readback_1109",
+ "readback_summary_sha256": "1df03b9585d1664cd94bd2b806e2f7fce9062c6f423b5000c4ea214354608c37",
+ "runs": {
+  "bout1001": {
+   "N_c": 7972,
+   "class": "DEFINITE_FAIL",
+   "reasons": [
+    "D1 non-budget error: ['nonfinite S6 gradient element at update 7973']",
+    "D3 rescale log has bytes"
+   ],
+   "report_user": [],
+   "run_id": "bout1001",
+   "tail": {
+    "completed_unwritten_updates": 0
+   }
+  },
+  "bout1002": {
+   "N_c": 9573,
+   "class": "DEFINITE_FAIL",
+   "reasons": [
+    "D1 non-budget error: ['nonfinite S6 gradient element at update 9574']",
+    "D3 rescale log has bytes"
+   ],
+   "report_user": [],
+   "run_id": "bout1002",
+   "tail": {
+    "completed_unwritten_updates": 0
+   }
+  },
+  "bout1003": {
+   "N_c": 7296,
+   "class": "DEFINITE_FAIL",
+   "reasons": [
+    "D1 non-budget error: ['nonfinite S6 gradient element at update 7297']",
+    "D3 rescale log has bytes"
+   ],
+   "report_user": [],
+   "run_id": "bout1003",
+   "tail": {
+    "completed_unwritten_updates": 0
+   }
+  },
+  "braw1001": {
+   "N_c": 10569,
+   "class": "DEFINITE_FAIL",
+   "reasons": [
+    "D1 non-budget error: ['nonfinite S6 gradient element at update 10570']",
+    "D3 rescale log has bytes"
+   ],
+   "report_user": [],
+   "run_id": "braw1001",
+   "tail": {
+    "completed_unwritten_updates": 0
+   }
+  },
+  "braw1002": {
+   "N_c": 7516,
+   "class": "DEFINITE_FAIL",
+   "reasons": [
+    "D1 non-budget error: ['nonfinite S6 gradient element at update 7517']",
+    "D3 rescale log has bytes"
+   ],
+   "report_user": [],
+   "run_id": "braw1002",
+   "tail": {
+    "completed_unwritten_updates": 0
+   }
+  },
+  "braw1003": {
+   "N_c": 7738,
+   "class": "DEFINITE_FAIL",
+   "reasons": [
+    "D1 non-budget error: ['nonfinite S6 gradient element at update 7739']",
+    "D3 rescale log has bytes"
+   ],
+   "report_user": [],
+   "run_id": "braw1003",
+   "tail": {
+    "completed_unwritten_updates": 0
+   }
+  },
+  "lout1001": {
+   "N_c": 4750,
+   "class": "一",
+   "reasons": [
+    "cutoff by the attempt's own cap (stderr_child_terminated)"
+   ],
+   "report_user": [],
+   "run_id": "lout1001",
+   "tail": {
+    "bound_updates": 51,
+    "note": "no failure record: at most 49 buffered + 1 completed + 1 in flight"
+   }
+  },
+  "lout1002": {
+   "N_c": 2250,
+   "class": "一",
+   "reasons": [
+    "cutoff by the attempt's own cap (stderr_child_terminated)"
+   ],
+   "report_user": [],
+   "run_id": "lout1002",
+   "tail": {
+    "bound_updates": 51,
+    "note": "no failure record: at most 49 buffered + 1 completed + 1 in flight"
+   }
+  },
+  "lout1003": {
+   "N_c": 19200,
+   "class": "DEFINITE_FAIL",
+   "reasons": [
+    "D1 non-budget error: ['training output budget exceeded (including the completion receipt)']",
+    "D2 degradation alarm at 9600",
+    "D3 rescale log has bytes"
+   ],
+   "report_user": [],
+   "run_id": "lout1003",
+   "tail": {
+    "completed_unwritten_updates": 0
+   }
+  },
+  "lraw1001": {
+   "N_c": 9650,
+   "class": "一",
+   "reasons": [
+    "cutoff by the attempt's own cap (stderr_child_terminated)"
+   ],
+   "report_user": [],
+   "run_id": "lraw1001",
+   "tail": {
+    "bound_updates": 51,
+    "note": "no failure record: at most 49 buffered + 1 completed + 1 in flight"
+   }
+  },
+  "lraw1002": {
+   "N_c": 4350,
+   "class": "一",
+   "reasons": [
+    "cutoff by the attempt's own cap (stderr_child_terminated)"
+   ],
+   "report_user": [],
+   "run_id": "lraw1002",
+   "tail": {
+    "bound_updates": 51,
+    "note": "no failure record: at most 49 buffered + 1 completed + 1 in flight"
+   }
+  },
+  "lraw1003": {
+   "N_c": 6977,
+   "class": "DEFINITE_FAIL",
+   "reasons": [
+    "D1 non-budget error: ['nonfinite S6 gradient element at update 6978']",
+    "D3 rescale log has bytes"
+   ],
+   "report_user": [],
+   "run_id": "lraw1003",
+   "tail": {
+    "completed_unwritten_updates": 0
+   }
+  },
+  "qout1001": {
+   "N_c": null,
+   "class": "三",
+   "reasons": [
+    "never admitted (NOT_STARTED_DEADLINE)"
+   ],
+   "report_user": [],
+   "run_id": "qout1001",
+   "tail": null
+  },
+  "qout1002": {
+   "N_c": null,
+   "class": "三",
+   "reasons": [
+    "never admitted (NOT_STARTED_DEADLINE)"
+   ],
+   "report_user": [],
+   "run_id": "qout1002",
+   "tail": null
+  },
+  "qout1003": {
+   "N_c": null,
+   "class": "三",
+   "reasons": [
+    "never admitted (NOT_STARTED_DEADLINE)"
+   ],
+   "report_user": [],
+   "run_id": "qout1003",
+   "tail": null
+  },
+  "qraw1001": {
+   "N_c": 19200,
+   "class": "PASS",
+   "reasons": [
+    "H reached; completion and §3.4 gates pass"
+   ],
+   "report_user": [],
+   "run_id": "qraw1001",
+   "tail": {
+    "bound_updates": 51,
+    "note": "no failure record: at most 49 buffered + 1 completed + 1 in flight"
+   }
+  },
+  "qraw1002": {
+   "N_c": 12450,
+   "class": "一",
+   "reasons": [
+    "cutoff by the attempt's own cap (stderr_child_terminated)"
+   ],
+   "report_user": [],
+   "run_id": "qraw1002",
+   "tail": {
+    "bound_updates": 51,
+    "note": "no failure record: at most 49 buffered + 1 completed + 1 in flight"
+   }
+  },
+  "qraw1003": {
+   "N_c": 10850,
+   "class": "一",
+   "reasons": [
+    "cutoff by the attempt's own cap (stderr_child_terminated)"
+   ],
+   "report_user": [],
+   "run_id": "qraw1003",
+   "tail": {
+    "bound_updates": 51,
+    "note": "no failure record: at most 49 buffered + 1 completed + 1 in flight"
+   }
+  }
+ },
+ "schema": "skillformer_rerun_classification_v1"
+}
+
+
+Check for:
+1. Does the code correctly implement the method described in the proposal?
+2. Are all hyperparameters from the plan reflected in the code?
+3. Are there logic bugs: wrong loss, wrong data split, missing eval, leakage, metric mismatch?
+4. Is the evaluation metric computed against ground truth, not another model's output?
+5. Are seeds, result paths, logging, and failure handling sufficient for reproducible experiments?
+
+Output:
+- BLOCKING issues that must be fixed before deployment
+- NON-BLOCKING issues that can wait
+- Suggested patches or checks
+
+=== SCOPE LIMITS (these bound what you PROPOSE, never what you look for) ===
+Report anything that is actually wrong here — including a rare-looking case, if
+this repo actually produces it. Then keep the fix in scope:
+1. This is a RESEARCH-WORKFLOW tool, not a security paper. Verification is
+   welcome; over-defense is not. Assume a cooperating operator on their own
+   machine — a malicious local user is NOT in the threat model.
+2. Do NOT propose SHA / hash / content-fingerprint / digest-binding schemes.
+   Reporting a real defect in hashing code that already exists is fine.
+3. NO speculative machinery: do not add feature flags, migration frameworks,
+   compat layers, wrappers, pins, or similar mechanisms unless evidence shows
+   a current repo defect they fix or an explicit existing invariant they must
+   preserve. "Load-bearing", "compatibility", and "not scaffolding" are labels,
+   not evidence. Point to the failing path/artifact or invariant, and check the
+   proposal's factual premises, such as whether a named package version exists.
+4. NO corner-case obsession: exotic encodings, symlink races, RTL text and
+   millisecond races are out of scope unless you can show the case arises here.
+5. Where a rubric or checklist is genuinely needed, do not over-mechanize
+   judgement. A clear sentence a human reads beats a scored table nobody
+   maintains.
+Exception: code that runs remote commands, starts a network service, or installs
+an MCP server runs on the user's machine with their credentials — trust-boundary
+findings there are in scope and the default is strict.
+Say plainly when something is correct. Do not manufacture findings.
+
+Context added by the requester (output format and the user's rules only; the checks above are unchanged):
+Review scope: amendment v5.4 only. The 'Method Description' slot holds the unchanged v14 acceptor (a4_detached_accept_v14.py) for comparison: certified_acceptance must equal its COMPLETE path except the two replaced proofs (watchdog record; readback census emptiness), each replaced by a post-readback probe check in full_check. Also changed (one line each, shown in the amendment): amended_state's original-readback prerequisite and common v24 dependencies() accept light_check(policy). Classify's other paths, run classes, gates and selection are unchanged and already passed cross-family review. The user authorized this amendment ('1'); do not re-argue that choice, review whether the code implements it exactly and soundly. Real-data outputs are attached (certification record and the original-site classification). After the verdict line list BLOCKING and NON-BLOCKING items.
+Begin your answer with exactly one line:
+VERDICT: PASS or VERDICT: BLOCK

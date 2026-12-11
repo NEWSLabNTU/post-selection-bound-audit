@@ -1,0 +1,226 @@
+LENS switch findings=15 sites=34 verdicts=15
+
+### A1 severity=material sent_to_142=True remote/repack_daemon.sh:30
+CLAIM After the release, the repack daemon gets one attempt at the sums. If that attempt fails it still prints 'written' and exits 0, and the chain stops with no package route to resume it.
+SCENARIO The hold is renamed and RELEASED is printed with rc 0. At the next poll sha256sum returns non-zero (read error, write error or child killed), so the && skips the mv. Line 30 runs anyway: the log says written and the only repack daemon exits 0. The state left is no hold, possibly a .part, no sums and v3.2 reading A=False indefinitely. Both cards wait with nobody present. A second release refuses because the hold is gone, and start and switch check fail hold_ok.
+EVIDENCE Read: repack_daemon.sh:29 puts the mv behind && inside a subshell, and line 30 neither tests that status nor continues the loop (no set -e in the file). release_hold_r2.sh:350 requires the hold, and lines 360-363 confirm only the rename. s15_chain_launch_1.txt:9-10 rehearses only the successful write. Inference: how likely a failed hash is on 142.
+KNOWN no. CL528 section 1 describes the write condition of repack_daemon.sh and section 5 forbids changing the running repack daemon; neither addresses a failed write.
+HANDLING Do not edit the running script. Put this state in the go-live walk: after release, judge by 'sums exists with 40 lines, no .part', never by the repack log word or exit. Add an alarm for 'hold absent, repack daemon absent, sums absent' and decide the recovery route in advance.
+VERDICT confirmed material: Holds, and I found no guard.
+- repack_daemon.sh:29 puts mv behind && in a subshell. Line 30 runs whatever that returned, prints 'written' and exits 0. There is no set -e and no retry.
+- release_hold_r2.sh:360-363 confirms only the rename. A second release fails at :350 (hold absent) and :351 (RELEASED exists). Start and all three switch groups need hold_ok.
+- v3.2 then logs A=False indefinitely (formal_daemon_v3_2.py:319-321).
+- s17_package_facts_142_1.txt:190 shows the pinned bytes on 142, the same digest CL528 gives for the local file.
+- s15_chain_launch_1.txt:9-10 rehearses success only. CL528 section 5 forbids editing the running script but does not accept this outcome.
+
+The state fails safe (no wrong freeze), but the unattended launch is lost until someone intervenes. The release's byte-space check lowers the ENOSPC likelihood and does not cover read errors or a killed child. Whether an alarm detects it was not checked (the alarm files were not listed).
+REDERIVE On a local copy of line 29-30 with stand-in paths, make sha256sum fail. Assert exit 0, the word 'written', and no sums file. Then assert that release on that state returns 3 at hold_ok.
+
+### A2 severity=minor sent_to_142=True remote/release_hold_r2.sh:178
+CLAIM The release accepts a v3.2 whose newest round failed with ENOSPC as 'waiting'. The exception was needed for v3.1 on a full /home, and for v3.2 it means /tmp3, the freeze target, is failing writes.
+SCENARIO v3.2's save_state fails with errno 28 (a transient full /tmp3, inode exhaustion or a quota) and logs a loop error as its last line. If df shows at least the line again, or bytes were never the limit, waiting_v32 and space_ok pass and the hold is released. The freeze then writes to the same failing disk, and a failure latches the launch.
+EVIDENCE Read: the shared last_line_waiting (release:173-181) is applied to NEWLOG at release:341. Line 342's forbidden pattern omits 'loop error', whereas start_v3_2_r2.sh:282 refuses on 'loop error'. s12_hold_look.txt:26 shows the line the exception was written for, from /home at 0 bytes. space_ok (line 104) reads available bytes only.
+KNOWN no
+HANDLING In waiting_v32, accept only the conditions A=False B=True line and refuse any loop error as the newest v3.2 line. Keep the exception for v3.1.
+VERDICT confirmed minor: The code path holds. :341 applies the shared exception to the v3.2 log, :342 does not forbid 'loop error', and start_v3_2_r2.sh:282 does. After the move, errno 28 in v3.2 means /tmp3 itself failed.
+
+Three parts of the scenario need correcting:
+- A quota gives errno 122 (EDQUOT), which does not match OSError(28, and is refused.
+- With inode exhaustion the log append and the rename can succeed, but the next failure is the repack's creation of SHA256SUMS_LZF.txt.part (repack:29), which is the A1 stall before any freeze.
+- With a transient byte shortage the window is one retry of 120 s (daemon:391), after which a conditions line replaces the error. With a persistent one the log write itself fails and kills the daemon (see missed), so the_daemon refuses.
+
+s15_root_space_142_1.txt:9 shows 182,951,635 free inodes on /tmp3, so the trigger is narrow.
+REDERIVE Feed last_line_waiting a log ending in OSError(28, ...) and expect rc 0, and one ending in OSError(122, ...) and expect rc 1. Run release on a stand-in with the errno 28 line last and expect RELEASED.
+
+### A3 severity=minor sent_to_142=True remote/release_hold_r2.sh:341
+CLAIM The waiting check passes for a daemon that is alive but hung, because the age of the last log line is never read.
+SCENARIO v3.2 logs the conditions line, then blocks in card_state or save_state (for example nvidia-smi in uninterruptible sleep, or stalled I/O). Hours later the process identity, state digest and last line are all still 'waiting', so the release succeeds. The sums get written and nothing ever freezes or trains.
+EVIDENCE Read: formal_daemon_v3_2.py:321 logs before lines 377 (card_state) and 383 (save_state), and a normal waiting round logs nothing afterwards. waiting_v32 (release:337-343) calls neither quiet nor any timestamp check. Inference: subprocess.run with timeout=60 (daemon:75) can still block after its kill if the child is in D state.
+KNOWN no. CL548 D2 is a round-age alarm for the local watcher, not for this daemon.
+HANDLING Refuse if the newest line is older than about 12 minutes (one 600 s interval plus margin), or make that a named read-only check immediately before sending the release.
+VERDICT confirmed minor: Holds.
+- formal_daemon_v3_2.py:321 logs the waiting line before card_state (:377) and save_state (:383), and a normal waiting round logs nothing afterwards.
+- waiting_v32 (release:337-343) reads identity, workers, root and last-line text. It reads no timestamp and does not call quiet.
+- repack_ok (:295-303) likewise proves existence only, not progress.
+- The nvidia-smi -L at :347 is a different query and need not hang when the daemon's query does.
+- CL548 D2 ages the local watcher's rounds and not this daemon's.
+
+That a child blocks past the 60 s timeout is inference. A merely stopped or stalled process gives the same result.
+REDERIVE Run release on a stand-in with a SIGSTOPped daemon whose last conditions line is hours old and expect RELEASED. Read-only on 142: compare the timestamp of the last NEWLOG line with now against 720 s.
+
+### A4 severity=minor sent_to_142=True remote/release_hold_r2.sh:323
+CLAIM The content conditions in twenty_ok are not supported by any of the supplied 142 facts and could refuse forever. This one is also stricter than the two Python consumers of the same file.
+SCENARIO If a .verified holds a CR or trailing blank (the transfers are driven from Windows), command substitution keeps it and the release refuses on every send, while make_frozen and the checker strip() it and would accept. Likewise, if a real .ok does not have exactly the spelling '"differences": 0', '"groups_compared": N' or the literal dst path, lines 316-321 refuse forever.
+EVIDENCE Read: make_frozen.py:39 and launch_preconditions_v1.py:190 use .strip(); release:322-323 does not. s17_package_facts_142_1.txt:103-134 gives marker names only, and s17_package_facts_judge_1.txt items 18-20 compare names. The successful release in s15_chain_launch_1.txt:7 used stand-in markers. Inference: the real bytes may well conform, but I could not see them.
+KNOWN no
+HANDLING Before approval, send one read-only query that prints, for the existing markers, od -c of each .verified and the VERIFY/REPACK lines of each .ok, then run these regexes on the saved output.
+VERDICT uncertain minor: The evidence gap and the strictness hold. release:322-323 strips trailing newlines only, while make_frozen.py:39 and launch_preconditions_v1.py:190 use strip(). The records show marker names, not bytes.
+
+Whether release would refuse cannot be settled from these files, and part of the claim is overstated:
+- repack_daemon.sh:15 writes .ok only if the log contains the literal '"differences": 0', so that spelling is supported by the writer. Its position on a VERIFY line and the following [,}] are not.
+- repack_daemon.sh:12 passes the literal $L/$p/0.h5 as destination, and the checker demands the same string at :196.
+
+Not covered: repack_h5.py, verify_repack.py, the transfer's .verified writer. The failure would be a safe refusal before any change.
+REDERIVE Read-only on 142: print od -c of each .verified and the REPACK/VERIFY lines of each .ok. Locally run the three release regexes and the checker's JSON parse on that saved output and require identical verdicts.
+
+### A5 severity=minor sent_to_142=True remote/release_hold_r2.sh:325
+CLAIM A partial copy of file_list.pkl passes the release. The repack's .ok does not cover that file, and the release tests only that it is non-empty.
+SCENARIO The cp of file_list.pkl for one of batches 17-20 fails part-way. Its status is ignored, the HDF5 verify succeeds and .ok is written. The release then passes. make_frozen fails in pickle.load or the checker refuses on counts, after the point of no return and with acceptance files already written, and the launch is latched.
+EVIDENCE Read: repack_daemon.sh:11 ignores cp's status, line 13 verifies only the two 0.h5 paths, and line 15 decides .ok from that alone. make_frozen.py:32-33 loads the pickle and lines 43-44 write per root as it goes. formal_daemon_v3_2.py:325-326 latches. s17_package_facts_142_1.txt:151-166 records sizes of the copies with nothing to compare them to.
+KNOWN Partly: CL539 section 2 records that 15 batches passed the entry's four checks. The remaining batches are not covered.
+HANDLING Compare each lzf file_list.pkl with data/<product>/file_list.pkl, in the release or in the go-live evidence for all 20.
+VERDICT confirmed minor: Holds.
+- repack_daemon.sh:11 ignores cp's status, :13 passes only the two 0.h5 paths to verify, and :15 decides .ok from that result.
+- release:325 tests non-empty only, and the sums would hash the bad copy as it is.
+- A truncated pickle fails at make_frozen.py:33 after the earlier roots' acceptance files were written (:43-44), and formal_daemon_v3_2.py:325-326 latches.
+- The checker-count branch applies only to a wrong file that still loads. A truncated one does not reach the checker.
+
+CL539 section 2 covers 15 batches through the entry's checks, so the exposure is batch 16 onward unless re-read. That verify_repack.py does not open file_list.pkl itself is inferred from its arguments (file not listed).
+REDERIVE Read-only on 142: for each product compare sha256 of data/<p>/file_list.pkl and repack/lzf/<p>/file_list.pkl. Locally, truncate a stand-in pkl and assert that release passes and make_frozen fails.
+
+### A6 severity=minor sent_to_142=True remote/release_hold_r2.sh:352
+CLAIM The release's code pins omit inputs that the launch checker will require to equal gate2b, so a certain launch refusal is detected only after release and freeze.
+SCENARIO A bound UniTraj source, bound site-packages file, .pth or upstream YAML has changed since gate 2b. Every release check passes and the sums and freeze are produced. make_config_v2 then records the new digest, the checker reports FIELD, and the daemon latches with both cards idle and nobody present.
+EVIDENCE Read: code_pins (release:111-131) lists the gates, two configs, entry, refs and five tools. make_config_v2.py:54, 56 and 74-76 hash the pth files, imports, YAMLs and sources live, and launch_preconditions_v1.py:229-249 and 272-278 require them equal to the gate config. No supplied 142 record re-reads those digests.
+KNOWN no
+HANDLING Include a read-only comparison of those digests with gate2b_s1_pin.json in the go-live evidence, or add it to the release.
+VERDICT confirmed minor: Holds, with one correction to the evidence.
+- code_pins (release:111-131) has 21 entries: gates, two configs, 13 entry files, one ref and four tools, not five (:128-131). It agrees with s17_package_facts_judge_1.txt item 22.
+- new_pins adds only the copies and the two new tools.
+- None covers the pth files, BOUND_IMPORTS, the YAMLs or BOUND_SOURCES, which make_config_v2.py:54,56,74-76 hashes live.
+- launch_preconditions_v1.py:234 starts from the gate values and :277-278 refuses any difference, so drift is found after release and freeze, and latches.
+
+s15_import_writes_142_2.txt:4-6 shows imports and model build working but records no digest comparison. CL534 section 0 withdrew extra digest checks for scripts on /tmp3 and says nothing about these /home inputs. There is no evidence of actual drift.
+REDERIVE Extract the key sets of site_pth_bindings, bound_import_sha256, bound_source_sha256 and the two YAMLs from gate2b_s1_pin.json and show none is in PINS_CODE. Read-only on 142: hash those paths and compare with the values in that file.
+
+### A7 severity=minor sent_to_142=True remote/stop_pilot2_monitor_v2.sh:41
+CLAIM Several hard conditions of the pilot stop are not backed by the supplied 142 records and may be unsatisfiable: fd 1 of both processes, cwd, script SHA and the two 'end rc=0' lines.
+SCENARIO If the monitor function was backgrounded with its own stdout redirection, the loop's fd 1 is not run_dual.log and the script returns 3 on every send. The refusal is safe, but the step cannot complete.
+EVIDENCE Read: s13_census_142_1.txt:15 and 285-286 confirm the pids, parentage and command lines only. s13_command_facts_142_1.txt:21-25 has cwd and fd 1 for the formal daemon, none for the pilot. s16_counts_2.txt:1 has pilot2 (0,0), so that rehearsal had no pilot. Inference only as to whether the conditions are false on 142.
+KNOWN no
+HANDLING Print, read-only on 142, cwd and fd 1 of pids 2562641 and 2562650, the script's sha256 and the matching log lines, then judge before approval.
+VERDICT uncertain note: The missing evidence is real: no listed record has the pilot's cwd, fd 1, script SHA or the two end lines (:35, :40, :41, :46). Whether any is false on 142 cannot be settled, and run_dual.sh is not listed.
+
+Some conditions the script checks are supported: s13_census_142_1.txt:15-16,285-286 and s13_census_142_2.txt:15-16,297-298 give the two pids, parentage, command lines, the single child and no pilot_wf2. The only consequence is a safe refusal (rc 3) of a step that CL528 section 4 says holds no card and is outside the launch path, hence note.
+REDERIVE Read-only on 142: readlink cwd and fd/1 of 2562641 and 2562650, sha256sum run_dual.sh, and grep -c of the end pattern. Compare each with lines 9, 40, 41 and 46.
+
+### A8 severity=minor sent_to_142=True remote/formal_daemon_v3_2.py:344
+CLAIM An interrupted seed can be dropped silently: the run's state is changed before the marker is written, and restart and alert bookkeeping come after that write.
+SCENARIO A training process dies because /tmp3 is full or failing. Line 343 sets interrupted_unused and line 344 raises. The loop catches the error, and the next round skips the run because its state is no longer 'running'. No restart_pending, no interruption history and no ALERT file are ever written, even after space returns. A later save_state persists that state.
+EVIDENCE Read: formal_daemon_v3_2.py:334 skips non-running runs, line 343 mutates before 344, lines 347-360 follow the write, and lines 389-391 only log the exception.
+KNOWN no. The code is not among the lines the package changes (CL534 section 1: five lines plus one).
+HANDLING Accept in writing with a watcher condition on 'interrupted_unused without restart_pending, alert or a newer version', or correct it in a new reviewed version.
+VERDICT confirmed minor: Holds. :343 mutates the state, and an exception at :344-346 skips the history and restart_pending (:347-360) and the save at :361. The next round skips the run at :334, so no later code repairs it, and :383 persists the state.
+
+'Silently' is slightly strong: a 'loop error' line is logged if the log is writable, and the state shows interrupted_unused with ended and result. No restart, history or ALERT file follows. An empty marker can exist if the open succeeded and the write failed. A failure at :354 similarly leaves alert=True with no ALERT file. I found no ruling that accepts this.
+REDERIVE Import the daemon locally with OUT redirected, one dead running run, and open() raising OSError once for the marker. Step the loop twice and assert state interrupted_unused, no restart_pending, no interruptions and no ALERT file.
+
+### A9 severity=minor sent_to_142=True remote/formal_daemon_v3_2.py:296
+CLAIM A permanently torn last line in a timing file disables status reporting, the end-of-loop save and the daemon's exit for the rest of the job.
+SCENARIO A run is killed mid-write before its first1000 file exists. Every later round raises at line 296 for that run. Status lines for all seeds stop, the save at 383 is never reached, and the exit at 384-387 can never run. Monitoring and restarts, which come earlier in the loop, still work.
+EVIDENCE Read: first1000 parses every run, including interrupted ones (290-296), before the length test at 297 and without a try. main calls it at 381, ahead of 382-387, and the catch at 389 only sleeps 120 s. status_lines (265-266) has the same parse. Inference: that a kill can leave a partial line.
+KNOWN no. Unchanged by this package, by the line count in CL534 section 1.
+HANDLING Register it as a known risk for the unattended run, with the alarm reading 'loop error JSONDecodeError', or skip an unterminated last line in a new version.
+VERDICT confirmed minor: Holds given a torn line. first1000 parses every run without a first1000 file, including interrupted ones, before the length test at :297. main calls it at :381, ahead of status_lines, save and exit (:382-387), and :389-391 only logs and sleeps.
+
+Monitoring, restarts and the third-seed launch come earlier and save by themselves (:361, :175, :216), as the finding says. status_lines :265-266 is exposed only when that run has a 10-epoch block still to report. Whether the entry's writer can leave a partial line is inference (entry not listed).
+REDERIVE Give a stand-in interrupted run a timing_rank0.jsonl with an unterminated last line and no first1000 file. Run rounds and assert JSONDecodeError each time, status_lines never called and no exit with three finished runs.
+
+### A10 severity=minor sent_to_142=True checks/s11_acceptance_compare_142_v3.sh:31
+CLAIM A freeze that failed after writing 0001 is reported with the same word and exit code as a freeze that has not started.
+SCENARIO make_frozen writes an identical acceptance 0001 and fails on a later root. The daemon latches and will never freeze again. The compare prints new=<digest>, then NOT_FROZEN_YET with rc 2, which tells the operator to keep waiting.
+EVIDENCE Read: line 31 is reached exactly when the new file exists and is equal and the record is absent. formal_daemon_v3_2.py:118 and 325-326 latch in that case and line 318 never retries. The script does not read the latch.
+KNOWN no. The header at line 3 recognises the failed-freeze case for the comparison, but not for the result word.
+HANDLING Give this branch its own word and code (equal, written, no freeze record), or state in the step table that rc 2 with new != absent needs a read of daemon_state.json and the ALERT file.
+VERDICT confirmed note: The ambiguity holds: :31 is reached when the new file equals the old and no record exists, and the script never reads the latch.
+
+Severity is lower than claimed:
+- The same branch is the correct answer during a normal freeze, which keeps hashing later roots for a long time after writing 0001.
+- A freeze that failed before 0001 also prints NOT_FROZEN_YET (:26).
+- The script is an acceptance comparison, not a status check, and :21 prints new= and freeze_record= separately.
+- A failed freeze has its own signal: block() writes ALERT_PRECONDITION_prepare.txt and the log line (daemon:161-165).
+
+A sentence in the step table is enough.
+REDERIVE Run the compare on a stand-in with new 0001 equal, no freeze record and state.blocked set. Assert rc 2 and the same word as for a not-started freeze.
+
+### A11 severity=note sent_to_142=True remote/start_v3_2_r2.sh:276
+CLAIM A failed start cannot be retried with this package. The log created before the launch makes every later start refuse, and by then v3.1 is stopped.
+SCENARIO The interpreter fails to start, or the script dies between lines 276 and 277. The log exists and no daemon runs. A second send refuses in group3 on 'exists: NEWLOG', and stop and release refuse as well. The hold keeps this safe, but there is no daemon until a new script is ruled on.
+EVIDENCE Read: start:259 (absent NEWLOG in group3) and 276; stop_v3_1_r2.sh:272; release_hold_r2.sh:338 needs the running daemon.
+KNOWN Partly: the header (start:8-9) says to look read-only and not resend without a ruling. No recovery route is given.
+HANDLING Name the recovery step in the step table before the stop is approved.
+VERDICT confirmed note: Holds. The log is created at :276 before the launch, group3 at :259 requires it absent, and release:338 requires a running daemon. v3.1 is already gone by then.
+
+The header (:8-9) requires a ruling before a resend and gives no recovery route. The hold keeps the failure safe. The same dead end applies to any later death of v3.2 (see missed), which is wider than a failed start.
+REDERIVE In a stand-in, create an empty NEWLOG with no daemon after a stop. Assert START_REFUSED 'exists:' and RELEASE_REFUSED on the daemon count.
+
+### A12 severity=note sent_to_142=True remote/release_hold_r2.sh:2
+CLAIM The timing stated at the point of no return is wrong for real data: the poll only starts a serial hash of all 20 HDF5 files.
+SCENARIO An operator expects sums within about two minutes, sees hold absent with only .part for much longer, and treats the normal state as a failure. A further long silent interval follows while make_frozen hashes the same files again.
+EVIDENCE Read: repack_daemon.sh:29 hashes every 0.h5 at nice 19 before the mv. make_frozen.py:31 re-hashes each, and formal_daemon_v3_2.py:116 runs it without a timeout or progress line. release:30 budgets 73 GB per batch. s15_chain_launch_1.txt:9 saw 200 s or less on stand-in data only. Inference: tens of minutes on the real files; not measured in these records.
+KNOWN no
+HANDLING Correct the header and the step table with a measured per-batch hash time, and make sure the alarm thresholds tolerate the silent intervals.
+VERDICT confirmed note: Holds. repack_daemon.sh:29 serially hashes all twenty 0.h5 and pkl files before the mv, so the poll only starts the work. make_frozen.py:31 hashes them again, and daemon:116 has no timeout or progress line.
+
+Correction: TMP3_PER_BATCH=73000000000 is release_hold_r2.sh:31 (:30 is TMP3_BASE). It is a space allowance per batch, not the measured size of an lzf 0.h5. The real duration is unmeasured in these records, and s15_chain_launch_1.txt:9 used stand-in data.
+REDERIVE Read-only on 142: stat the sizes of the lzf 0.h5 files and time sha256sum at nice 19 on one, then multiply by the total bytes and compare with 120 s.
+
+### A13 severity=note sent_to_142=True remote/formal_daemon_v3_2.py:212
+CLAIM The move covers the daemon's own writes, but the training child can still write to /home, including into the pinned code directory as a temp-dir fallback.
+SCENARIO The root partition fills during the run, so /tmp and /var/tmp are both unwritable. Python's tempfile falls back to the cwd, which is /home/thsxw/wf_train/entry. If /home is also full, import fails and each seed can use up its two interruptions within six hours.
+EVIDENCE Read: s17_package_facts_142_1.txt:14-16 (TMPDIR, TEMP, TMP unset), 196-198 and 312-316 of the quoted tempfile source (cwd as last resort, printed at record lines 216-220). s15_root_space_142_1.txt:4-6 puts /tmp and /var/tmp on /. s15_import_writes_142_2.txt:9-10 and 13-15 show cache and temp writes at import. s15_root_space_142_1.txt:17 shows ~/.nv/ComputeCache on /home. Inference: the driver writes there during training.
+KNOWN Partly: CL539 R-section 'three facts' accepts the root /tmp dependency with before/after readings and no alarm line. The cwd fallback onto /home is not named.
+HANDLING Name it in premise 2. Keep the root-partition reading immediately before release.
+VERDICT confirmed note: The fallback path holds as a conditional risk.
+- The child's cwd is /home/thsxw/wf_train/entry, owned by thsxw and mode 755 (s15_root_space:18).
+- TMPDIR, TEMP and TMP are unset and /usr/tmp is absent (s17 facts:14-16,198). /tmp and /var/tmp share / (root_space:4-6). tempfile's last resort is cwd (facts record :216-220).
+
+The two matplotlib mkdirs at import target directories that already exist (root_space:15-16), so they need no space. Driver writes to ~/.nv during training are inference, as is any chdir or env change inside the entry (not listed). CL539 accepts the root /tmp dependency without an alarm. The fallback onto /home is not named there.
+REDERIVE Locally run tempfile._get_default_tempdir with cwd set to a test dir and os.open failing for /tmp and /var/tmp, and assert it returns cwd. Read-only on 142: confirm the launched child's environ and cwd.
+
+### A14 severity=note sent_to_142=True remote/formal_daemon_v3_2.py:84
+CLAIM The idle check fails open when only the compute-apps query fails, because smi() never reads the return code.
+SCENARIO That query errors while the memory query succeeds and another user holds at most 1,024 MiB on a card. apps is empty (or the one-field error line is skipped at line 86), card_idle returns true, and training starts beside someone else's process.
+EVIDENCE Read: line 75 returns stdout only, 84-87 drop unparseable lines, and 96 treats an empty app list as no other process. A failed memory query, by contrast, fails closed (96, default 10**9). s17_package_facts_142_1.txt:1-2 and 7 show both queries working when read.
+KNOWN no. Unchanged by this package.
+HANDLING Accept as a narrow risk, or require rc 0 from both queries in a new version.
+VERDICT confirmed note: Holds. :75 discards rc and stderr, :86 drops one-field lines, and :96 then sees no other process. A failed memory query fails closed, either by the 10**9 default or by a parse exception at :81.
+
+Exposure needs the second query to fail alone while the other user's memory is at most 1,024 MiB. A timeout raises and does not fail open. Any re-check in the entry is not covered (file not listed).
+REDERIVE Monkeypatch smi locally: a valid memory output, and empty or one-line error text for compute-apps. Assert card_idle returns True.
+
+### A15 severity=note sent_to_142=True remote/formal_daemon_v3_2.py:13
+CLAIM The installed v3.2 docstring names the old /home state and gates paths, both of which the code no longer uses.
+SCENARIO During an incident someone follows the installed header and reads /home/thsxw/wf_train/daemon_state.json, which stays 'prepared false, no runs' forever, and concludes that nothing froze or launched while training runs from the new root.
+EVIDENCE Read: docstring lines 5 and 13 versus lines 24, 30 and 320 of the same file. The migrate payload at lines 296-297 carries the same old text. Similarly, make_config_v2.py:108 stamps every formal config 'generated by make_config.py'.
+KNOWN no. CL534 section 1 accepted a minimal diff and did not discuss the text.
+HANDLING No byte change is needed if the step table states the true paths. Otherwise fix before the package SHA is approved, since the pins and payload change with it.
+VERDICT confirmed note: Holds. Docstring :5 and :13 name /home paths, while :24, :30 and :320 use the new root. migrate_v3_2_r2.sh:296-297 decodes to the same old gates path. make_config_v2.py:108 writes 'generated by make_config.py' into every config.
+
+It is text only, with no effect on behaviour. CL534 accepted the minimal diff without discussing it.
+REDERIVE Decode both hex payloads locally, compare their SHA-256 with PINS_NEW, and search the decoded text for '/home/thsxw/wf_train/daemon_state.json' and 'generated by make_config.py'.
+
+### MISSED MATERIAL. D:\Codex\2026-10-23\task-5\cl471_wayformer_training\remote\formal_daemon_v3_2.py:390 (with :50-51, :24, :30 and start_v3_2_r2.sh:277). Claim: after the move, a full /tmp3 can kill the supervisor instead of being survived. Scenario: state (STATE under W) and stdout/stderr (NEWLOG) are now on the same disk. A save or log write fails with ENOSPC, the except branch calls log('loop error'), print(flush=True) raises there too once the log's last block has no slack, and nothing catches it, so main() ends. Training children live on in their own sessions with no monitoring, restart or third seed. No package route restarts the daemon (NEWLOG exists, hold gone, state changed). v3.1 survived the same fault only because its state was on /home and its log on /tmp3 (s12_hold_look.txt:23-26). The release's space line is a one-time check. Re-derive: run main() locally with save_state and stdout.write raising OSError(28) and assert the process exits.
+
+### MISSED MINOR. D:\Codex\2026-10-23\task-5\cl471_wayformer_training\remote\formal_daemon_v3_2.py:159-167. Claim: the latch is not saved before the alert, contrary to block()'s docstring. Scenario: :161 log() runs before the try, so a failing log write skips the finally and the latch is never saved. When it does run, the alert is written at :164 and the state saved only at :167. If the daemon then dies (see the previous item) and is restarted by hand, it loads an unlatched state and may launch again. Re-derive: call block() with log raising and assert the state file has no 'blocked'.
+
+### MISSED MATERIAL IF THE STOP METHOD DOES NOT HANDLE IT (that file was not listed). D:\Codex\2026-10-23\task-5\cl471_wayformer_training\remote\formal_daemon_v3_2.py:338-360. Claim: a deliberate controlled stop is treated as an interruption and restarted automatically. Scenario: an operator writes formal-s<seed>-v1.stop_request.json and the run exits with status other than finished (for example stopped). :342-360 sets restart_pending and :365-369 launches v2 from step 0 with a fresh control path, which check_paths (launch_preconditions_v1.py:303) accepts. The result's 'stopped' field is recorded and never consulted. Stopping therefore needs the daemon ended first, or a second stop within 6 h. The docstring (:9) documents the general rule. I found no listed ruling on deliberate stops. Re-derive: feed main() a dead run with result {status: stopped} and assert a v2 launch.
+
+### MISSED MINOR. D:\Codex\2026-10-23\task-5\cl471_wayformer_training\remote\start_v3_2_r2.sh:259 and release_hold_r2.sh:338. Claim: A11's dead end covers every death of v3.2, not only a failed start. Scenario: a reboot of 142, an OOM kill or a crash after STARTED_V32, before or after release. nohup/setsid does not survive a reboot, start always refuses on the existing NEWLOG (and after release also on hold, state and train dir), and release refuses without the daemon. CL536 only infers that /tmp3 persists across a reboot. A recovery procedure should be decided before release.
+
+### MISSED NOTE. D:\Codex\2026-10-23\task-5\cl471_wayformer_training\records\s15_chain_launch_1.txt:12,22-23. Claim: the supplied chain rehearsal never exercises success. All four runs were interrupted, so result_of's 'finished' parse, the third-seed launch on a freed card (formal_daemon_v3_2.py:339-340, :370-375) and the daemon's exit (:384-387) have no evidence among the listed records. Scenario: a mismatch with the entry's real stdout JSON would turn a finished seed into an interruption and restart it, and the third seed would never start.
+
+### MISSED NOT_COVERED (the schema has no such field): no SHA-256 was recomputed, including the supplement's 7134f2bc..., the pins and payload equality, because only Read was allowed. Hex payload lines of migrate_v3_2_r2.sh were skipped apart from short stretches at 292-300, 640-653 and 780-788. Needed but not listed, so not opened: repack_h5.py, verify_repack.py, the transfer script that writes .verified, pilot2 run_dual.sh, the training entry files, the stop-training method, the watcher, probe and alarm files. The state of 142 after 2026-11-23 02:10:14 is unknown.
+
+
+NOT_COVERED No digest was recomputed (Read tool only). This includes the SHA-256 of the CL548 supplement, the pins 07ed3b73... and 94cedeed..., CHECKER_SHA256, and equality of the hex payloads with the two local Python files. I decoded a few payload fragments by eye only.
+NOT_COVERED Hex payload lines of migrate_v3_2_r2.sh were skipped except 292-299, 640-653, 666-673 and 774-787, as the task allowed.
+NOT_COVERED formal_daemon_v3_1.py, make_config.py and their diffs were not listed, so 'only 5+1 lines changed' rests on CL534 and was not checked.
+NOT_COVERED /tmp3/thsxw_wf/pilot2/code/run_dual.sh was not listed: what the parent does after the stop file, and where the loop's fd 1 points, are unknown.
+NOT_COVERED The training entry (entry_launcher.py, train_entry.py, entry_budget.py, entry_config.py, entry_stop.py) was not listed. Unchecked: whether an interrupted run releases its 40 GiB reservation under the 120 GiB stage cap (this decides whether a restart or the third seed fits), the result JSON on stdout, path constraints and any GPU re-check.
+NOT_COVERED repack_h5.py and verify_repack.py were not listed, so the real VERIFY/REPACK line format was not checked.
+NOT_COVERED The contents of the real .ok and .verified markers and of acceptance 0001 are not in the records, so I could not tell whether the new 0001 will compare SAME. The chain rehearsal shows only the DIFFERENT and NOT_FROZEN_YET branches on stand-in data.
+NOT_COVERED watch_v5_2.py, watch_probe_v5_1.py, the alarms and watch_launch_v4_1.sh were not listed. Whether any scenario above wakes an alarm, and whether a watcher command line could be counted by the pgrep patterns, was not checked.
+NOT_COVERED The rehearsal drivers and the 131-case outputs were not listed. Coverage claims refer only to s15_chain_launch_1.txt and s16_counts_2.txt.
+NOT_COVERED Behaviour of coreutils 8.32 mv -n, bash 5.1 and nvidia-smi under load was reasoned from knowledge and the recorded version and fact lines. Nothing was executed.
+NOT_COVERED The state of 142 after the newest supplied record (2026-11-23 02:10) is unknown. Batches 17-20 were not yet present in it.

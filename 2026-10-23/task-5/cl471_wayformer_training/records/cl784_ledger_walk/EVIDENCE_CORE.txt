@@ -1,0 +1,2858 @@
+FILE cl131_post_seed2_tools/tools/cl131/common.py SHA256 26b6cd53f62f0338f41668a4da7526b055c24b6fc907240e8dff84dce12211aa LINES 168
+1: """CL131 shared constants, hashing, atomic writes and the blind-state gate.
+2: 
+3: Definitions come only from v0.70 (STAGE2_PROTOCOL_OF_RECORD_v0_70_DRAFT.md) sections 1-4 and 11,
+4: protocol V1.2 sections 2.3/4/5 and the 11-10 rulings; see REPORT_CL131_A.md for line references.
+5: """
+6: import hashlib
+7: import json
+8: import os
+9: import re
+10: 
+11: K = 14                 # AutoBot non-target budget (V1.2 3.2)
+12: A = K + 1              # slots including the target (slot 0)
+13: PAST = 21              # history frames, anchor = frame 20
+14: FUT = 60               # model output frames
+15: SCORE_FRAMES = 30      # +0.1 .. +3.0 s
+16: MODES = 6
+17: CUR = PAST - 1         # current-frame index inside the history window
+18: 
+19: # H5 fields the label-free steps may read.  Everything else in a dev group is either future truth
+20: # or derived from the future (kalman_difficulty, trajectory_type) and is never opened by them.
+21: AGENT_FIELDS = ('obj_trajs', 'obj_trajs_mask', 'obj_trajs_pos', 'obj_trajs_last_pos')
+22: WINDOW_FIELDS = ('map_polylines', 'map_polylines_mask', 'map_polylines_center', 'track_index_to_predict',
+23:                  'center_objects_world', 'map_center', 'center_objects_type')
+24: IDENT_FIELDS = ('center_objects_id', 'scenario_id', 'dataset_name')
+25: H5_INPUT_WHITELIST = frozenset(AGENT_FIELDS + WINDOW_FIELDS + IDENT_FIELDS)
+26: H5_FUTURE_FIELDS = frozenset(('center_gt_trajs', 'center_gt_trajs_mask', 'center_gt_final_valid_idx', 'center_gt_trajs_src',
+27:                               'obj_trajs_future_state', 'obj_trajs_future_mask', 'kalman_difficulty', 'trajectory_type'))
+28: H5_TRUTH_FIELDS = frozenset(('center_gt_trajs', 'center_gt_trajs_mask'))
+29: # T1 compares every field the model or the action construction consumes.
+30: T1_FIELDS = AGENT_FIELDS + ('map_polylines', 'map_polylines_mask', 'map_polylines_center', 'track_index_to_predict',
+31:                             'center_objects_world', 'map_center')
+32: 
+33: SPLITS_OPEN = ('synthetic', 'train')
+34: SPLITS_NEVER = ('confirmation', 'sealed', 'sealed20')
+35: _CLOSED_SEGMENT = re.compile(r'(^|[\\/_.\-])(confirmation|sealed\d*)([\\/_.\-]|$)', re.IGNORECASE)
+36: 
+37: A_S0, A_DEL, A_REP = 0, 1, 2
+38: ACTION_NAMES = {A_S0: 'S0', A_DEL: 'D', A_REP: 'R'}
+39: 
+40: 
+41: class BlindRefused(RuntimeError):
+42:     """A step would touch future truth (or a closed split) without the explicit unlock."""
+43: 
+44: 
+45: class InvariantFailed(RuntimeError):
+46:     """T1-T5: engineering or representation problem, stop before any scientific reading."""
+47: 
+48: 
+49: def guard_path(path):
+50:     """confirmation and sealed are never read or listed: refuse any path naming them."""
+51:     if _CLOSED_SEGMENT.search(str(path)):
+52:         raise BlindRefused('path names a closed split (confirmation/sealed): %s' % path)
+53:     return path
+54: 
+55: 
+56: def check_split(split, purpose, unlock=None):
+57:     """Truth-reading steps call this before constructing any truth reader.
+58: 
+59:     synthetic/train: allowed.  confirmation/sealed: never.  dev: refused unless `unlock` is a dict
+60:     {'purpose': purpose, 'phrase': 'DEV-UNBLIND:<purpose>:<registration_sha256>', 'registration_sha256': <64 hex>,
+61:      'registration_path': file whose SHA-256 equals registration_sha256}.  The default (None) refuses.
+62:     """
+63:     if split in SPLITS_OPEN:
+64:         return {'split': split, 'purpose': purpose, 'unlocked': False}
+65:     if split in SPLITS_NEVER or split not in ('dev',):
+66:         raise BlindRefused('split %r is closed for %s' % (split, purpose))
+67:     if not unlock:
+68:         raise BlindRefused('dev %s refused: dev truth stays blind until the registration amendment is final; '
+69:                            'pass an explicit unlock to override' % purpose)
+70:     reg = str(unlock.get('registration_sha256', ''))
+71:     if unlock.get('purpose') != purpose or not re.fullmatch(r'[0-9a-f]{64}', reg) \
+72:             or unlock.get('phrase') != 'DEV-UNBLIND:%s:%s' % (purpose, reg):
+73:         raise BlindRefused('dev %s refused: unlock does not match purpose/registration' % purpose)
+74:     path = unlock.get('registration_path')
+75:     if not path or not os.path.isfile(path) or sha256_file(path) != reg:
+76:         raise BlindRefused('dev %s refused: registration file missing or SHA differs' % purpose)
+77:     return {'split': split, 'purpose': purpose, 'unlocked': True, 'registration_sha256': reg}
+78: 
+79: 
+150: def window_id(recording_id, anchor_us, track='ego'):
+151:     """Composite key fixed by the 11-03 gate record: recording|timestamp|track."""
+152:     return '%s|%d|%s' % (recording_id, int(anchor_us), track)
+153: 
+154: 
+155: def shard_key(wid):
+156:     return sha256_bytes(wid.encode('utf-8'))[:24]
+157: 
+158: 
+159: def tools_sha256():
+160:     """SHA over this package's source files, bound into every cache/ledger header."""
+161:     here = os.path.dirname(os.path.abspath(__file__))
+162:     h = hashlib.sha256()
+163:     for name in sorted(os.listdir(here)):
+164:         if name.endswith('.py'):
+165:             with open(os.path.join(here, name), 'rb') as f:
+166:                 data = f.read()
+167:             h.update(name.encode() + b'\0' + hashlib.sha256(data).digest())
+168:     return h.hexdigest()
+FILE cl131_post_seed2_tools/tools/cl131/semantics.py SHA256 ca3bd07a307617417c66ff6d2429ad6d857635db74de5358fd1eba8ea7ee6289 LINES 120
+1: """v0.70 section 3 action semantics on one window, numpy only.
+2: 
+3: S0: the provenance slots (slot 0 = target, slots 1..n_valid-1 = native Top-K non-target objects, tail = native padding).
+4: D(o): drop o, keep the others' native relative order, compact, pad the tail (native padding = zeros / mask False).
+5: R(o,i): D(o), then i goes into the last occupied slot, i.e. the slot the compaction freed (index n_valid-1); its
+6:          rows are the ones the native transform produced for i (same post-truncation transform, no new argsort).
+7: The target (slot 0) is never deleted.  Derived per-slot quantities (history features, type one-hot, validity, mask,
+8: pos, last_pos) move with the row, so nothing stale stays behind.
+9: """
+10: import hashlib
+11: 
+12: import numpy as np
+13: 
+14: from .common import A, AGENT_FIELDS, A_S0, A_DEL, A_REP, InvariantFailed
+15: 
+16: 
+17: def n_valid(slot_ids):
+18:     n = 0
+19:     for x in slot_ids:
+20:         if x is None:
+21:             break
+22:         n += 1
+23:     if any(x is not None for x in slot_ids[n:]):
+24:         raise InvariantFailed('slot ids have a hole: %r' % (slot_ids,))
+25:     return n
+26: 
+27: 
+28: def enumerate_actions(slot_ids, cand_ids):
+29:     """S0, one D(o) per occupied non-target slot, and the full K x L grid of R(o,i) (only when L > 0)."""
+30:     nv = n_valid(slot_ids)
+31:     acts = [(A_S0, -1, -1)]
+32:     acts += [(A_DEL, o, -1) for o in range(1, nv)]
+33:     if cand_ids:
+34:         if nv != A:
+35:             raise InvariantFailed('outside candidates exist but S0 is not full (n_valid=%d)' % nv)
+36:         acts += [(A_REP, o, i) for o in range(1, nv) for i in range(len(cand_ids))]
+37:     return acts
+38: 
+39: 
+40: def post_ids(slot_ids, kind, o, cand_ids, i):
+41:     ids = list(slot_ids)
+42:     if kind == A_S0:
+43:         return ids
+44:     if o <= 0:
+45:         raise InvariantFailed('the target (slot 0) is never deleted')
+46:     nv = n_valid(slot_ids)
+47:     if not 1 <= o < nv:
+48:         raise InvariantFailed('slot %d is not an occupied non-target slot' % o)
+49:     ids = ids[:o] + ids[o + 1:] + [None]
+50:     if kind == A_REP:
+51:         ids[nv - 1] = cand_ids[i]
+52:     return ids
+53: 
+54: 
+55: def check_identity(slot_ids, kind, o, cand_ids, i, center_id):
+56:     """T4: candidate is not the centre, not already present; the post-action identity set is exactly S0 - {o} + {i}."""
+57:     after = post_ids(slot_ids, kind, o, cand_ids, i)
+58:     if after[0] != center_id or slot_ids[0] != center_id:
+59:         raise InvariantFailed('T4: slot 0 is not the centre after %s' % ((kind, o, i),))
+60:     present = [x for x in after if x is not None]
+61:     if len(set(present)) != len(present):
+62:         raise InvariantFailed('T4: duplicate ids after %s: %r' % ((kind, o, i), after))
+63:     before = set(x for x in slot_ids if x is not None)
+64:     expect = set(before)
+65:     if kind != A_S0:
+66:         expect.discard(slot_ids[o])
+67:     if kind == A_REP:
+68:         c = cand_ids[i]
+69:         if c == center_id or c in before:
+70:             raise InvariantFailed('T4: candidate %r is the centre or already in S0' % (c,))
+71:         expect.add(c)
+72:     if set(present) != expect:
+73:         raise InvariantFailed('T4: identity set after %s differs' % ((kind, o, i),))
+74:     return after
+75: 
+76: 
+77: def build_actions(s0, cand, actions):
+78:     """Stack the agent tensors of `actions` -> dict field -> (n, A, ...).  s0[f]: (A, ...); cand[f]: (L, ...)."""
+79:     n = len(actions)
+80:     out = {f: np.empty((n,) + s0[f].shape, dtype=s0[f].dtype) for f in AGENT_FIELDS}
+81:     for j, (kind, o, i) in enumerate(actions):
+82:         for f in AGENT_FIELDS:
+83:             src, dst = s0[f], out[f][j]
+84:             if kind == A_S0:
+85:                 dst[...] = src
+86:                 continue
+87:             dst[:o] = src[:o]
+88:             dst[o:A - 1] = src[o + 1:]
+89:             dst[A - 1] = 0
+90:             if kind == A_REP:
+91:                 dst[A - 1] = cand[f][i]   # n_valid == A whenever candidates exist
+92:     return out
+93: 
+94: 
+95: def writeback(deleted, o, row):
+96:     """T2: put o's rows back at its original slot; the shifted tail drops the padding row added by D(o)."""
+97:     out = {}
+98:     for f in AGENT_FIELDS:
+99:         d = deleted[f]
+100:         r = np.empty_like(d)
+101:         r[:o] = d[:o]
+102:         r[o] = row[f]
+103:         r[o + 1:] = d[o:A - 1]
+104:         out[f] = r
+105:     return out
+106: 
+107: 
+108: def tensor_digest(arrays, j=None):
+109:     h = hashlib.sha256()
+110:     for f in AGENT_FIELDS:
+111:         a = arrays[f] if j is None else arrays[f][j]
+112:         h.update(f.encode() + str(a.dtype).encode() + str(a.shape).encode())
+113:         h.update(np.ascontiguousarray(a).tobytes())
+114:     return h.hexdigest()
+115: 
+116: 
+117: def arrays_equal(a, b):
+118:     """Bitwise equality (also for NaN), with dtype and shape."""
+119:     a, b = np.asarray(a), np.asarray(b)
+120:     return a.dtype == b.dtype and a.shape == b.shape and np.ascontiguousarray(a).tobytes() == np.ascontiguousarray(b).tobytes()
+FILE cl131_post_seed2_tools/tools/cl131/ledger.py SHA256 45cecb1b2bd74d0e39a24aaf50555ab024e037bd3a7e542a0f1fb76a69df03f5 LINES 225
+1: """Tool 3: label-free action ledger.
+2: 
+3: For every cached window: S0, one D(o) per occupied non-target slot, the full K x L_w grid of R(o,i) (v0.70 section 3).
+4: Each action's complete model output is stored (all modes' trajectories with the 5 Gaussian parameters, mode
+5: probabilities, Top-1 index) together with its identity (window, type, slot o and its object id, candidate i id) and
+6: a post-action input identity (SHA of the slot-id list, SHA of the agent tensors).  No truth is read.
+7: 
+8: Batches never mix windows and are cut at fixed offsets, so a window's output depends only on (window, batch size,
+9: checkpoint, environment) - a resumed run reproduces an uninterrupted one.  One shard per window with its SHA in
+10: LEDGER.jsonl; a rerun skips shards whose SHA and cache binding verify.  T1 (S0 path), T2 (write-back) and T4
+11: (identity) are checked on every window before anything is written.
+12: """
+13: import argparse
+14: import io
+15: import json
+16: import os
+17: import shutil
+18: import sys
+19: 
+20: import numpy as np
+21: 
+22: from . import cache_build as CB
+23: from .common import (load_json, read_bytes, A, K, MODES, FUT, AGENT_FIELDS, A_S0, A_DEL, A_REP, InvariantFailed, append_jsonl,
+24:                      atomic_write_bytes, atomic_write_json, guard_path, read_jsonl, sha256_file, sha256_json,
+25:                      sha256_bytes, shard_key, tools_sha256, canonical_json)
+26: from . import semantics as S
+27: from .model_adapter import top1
+28: 
+29: LEDGER_VERSION = 'cl131-ledger-1'
+30: STORE_BYTES = {'full': MODES * FUT * 5 * 4, 'xy30': MODES * 30 * 2 * 4}
+31: PER_ACTION_OVERHEAD = MODES * 4 + 2 + 1 + 2 + 4 + 2 * 65   # probs, top1, type, o, i, two hex digests
+32: 
+33: 
+34: def actions_for(meta):
+35:     return S.enumerate_actions(meta['slot_ids'], meta['cand_ids'])
+36: 
+37: 
+38: def estimate_bytes(metas, store='full'):
+39:     n = sum(len(actions_for(m)) for m in metas if m['status'] == 'cached')
+40:     return n, n * (STORE_BYTES[store] + PER_ACTION_OVERHEAD)
+41: 
+42: 
+43: def check_volume(out_dir, est_bytes, free_bytes=None, fraction=0.10):
+44:     free = shutil.disk_usage(out_dir).free if free_bytes is None else free_bytes
+45:     ok = est_bytes <= fraction * free
+46:     return {'estimated_bytes': int(est_bytes), 'free_bytes': int(free), 'limit_bytes': int(fraction * free), 'ok': bool(ok)}
+47: 
+48: 
+49: def window_batches(meta, arrays):
+50:     s0 = {f: arrays['s0_' + f] for f in AGENT_FIELDS}
+51:     cand = {f: arrays['cand_' + f] for f in AGENT_FIELDS}
+52:     return s0, cand
+53: 
+54: 
+55: def check_window(meta, s0, cand, acts, built):
+56:     """T1 (S0 path), T2, T4 on every action of one window; raises InvariantFailed."""
+57:     center = meta['slot_ids'][0]
+58:     post = []
+59:     for j, (kind, o, i) in enumerate(acts):
+60:         post.append(S.check_identity(meta['slot_ids'], kind, o, meta['cand_ids'], i, center))
+61:         if kind == A_S0:
+62:             for f in AGENT_FIELDS:
+63:                 if not S.arrays_equal(built[f][j], s0[f]):
+64:                     raise InvariantFailed('T1: S0 action tensor %s differs from the cache/H5' % f)
+65:         elif kind == A_DEL:
+66:             back = S.writeback({f: built[f][j] for f in AGENT_FIELDS}, o, {f: s0[f][o] for f in AGENT_FIELDS})
+67:             for f in AGENT_FIELDS:
+68:                 if not S.arrays_equal(back[f], s0[f]):
+69:                     raise InvariantFailed('T2: write-back of slot %d does not restore S0 (%s)' % (o, f))
+70:         else:
+71:             for f in AGENT_FIELDS:
+72:                 if not S.arrays_equal(built[f][j][A - 1], cand[f][i]):
+73:                     raise InvariantFailed('R(%d,%d): tail slot is not the candidate row (%s)' % (o, i, f))
+74:     return post
+75: 
+76: 
+77: def run_window(adapter, meta, arrays, batch_size, store='full'):
+78:     s0, cand = window_batches(meta, arrays)
+79:     acts = actions_for(meta)
+80:     n = len(acts)
+81:     traj = np.empty((n, MODES, FUT, 5), dtype=np.float32)
+82:     probs = np.empty((n, MODES), dtype=np.float32)
+83:     post_sha, tens_sha = [], []
+84:     mp, mm = arrays['w_map_polylines'], arrays['w_map_polylines_mask']
+85:     ti = np.asarray(arrays['w_track_index_to_predict']).reshape(())
+86:     if int(ti) != 0:
+87:         raise InvariantFailed('track_index_to_predict is %d, not 0' % int(ti))
+88:     for start in range(0, n, batch_size):
+89:         chunk = acts[start:start + batch_size]
+90:         built = S.build_actions(s0, cand, chunk)
+91:         post = check_window(meta, s0, cand, chunk, built)
+92:         b = len(chunk)
+93:         t, p = adapter.forward(built['obj_trajs'], built['obj_trajs_mask'],
+94:                                np.broadcast_to(mp, (b,) + mp.shape), np.broadcast_to(mm, (b,) + mm.shape),
+95:                                np.zeros(b, dtype=np.int64))
+96:         traj[start:start + b], probs[start:start + b] = t, p
+97:         for j in range(b):
+98:             post_sha.append(sha256_bytes(canonical_json(post[j]).encode()))
+99:             tens_sha.append(S.tensor_digest(built, j))
+100:     out = {'top1': top1(probs), 'probs': probs,
+101:            'a_type': np.array([a[0] for a in acts], dtype=np.int8), 'o_slot': np.array([a[1] for a in acts], dtype=np.int16),
+102:            'i_index': np.array([a[2] for a in acts], dtype=np.int32)}
+103:     out['traj'] = traj if store == 'full' else np.ascontiguousarray(traj[:, :, :30, :2])
+104:     side = {'window_id': meta['window_id'], 'slot_ids': meta['slot_ids'], 'cand_ids': meta['cand_ids'],
+105:             'post_ids_sha256': post_sha, 'tensor_sha256': tens_sha, 'n_actions': n,
+106:             'checks': {'T1_s0_path': True, 'T2_writebacks': sum(1 for a in acts if a[0] == A_DEL), 'T4_actions': n}}
+107:     return out, side
+108: 
+109: 
+110: def _ledger_rows(out_dir):
+111:     return {r['window_id']: r for r in read_jsonl(os.path.join(out_dir, 'LEDGER.jsonl'))}
+112: 
+113: 
+114: def load_shard(out_dir, row):
+115:     p = os.path.join(out_dir, row['file'])
+116:     if sha256_file(p) != row['sha256']:
+117:         raise InvariantFailed('ledger shard SHA mismatch: %s' % p)
+118:     with np.load(p, allow_pickle=False) as z:
+119:         arrays = {k: z[k] for k in z.files if k != 'side_json'}
+120:         side = json.loads(bytes(z['side_json']).decode('utf-8'))
+121:     return arrays, side
+122: 
+123: 
+124: def run_ledger(cache_dir, out_dir, adapter, batch_size, store='full', windows=None, free_bytes=None, log=print):
+125:     cheader, crows = CB.cache_index(cache_dir)
+126:     os.makedirs(guard_path(out_dir), exist_ok=True)
+127:     os.makedirs(os.path.join(out_dir, 'w'), exist_ok=True)
+128:     wanted = sorted(crows) if windows is None else list(windows)
+129:     metas = []
+130:     for wid in wanted:
+131:         meta, _ = CB.load_window(cache_dir, dict(crows[wid], npz_file=None))
+132:         metas.append(meta)
+133:     n_est, est = estimate_bytes(metas, store)
+134:     vol = check_volume(out_dir, est, free_bytes)
+135:     if not vol['ok']:
+136:         raise InvariantFailed('STOP: estimated ledger volume %d B exceeds 10%% of free space (%d B)' % (est, vol['free_bytes']))
+137:     header = {'version': LEDGER_VERSION, 'tools_sha256': tools_sha256(), 'cache_header_sha256': sha256_json(cheader),
+138:               'split': cheader['split'], 'model': adapter.identity, 'batch_size': int(batch_size), 'store': store}
+139:     hp = os.path.join(out_dir, 'HEADER.json')
+140:     if os.path.exists(hp):
+141:         if sha256_json(load_json(hp)) != sha256_json(header):
+142:             raise InvariantFailed('ledger dir %s was written with another header (checkpoint/cache/batch/tools); use a new dir' % out_dir)
+143:     else:
+144:         atomic_write_json(hp, header)
+145:     done = _ledger_rows(out_dir)
+146:     stats = {'skipped': 0, 'written': 0, 'repaired': 0, 'not_cached': 0, 'actions': 0, 'volume': vol, 'estimated_actions': n_est}
+147:     for meta in metas:
+148:         wid = meta['window_id']
+149:         crow = crows[wid]
+150:         if meta['status'] != 'cached':
+151:             stats['not_cached'] += 1
+152:             continue
+153:         if wid in done and done[wid].get('cache_npz_sha256') == crow['npz_sha256']:
+154:             try:
+155:                 load_shard(out_dir, done[wid])
+156:                 stats['skipped'] += 1
+157:                 continue
+158:             except (InvariantFailed, OSError, ValueError, KeyError):
+159:                 stats['repaired'] += 1
+160:         _, arrays = CB.load_window(cache_dir, crow)
+161:         out, side = run_window(adapter, meta, arrays, batch_size, store)
+162:         side['cache_npz_sha256'] = crow['npz_sha256']
+163:         buf = io.BytesIO()
+164:         np.savez(buf, side_json=np.frombuffer(canonical_json(side).encode('utf-8'), dtype=np.uint8), **out)
+165:         name = 'w/%s.npz' % shard_key(wid)
+166:         digest = atomic_write_bytes(os.path.join(out_dir, name), buf.getvalue())
+167:         append_jsonl(os.path.join(out_dir, 'LEDGER.jsonl'), {'window_id': wid, 'file': name, 'sha256': digest,
+168:                                                              'n_actions': side['n_actions'], 'cache_npz_sha256': crow['npz_sha256']})
+169:         stats['written'] += 1
+170:         stats['actions'] += side['n_actions']
+171:         log('%s actions=%d' % (wid, side['n_actions']))
+172:     return stats
+173: 
+174: 
+175: def action_table(side, arrays):
+176:     """Rows keyed by action identity (window, type, o slot, o id, i id) - the cross-seed alignment key."""
+177:     rows = []
+178:     for j in range(len(arrays['a_type'])):
+179:         kind, o, i = int(arrays['a_type'][j]), int(arrays['o_slot'][j]), int(arrays['i_index'][j])
+180:         rows.append((side['window_id'], kind, o, side['slot_ids'][o] if o >= 0 else None,
+181:                      side['cand_ids'][i] if i >= 0 else None))
+182:     return rows
+183: 
+184: 
+185: def align(ledger_dirs):
+186:     """Cross-seed: same cache, identical action identities in identical order per window; returns the common windows."""
+187:     headers = [load_json(os.path.join(d, 'HEADER.json')) for d in ledger_dirs]
+188:     if len({h['cache_header_sha256'] for h in headers}) != 1:
+189:         raise InvariantFailed('ledgers were built on different caches')
+190:     rows = [_ledger_rows(d) for d in ledger_dirs]
+191:     common = sorted(set.intersection(*[set(r) for r in rows]))
+192:     for wid in common:
+193:         tables = []
+194:         for d, r in zip(ledger_dirs, rows):
+195:             arrays, side = load_shard(d, r[wid])
+196:             tables.append(action_table(side, arrays))
+197:         if any(t != tables[0] for t in tables[1:]):
+198:             raise InvariantFailed('%s: action identities differ between ledgers' % wid)
+199:     return {'windows': common, 'checkpoints': [h['model'].get('checkpoint_sha256') for h in headers]}
+200: 
+201: 
+202: def main(argv=None):
+203:     ap = argparse.ArgumentParser(description='CL131 tool 3: label-free action ledger')
+204:     ap.add_argument('--cache', required=True)
+205:     ap.add_argument('--out', required=True)
+206:     ap.add_argument('--unitraj-root', required=True)
+207:     ap.add_argument('--bound-json', required=True, help='JSON {relpath: sha256} of the bound UniTraj sources (seed-2 payload)')
+208:     ap.add_argument('--checkpoint', required=True)
+209:     ap.add_argument('--checkpoint-sha256', required=True)
+210:     ap.add_argument('--device', required=True)
+211:     ap.add_argument('--matmul-precision', required=True, choices=('highest', 'high', 'medium'))
+212:     ap.add_argument('--batch-size', type=int, required=True)
+213:     ap.add_argument('--store', default='full', choices=('full', 'xy30'))
+214:     ap.add_argument('--windows', help='file with window ids (default: all cached)')
+215:     a = ap.parse_args(argv)
+216:     from .model_adapter import load_checkpoint_model
+217:     bound = load_json(a.bound_json)
+218:     adapter = load_checkpoint_model(a.unitraj_root, bound, a.checkpoint, a.checkpoint_sha256, a.device, a.matmul_precision)
+219:     windows = [l.strip() for l in open(a.windows, encoding='utf-8') if l.strip()] if a.windows else None
+220:     stats = run_ledger(a.cache, a.out, adapter, a.batch_size, a.store, windows)
+221:     print(json.dumps(stats))
+222: 
+223: 
+FILE cl131_post_seed2_tools/tools/cl131/model_adapter.py SHA256 24348af8c2644459982e3c190cc25e6d29945647fa66e6844fa6ebf80c461ccb LINES 116
+1: """Label-free AutoBot forward and checkpoint loading.
+2: 
+3: AutoBotEgo.forward (autobot.py ab3e1f1e..., lines 355-380) assembles ego_in / agents_in / roads from the batch,
+4: calls _forward, then get_loss, which reads center_gt_trajs.  The ledger must not hold future truth, so this adapter
+5: repeats the same assembly (same ops in the same order) and calls _forward only.  tests/test_model_adapter.py shows
+6: the outputs are bit-identical to forward(batch)[0] with a dummy truth on the bound source.
+7: """
+8: import hashlib
+9: import importlib
+10: import os
+11: import sys
+12: 
+13: import numpy as np
+14: 
+15: from .common import InvariantFailed, sha256_file
+16: 
+17: AUTOBOT_SHA256 = 'ab3e1f1ef9b6859536c90eb6d817a854dd25780f3cc9b27f86cf0c22cb24a431'
+18: MATMUL_CHOICES = ('highest', 'high', 'medium')
+19: 
+20: 
+21: class LabelFreeAutoBot:
+22:     """forward(obj_trajs, obj_trajs_mask, map_polylines, map_polylines_mask, track_index) -> (traj, probs) numpy."""
+23: 
+24:     def __init__(self, model, device, identity):
+25:         import torch
+26:         self.torch = torch
+27:         self.model = model.to(device)
+28:         self.model.eval()
+29:         self.device = torch.device(device)
+30:         self.identity = identity   # dict: checkpoint sha, source shas, matmul precision, device, versions
+31:         self.calls = 0
+32:         self.items = 0
+33: 
+34:     def assemble(self, obj_trajs, obj_trajs_mask, map_polylines, map_polylines_mask, track_index):
+35:         torch = self.torch
+36:         agents_in, agents_mask = obj_trajs, obj_trajs_mask
+37:         ego_in = torch.gather(agents_in, 1, track_index.view(-1, 1, 1, 1).repeat(1, 1, *agents_in.shape[-2:])).squeeze(1)
+38:         ego_mask = torch.gather(agents_mask, 1, track_index.view(-1, 1, 1).repeat(1, 1, agents_mask.shape[-1])).squeeze(1)
+39:         agents_in = torch.cat([agents_in[..., :2], agents_mask.unsqueeze(-1)], dim=-1)
+40:         agents_in = agents_in.transpose(1, 2)
+41:         ego_in = torch.cat([ego_in[..., :2], ego_mask.unsqueeze(-1)], dim=-1)
+42:         roads = torch.cat([map_polylines[..., :2], map_polylines_mask.unsqueeze(-1)], dim=-1)
+43:         return {'ego_in': ego_in, 'agents_in': agents_in, 'roads': roads}
+44: 
+45:     def to_tensors(self, obj_trajs, obj_trajs_mask, map_polylines, map_polylines_mask, track_index):
+46:         t = self.torch
+47:         d = self.device
+48:         return (t.from_numpy(np.ascontiguousarray(obj_trajs)).to(d), t.from_numpy(np.ascontiguousarray(obj_trajs_mask)).to(d),
+49:                 t.from_numpy(np.ascontiguousarray(map_polylines)).to(d), t.from_numpy(np.ascontiguousarray(map_polylines_mask)).to(d),
+50:                 t.from_numpy(np.ascontiguousarray(track_index, dtype=np.int64)).to(d))
+51: 
+52:     def forward(self, obj_trajs, obj_trajs_mask, map_polylines, map_polylines_mask, track_index):
+53:         if self.model.training:
+54:             raise InvariantFailed('model is in training mode')
+55:         with self.torch.no_grad():
+56:             tensors = self.to_tensors(obj_trajs, obj_trajs_mask, map_polylines, map_polylines_mask, track_index)
+57:             out = self.model._forward(self.assemble(*tensors))
+58:             traj = out['predicted_trajectory'].float().cpu().numpy()
+59:             probs = out['predicted_probability'].float().cpu().numpy()
+60:         self.calls += 1
+61:         self.items += traj.shape[0]
+62:         return traj, probs
+63: 
+64: 
+65: def top1(probs):
+66:     """argmax over modes, lowest index on exact ties (ego_scorer convention)."""
+67:     return np.argmax(probs, axis=-1).astype(np.int16)
+68: 
+69: 
+70: def install_unitraj(unitraj_root, bound):
+71:     """Verify the bound AutoBot chain, then import it without running unitraj/__init__ files (rev11 route)."""
+72:     from .native_rows import install_namespace
+73:     for rel in ('unitraj/models/autobot/autobot.py', 'unitraj/models/base_model/base_model.py',
+74:                 'unitraj/datasets/common_utils.py', 'unitraj/configs/config.yaml', 'unitraj/configs/method/autobot.yaml'):
+75:         got = sha256_file(os.path.join(unitraj_root, rel))
+76:         if bound.get(rel) != got:
+77:             raise InvariantFailed('bound source %s: expected %s, found %s' % (rel, bound.get(rel), got))
+78:     if bound['unitraj/models/autobot/autobot.py'] != AUTOBOT_SHA256:
+79:         raise InvariantFailed('autobot.py binding is not the seed-2 one')
+80:     install_namespace(unitraj_root, ('unitraj', 'unitraj.datasets', 'unitraj.utils', 'unitraj.models',
+81:                                      'unitraj.models.base_model', 'unitraj.models.autobot'))
+82:     return importlib.import_module('unitraj.models.autobot.autobot')
+83: 
+84: 
+85: def load_checkpoint_model(unitraj_root, bound, ckpt_path, ckpt_sha256, device, matmul_precision, deterministic=True):
+86:     """Server side: AutoBotEgo(config) from the bound YAMLs, strict load of the checkpoint state_dict."""
+87:     if matmul_precision not in MATMUL_CHOICES:
+88:         raise SystemExit('--matmul-precision must be given explicitly: %s' % (MATMUL_CHOICES,))
+89:     got = sha256_file(ckpt_path)
+90:     if got != ckpt_sha256:
+91:         raise InvariantFailed('checkpoint SHA %s != %s' % (got, ckpt_sha256))
+92:     import torch
+93:     from omegaconf import OmegaConf
+94:     torch.set_float32_matmul_precision(matmul_precision)
+95:     if deterministic:
+96:         torch.backends.cudnn.deterministic = True
+97:         torch.backends.cudnn.benchmark = False
+98:         torch.use_deterministic_algorithms(True, warn_only=False)
+99:     mod = install_unitraj(unitraj_root, bound)
+100:     base = OmegaConf.load(os.path.join(unitraj_root, 'unitraj/configs/config.yaml'))
+101:     method = OmegaConf.load(os.path.join(unitraj_root, 'unitraj/configs/method/autobot.yaml'))
+102:     OmegaConf.set_struct(base, False)
+103:     base.method = method
+104:     cfg = OmegaConf.merge(base, method)
+105:     model = mod.AutoBotEgo(config=cfg)
+106:     ck = torch.load(ckpt_path, map_location='cpu', weights_only=False)  # our own training checkpoint (rev11 publisher)
+107:     missing, unexpected = model.load_state_dict(ck['state_dict'], strict=True)
+108:     meta = ck.get('cl89_meta', {})
+109:     identity = {'checkpoint_sha256': got, 'checkpoint_path': ckpt_path, 'epoch_completed': meta.get('epoch_completed'),
+110:                 'run_id': meta.get('run_id'), 'global_step': meta.get('global_step'),
+111:                 'autobot_sha256': AUTOBOT_SHA256, 'matmul_precision': matmul_precision, 'deterministic': deterministic,
+112:                 'device': str(device), 'torch': torch.__version__, 'cuda': torch.version.cuda,
+113:                 'cudnn': torch.backends.cudnn.version(),
+114:                 'config_fingerprint': hashlib.sha256(OmegaConf.to_yaml(cfg).encode()).hexdigest()}
+115:     del ck
+116:     return LabelFreeAutoBot(model, device, identity)
+FILE cl131_post_seed2_tools/tools/cl131/cache_build.py SHA256 b3d4303c8f57c7b467283f7b3149245a39c7f2c73a8e4b090ee4c789e5475aa3 LINES 371
+1: """Tool 1: dev action-input cache (label-free).
+2: 
+3: Per window of the registered list: S0 agent/map tensors exactly as stored in the H5 record (whitelisted fields only),
+4: the outside candidates E_w with their native rows (native_rows.recompute), N_w, L_w = max(N_w - K, 0), and
+5: history-only per-object features.  T1 is checked here: S0 rebuilt from the recomputed rows by provenance slot ids
+6: must equal the H5 tensors bit for bit, which is also what shows E_w rows went through the same transform.
+7: Windows without an H5 ego record (the 783 coverage gap, A5) get N_w/L_w from the scene alone and no tensors.
+8: """
+9: import argparse
+10: import csv
+11: import gzip
+12: import io
+13: import json
+14: import os
+15: import sys
+16: 
+17: import numpy as np
+18: 
+19: from . import native_rows as NR
+20: from .common import (load_json, read_bytes, A, K, PAST, CUR, AGENT_FIELDS, WINDOW_FIELDS, H5_INPUT_WHITELIST, T1_FIELDS, BlindRefused,
+21:                      InvariantFailed, append_jsonl, atomic_write_bytes, atomic_write_json, guard_path, read_jsonl,
+22:                      sha256_file, sha256_json, shard_key, tools_sha256, window_id)
+23: from .semantics import arrays_equal
+24: 
+25: CACHE_VERSION = 'cl131-cache-1'
+26: 
+27: 
+28: class H5InputSource:
+29:     """Reads only whitelisted datasets of a group; future fields are never opened."""
+30: 
+31:     def __init__(self, path):
+32:         import h5py  # server only
+33:         self.path = guard_path(path)
+34:         self._f = h5py.File(path, 'r')
+35:         self.opened = []
+36: 
+37:     def read(self, group, fields):
+38:         bad = set(fields) - H5_INPUT_WHITELIST
+39:         if bad:
+40:             raise BlindRefused('label-free step asked for non-whitelisted H5 fields %s' % sorted(bad))
+41:         g = self._f[group]
+42:         out = {}
+43:         for f in fields:
+44:             v = g[f][()]
+45:             if isinstance(v, bytes):
+46:                 v = v.decode('utf-8')
+47:             out[f] = v
+48:             self.opened.append((group, f))
+49:         return out
+50: 
+51:     def close(self):
+52:         self._f.close()
+53: 
+54: 
+55: class DictInputSource:
+75: 
+76: 
+77: def read_window_list(path):
+78:     guard_path(path)
+79:     opener = gzip.open if path.endswith('.gz') else open
+80:     with opener(path, 'rt', encoding='utf-8', newline='') as f:
+81:         rows = list(csv.DictReader(f))
+82:     out = []
+83:     for r in rows:
+84:         out.append({'window_id': window_id(r['recording_id'], r['actual_anchor_timestamp_us']),
+85:                     'vehicle_day': r['vehicle_day'], 'recording_id': r['recording_id'],
+86:                     'anchor_us': int(r['actual_anchor_timestamp_us'])})
+87:     ids = [r['window_id'] for r in out]
+88:     if len(set(ids)) != len(ids):
+89:         raise InvariantFailed('window list has duplicate window ids')
+90:     return out
+91: 
+92: 
+93: def read_manifest(path):
+94:     m = load_json(guard_path(path))
+95:     by_key = {}
+96:     for s in m['scenes']:
+97:         by_key[(s['recording_id'], int(s['actual_anchor_timestamp_us']))] = s
+98:     return by_key
+99: 
+100: 
+101: def read_provenance(path):
+102:     by_scene = {}
+103:     for line in read_jsonl(path):
+104:         by_scene.setdefault(str(line['scenario_id']), []).append(line)
+105:     return by_scene
+106: 
+107: 
+108: def _type_code(row_trajs, row_mask):
+109:     idx = np.flatnonzero(row_mask)
+110:     if not len(idx):
+111:         return 0
+140: 
+141: def t1_compare(h5, rebuilt):
+142:     res = {}
+143:     for f in T1_FIELDS:
+144:         res[f] = arrays_equal(h5[f], rebuilt[f])
+145:     return res
+146: 
+147: 
+148: def rebuild_s0(rec, slot_ids):
+149:     s0 = {}
+150:     for f in AGENT_FIELDS:
+151:         proto = rec['rows'][slot_ids[0]][f]
+152:         arr = np.zeros((A,) + proto.shape, dtype=proto.dtype)
+153:         for k, oid in enumerate(slot_ids):
+154:             if oid is not None:
+155:                 arr[k] = rec['rows'][oid][f]
+156:         s0[f] = arr
+157:     for f, v in rec['window'].items():
+158:         s0[f] = np.asarray(v)
+159:     return s0
+160: 
+161: 
+162: def build_window(w, scene_entry, prov_lines, source, native_cls, read_config, scene_root=None):
+163:     """One window -> (meta, arrays or None)."""
+164:     path = scene_entry['path'] if scene_root is None else os.path.join(scene_root, os.path.basename(scene_entry['path']))
+165:     raw = NR.load_scene_bytes(path, scene_entry['sha256'])
+166:     scene, globals_seen = NR.unpickle_scene(raw)
+167:     del raw
+168:     sdc = str(scene['metadata']['sdc_id'])
+169:     hist = NR.history_only(scene, PAST)
+170:     del scene
+171:     n_pool, n_pool_cur_invalid = NR.count_pool(hist, sdc, PAST)
+172:     meta = dict(w, scenario_id=scene_entry['scenario_id'], scene_sha256=scene_entry['sha256'], sdc_id=sdc,
+173:                 N_w=n_pool, L_w=max(n_pool - K, 0), pool_cur_invalid=n_pool_cur_invalid, pickle_globals=globals_seen)
+174:     ego_lines = [p for p in prov_lines if str(p['center_objects_id']) == sdc]
+175:     if not ego_lines:
+176:         meta['status'] = 'no_h5_record'
+177:         return meta, None
+178:     if len(ego_lines) != 1:
+179:         raise InvariantFailed('%s: %d ego provenance lines' % (w['window_id'], len(ego_lines)))
+180:     line = ego_lines[0]
+181:     slot_ids = [None if x is None else str(x) for x in line['slot_object_ids']]
+182:     if len(slot_ids) != A or slot_ids[0] != sdc:
+183:         raise InvariantFailed('%s: provenance slots %r' % (w['window_id'], slot_ids))
+184:     h5 = source.read(line['group_name'], AGENT_FIELDS + WINDOW_FIELDS + ('center_objects_id', 'scenario_id'))
+185:     if str(h5['center_objects_id']) != sdc or str(h5['scenario_id']) != scene_entry['scenario_id']:
+186:         raise InvariantFailed('%s: H5 group %s is not this scene/ego' % (w['window_id'], line['group_name']))
+187:     t1 = None
+188:     attempts = {}
+189:     for centers in ('ego', 'native'):
+190:         try:
+191:             rec = NR.recompute(native_cls, read_config, hist, sdc, centers=centers)
+192:         except InvariantFailed as exc:   # e.g. the writer's filter drops this ego: recorded, judged below as a T1 failure
+193:             attempts[centers] = {'error': str(exc)}
+194:             continue
+195:         rebuilt = rebuild_s0(rec, slot_ids)
+196:         t1 = t1_compare(h5, rebuilt)
+197:         attempts[centers] = {'t1_failed_fields': sorted(k for k, v in t1.items() if not v)}
+198:         if 'map_polylines' in attempts[centers]['t1_failed_fields']:
+199:             a = np.asarray(h5['map_polylines']).reshape(len(h5['map_polylines']), -1)
+200:             b = np.asarray(rebuilt['map_polylines']).reshape(len(rebuilt['map_polylines']), -1)
+201:             attempts[centers]['map_polyline_multiset_equal'] = sorted(r.tobytes() for r in a) == sorted(r.tobytes() for r in b)
+202:         if all(t1.values()):
+203:             break
+204:     if t1 is None:
+205:         meta.update(status='t1_fail', problems=['no recompute succeeded'], t1_attempts=attempts)
+206:         return meta, None
+207:     order = rec['order']
+208:     nv = sum(1 for x in slot_ids if x is not None)
+209:     meta.update(h5_group=line['group_name'], slot_ids=slot_ids, n_valid=nv, t1=t1, t1_centers=rec['centers'],
+210:                 provenance_n_valid=int(line['n_valid_slots']), t1_attempts=attempts)
+211:     pool = [o for o in order if o != sdc]
+212:     problems = []
+213:     if len(pool) != n_pool:
+214:         problems.append('recomputed pool %d != scene count %d' % (len(pool), n_pool))
+215:     if nv != min(len(order), A) or int(line['n_valid_slots']) != nv:
+216:         problems.append('n_valid %d, provenance %s, recomputed objects %d' % (nv, line['n_valid_slots'], len(order)))
+217:     if not set(slot_ids[:nv]) <= set(order):
+218:         problems.append('S0 ids not in the recomputed history-valid set')
+219:     if not all(t1.values()):
+220:         problems.append('T1 failed: %s' % sorted(k for k, v in t1.items() if not v))
+221:     if problems:
+222:         meta.update(status='t1_fail', problems=problems)
+223:         return meta, None
+224:     in_s0 = set(slot_ids[:nv])
+225:     cand_ids = sorted((o for o in pool if o not in in_s0), key=lambda s: s.encode('utf-8'))
+226:     if len(cand_ids) != meta['L_w']:
+227:         raise InvariantFailed('%s: |E_w| %d != L_w %d' % (w['window_id'], len(cand_ids), meta['L_w']))
+228:     s0 = {f: np.asarray(h5[f]) for f in AGENT_FIELDS}
+229:     arrays = {'s0_' + f: s0[f] for f in AGENT_FIELDS}
+230:     for f in WINDOW_FIELDS:
+231:         arrays['w_' + f] = np.asarray(h5[f])
+232:     for f in AGENT_FIELDS:
+233:         proto = s0[f][0]
+234:         c = np.zeros((len(cand_ids),) + proto.shape, dtype=proto.dtype)
+235:         for j, oid in enumerate(cand_ids):
+236:             c[j] = rec['rows'][oid][f]
+237:         arrays['cand_' + f] = c
+238:     feat_ids = slot_ids[1:nv] + cand_ids
+239:     for k, v in object_features(rec['rows'], feat_ids).items():
+240:         arrays['feat_' + k] = v
+241:     meta.update(status='cached', cand_ids=cand_ids, feat_ids=feat_ids, n_occ=nv - 1,
+242:                 cand_cur_invalid=int(sum(1 for o in cand_ids if not np.asarray(rec['rows'][o]['obj_trajs_mask'])[CUR])),
+243:                 **ego_features(s0))
+244:     return meta, arrays
+245: 
+246: 
+253: def load_window(cache_dir, row):
+254:     """Verified read of one cached window: (meta, arrays)."""
+255:     mp, ap = os.path.join(cache_dir, row['meta_file']), os.path.join(cache_dir, row['npz_file']) if row.get('npz_file') else None
+256:     if sha256_file(mp) != row['meta_sha256']:
+257:         raise InvariantFailed('cache meta SHA mismatch: %s' % mp)
+258:     meta = load_json(mp)
+259:     arrays = None
+260:     if ap:
+261:         if sha256_file(ap) != row['npz_sha256']:
+262:             raise InvariantFailed('cache shard SHA mismatch: %s' % ap)
+263:         with np.load(ap, allow_pickle=False) as z:
+264:             arrays = {k: z[k] for k in z.files}
+265:     return meta, arrays
+266: 
+267: 
+268: def cache_index(cache_dir):
+269:     header = load_json(os.path.join(cache_dir, 'HEADER.json'))
+270:     rows = {r['window_id']: r for r in read_jsonl(os.path.join(cache_dir, 'WINDOWS.jsonl'))}
+271:     return header, rows
+272: 
+273: 
+274: def _verified(cache_dir, row):
+275:     try:
+276:         load_window(cache_dir, row)
+277:         return True
+278:     except (InvariantFailed, OSError, ValueError):
+279:         return False
+280: 
+281: 
+282: def build_cache(out_dir, windows, manifest, provenance, source, native_cls, read_config, header_extra, scene_root=None,
+283:                 log=print):
+284:     """Resumable: windows already listed with verifying SHAs are skipped."""
+285:     os.makedirs(guard_path(out_dir), exist_ok=True)
+286:     os.makedirs(os.path.join(out_dir, 'w'), exist_ok=True)
+287:     header = dict(header_extra, version=CACHE_VERSION, tools_sha256=tools_sha256(), K=K, A=A)
+288:     hp = os.path.join(out_dir, 'HEADER.json')
+289:     if os.path.exists(hp):
+290:         old = load_json(hp)
+291:         if sha256_json(old) != sha256_json(header):
+292:             raise InvariantFailed('cache dir %s holds a cache with a different header; use a new directory' % out_dir)
+293:     else:
+294:         atomic_write_json(hp, header)
+295:     done = {r['window_id']: r for r in read_jsonl(os.path.join(out_dir, 'WINDOWS.jsonl'))}
+296:     stats = {'skipped': 0, 'built': 0, 'repaired': 0}
+297:     for w in windows:
+298:         wid = w['window_id']
+299:         if wid in done and _verified(out_dir, done[wid]):
+300:             stats['skipped'] += 1
+301:             continue
+302:         if wid in done:
+303:             stats['repaired'] += 1
+304:         entry = manifest.get((w['recording_id'], w['anchor_us']))
+305:         if entry is None:
+306:             raise InvariantFailed('%s: no scene in the manifest' % wid)
+307:         meta, arrays = build_window(w, entry, provenance.get(str(entry['scenario_id']), []), source, native_cls, read_config,
+308:                                     scene_root)
+309:         key = shard_key(wid)
+310:         row = {'window_id': wid, 'status': meta['status'], 'meta_file': 'w/%s.json' % key}
+311:         if arrays is not None:
+312:             row['npz_file'] = 'w/%s.npz' % key
+313:             row['npz_sha256'] = atomic_write_bytes(os.path.join(out_dir, row['npz_file']), npz_bytes(arrays))
+314:         row['meta_sha256'] = atomic_write_json(os.path.join(out_dir, row['meta_file']), meta)
+315:         append_jsonl(os.path.join(out_dir, 'WINDOWS.jsonl'), row)
+316:         stats['built'] += 1
+317:         log('%s %s N=%d L=%d' % (wid, meta['status'], meta['N_w'], meta['L_w']))
+318:     return stats
+319: 
+320: 
+321: def main(argv=None):
+322:     ap = argparse.ArgumentParser(description='CL131 tool 1: label-free dev action-input cache')
+323:     ap.add_argument('--out', required=True)
+324:     ap.add_argument('--split', required=True, choices=('dev', 'train', 'synthetic'))
+325:     ap.add_argument('--window-list', required=True)
+326:     ap.add_argument('--scene-manifest', required=True)
+327:     ap.add_argument('--scene-root', help='directory holding the scene files when they are not at the manifest path')
+328:     ap.add_argument('--provenance', required=True)
+329:     ap.add_argument('--h5', required=True)
+330:     ap.add_argument('--h5-sha256', help='expected SHA of the H5 file; hashed before use when given')
+331:     ap.add_argument('--read-config', required=True)
+332:     ap.add_argument('--unitraj-root', required=True)
+333:     ap.add_argument('--provenance-base-dataset', required=True)
+334:     ap.add_argument('--provenance-base-dataset-sha256', required=True,
+335:                     help='SHA of the writer that built this H5 (old dev H5: 8eb457b6...; CL133 dev H5: 651d3030...); '
+336:                          'the file is refused unless it hashes to this value')
+337:     ap.add_argument('--windows', help='file with one window id per line (default: all)')
+338:     ap.add_argument('--first', type=int)
+339:     a = ap.parse_args(argv)
+340:     for p in (a.out, a.window_list, a.scene_manifest, a.provenance, a.h5, a.read_config):
+341:         guard_path(p)
+342:     if sha256_file(a.read_config) != NR.READ_CONFIG_SHA256:
+343:         raise SystemExit('read config SHA differs from the bound c99862...')
+344:     read_config = load_json(a.read_config)
+345:     windows = read_window_list(a.window_list)
+346:     if a.windows:
+347:         want = [l.strip() for l in open(a.windows, encoding='utf-8') if l.strip()]
+348:         by = {w['window_id']: w for w in windows}
+349:         windows = [by[x] for x in want]
+350:     if a.first:
+351:         windows = windows[:a.first]
+352:     h5_sha = sha256_file(a.h5) if a.h5_sha256 else None
+353:     if a.h5_sha256 and h5_sha != a.h5_sha256:
+354:         raise SystemExit('H5 SHA differs')
+355:     native_cls, native_sha = NR.load_native_class(a.unitraj_root, a.provenance_base_dataset, a.provenance_base_dataset_sha256)
+356:     header = {'split': a.split, 'window_list_sha256': sha256_file(a.window_list),
+357:               'scene_manifest_sha256': sha256_file(a.scene_manifest), 'provenance_sha256': sha256_file(a.provenance),
+358:               'h5_path': a.h5, 'h5_sha256': h5_sha, 'read_config_sha256': NR.READ_CONFIG_SHA256,
+359:               'native_base_dataset_sha256': native_sha}
+360:     source = H5InputSource(a.h5)
+361:     try:
+362:         stats = build_cache(a.out, windows, read_manifest(a.scene_manifest), read_provenance(a.provenance), source,
+363:                             native_cls, read_config, header, a.scene_root)
+364:     finally:
+365:         source.close()
+366:     print(json.dumps(stats))
+367:     print('h5_fields_opened', sorted({f for _, f in source.opened}))
+368: 
+369: 
+370: if __name__ == '__main__':
+371:     sys.exit(main())
+FILE cl131_post_seed2_tools/tools/cl131/native_rows.py SHA256 a0141efdc0fec21a4a3a21985e53b1d52af438e774cdf2974a772fe4d0f1a8aa LINES 175
+1: """Recover every history-valid object's native rows from a scene file, with the future removed first.
+2: 
+3: The dev H5 was written by the provenance copy of base_dataset (8eb457b6...; c190bd89... plus side-list lines).
+4: Re-running that same code with max_num_agents raised to the scene's track count makes get_agent_data keep every
+5: history-valid object (its native Top-K is then "all of them") and _cl61_slot_rows names each row; the per-object
+6: rows come out of exactly the transform S0 went through (centre frame, one-hot, time/heading embedding, masked
+7: attributes, float32 cast), and nothing is argsorted again by this tool.  T1 then checks the S0 slots built from
+8: those rows against the H5 record bit for bit.
+9: 
+10: Blind boundary: right after unpickling, every track's frames >= past_len are zeroed (valid False) and traffic-light
+11: states are cut to the history window; postprocess (kalman difficulty / trajectory type, both future based) is never
+12: called.  The future-dependent outputs of process() are therefore zeros and are discarded.
+13: """
+14: import copy
+15: import importlib
+16: import importlib.machinery
+17: import importlib.util
+18: import io
+19: import os
+20: import pickle
+21: import sys
+22: 
+23: import numpy as np
+24: 
+25: from .common import AGENT_FIELDS, BlindRefused, InvariantFailed, guard_path, read_bytes, sha256_bytes, sha256_file
+26: 
+27: PROVENANCE_BASE_DATASET_SHA256 = '8eb457b6c74432e0a992d125aae9375d0746180d1aaba9bca5834ae65d3427b6'
+28: READ_CONFIG_SHA256 = 'c99862092c8ae3445968f6cdca3250eae4d524dc0efa6140584fb543fbdb4103'
+29: 
+30: _ALLOWED_GLOBALS = {
+31:     ('builtins', n) for n in ('int', 'float', 'str', 'bool', 'bytes', 'list', 'dict', 'tuple', 'set', 'frozenset', 'complex')
+32: } | {('collections', 'defaultdict'), ('collections', 'OrderedDict'),
+33:      ('numpy', 'dtype'), ('numpy', 'ndarray'),
+34:      ('numpy.core.multiarray', '_reconstruct'), ('numpy._core.multiarray', '_reconstruct'),
+35:      ('numpy.core.multiarray', 'scalar'), ('numpy._core.multiarray', 'scalar'),
+36:      ('numpy.core.numeric', '_frombuffer'), ('numpy._core.numeric', '_frombuffer')}
+37: 
+38: 
+82: def install_namespace(root, packages):
+83:     """unitraj packages as search paths into the bound tree, without running any __init__.py (as rev11 does)."""
+84:     if root not in sys.path:
+85:         sys.path.insert(0, root)
+86:     for name in packages:
+87:         if name in sys.modules:
+88:             continue
+89:         directory = os.path.join(root, *name.split('.'))
+90:         spec = importlib.machinery.ModuleSpec(name, None, is_package=True)
+91:         spec.submodule_search_locations = [directory]
+92:         mod = importlib.util.module_from_spec(spec)
+93:         sys.modules[name] = mod
+94:         parent, _, short = name.rpartition('.')
+95:         if parent:
+96:             setattr(sys.modules[parent], short, mod)
+97: 
+98: 
+99: def load_native_class(unitraj_root, provenance_path, expected_sha256=PROVENANCE_BASE_DATASET_SHA256):
+100:     got = sha256_file(provenance_path)
+101:     if got != expected_sha256:
+102:         raise InvariantFailed('provenance base_dataset SHA %s != %s' % (got, expected_sha256))
+103:     install_namespace(unitraj_root, ('unitraj', 'unitraj.datasets', 'unitraj.utils'))
+104:     name = 'cl131_native_base_dataset'
+105:     if name not in sys.modules:
+106:         spec = importlib.util.spec_from_file_location(name, provenance_path)
+107:         mod = importlib.util.module_from_spec(spec)
+108:         sys.modules[name] = mod
+109:         spec.loader.exec_module(mod)
+110:     return sys.modules[name].BaseDataset, got
+111: 
+112: 
+113: class AttrDict(dict):
+114:     """Item and attribute access, like the OmegaConf node the native code is written against."""
+115:     def __getattr__(self, k):
+116:         try:
+117:             return self[k]
+118:         except KeyError as exc:
+119:             raise AttributeError(k) from exc
+120: 
+121: 
+122: def make_config(read_config, **override):
+123:     cfg = AttrDict(copy.deepcopy(read_config))
+124:     cfg['method'] = AttrDict(cfg.get('method', {}))
+125:     cfg.update(override)
+126:     return cfg
+127: 
+128: 
+129: def recompute(native_cls, read_config, scene_hist, sdc_id, centers='ego'):
+130:     """All history-valid objects' native rows for the sdc centre.
+131: 
+132:     centers='ego': only the sdc is a centre (no use of object_summary).  centers='native': the native centre set
+133:     (needed only if per-centre numerics turned out to depend on the batch of centres; T1 decides).
+134:     Returns {'order': [ids in native order], 'rows': {id: {field: row}}, 'window': {field: value}, 'n_tracks': int}.
+135:     """
+136:     inst = object.__new__(native_cls)
+137:     inst.config = make_config(read_config, only_train_on_ego=(centers == 'ego'))
+138:     inst.starting_frame = int(read_config['starting_frame'])
+139:     sc = copy.deepcopy(scene_hist)
+140:     if centers == 'ego':
+141:         sc['metadata'].pop('object_summary', None)
+142:     internal = inst.preprocess(sc)
+143:     n_tracks = len(internal['track_infos']['object_id'])
+144:     inst.config = make_config(read_config, only_train_on_ego=(centers == 'ego'), max_num_agents=max(n_tracks, int(read_config['max_num_agents'])))
+145:     inst._cl61_slots = None
+146:     records = inst.process(internal)
+147:     if records is None:
+148:         raise InvariantFailed('native process returned no centre (sdc not valid at the anchor?)')
+149:     slots = inst._cl61_slots
+150:     c = [j for j, r in enumerate(records) if str(r['center_objects_id']) == str(sdc_id)]
+151:     if len(c) != 1:
+152:         raise InvariantFailed('sdc %r is centre in %d records' % (sdc_id, len(c)))
+153:     c = c[0]
+154:     rec, side = records[c], slots[c]
+155:     nv = side['n_valid_slots']
+156:     order = side['slot_object_ids'][:nv]
+157:     rows = {oid: {f: np.array(rec[f][j]) for f in AGENT_FIELDS} for j, oid in enumerate(order)}
+158:     window = {k: rec[k] for k in ('map_polylines', 'map_polylines_mask', 'map_polylines_center', 'track_index_to_predict',
+159:                                  'center_objects_world', 'map_center', 'center_objects_type')}
+160:     return {'order': order, 'rows': rows, 'window': window, 'n_tracks': n_tracks, 'centers': centers,
+161:             'center_count': len(records)}
+162: 
+163: 
+164: def count_pool(scene_hist, sdc_id, past_len):
+165:     """Label-free N_w from the scene alone (for windows without an H5 record): non-target objects with >= 1 valid
+166:     history frame.  Also the number of them invalid at the anchor frame."""
+167:     n = cur_invalid = 0
+168:     for tid, tr in scene_hist['tracks'].items():
+169:         if str(tid) == str(sdc_id):
+170:             continue
+171:         v = np.asarray(tr['state']['valid'])[:past_len].astype(bool).reshape(-1)
+172:         if v.any():
+173:             n += 1
+174:             cur_invalid += int(not v[past_len - 1])
+175:     return n, cur_invalid
+FILE cl131_post_seed2_tools/tools/cl131/scoring.py SHA256 3c8b467814eb20aa9fe3df65785c8776c9eef127cfd809133fb70c77845f3231 LINES 198
+1: """Tool 4: scoring step - join truth to a ledger.  Refuses dev unless explicitly unlocked; never confirmation/sealed.
+2: 
+3: J = Top-1 ADE over +0.1..+3.0 s (first 30 output frames), ego, mm; also minADE.  Top-1 = argmax of the stored
+4: probabilities, lowest mode on ties.  ADE / multimodal metrics are cl100 ego_scorer's own functions (SHA-bound).
+5: Per action: D_w(a) = J(S0) - J(a).  Zero-extension columns: G_del(o) = D(D(o)); G_swap(o,i) = D(R(o,i));
+6: G_fill(o,i) = J(D(o)) - J(R(o,i)).  H_w = max(0, max_i,o G_swap) over A_all, 0 when L_w = 0.
+7: T6 (definition identity) self-check: G_swap - G_del - G_fill per swap.  V1.2 5.2: R_geom = J(y0[m0]) - J(ya[m0]),
+8: R_switch = J(ya[m0]) - J(ya[m1]), D = R_geom + R_switch.
+9: """
+10: import argparse
+11: import csv
+12: import hashlib
+13: import importlib.util
+14: import json
+15: import math
+16: import os
+17: import sys
+18: 
+19: import numpy as np
+20: 
+21: from . import cache_build as CB
+22: from . import ledger as L
+23: from .common import (load_json, read_bytes, A_S0, A_DEL, A_REP, SCORE_FRAMES, BlindRefused, InvariantFailed, H5_TRUTH_FIELDS, check_split,
+24:                      guard_path, sha256_file)
+25: 
+26: EGO_SCORER_SHA256 = '2c422b8302c84369941da6d15eb42ccc5c90c3ce3c6a28035719e65a931c7bb5'
+27: REFERENCE_PREDICTORS_SHA256 = 'c742eae5f289b9b1df5e3c86caf8b3394b40837e5aae932980cc60ef7dc6d9bb'
+28: T6_TOL_MM = 1e-6
+29: 
+30: 
+31: def load_ego_scorer(directory):
+32:     for name, want in (('reference_predictors.py', REFERENCE_PREDICTORS_SHA256), ('ego_scorer.py', EGO_SCORER_SHA256)):
+33:         got = sha256_file(os.path.join(directory, name))
+34:         if got != want:
+35:             raise InvariantFailed('%s SHA %s != %s' % (name, got, want))
+36:     if directory not in sys.path:
+37:         sys.path.insert(0, directory)
+38:     spec = importlib.util.spec_from_file_location('cl131_ego_scorer', os.path.join(directory, 'ego_scorer.py'))
+39:     mod = importlib.util.module_from_spec(spec)
+40:     spec.loader.exec_module(mod)
+41:     return mod
+42: 
+43: 
+44: class DictTruth:
+45:     """{window_id: (gt (>=30, >=2), mask (>=30,))} - synthetic or training-split truth."""
+46: 
+47:     def __init__(self, split, table, unlock=None):
+48:         self.gate = check_split(split, 'scoring', unlock)
+49:         self.table = table
+50: 
+51:     def get(self, wid):
+52:         return self.table[wid]
+53: 
+54: 
+55: class H5Truth:
+56:     """center_gt_trajs / center_gt_trajs_mask of the ego group, constructed only after the split gate passes."""
+57: 
+58:     def __init__(self, split, h5_path, cache_dir, purpose='scoring', unlock=None):
+59:         self.gate = check_split(split, purpose, unlock)
+60:         import h5py
+61:         self.f = h5py.File(guard_path(h5_path), 'r')
+62:         _, rows = CB.cache_index(cache_dir)
+63:         self.group = {}
+64:         for wid, row in rows.items():
+65:             meta, _ = CB.load_window(cache_dir, dict(row, npz_file=None))
+66:             if meta.get('h5_group'):
+67:                 self.group[wid] = meta['h5_group']
+68: 
+69:     def get(self, wid):
+70:         g = self.f[self.group[wid]]
+71:         return np.asarray(g['center_gt_trajs'][()]), np.asarray(g['center_gt_trajs_mask'][()])
+72: 
+73: 
+74: def _J(ES, traj_xy, probs, gt, mask):
+75:     m = ES.multimodal_metrics(traj_xy, probs, gt, mask)
+76:     return m
+77: 
+78: 
+79: def score_window(ES, arrays, side, gt, mask):
+80:     m30 = np.asarray(mask)[:SCORE_FRAMES]
+81:     if not np.all(m30.astype(bool)):
+82:         return None, {'window_id': side['window_id'], 'scorable': False, 'reason': 'not all 30 scoring frames valid'}
+83:     traj = arrays['traj'][..., :2]
+84:     probs = arrays['probs']
+85:     n = len(probs)
+86:     J = np.empty(n)
+87:     minade = np.empty(n)
+88:     per_mode = np.empty((n, probs.shape[1]))
+89:     for j in range(n):
+90:         r = _J(ES, traj[j], probs[j], gt, m30)
+91:         J[j], minade[j] = r['top1_ade'], r['min_ade']
+92:         per_mode[j] = r['per_mode_ade']
+93:     k = arrays['a_type']
+94:     s0 = int(np.flatnonzero(k == A_S0)[0])
+95:     m0 = int(arrays['top1'][s0])
+96:     if int(np.argmax(probs[s0])) != m0:
+97:         raise InvariantFailed('stored Top-1 differs from argmax')
+98:     J0 = J[s0]
+99:     D = J0 - J
+100:     J_at_m0 = per_mode[:, m0]
+101:     o, i = arrays['o_slot'], arrays['i_index']
+102:     del_J = {int(o[j]): J[j] for j in range(n) if k[j] == A_DEL}
+103:     rows = []
+104:     t6_max = 0.0
+105:     dec_max = 0.0
+106:     for j in range(n):
+107:         row = {'window_id': side['window_id'], 'a_type': int(k[j]), 'o_slot': int(o[j]),
+108:                'o_id': side['slot_ids'][int(o[j])] if o[j] >= 0 else '', 'i_id': side['cand_ids'][int(i[j])] if i[j] >= 0 else '',
+109:                'J_top1_mm': J[j], 'minADE_mm': minade[j], 'top1_mode': int(arrays['top1'][j]), 'J_at_m0_mm': J_at_m0[j],
+110:                'D_mm': D[j], 'R_geom_mm': J0 - J_at_m0[j], 'R_switch_mm': J_at_m0[j] - J[j],
+111:                'mode_switch': int(arrays['top1'][j]) != m0, 'G_del_mm': '', 'G_fill_mm': '', 'T6_residual_mm': ''}
+112:         dec_max = max(dec_max, abs(D[j] - (row['R_geom_mm'] + row['R_switch_mm'])))
+113:         if k[j] == A_DEL:
+114:             row['G_del_mm'] = D[j]
+115:         elif k[j] == A_REP:
+116:             g_del = J0 - del_J[int(o[j])]
+117:             g_fill = del_J[int(o[j])] - J[j]
+118:             row['G_del_mm'], row['G_fill_mm'] = g_del, g_fill
+119:             row['T6_residual_mm'] = D[j] - (g_del + g_fill)
+120:             t6_max = max(t6_max, abs(row['T6_residual_mm']))
+121:         rows.append(row)
+122:     swaps = D[k == A_REP]
+123:     H = max(0.0, float(swaps.max())) if len(swaps) else 0.0
+124:     if t6_max > T6_TOL_MM or dec_max > T6_TOL_MM:
+125:         raise InvariantFailed('%s: T6/decomposition residual %.3g/%.3g mm' % (side['window_id'], t6_max, dec_max))
+126:     wrow = {'window_id': side['window_id'], 'scorable': True, 'J_S0_mm': J0, 'minADE_S0_mm': minade[s0], 'm0': m0,
+127:             'L_w': len(side['cand_ids']), 'n_occ': int((k == A_DEL).sum()), 'H_w_mm': H,
+128:             'zero_extension': len(swaps) == 0, 'best_swap': int(np.flatnonzero(k == A_REP)[np.argmax(swaps)]) if len(swaps) else -1,
+129:             'max_G_del_mm': float(D[k == A_DEL].max()) if (k == A_DEL).any() else 0.0,
+130:             'T6_max_abs_mm': t6_max, 'switch_share_of_swaps': float(np.mean(arrays['top1'][k == A_REP] != m0)) if len(swaps) else 0.0}
+131:     return rows, wrow
+132: 
+133: 
+134: def score_ledger(ledger_dir, cache_dir, truth, scorer_dir, out_dir):
+135:     """`truth` must already have passed check_split (its constructor does that)."""
+136:     if not getattr(truth, 'gate', None):
+137:         raise BlindRefused('truth source without a passed split gate')
+138:     header = load_json(os.path.join(ledger_dir, 'HEADER.json'))
+139:     if header['split'] != truth.gate['split']:
+140:         raise BlindRefused('ledger split %s != truth gate split %s' % (header['split'], truth.gate['split']))
+141:     if header['split'] == 'dev' and not truth.gate.get('unlocked'):
+142:         raise BlindRefused('dev ledger with a truth source that was not unlocked')
+143:     ES = load_ego_scorer(scorer_dir)
+144:     _, crows = CB.cache_index(cache_dir)
+145:     meta_by = {}
+146:     rows_all, wrows = [], []
+147:     for wid, lrow in sorted(L._ledger_rows(ledger_dir).items()):
+148:         arrays, side = L.load_shard(ledger_dir, lrow)
+149:         meta, _ = CB.load_window(cache_dir, dict(crows[wid], npz_file=None))
+150:         gt, mask = truth.get(wid)
+151:         rows, wrow = score_window(ES, arrays, side, gt, mask)
+152:         wrow.update(vehicle_day=meta['vehicle_day'], recording_id=meta['recording_id'],
+153:                     ego_speed_t0_mps=meta.get('ego_speed_t0_mps'), N_w=meta['N_w'])
+154:         wrows.append(wrow)
+155:         if rows:
+156:             for r in rows:
+157:                 r.update(vehicle_day=meta['vehicle_day'], recording_id=meta['recording_id'])
+158:             rows_all.extend(rows)
+159:     os.makedirs(guard_path(out_dir), exist_ok=True)
+160:     for name, rows in (('actions.csv', rows_all), ('windows.csv', wrows)):
+161:         if rows:
+162:             keys = sorted(set().union(*[r.keys() for r in rows]))
+163:             with open(os.path.join(out_dir, name), 'w', newline='', encoding='utf-8') as f:
+164:                 w = csv.DictWriter(f, fieldnames=keys)
+165:                 w.writeheader()
+166:                 w.writerows(rows)
+167:     scored = [r for r in wrows if r['scorable']]
+168:     agg = {}
+169:     if scored:
+170:         for field in ('J_S0_mm', 'H_w_mm', 'minADE_S0_mm'):
+171:             # ego_scorer.aggregate: window -> recording -> vehicle-day, equal day weight; the day key is the registered vehicle_day
+172:             a = ES.aggregate([{**r, 'identity': r['window_id'], 'vehicle_id': r['vehicle_day'], 'date': r['vehicle_day']}
+173:                               for r in scored], field)
+174:             agg[field] = {'total': a['total'], 'n_days': a['n_days'], 'n_recordings': a['n_recordings'], 'n_windows': a['n_windows']}
+175:         agg['share_L0'] = float(np.mean([r['zero_extension'] for r in scored]))
+176:     summary = {'split': header['split'], 'windows': len(wrows), 'scorable': len(scored), 'aggregate': agg,
+177:                'T6_max_abs_mm': max([r['T6_max_abs_mm'] for r in scored], default=0.0)}
+178:     json.dump(summary, open(os.path.join(out_dir, 'SUMMARY.json'), 'w', encoding='utf-8'), indent=1, sort_keys=True)
+179:     return summary
+180: 
+181: 
+182: def main(argv=None):
+183:     ap = argparse.ArgumentParser(description='CL131 tool 4: scoring (dev refused by default)')
+184:     ap.add_argument('--ledger', required=True)
+185:     ap.add_argument('--cache', required=True)
+186:     ap.add_argument('--h5', required=True)
+187:     ap.add_argument('--scorer-dir', required=True)
+188:     ap.add_argument('--out', required=True)
+189:     ap.add_argument('--dev-unlock-json', help='only for dev: {"purpose":"scoring","phrase":...,"registration_sha256":...,"registration_path":...}')
+190:     a = ap.parse_args(argv)
+191:     header = load_json(os.path.join(a.ledger, 'HEADER.json'))
+192:     unlock = load_json(a.dev_unlock_json) if a.dev_unlock_json else None
+193:     truth = H5Truth(header['split'], a.h5, a.cache, 'scoring', unlock)   # raises BlindRefused before opening the H5
+194:     print(json.dumps(score_ledger(a.ledger, a.cache, truth, a.scorer_dir, a.out)))
+195: 
+196: 
+197: if __name__ == '__main__':
+198:     sys.exit(main())
+FILE cl131_post_seed2_tools/tools/cl131/invariants.py SHA256 d63d43a6b1d8c9a5b403f10f91bb9ec58232e1a5153344c99b183781fe17bfc0 LINES 166
+1: """Tool 5: model-side invariant tests on cached windows (label-free).  Results are recorded whatever they are.
+2: 
+3: T3  invalid-slot perturbation: change only the values of fully invalid slots (mask all 0) and compare outputs.
+4: T5  determinism: the same batch twice; trajectory xy <= 1e-5 m (per mode/time Euclidean), probabilities <= 1e-6,
+5:     Top-1 identical (V1.2 3.3).
+6: P   permutation of S0's occupied non-target slots (fixed permutations from a recorded seed).
+7: B   batch composition / position flip: one window alone, first and last in a batch of other windows, and in a
+8:     batch of different composition; compared with the alone result.
+9: T1/T2/T4 are checked by cache_build (T1 vs H5) and ledger.check_window (T1 S0 path, T2, T4) on every window.
+10: """
+11: import argparse
+12: import json
+13: import sys
+14: 
+15: import numpy as np
+16: 
+17: from . import cache_build as CB
+18: from .common import load_json, read_bytes, A, AGENT_FIELDS, InvariantFailed
+19: from .model_adapter import top1
+20: 
+21: TOL_TRAJ_M, TOL_PROB = 1e-5, 1e-6
+22: PERM_SEED = 20261111
+23: 
+24: 
+25: def compare(t1, p1, t2, p2):
+26:     xy = np.hypot(t1[..., 0] - t2[..., 0], t1[..., 1] - t2[..., 1])
+27:     d_traj = float(np.max(xy)) if xy.size else 0.0
+28:     d_all = float(np.max(np.abs(t1 - t2))) if t1.size else 0.0
+29:     d_prob = float(np.max(np.abs(p1 - p2))) if p1.size else 0.0
+30:     same_top1 = bool(np.array_equal(top1(p1), top1(p2)))
+31:     bitwise = bool(t1.tobytes() == t2.tobytes() and p1.tobytes() == p2.tobytes())
+32:     return {'bitwise': bitwise, 'max_xy_m': d_traj, 'max_abs_all_params': d_all, 'max_prob': d_prob, 'top1_same': same_top1,
+33:             'within_T5_tol': bool(d_traj <= TOL_TRAJ_M and d_prob <= TOL_PROB and same_top1)}
+34: 
+35: 
+36: def _s0_batch(arrays, reps=1):
+37:     ot, om = arrays['s0_obj_trajs'], arrays['s0_obj_trajs_mask']
+38:     mp, mm = arrays['w_map_polylines'], arrays['w_map_polylines_mask']
+39:     return (np.repeat(ot[None], reps, 0), np.repeat(om[None], reps, 0), np.repeat(mp[None], reps, 0),
+40:             np.repeat(mm[None], reps, 0), np.zeros(reps, dtype=np.int64))
+41: 
+42: 
+43: def t5_determinism(adapter, arrays, reps=4):
+44:     b = _s0_batch(arrays, reps)
+45:     t1, p1 = adapter.forward(*b)
+46:     t2, p2 = adapter.forward(*b)
+47:     res = compare(t1, p1, t2, p2)
+48:     res['within_batch_rows_identical'] = bool(all(t1[0].tobytes() == t1[k].tobytes() for k in range(reps)))
+49:     return res
+50: 
+51: 
+52: def t3_invalid_slots(adapter, arrays, seed=PERM_SEED):
+53:     om = arrays['s0_obj_trajs_mask']
+54:     invalid = [k for k in range(1, A) if not om[k].any()]
+55:     if not invalid:
+56:         return {'applicable': False}
+57:     rng = np.random.Generator(np.random.PCG64(seed))
+58:     base = _s0_batch(arrays)
+59:     ot = base[0].copy()
+60:     for k in invalid:
+61:         ot[0, k] = rng.normal(0, 50, size=ot[0, k].shape).astype(ot.dtype)
+62:     t1, p1 = adapter.forward(*base)
+63:     t2, p2 = adapter.forward(ot, *base[1:])
+64:     return dict(compare(t1, p1, t2, p2), applicable=True, invalid_slots=invalid)
+65: 
+66: 
+67: def permutation(adapter, arrays, n_perm=4, seed=PERM_SEED):
+68:     om = arrays['s0_obj_trajs_mask']
+69:     nv = int(sum(1 for k in range(A) if om[k].any()))
+70:     occ = list(range(1, nv))
+71:     if len(occ) < 2:
+72:         return {'applicable': False}
+73:     rng = np.random.Generator(np.random.PCG64(seed))
+74:     perms = [occ[::-1]] + [list(rng.permutation(occ)) for _ in range(n_perm - 1)]
+75:     base = _s0_batch(arrays)
+76:     t0, p0 = adapter.forward(*base)
+77:     out = []
+78:     for perm in perms:
+79:         order = [0] + [int(x) for x in perm] + list(range(nv, A))
+80:         ot = base[0][:, order]
+81:         omask = base[1][:, order]
+82:         t, p = adapter.forward(ot, omask, *base[2:])
+83:         out.append(dict(compare(t0, p0, t, p), perm=order))
+84:     return {'applicable': True, 'seed': seed, 'results': out,
+85:             'all_bitwise': all(r['bitwise'] for r in out), 'all_within_T5_tol': all(r['within_T5_tol'] for r in out)}
+86: 
+87: 
+88: def batch_flip(adapter, target, others):
+89:     """target/others: arrays dicts.  Compare target alone vs first / last / reversed-mixed batches."""
+90:     def stack(items):
+91:         bs = [_s0_batch(a) for a in items]
+92:         return tuple(np.concatenate([b[k] for b in bs], 0) for k in range(5))
+93: 
+94:     def pad_maps(items):
+95:         r = max(a['w_map_polylines'].shape[0] for a in items)
+96:         out = []
+97:         for a in items:
+98:             if a['w_map_polylines'].shape[0] != r:
+99:                 raise InvariantFailed('map row counts differ inside one batch')
+100:             out.append(a)
+101:         return out
+102: 
+103:     alone_t, alone_p = adapter.forward(*_s0_batch(target))
+104:     res = {}
+105:     layouts = {'first': [target] + others, 'last': others + [target],
+106:                'middle_reversed': others[::-1][:len(others) // 2] + [target] + others[::-1][len(others) // 2:]}
+107:     for name, items in layouts.items():
+108:         items = pad_maps(items)
+109:         t, p = adapter.forward(*stack(items))
+110:         pos = [k for k, a in enumerate(items) if a is target][0]
+111:         res[name] = dict(compare(alone_t, alone_p, t[pos:pos + 1], p[pos:pos + 1]), position=pos, batch=len(items))
+112:     res['all_bitwise'] = all(v['bitwise'] for v in res.values() if isinstance(v, dict))
+113:     res['all_within_T5_tol'] = all(v['within_T5_tol'] for v in res.values() if isinstance(v, dict))
+114:     return res
+115: 
+116: 
+117: def run_all(adapter, cache_dir, windows, others_per_flip=7):
+118:     _, rows = CB.cache_index(cache_dir)
+119:     loaded = []
+120:     for wid in windows:
+121:         meta, arrays = CB.load_window(cache_dir, rows[wid])
+122:         if meta['status'] == 'cached':
+123:             loaded.append((wid, arrays))
+124:     report = {'windows': [w for w, _ in loaded], 'T5': {}, 'T3': {}, 'permutation': {}, 'batch_flip': {}}
+125:     for k, (wid, arrays) in enumerate(loaded):
+126:         report['T5'][wid] = t5_determinism(adapter, arrays)
+127:         report['T3'][wid] = t3_invalid_slots(adapter, arrays)
+128:         report['permutation'][wid] = permutation(adapter, arrays)
+129:         others = [a for j, (_, a) in enumerate(loaded) if j != k][:others_per_flip]
+130:         if others:
+131:             report['batch_flip'][wid] = batch_flip(adapter, arrays, others)
+132:     report['summary'] = {
+133:         'T5_pass': all(v['within_T5_tol'] for v in report['T5'].values()),
+134:         'T3_bitwise': [w for w, v in report['T3'].items() if v.get('applicable') and v['bitwise']],
+135:         'T3_changed': [w for w, v in report['T3'].items() if v.get('applicable') and not v['bitwise']],
+136:         'perm_bitwise': all(v['all_bitwise'] for v in report['permutation'].values() if v.get('applicable')),
+137:         'perm_within_tol': all(v['all_within_T5_tol'] for v in report['permutation'].values() if v.get('applicable')),
+138:         'batch_flip_bitwise': all(v['all_bitwise'] for v in report['batch_flip'].values()),
+139:         'batch_flip_within_tol': all(v['all_within_T5_tol'] for v in report['batch_flip'].values())}
+140:     return report
+141: 
+142: 
+143: def main(argv=None):
+144:     ap = argparse.ArgumentParser(description='CL131 tool 5: T3/T5/permutation/batch-flip on cached windows')
+145:     ap.add_argument('--cache', required=True)
+146:     ap.add_argument('--out', required=True)
+147:     ap.add_argument('--unitraj-root', required=True)
+148:     ap.add_argument('--bound-json', required=True)
+149:     ap.add_argument('--checkpoint', required=True)
+150:     ap.add_argument('--checkpoint-sha256', required=True)
+151:     ap.add_argument('--device', required=True)
+152:     ap.add_argument('--matmul-precision', required=True, choices=('highest', 'high', 'medium'))
+153:     ap.add_argument('--windows', required=True)
+154:     a = ap.parse_args(argv)
+155:     from .model_adapter import load_checkpoint_model
+156:     adapter = load_checkpoint_model(a.unitraj_root, load_json(a.bound_json), a.checkpoint,
+157:                                     a.checkpoint_sha256, a.device, a.matmul_precision)
+158:     windows = [l.strip() for l in open(a.windows, encoding='utf-8') if l.strip()]
+159:     rep = run_all(adapter, a.cache, windows)
+160:     rep['model'] = adapter.identity
+161:     json.dump(rep, open(a.out, 'w', encoding='utf-8'), indent=1, sort_keys=True)
+162:     print(json.dumps(rep['summary']))
+163: 
+164: 
+165: if __name__ == '__main__':
+FILE cl131_post_seed2_tools/tools/cl131/speed.py SHA256 795735dd5bda8f6d059e07f48a8283463848dbbc546ecd3c012ee7b701fc1dd2 LINES 105
+1: """Tool 6: 7b-T throughput of the ledger engine and an ETA extrapolation [estimate].
+2: 
+3: Times, per batch size, the same per-window path the ledger runs (action construction + checks, host->device,
+4: forward, device->host, shard serialisation in memory), with warm-up, CUDA synchronisation and peak memory.
+5: Nothing is written except the report.  OOM rule (to be frozen before the formal run): batch sizes are tried in
+6: ascending order; the first OOM stops the sweep and is recorded.
+7: """
+8: import argparse
+9: import io
+10: import json
+11: import sys
+12: import time
+13: 
+14: import numpy as np
+15: 
+16: from . import cache_build as CB
+17: from . import ledger as L
+18: from .common import load_json
+19: 
+20: 
+21: def _sync(adapter):
+22:     t = adapter.torch
+23:     if adapter.device.type == 'cuda':
+24:         t.cuda.synchronize(adapter.device)
+25: 
+26: 
+27: def measure(adapter, cache_dir, windows, batch_sizes, warmup_windows=2, label=''):
+28:     _, rows = CB.cache_index(cache_dir)
+29:     loaded = []
+30:     for wid in windows:
+31:         meta, arrays = CB.load_window(cache_dir, rows[wid])
+32:         if meta['status'] == 'cached':
+33:             loaded.append((meta, arrays))
+34:     torch = adapter.torch
+35:     results = []
+36:     for bs in batch_sizes:
+37:         try:
+38:             if adapter.device.type == 'cuda':
+39:                 torch.cuda.reset_peak_memory_stats(adapter.device)
+40:             for meta, arrays in loaded[:warmup_windows]:
+41:                 L.run_window(adapter, meta, arrays, bs)
+42:             _sync(adapter)
+43:             n = 0
+44:             t_total = t_ser = 0.0
+45:             for meta, arrays in loaded:
+46:                 t0 = time.perf_counter()
+47:                 out, side = L.run_window(adapter, meta, arrays, bs)
+48:                 _sync(adapter)
+49:                 t1 = time.perf_counter()
+50:                 buf = io.BytesIO()
+51:                 np.savez(buf, **out)
+52:                 t2 = time.perf_counter()
+53:                 n += side['n_actions']
+54:                 t_total += t2 - t0
+55:                 t_ser += t2 - t1
+56:             peak = int(torch.cuda.max_memory_allocated(adapter.device)) if adapter.device.type == 'cuda' else None
+57:             results.append({'batch_size': bs, 'forwards': n, 'seconds': t_total, 'serialise_seconds': t_ser,
+58:                             'forwards_per_s': n / t_total if t_total else None, 'peak_mem_bytes': peak, 'oom': False})
+59:         except Exception as exc:  # OOM rule
+60:             if 'out of memory' in str(exc).lower():
+61:                 results.append({'batch_size': bs, 'oom': True, 'error': str(exc)[:300]})
+62:                 break
+63:             raise
+64:     return {'label': label, 'windows': len(loaded), 'results': results, 'model': adapter.identity}
+65: 
+66: 
+67: def extrapolate(lw_summary, forwards_per_s, confirmation_recordings=243):
+68:     """dev: known forward total / rate.  confirmation: mean forwards per dev recording x 243 [estimate]."""
+69:     dev_f = lw_summary['sum_forwards_engine_1_nocc_KL']
+70:     conf_f = lw_summary['mean_forwards_per_recording'] * confirmation_recordings
+71:     return {'dev_forwards': dev_f, 'dev_hours': dev_f / forwards_per_s / 3600.0,
+72:             'confirmation_forwards_estimate': conf_f, 'confirmation_hours_estimate': conf_f / forwards_per_s / 3600.0,
+73:             'note': '[estimate] confirmation counts are unknown before 7b; scaled from dev per-recording mean'}
+74: 
+75: 
+76: def main(argv=None):
+77:     ap = argparse.ArgumentParser(description='CL131 tool 6: 7b-T throughput')
+78:     ap.add_argument('--cache', required=True)
+79:     ap.add_argument('--out', required=True)
+80:     ap.add_argument('--lw-summary', help='LW_SUMMARY.json for the ETA extrapolation')
+81:     ap.add_argument('--batch-sizes', default='64,128,256,512')
+82:     ap.add_argument('--label', required=True, help='e.g. "shared host with seeds 2/3; not the formal 7b-T measurement"')
+83:     ap.add_argument('--unitraj-root', required=True)
+84:     ap.add_argument('--bound-json', required=True)
+85:     ap.add_argument('--checkpoint', required=True)
+86:     ap.add_argument('--checkpoint-sha256', required=True)
+87:     ap.add_argument('--device', required=True)
+88:     ap.add_argument('--matmul-precision', required=True, choices=('highest', 'high', 'medium'))
+89:     ap.add_argument('--windows', required=True)
+90:     a = ap.parse_args(argv)
+91:     from .model_adapter import load_checkpoint_model
+92:     adapter = load_checkpoint_model(a.unitraj_root, load_json(a.bound_json), a.checkpoint,
+93:                                     a.checkpoint_sha256, a.device, a.matmul_precision)
+94:     windows = [l.strip() for l in open(a.windows, encoding='utf-8') if l.strip()]
+95:     rep = measure(adapter, a.cache, windows, [int(x) for x in a.batch_sizes.split(',')], label=a.label)
+96:     ok = [r for r in rep['results'] if not r.get('oom')]
+97:     if a.lw_summary and ok:
+98:         best = max(ok, key=lambda r: r['forwards_per_s'])
+99:         rep['eta'] = extrapolate(load_json(a.lw_summary), best['forwards_per_s'])
+100:     json.dump(rep, open(a.out, 'w', encoding='utf-8'), indent=1, sort_keys=True)
+101:     print(json.dumps(rep['results']))
+102: 
+103: 
+104: if __name__ == '__main__':
+105:     sys.exit(main())
+FILE cl131_post_seed2_tools/REPORT_CL131_A.md SHA256 5b368db303f6a3fc924ad686d847139c6dad8c2a6bfe45aba3db78cf2704d8e8 LINES 179
+1: # REPORT CL131 阶段 A：种子 2 结束后要跑的工具（本机写好、测好）
+2: 
+3: - 派发文本 `PROMPT_CL131_post_seed2_tools.md` 的 SHA-256 实测为 `2282c1dfc5b14b625363b7741578110dc06ee6d26c6e738a0392fa96ad619975`，与用户消息一致。
+4: - 本阶段**只在本机工作**：没有连接任何服务器，没有读取 dev、confirmation 或 sealed 的任何内容（也没有列这些目录），没有碰种子 1/2/3。只读了本机已有的报告、代码副本和元数据。
+5: - **阶段 A 已完成，停在这里，等待批准阶段 B**（计划见 `PLAN_PHASE_B.md`）。
+6: - 本机只写了 `T5\cl131_post_seed2_tools\`。
+7: - 标注：【估计】表示推算值；"未找到"表示在本机找过但没有。
+8: 
+9: ## 0. 结论
+10: 
+11: 1. 7 项工具都已写好，位置在 `tools/cl131/`。
+12:    - 用合成夹具做的本机测试 **30/30 通过，连续跑 3 次结果相同**（`test_results/run1–3.txt`）。
+13:    - 夹具不是模仿品：测试直接运行与种子 2 绑定 SHA 完全一致的原生代码，包括 `base_dataset_provenance.py` 8eb457b6…、`common_utils.py` f26f3866…、`types.py` ba698386…、`autobot.py` ab3e1f1e… 和 `base_model.py` 86ff41e6…。本机缺少的 h5py、metadrive、scenarionet、pytorch_lightning、wandb、hydra 只用替身补上了导入，见 `tests/harness.py`。
+14: 2. **盲态边界已做成代码里的硬限制，并都有测试**：
+15:    - **H5 白名单**：label-free 步骤只能打开输入字段。请求 `center_gt_*`、`obj_trajs_future_*`、`kalman_difficulty`、`trajectory_type` 时直接抛出 `BlindRefused`。
+16:    - **场景文件**：读入后立刻把每条轨迹锚点之后的帧清零，并且不调用依赖未来的 `postprocess`。测试把场景文件中锚点之后的所有帧随机打乱后，缓存逐字节不变。
+17:    - **dev 打分默认拒绝**：解锁必须同时满足三项——用途一致、短语一致、登记文件 SHA 一致。confirmation 和 sealed 没有任何解锁途径；路径中只要出现这两个名字，工具就拒绝打开。
+18:    - **AutoBot 前向**：只调用 `_forward`，不经过读取真值的 `get_loss`。测试证明它的输出与原生 `forward(batch)[0]` 逐位相同。
+19: 3. **有 3 件事阻塞正式运行，需要用户定**（详见第 4 节）：
+20:    - D1：dev 数据只在 243 上，不在 241 上；
+21:    - C5：dev 总体是 2,915 个窗口，但 H5 只有 2,132 个，783 个缺口还没有补齐；
+22:    - D2：eval 前向用哪种 matmul 精度。
+23:    另有几处定义冲突或没写清楚的地方，列在第 4 节。我**没有自己定**，工具都做成了显式参数或照派发文本执行，并在报告中写明。
+24: 
+25: ## 1. 盘点
+26: 
+27: ### 1.1 可复用的已有工具（都按 SHA 引用，没有重写已验证的部分）
+28: 
+29: | 来源 | SHA | 复用方式 |
+30: |---|---|---|
+31: | `cl100_f3_scorer\ego_scorer.py` | `2c422b83…31c7bb5` | 打分步按 SHA 加载，直接用其中的 `multimodal_metrics`、`ade`、`aggregate`（窗口 → recording → vehicle-day 等权） |
+32: | `cl100_f3_scorer\reference_predictors.py` | `c742eae5…dc6d9bb` | ego_scorer 的依赖，同样按 SHA 核对 |
+33: | `cl61…\base_dataset_provenance.py`（dev H5 的写入器） | `8eb457b6…427b6` | 缓存构建器在服务器上按 SHA 加载它，重算候选行 |
+34: | `cl101_eval_entry\FIELD_MAP_REPORT.md` | — | 确定字段、形状和坐标约定；也据此确认公开的 `forward` 会读取真值，所以要绕开 |
+35: | rev11 `train_entry.py`（种子 2 实际使用，CL128 payload 记为 rev11） | `a93c6010…` | 照它 `install_route_packages` 的做法导入 unitraj，不执行 `__init__`；checkpoint 路径规则见 `entry_checkpoint.py:289`（`epoch=%03d-<branch>.ckpt`）和 `train_entry.py:679` |
+36: | `h5_native_baseline_inputs_draft_v0_5`、`real_candidate_v0_7`、`autobot_native_baseline_h5_candidate_v0_3`、`cl81_dev_v1` | — | 看过；只用了 `real_candidate_v0_7\comparison\autobot_read_config.json`（c99862…，与 dev 构建绑定的读取配置相同）。其余是 H5 生成或合同工具，与本任务无关 |
+37: 
+38: ### 1.2 dev 数据在哪里（全部在 243 上，241 上没有）
+39: 
+40: | 对象 | 路径（243） | SHA / 体积 | 来源 |
+41: |---|---|---|---|
+42: | dev H5 | `/mnt/disk1/thsxw/unitraj_av2_v1/data/h5/dev-v1-autobot-full/0.h5` | `3b1639a8…944c`，22,508,087,979 B，32,895 条记录，其中 ego 记录 2,132 条 | CL82 §5.1、§6 |
+43: | provenance | 同目录 `provenance.jsonl` | `3ee3a65e…968a` | CL82 §5.1 |
+44: | dev 场景 | `…/data/scenarionet/task_D_dev_anchors_2026-10-23_v1/`（2,915 个 pkl） | 账本提交 11,130,961,920 B | `task_D\config\dev_conversion.actual.json` |
+45: | 场景清单 | `…/code/task_CL75_h5_serial_v4/inputs/dev_scene_manifest.json` | `31a32838…5e75`，本机有副本 | CL82 |
+46: | 窗口清单 | `…/inputs/dev_targets_ego.csv.gz` | `b8437ddb…8b28`，2,915 行，40 个 vehicle-day，146 个 recording，本机有副本 | v4 配置 |
+47: | 241 | 只有训练 H5、环境和 UniTraj 绑定源码树（CL116/CL125 的传输清单里没有 dev） | — | CL116、CL125 |
+48: 
+49: ### 1.3 种子 2 的中间 checkpoint
+50: 
+51: - 写域：`/home/thsxw/unitraj_formal/runtime/task_CL125_formal_s20261007`（CL128 §6）。
+52: - 文件名：`<output>/checkpoints/epoch=NNN-<branch>.ckpt`，每个 epoch 都会发布一个，SHA 记在 `RUN_LINEAGE.jsonl` 的 `checkpoint_complete` 行里。
+53: - `<output>` 的实际名字本机无法确认，会在 B0 只读看一次。
+54: 
+55: ### 1.4 补充盘点三项（用户补充要求）
+56: 
+57: **(1) 最终 dev H5 由哪个工具、哪个版本构建**
+58: 
+59: - 驱动：CL75 driver v4。
+60:   - `serial_driver.py` 567968a6…；
+61:   - 绑定配置 `T5\cl75_driver_v4\stage_b\SERIAL_CONFIG_v4_BOUND.json`，SHA `0fb017ff90be8f529b45283915c0c7e8d6a1308428351d98028096a5634d01c3`；
+62:   - 合同修订 v0.74，SHA `b1022060…f005`。
+63: - 写入脚本：`run_full_autobot_h5.py`，SHA `e7f999e0…3e0f`（本机副本 `cl61_h5_contract\stage0\code\`）。
+64: - 写入代码：`base_dataset_provenance.py`，SHA `8eb457b6…427b6`（服务器路径 `P/code/task_CL75_h5_serial_v4/`），基于 c190bd89 并加了 provenance 旁路记录。
+65: - 配置里的 dev 项：`batch_id dev-v1`、`judgement DEV_EGO_SUBSET`，输出 `…/dev-v1-autobot-full`。
+66: - 读取配置 `autobot_read_config.json`，SHA `c99862092c8ae3445968f6cdca3250eae4d524dc0efa6140584fb543fbdb4103`，内容（本机副本已核对）：
+67:   - `masked_attributes = ["z_axis","size"]`
+68:   - `remove_outliers = false`
+69:   - `only_train_on_ego = false`
+70:   - `max_num_agents 15`、`past_len 21`、`future_len 60`、`object_type ["VEHICLE"]`
+71: - **ego 运动过滤：没有豁免。**
+72:   - 8eb457b6 中 `trajectory_filter` 的第 1015 行 `moving_distance < 2.0 and type=='VEHICLE'` 对 ego 同样生效。
+73:   - v4 配置里的 `a_ego_exclusions.json`（069876ae…）登记的是**训练侧**因 `trajectory_filter_vehicle_moving_distance_lt_2m` 被排除的 ego 锚点（69,149 个锚点的清单），它是记录，不是豁免。
+74:   - "ego 豁免"只出现在 `cl81_dev_v1\SUPPLEMENT_WRITER_FEASIBILITY_DRAFT.md`，该文件第 3 行写明"没有实现 ego 豁免"。
+75:   - CL82 §7.3 的计数与此一致：783 个缺 ego 记录的窗口，移动距离全部 < 2.0 m。
+76:   - CL132 把"最终 dev writer 配置"记为本机未找到；上面这份 v4 绑定配置就是它，补充在此。
+77: 
+78: **(2) 783 个缺失 ego 的处理，dev 评估总体实际有多少个窗口**
+79: 
+80: - 裁定：`RULINGS_2026-11-03_1640_gates_signoff.md`（ef6b3b19…），落实在 `GATES_SIGNOFF_RECORD_v1.md` 第二节 "A5 甲层"：
+81:   - 评估总体 = 冻结的 **2,915** 个合格 ego 对象，不改成现有 H5 的 2,132 个；783 个记为覆盖缺口；
+82:   - B1 补齐是实施方向，"配置开关不算正确性证明"；
+83:   - 乙层（B1 实现验证、783 项独立确认、dev-v1 残留验收）要在正式评分、dev-best、D2、headroom 之前闭合。
+84: - 现状：在本机 cl1xx 各目录里**没有找到** B1 已实现或已验收的记录。所以截至本地记录：
+85:   - 登记的总体是 2,915；
+86:   - 实际能构造 S0 张量的只有 2,132 个。
+87: - 工具的处理：对全部 2,915 个窗口都给出 N_w 和 L_w（只用场景历史就能算）；其中 783 个标为 `no_h5_record`，不生成张量，也不进入账本。
+88: 
+89: **(3) dev 场景的航向来源和构建入口是否与训练相同**
+90: 
+91: - dev 场景由 `task_D\config\dev_conversion.actual.json`（3321a2cb…，10-23 16:35–17:31）记录的转换任务生成，入口是 `task_C_cross_stage_ledger_v1_0/production_entry.py`，SHA `550cc8e0…bfae`。本机副本在 `NewsLab…\research_execution_2026-10-23\task_C\code\`，与 `task_C\SHA256SUMS.txt` 一致。
+92: - 这个入口的转换路径是：
+93:   1. `anchor_81_adapter.build_converted_anchor`，同目录 SHA `96e58bc6…0076`；
+94:   2. 它调用 `anchor_backward_velocity_adapter.convert_nuplan_scenario`，SHA `d1f1f2fb…b7d7`；
+95:   3. 结果字段记 `velocity: backward_difference_actual_sdk_timestamps_v3`（入口第 130 行）。
+96: - 训练用的是 `task_D_v0_27` 的 `production_entry.py`（75451919…）加上**同一对适配器**：`anchor_81_adapter` 96e58bc6、`anchor_backward_velocity_adapter` d1f1f2fb（CL132 G、F 行）。
+97: - 两个入口的差异（本机 diff）只涉及账本、预占和发布记录的接线，`build_converted_anchor` 的调用相同。
+98: - 航向在两个适配器里都没有改写，都来自同一个 `convert_nuplan_scenario`；UniTraj 一侧直接读 `state.heading`。
+99: - **结论：部分确认。** 入口和本机同目录的适配器 SHA 一致，所以航向来源相同。但有两点没有核实：
+100:   - dev 转换记录只绑定了入口 SHA，**没有绑定服务器上当时那两个适配器文件的 SHA**；
+101:   - `convert_nuplan_scenario` 内部调用的上游 ScenarioNet 转换器版本，本机**未找到**。
+102: - 找过的位置：`T5` 全目录（按文件名和 SHA）、`NewsLab…\research_execution_2026-10-23\task_C`、`task_D\config`、`task_D\scripts`、`server_audits\anchor_81_trial`（其中有一个不同的 velocity 适配器 dfd4b3b6，属于试验版本，不是上面两个入口用的）。
+103: 
+104: ## 2. 交付的工具（`tools/cl131/`，`tools_sha256 = 4c4e772b…6c58`，绑定进每个缓存和账本的头部）
+105: 
+106: | 项 | 文件 | 要点 |
+107: |---|---|---|
+108: | 1 dev 动作输入缓存 | `cache_build.py`、`native_rows.py` | **S0**：直接取 H5 张量（只读白名单字段）。<br>**E_w**：按 SHA 加载 dev 写入器 8eb457b6，把 `max_num_agents` 提到场景的轨迹数，让原生的 `get_agent_data` 输出全部历史有效对象的行，由 `_cl61_slot_rows` 给出对象 ID。这样每一行都经过与 S0 相同的截断后变换，工具不重新 argsort。<br>**T1**：用这些行按 provenance 槽位拼出 S0，与 H5 逐位比较 10 个字段。默认只以 ego 为中心；不一致时退回原生中心集合再比。<br>**N_w** = 历史 21 帧内至少有一帧有效的非目标对象数，**L_w** = max(N_w − 14, 0)；锚点帧无效的候选单独计数。<br>**逐候选特征**（只依赖历史）：锚点帧到 ego 的距离、历史有效帧数、锚点帧是否有效、类型。<br>**ego 运动特征**：锚点速度、历史路程。<br>按窗口分片，每片带 SHA，可续跑。 |
+109: | 2 L_w 计数 | `lw_report.py` | 按窗口、按 vehicle-day 汇总：分布、L_w=0 的份额、Σ K·L_w、按 v0.70 §11 公式的 Σ(1+K+K·L_w)、引擎实际要做的 Σ(1+n_occ+K·L_w)、锚点帧无效候选数。`--counts-only` 只读场景，不需要 H5，种子 2 结束前就能跑。 |
+110: | 3 动作账本 | `ledger.py`、`model_adapter.py`、`semantics.py` | **动作**：S0；每个已占用的非目标槽位一个 D(o)；完整 K×L_w 网格的 R(o,i)。<br>**每个动作存完整输出**：6 个模态 × 60 帧 × 5 个参数（μx, μy, σx, σy, ρ）、模态概率、Top-1（并列时取最小索引）。<br>**动作身份**：窗口、类型、o 的槽位和对象 ID、i 的对象 ID。<br>**动作后输入身份**：槽位 ID 列表的 SHA，加上张量的 SHA。<br>**每个窗口写入前检查**：T1（S0 路径）、T2（每个 D(o) 写回原位后恢复 S0）、T4（身份集合）。<br>**批次**不跨窗口，按固定偏移切分，所以续跑结果与一次跑完逐字节相同（有测试）。<br>**头部**绑定 checkpoint SHA、缓存头、batch、工具 SHA；换了其中任何一项就拒绝写入同一目录。<br>**写入前估体积**，超过剩余空间 10% 就停止。<br>`align()`：校验跨种子的动作身份逐行一致。 |
+111: | 4 打分步 | `scoring.py` | J 取 Top-1 ADE（+0.1–3.0 s，前 30 帧，mm）和 minADE。<br>逐动作输出：D_w(a)、零扩展所需的 G_del / G_swap / G_fill、T6 残差、V1.2 §5.2 的 R_geom / R_switch（及恒等式自检）、模态切换标记。<br>逐窗口输出：H_w（L_w=0 时为 0）、最好的 swap、最大删除收益。<br>按日等权汇总。**dev 默认拒绝。** |
+112: | 5 不变量 | `invariants.py`（T3、T5、置换、批次翻转）；T1、T2、T4 内建在 1 和 3 | 结果无论如何都记录。T6 在打分步里自检。 |
+113: | 6 7b-T 测速 | `speed.py` | 走与账本完全相同的每窗路径；有预热、CUDA 同步、峰值显存；遇到 OOM 即停。外推 dev 用已知的前向总数，confirmation 用 dev 每个 recording 的平均前向数 × 243【估计】。必须给 `--label`（阶段 B 填"与种子 2/3 同机，不作正式测速"）。 |
+114: | 7 预测器质量 | `predictor_quality.py` | ego 部分用账本中的 S0 行；非 ego 部分先对同场景的非 ego H5 记录做 label-free 前向，打分时再连接真值，同样受 dev 开关约束（用途 `predictor_quality`）。按日等权（非 ego 先在窗口内平均）。 |
+115: 
+116: ## 3. 测试（`tests/`，`python -B -m unittest test_cache_semantics test_model_ledger test_scoring_gate`）
+117: 
+118: 只写了能发现真实错误的测试，共 30 项：
+119: 
+120: - **语义**：删除后压紧、保持原有顺序、尾部补零；替换放进最后一个占用槽；ego 永不被删除；T4 拒绝重复对象或以中心为候选；T2 写回能恢复 S0，写错槽位时能检出；L_w=0 的窗口只有删除动作。
+121: - **缓存**：T1 全部通过；E_w = 候选池 − S0（排除只在未来出现的对象）；S0 里含锚点帧无效的对象；无 ego 记录的窗口只给计数；**打乱未来帧后缓存逐字节相同**；H5 某个元素改动 1e-3 时 T1 能检出；只打开了白名单字段；续跑会跳过已校验的分片、修复损坏的分片，头部不同则拒绝；confirmation 和 sealed 路径被拒绝。
+122: - **模型与账本**：label-free 前向与原生 `forward` 逐位相同；动作数等于 1+n_occ+K·L_w；中断后续跑与一次跑完逐字节相同；续跑会跳过和修复；换 checkpoint 时拒绝写入；体积超限时停止；跨种子对齐。
+123: - **不变量工具能检出真实问题**：依赖槽位顺序的玩具模型会被置换测试标出；有随机噪声的玩具模型会被 T5 标出。
+124: - **打分与开关**：dev 默认拒绝；三种错误的解锁方式都被拒绝；confirmation 和 sealed 没有解锁途径；dev 账本配上非解锁的真值来源时拒绝；在合成数据上 T6 残差 ≤ 1e-6 mm、L_w=0 时 H_w=0、H_w = max(0, max G_swap)；S0 的 J 与 cl100 的 `ade` 独立复算一致；D = R_geom + R_switch；30 帧不全有效的窗口不打分。
+125: - **计数与测速**：从缓存和从场景算出的计数一致，与账本实际的前向数一致；测速外推的算术正确。
+126: 
+127: **附带观察（不是结果）**：在随机初始化的 AutoBot 上用 CPU 跑合成窗口（`test_results/invariants_cpu_random_init.json`）：
+128: 
+129: | 测试 | 结果 |
+130: |---|---|
+131: | T5 | 通过 |
+132: | T3（只改完全无效槽位的数值） | 逐位不变 |
+133: | 置换、批次翻转 | **不逐位一致**；xy 差 2.7e-6 至 5.3e-6 m，在 T5 容差 1e-5 以内，Top-1 不变 |
+134: 
+135: 置换和批次翻转的差值离 T5 容差只差约两倍。训练后的权重和 GPU 上的数值，要在阶段 B 实测。
+136: 
+137: ## 4. 需要用户裁定或注意的事项（我没有自己定）
+138: 
+139: | # | 事项 | 依据 | 工具的当前做法 |
+140: |---|---|---|---|
+141: | D1 | dev 数据只在 243，241 上没有；241 `/mnt/evo` 空间紧，派发文本又禁止往 `/home` 复制大型数据集 | §1.2；CL128 待裁定 1 | 计划建议缓存在 243 上用 CPU 构建，只把小缓存传到 241，见 PLAN D1 |
+142: | C5 | 登记总体 2,915，可用张量 2,132；B1 补齐没有完成 | GATES_SIGNOFF_RECORD 第二节 | 783 个窗口只给 N_w 和 L_w，不进入账本。**正式评分前必须先闭合乙层** |
+143: | D2 | eval 前向的 `float32_matmul_precision`（训练用 `medium`，即 GPU 上 TF32）和确定性设置 | 种子 2 payload `common` | 必填参数，没有默认值；阶段 B 两种都测 |
+144: | C1 | **定义冲突**：V1.2 §4.2 要求在 o 的原槽位原位换入 i；v0.70 §3 要求删除压紧后把 i 放进最后一个占用槽 | V1.2 第 171 行；v0.70 第 32–33 行、§12.3 | 按派发文本要求的 v0.70 §3 执行。v0.70 §12.3 本身注明这是须单独登记的修订项，尚未登记 |
+145: | C2 | **定义冲突**：V1.2 §4.3 规定完整轨迹和 scores 只长期保留 S0、oracle、策略动作和审计样本；派发文本要求存每个动作的完整输出 | V1.2 第 190 行；派发第 1.3 项 | 默认存完整输出（`--store full`），可选只存前 30 帧 xy（`xy30`）。长期保留的规则请裁定 |
+146: | C3 | **没写清楚**：§11 的公式 Σ(1+K+K·L_w) 对每个窗口都算 K 个删除；但 S0 少于 K 个对象的窗口只有 n_occ 个可删；L_w=0 的窗口里删除是不是"动作"，§1 只说"合法动作只有弃权" | v0.70 §1、§11 | 对每个已占用槽位都算 D(o)（取超集，计算便宜）；两种计数都报告。P_del 能否在 L_w=0 的窗口里删除，会影响 Del 的零扩展，请裁定 |
+147: | C4 | R(o,i) 中"最后一个占用槽"的解读 | v0.70 §3 | 有替换的窗口一定满足 N_w > K，所以 S0 是满的；压紧后空出来的是第 14 槽，i 放进这里，成为新的最后一个占用槽。不存在别的合理读法，这里只是注明 |
+148: | C6 | 按 ego 运动状态分层的变量定义没有登记 | 裁定 1306 | 缓存存了锚点速度（obj_trajs 第 35–36 列）、历史路程和有效帧数，分层方式等登记 |
+149: | C7 | 数值上的置换和批次依赖（见 §3），离容差余量小 | — | 账本把批大小绑定进头部，批次不跨窗口，所以同一配置下结果可以复现。同一窗口内不同动作落在不同的批次位置，D 值会带约 1e-6 m 量级的数值噪声 |
+150: | C8 | 航向的服务器端绑定不完整（§1.4(3)） | — | 不影响工具；只影响 ego 训练与评估预处理一致性的证据强度 |
+151: 
+152: ## 5. 交付文件
+153: 
+154: | 文件 | SHA-256 |
+155: |---|---|
+156: | `tools/cl131/__init__.py` | `989f1fc5d0d5cb71f5ad67a55751b0d6e16c4684b19f73c59a6f0ae2a624c126` |
+157: | `tools/cl131/cache_build.py` | `fdafc9f08ac28cdb459d041a8a8957e7d470160f1f2f89702495473f49d6bea2` |
+158: | `tools/cl131/common.py` | `26b6cd53f62f0338f41668a4da7526b055c24b6fc907240e8dff84dce12211aa` |
+159: | `tools/cl131/invariants.py` | `d63d43a6b1d8c9a5b403f10f91bb9ec58232e1a5153344c99b183781fe17bfc0` |
+160: | `tools/cl131/ledger.py` | `45cecb1b2bd74d0e39a24aaf50555ab024e037bd3a7e542a0f1fb76a69df03f5` |
+161: | `tools/cl131/lw_report.py` | `c32f8edd15fe70b4b780a50a6822c97f696490a7e4f06e4dab229d608b601952` |
+162: | `tools/cl131/model_adapter.py` | `24348af8c2644459982e3c190cc25e6d29945647fa66e6844fa6ebf80c461ccb` |
+163: | `tools/cl131/native_rows.py` | `a0141efdc0fec21a4a3a21985e53b1d52af438e774cdf2974a772fe4d0f1a8aa` |
+164: | `tools/cl131/predictor_quality.py` | `e49f026fc27575b713547537ebb0c34b03a3a4e4fd23c5e737001e0593f5db4e` |
+165: | `tools/cl131/scoring.py` | `3c8b467814eb20aa9fe3df65785c8776c9eef127cfd809133fb70c77845f3231` |
+166: | `tools/cl131/semantics.py` | `ca3bd07a307617417c66ff6d2429ad6d857635db74de5358fd1eba8ea7ee6289` |
+167: | `tools/cl131/speed.py` | `795735dd5bda8f6d059e07f48a8283463848dbbc546ecd3c012ee7b701fc1dd2` |
+168: | `tests/harness.py` | `dee6b067d951a4c212b1e780c38ecafc7aadcd3181767918b1e807fe057aeaea` |
+169: | `tests/fx.py` | `dff156bffb52c5777af99f46496038c1e1704712452ebdb27570f177b374b06a` |
+170: | `tests/test_cache_semantics.py` | `6f1b0529611f000ea56a37854bcac85421fcdea3838b7143b44beb23395675cf` |
+171: | `tests/test_model_ledger.py` | `acbe02cf89c334ed35a76f97e7d210535f96431c28f99030191fb221e89ab21d` |
+172: | `tests/test_scoring_gate.py` | `8df83f79f804662fab5f4976afbe2b5e92138e9e9c495accc483f50db5fd6f83` |
+173: | `phase_b/bound_seed2.json`（取自种子 2 payload 的 `bound_source_sha256`） | `f8ef0dcbeb9ed7c8e9edf39d649e6940afca32f4212139b81ed92e97bcd1c0b6` |
+174: | `phase_b/probe_windows.txt`（16 个有 H5 记录的窗口 + 2 个缺口窗口） | `57b54b8225741cfefce7ac1f8b43d303ed57f2355b3ec891521012658d87ae19` |
+175: | `phase_b/probe_windows_h5.txt` | `661562fb786805c3e03b1d077c302a19e1330213aac6d190c311a4542c100c01` |
+176: 
+177: - `tests/fixtures/` 是绑定源码的本机副本，SHA 与第 1.1 节和第 0 节所列相同。
+178: - 测试运行记录在 `test_results/run1.txt`–`run3.txt`。
+179: - 本报告、`PLAN_PHASE_B.md` 和全部文件的 SHA 汇总在 `SHA256SUMS_CL131_A.txt`。
+FILE cl131_post_seed2_tools/REPORT_CL131_B.md SHA256 6d360c30cc83ca3164f84c89330e1735f4bc5cd3f71c564a0ac4d2ef06e5986b LINES 220
+1: # REPORT CL131 阶段 B：在少量 dev 窗口上验证工具能跑通（中间 checkpoint；数字不作结果）
+2: 
+3: - 依据：用户批准 B0–B7 并追加 B8，裁定 D1=(a)、D2（两种精度都测，B5 用 highest）、D3、C1–C3；B1/B8 的 I/O 优先级改为 `nice -n 19 ionice -c2 -n7`；B2 时追加三项只读核对。
+4: - **没有跑任何 dev 打分**。`scoring.py` 和 `predictor_quality.py` 在阶段 B 没有部署运行，dev 的未来真值一次也没有读过。
+5: - **没有碰种子 1/2/3 的进程和写域**。对种子 2 只做了两件事：只读列出它的 checkpoint 目录，用 `cp -p` 复制出一个 checkpoint 文件。
+6: - 只停过一个进程：本任务自己卡住的 B1。停之前已逐项核对，并经用户批准。
+7: - 没有使用 sudo，没有往已有终端发送输入，没有写 `/mnt/evo`。
+8: - 所有远程调用都经 `phase_b/ssh_log.py` 记录，在 `phase_b/ssh_log/`（共 22 次，见 `index.jsonl`）。
+9:   - 例外：有 1 次取结果是直接用 `ssh cat` 做的，已在 `phase_b/ssh_log/manual_fetch.log` 补记；取回的文件 SHA 与之后经包装器取回的副本一致。
+10: - 时间均为 +08:00。
+11: - **中间 checkpoint**：种子 2 epoch 048，`58d964f49dfe18e341c3e726fbad50b097d5a3757ef0a8299611b9065f3cdf04`，global_step 264,720。**它上面的所有数字都不作为结果。**
+12: 
+13: ## 0. 结论
+14: 
+15: | 步骤 | 结果 |
+16: |---|---|
+17: | B0 | 通过（只读）。两张卡空闲显存都 ≥ 8 GiB；种子 2 已有 epoch 001–048 的 checkpoint |
+18: | B1 | 第一次用 `ionice -c3` 时卡在磁盘等待（D 状态），核对身份后用 SIGTERM 停掉；改为 `-c2 -n7` 重跑后 **18/18 完成**：16 个窗口 `cached`，**T1 逐位通过**（只以 ego 为中心即可），2 个为 `no_h5_record`。只打开了白名单内的 H5 字段 |
+19: | B2 | 追加的三项只读核对**全部一致**（见 §2）；缓存传到 241 后 18/18 的 SHA 校验通过 |
+20: | B3 | checkpoint 复制后 SHA 与 lineage 一致 |
+21: | B4 | T5 在两种精度下都逐位一致。**置换和批次翻转在两种精度下都超出 T5 容差**（highest 下为 1e-5 到 1e-4 m 量级，medium 下为厘米量级）；Top-1 一次都没有变。S0 在 highest 和 medium 之间最大差 **0.154 m**。见 §3 |
+22: | B5 | 账本 16 个窗口，12,089 个动作，与 Σ(1+n_occ+14·L_w) 一致。实际 89.1 MB，估计 89.0 MB。续跑时 16 个全部跳过 |
+23: | B6 | 没有 OOM。吞吐 335–992 次前向/秒，峰值显存 1.07–8.28 GB。**与种子 2/3 同机，不作正式测速** |
+24: | B7 | 结果已取回 `phase_b/results/` |
+25: | B8 | 按裁定 3 在 243 上停止（15:43:57，已完成 997 个窗口，progress 文件保留）；改在 241 上用 CL133 传过去的场景跑全量，**2,915/2,915 完成**：L_w=0 份额 0.158，L_w 中位 31，Σ(1+K+K·L_w) = 1,691,721；与 243 已完成的 997 个窗口**逐窗对照全部一致**。见 §6 |
+26: 
+27: ## 1. 过程记录
+28: 
+29: - **B0**（ssh_log #1，15:07:21，只读）：
+30:   - GPU0 已用 10,286 MiB（种子 3），GPU1 已用 11,923 MiB（种子 2，另有他人 2 个进程）；
+31:   - `/home` 可用 5,528,135,352,320 B，`/mnt/evo` 可用 254,652,719,104 B；
+32:   - checkpoint 目录 `…/formal-s20261007-v1/checkpoints/` 下有 epoch 001–048，每个 18,228,455 B，lineage 有 49 行；
+33:   - 环境：torch 2.11.0+cu128，h5py 3.16.0，numpy 2.2.6，omegaconf 2.3.1。
+34: - **B1 第一次**（#2，15:05:14 启动）：
+35:   - 10 分钟后进程只用了 0.2% CPU；状态为 `D (disk sleep)`，I/O 类别 `idle`，只读了 2.7 MB；
+36:   - 同时 `sda` 利用率约 81%（种子 1 在读数据）。
+37:   - 报告后用户批准改优先级。#6 核对了属主 thsxw、命令行（`-m cl131.cache_build … --windows probe_windows.txt`）、工作目录 `task_CL131_probe` 和启动时间 15:05:14，一致后发 SIGTERM。进程已退出，`cache` 目录不存在，没有残留。
+38: - **B1 重跑**（#7，15:24:00–15:35:03）：
+39:   - `deploy.tar` 的 SHA 为 `db06c329…`，与部署时一致；
+40:   - H5 的 `stat` 前后都是 22,508,087,979 B，mtime 1793212812，与 CL82 一致；
+41:   - 打开过的 H5 字段只有：`center_objects_id, center_objects_type, center_objects_world, map_center, map_polylines, map_polylines_center, map_polylines_mask, obj_trajs, obj_trajs_last_pos, obj_trajs_mask, obj_trajs_pos, scenario_id, track_index_to_predict`；
+42:   - 缓存共 13,672,514 B。
+43: - **B3**（#5）：
+44:   - 第一次提交被包装器拒绝：脚本里有变量形式的 `rm`，包装器不放行；改成写死路径后重提交。
+45:   - `cp -p` 后 SHA 一致（`SHA_OK`）。
+46: - **B2 传输**（#12）：
+47:   - `deploy_241.tar` 的 SHA 为 `f42ff5f8…`；
+48:   - 用 `id_pull243` 从 243 rsync 过来，rc=0；
+49:   - 241 上逐个按 SHA 校验，18/18 通过。
+50: 
+51: ## 2. B2 追加的只读核对（结果：全部一致，没有停下）
+52: 
+53: 1. **CL125 `h5_stat_241.txt`**（`a70434ec…`，40 个文件）在 241 上逐个 `stat`：**40/40 的 size 和 mtime（秒）都与记录一致**。
+54:    - mtime_ns 和 inode 已经记下，但 CL125 当时只记了 size 和整秒 mtime，这两项没有可对照的值。
+55:    - 逐项原文在 `phase_b/ssh_log/0009_10.4.42.241/stdout.txt`；inode 从 77204597 到 77204655。
+56: 2. **env 与 isolation**：CL125 的传输清单里没有这两个目录的数字（它们是由 CL116 从 243 传到 241 的）。所以对照的是 CL115 在源端 243 上量的数（`REPORT_CL115.md` 第 139、142 行），241 上用 CL115 相同的方法统计（`du -sh`，加上 `find -type f | wc -l`）：
+57: 
+58: | 目录 | 241 实测 | CL115 源端（243） | 结论 |
+59: |---|---|---|---|
+60: | `env/miniforge3/envs/unitraj_cu128` | 8.7G，files=64,319，du -sb 9,157,538,051 | 8.7G，files=64,319 | 一致 |
+61: | `isolation/task_E_read_acceptance_v0_10/source/UniTraj_dea7c744_worker_patch` | 263M，files=338，du -sb 274,721,344 | 263M，files=338 | 一致 |
+62: 
+63:    源端没有记录精确字节数，所以字节只能按 `du -sh` 的取整值对照。
+64: 3. **`df -B1 /mnt/evo`**（15:29:17）：1,967,846,068,224 / 1,661,995,667,456 已用 / **285,829,648,384 可用**（86%）。
+65: - 第一次提交这个核对脚本时，我在本机用 Python 改写过它，带上了 Windows 换行，bash 解析失败，一条命令都没有执行（#8）。改成 LF 后重跑（#9），以 #9 为准。
+66: 
+67: ## 3. B4：不变量测试（16 个有张量的窗口；GPU1；`CUBLAS_WORKSPACE_CONFIG=:4096:8`；确定性算法开启）
+68: 
+69: | 测试 | highest | medium |
+70: |---|---|---|
+71: | T5（同一输入前向两次） | **逐位一致**（最大差 0） | **逐位一致** |
+72: | T3（只改完全无效槽位的数值；16 个窗口中只有 1 个有这种槽位） | 逐位不变 | 逐位不变 |
+73: | 置换（每个窗口 4 种固定置换，共 64 次） | 最大 xy 差 **1.96e-5 m**；每个窗口的最大值在 1e-5 到 2e-5 之间；概率差 ≤ 4.5e-8；Top-1 变化 0/64。**有窗口超出 T5 容差 1e-5** | 最大 xy 差 **4.46e-2 m**；概率差 ≤ 2.0e-5；Top-1 变化 0/64 |
+74: | 批次翻转（排在批首、批尾和中间，共 48 次） | 最大 xy 差 **1.87e-4 m**；每个窗口在 8e-6 到 1.9e-4 之间；Top-1 变化 0/48 | 最大 xy 差 **3.65e-2 m**；Top-1 变化 0/48 |
+75: 
+76: - **S0 在 highest 和 medium 之间的差**（`s0_precision_diff.json`）：16 个窗口的最大 xy 差在 0.0197 到 **0.1542 m** 之间；概率差 ≤ 1.15e-4；Top-1 变化 0/16。highest 下重复前向逐位一致。
+77: - **解读**（只描述现象，不作科学判断）：
+78:   - 在数学上，AutoBot 的输出对非目标槽位的顺序和批次组成都是不变的；这里观察到的差全部来自数值误差。
+79:   - 用 highest 时，误差在 1e-4 m 量级，ADE 以 mm 计时大约是 0.1 mm 的量级。
+80:   - medium（训练时用的设置，GPU 上会走 TF32 或 bf16 的 matmul）把误差放大到厘米级，S0 本身也差到 15 cm。
+81:   - 置换和批次翻转超出了 T5 容差，已报告用户，用户已裁定（见下面的"裁定后的判读"）。
+82:   - 账本把批大小绑定进了头部，批次不跨窗口，所以同一配置下结果可以逐位复现（B5 续跑时全部跳过；阶段 A 的本机测试也验证过逐字节复现）。
+83:   - 同一窗口里，不同动作处在不同的批次位置，所以 D 值本身带有约 1e-4 m 量级的数值噪声（highest 下）。
+84: 
+85: ### 裁定后的判读（用户裁定 1、2；须写进登记修订，正式 checkpoint 的测试照此判读）
+86: 
+87: - **精度**：正式运行一律用 `highest`，包括账本、预测器质量检查、最低可用性门和打分；不用 `medium`。工具里的 `--matmul-precision` 仍是必填参数，正式运行时传 `highest`。
+88: - 两种容差分开定，理由也不同：
+89: 
+90: | 测试 | 容差 | 理由 | 本次中间 checkpoint（highest） |
+91: |---|---|---|---|
+92: | T5：同一输入、同一批次，前向两次 | 最大轨迹差 ≤ 1e-5 m，模态分数差 ≤ 1e-6，Top-1 相同（V1.2 §3.3，不变） | 输入和计算路径完全相同，差异只可能来自非确定性算子；在确定性设置下应当逐位一致，1e-5 只是登记过的上限 | 逐位一致 → **通过** |
+93: | 置换（非目标槽位换顺序）和批次翻转（同一窗口在不同批次组成和批内位置） | 最大轨迹差 ≤ **1e-3 m**，且 **Top-1 槽位不变** | 这两种操作在数学上不改变输出，但会改变浮点运算的顺序（注意力里求和的顺序、批内矩阵乘的分块），所以合理的差异是舍入误差的累积，不是非确定性；1e-3 m 比实测最大值高约一个数量级，又远小于 mm 级 ADE 的分辨需要。要求 Top-1 不变，是为了保证选模态的结果不受影响 | 置换最大 1.96e-5 m，批次翻转最大 1.87e-4 m，Top-1 变化 0/64、0/48 → **两项都通过** |
+94: 
+95: - 工具中这两项的现有字段 `within_T5_tol` 仍按 1e-5 计算，不改；判读时用 `max_xy_m ≤ 1e-3 且 top1_same`。是否在工具里加一个按新容差计算的字段，等登记修订定稿后再改。
+96: 
+97: ## 4. B5：账本（highest，batch 128，`--store full`）
+98: 
+99: - 写入前的体积检查：估计 89,011,307 B，上限 552,800,818,380 B（`/home` 剩余空间的 10%），通过。
+100: - 第 1 次运行（15:39:30–15:40:08）：写入 16 个窗口，2 个 `not_cached`，共 12,089 个动作。
+101:   - 手工核算：15 个 L_w>0 的窗口为 15·15 + 14·847 = 12,083；加上 L_w=0 的那个窗口 1+5 = 6；合计 12,089，一致。
+102:   - 每个窗口写入前，T1（S0 路径）、T2（共 215 次写回）和 T4 都在工具内检查，全部通过；工具检查失败会直接停下。
+103: - 第 2 次运行：16 个窗口全部按 SHA 校验后跳过，没有新写入。
+104: - 实际体积 89,125,837 B。分片 SHA 清单在 `results/b7/out/ledger_probe_shard_sha.txt`。
+105: - 头部记录：
+106:   - checkpoint SHA、epoch 48、run_id `32f9d937…`；
+107:   - torch 2.11.0+cu128，cuDNN 91900，`matmul_precision highest`，`deterministic true`；
+108:   - `tools_sha256 778aaa16…`。它与阶段 A 的 `4c4e772b…` 不同，原因只是 `lw_report.py` 加了 `--progress`（见 §7）。
+109: 
+110: ## 5. B6：短测速（**与种子 2/3 同机，不作正式测速**；highest；16 个窗口共 12,089 次前向；预热 2 个窗口）
+111: 
+112: | batch | 用时（秒） | 前向/秒 | 峰值显存 | OOM |
+113: |---|---|---|---|---|
+114: | 64 | 36.1 | 335 | 1.07 GB | 否 |
+115: | 128 | 12.3 | 985 | 2.10 GB | 否 |
+116: | 256 | 23.4 | 517 | 4.16 GB | 否 |
+117: | 512 | 12.2 | 992 | 8.28 GB | 否 |
+118: 
+119: - 吞吐随批大小不单调，说明同机负载有干扰，这些数字不能用来外推。
+120: - 没有给 `--lw-summary`，所以没有做 ETA 外推。
+121: 
+122: ## 6. B8：L_w 计数（counts-only，全部 2,915 个窗口）
+123: 
+124: ### 6.1 243 上的部分运行（已按裁定 3 停止）
+125: 
+126: - 启动：#11，15:35:19，PID 201608，`nice -n 19 ionice -c2 -n7`，独立代码副本 `task_CL131_probe/b8/`（`deploy_b8.tar` 12173640…）。
+127: - 停止：#18，15:43:57。停之前核对了四项：pid 文件为 201608，属主 thsxw，工作目录是 `…/task_CL131_probe/b8`，命令行是 `-m cl131.lw_report --counts-only --out out … --progress progress.jsonl`，启动时间 Nov 11 15:35:19。四项一致后发 SIGTERM，进程已退出，没有残留的 cl131 进程。
+128: - **progress 文件保留在 243**：`…/b8/progress.jsonl`，997 行，SHA `df76c08d9648fedab14d427a46fca675c81ec0ec3c9ecc4e2a1bc0a83969a30b`。本机副本 `phase_b/results/b8_progress_243.jsonl` 取自包装器原样保存的输出，SHA 相同，997 个不同的窗口。
+129: - 速度：约 8.5 分钟完成 997 个窗口。说明用 `-c2 -n7` 时，每个场景读盘加计数约 0.5 秒。
+130: - 另外排好的 16:05 进度读取任务，在发出 SSH 之前就已停掉。
+131: 
+132: ### 6.2 已完成的 997 个窗口（**部分结果**，只覆盖 17 个 vehicle-day；不是 2,915 窗口的分布）
+133: 
+134: | 子集 | 窗口 | vehicle-day | L_w=0 份额 | L_w 中位 / 90% 分位 / 最大 | Σ(1+K+K·L_w) |
+135: |---|---|---|---|---|---|
+136: | 全部已完成 | 997 | 17 | 0.012 | 50 / 122 / 285 | 875,087 |
+137: | 有 H5 ego 记录 | 675 | 16 | 0.016 | 50 / 125 / 231 | 595,801 |
+138: | **783 缺口中的部分** | 322 | 17 | 0.003 | 51 / 111 / 285 | 279,286 |
+139: 
+140: - 是否属于缺口，按 CL82 的 `H_in` 标记划分（label-free 元数据）。
+141: - **交叉核对**：这 997 个窗口里有 6 个也是 B1 的探针窗口（4 个有 H5 记录，2 个是缺口窗口）。counts-only 只用场景历史计数，B1 走的是原生重算行；两条路径给出的 N_w **6/6 完全一致**。
+142: 
+143: ### 6.3 全量运行（241，用 CL133 第 1 步传过去的场景）
+144: 
+145: - **启动**（#20，17:17:24，PID 184083，`nice -n 19 ionice -c2 -n7`）。启动前核对：
+146:   - 工具副本 `lw_report.py` 的 SHA 为 `a81005df…`；
+147:   - 场景清单 `31a32838…`、窗口清单 `b8437ddb…`，与 CL133 STEP1（`fd12164e…`）和 v4 配置一致；
+148:   - `…/dev_cl133/data/scenarionet/task_D_dev_anchors_2026-10-23_v1/scenarios/` 下有 2,915 个 pkl。
+149:   - 清单里的场景路径是 243 的绝对路径，所以用 `--scene-root` 改指 241 上的目录。工具读每个场景时仍按清单核对 SHA。
+150: - **完成**：17:21，用时约 4 分钟。进程已自行退出（#21）。只读了场景，没有读 H5。
+151: - **输出**（取回本机 `phase_b/results/b8_241/`，SHA 与 241 上一致）：
+152: 
+153: | 文件 | SHA-256 |
+154: |---|---|
+155: | `progress.jsonl`（2,915 行，2,915 个不同窗口） | `044f96c0aa89d3b8fc4ffd1efa99028e0f12af197665af340b6d239d8e962bcb` |
+156: | `out/LW_WINDOWS.csv` | `b2b21a6411dafff6c20c140368ce191f820f5d3a2df925def290212d39e92754` |
+157: | `out/LW_BY_DAY.csv`（40 个 vehicle-day） | `3e7b164e74d6a31a9414e6d9b9149c34b0089701d2f75a09c17e03c474e14283` |
+158: | `out/LW_SUMMARY.json` | `173d9342317906ca8454deb6611a4e13a57cf1f700bc1cd240681e9d5829505b` |
+159: 
+160: #### L_w 计数（label-free；K = 14）
+161: 
+162: | 子集 | 窗口 | vehicle-day | recording | L_w=0 份额 | L_w 分位 0 / 25 / 50 / 75 / 90 / 99 / 最大 | 平均 L_w | Σ K·L_w | Σ(1+K+K·L_w) |
+163: |---|---|---|---|---|---|---|---|---|
+164: | **全部** | 2,915 | 40 | 146 | **0.158** | 0 / 9 / 31 / 55 / 92 / 200 / 292 | 40.4 | 1,647,996 | **1,691,721** |
+165: | 有 H5 ego 记录 | 2,132 | 40 | 146 | 0.182 | 0 / 7 / 29 / 53 / 90 / 190 / 281 | 38.2 | 1,140,482 | 1,172,462 |
+166: | **783 缺口** | 783 | 40 | 146 | 0.092 | 0 / 16 / 38 / 62.5 / 95 / 213 / 292 | 46.3 | 507,514 | 519,259 |
+167: 
+168: - **N_w 分位**（全部）：0 / 10 / 23 / 45 / 69 / 106 / 214 / 306（分位点 0 / 10 / 25 / 50 / 75 / 90 / 99 / 100%）。有窗口 N_w=0，即 ego 周围历史窗内没有任何其他对象。
+169: - **引擎实际要做的前向数** Σ(1+n_occ+K·L_w) = **1,688,922**。比公式值少 2,799，差在 S0 少于 14 个对象的窗口。counts-only 模式下 n_occ 取 min(N_w, 14)。
+170: - **锚点帧无效的候选**合计 26,329 个（v0.70 §2 要求单独计数）。
+171: - **按 vehicle-day**（40 天，全表见 `LW_BY_DAY.csv` 和 `results/b8_compare.json` 的 `per_day`）：
+172: 
+173: | 每天的量 | 最小 | 中位 | 最大 |
+174: |---|---|---|---|
+175: | 窗口数 | 15 | 70 | 160 |
+176: | 其中缺口窗口数 | 4 | 19 | 38 |
+177: | L_w=0 份额 | 0.00 | 0.025 | 0.65 |
+178: | 平均 L_w | 4.5 | 50.7 | 82.6 |
+179: | 最大 L_w | 37 | 159.5 | 292 |
+180: | Σ(1+K+K·L_w) | 1,784 | 43,047 | 98,520 |
+FILE cl131_post_seed2_tools/phase_b/b8_241_launch.sh SHA256 b0909630311f483cd40b5b9265377e1e7c4bce00a44dd52837159f88f635e01d LINES 23
+1: nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader
+2: date -Iseconds
+3: D=/mnt/evo/thsxw/unitraj_av2_v1/data/dev_cl133
+4: C=/home/thsxw/cl131
+5: PY=/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python
+6: SR=$D/data/scenarionet/task_D_dev_anchors_2026-10-23_v1/scenarios
+7: echo "lw_report_sha=$(sha256sum $C/code/cl131/lw_report.py | cut -c1-64) want=a81005df7cda325b086a5d1e4f55f3af9dafb45e256836e72ff24fa0875b71b4"
+8: echo "manifest_sha=$(sha256sum $D/code/task_CL75_h5_serial_v4/inputs/dev_scene_manifest.json | cut -c1-64)"
+9: echo "targets_sha=$(sha256sum $D/code/task_CL75_h5_serial_v4/inputs/dev_targets_ego.csv.gz | cut -c1-64)"
+10: echo "scene_pkls=$(ls $SR | grep -c '\.pkl$')"
+11: [ "$(sha256sum $C/code/cl131/lw_report.py | cut -c1-64)" = a81005df7cda325b086a5d1e4f55f3af9dafb45e256836e72ff24fa0875b71b4 ] || { echo "STOP: lw_report differs"; exit 3; }
+12: [ "$(ls $SR | grep -c '\.pkl$')" = 2915 ] || { echo "STOP: scene count"; exit 3; }
+13: test -e $C/b8 && { echo "STOP: $C/b8 exists"; exit 3; }
+14: mkdir -p $C/b8 && cd $C/b8
+15: nohup setsid nice -n 19 ionice -c2 -n7 env PYTHONPATH=$C/code $PY -B -m cl131.lw_report --counts-only --out out \
+16:   --window-list $D/code/task_CL75_h5_serial_v4/inputs/dev_targets_ego.csv.gz \
+17:   --scene-manifest $D/code/task_CL75_h5_serial_v4/inputs/dev_scene_manifest.json \
+18:   --scene-root $SR --progress progress.jsonl < /dev/null > b8.log 2>&1 &
+19: echo $! > b8.pid
+20: sleep 5
+21: p=$(cat b8.pid); echo "pid=$p"; ps -o pid,lstart,stat,args -p $p
+22: wc -l < progress.jsonl 2>/dev/null
+23: echo === end
+FILE cl131_post_seed2_tools/phase_b/b6.sh SHA256 7f5913ddb7e4e9980c491d52eb17b11d509c05659fab133ada8cd134f0adf464 LINES 17
+1: date -Iseconds
+2: nvidia-smi
+3: pick=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits | sort -t, -k2 -n -r | head -1)
+4: gi=$(echo $pick | cut -d, -f1 | tr -d ' '); gf=$(echo $pick | cut -d, -f2 | tr -d ' ')
+5: echo "picked_gpu=$gi free_mib=$gf"
+6: [ "$gf" -ge 8192 ] || { echo "STOP: no GPU with >= 8 GiB free"; exit 5; }
+7: export CUDA_VISIBLE_DEVICES=$gi CUBLAS_WORKSPACE_CONFIG=:4096:8
+8: C=/home/thsxw/cl131; PY=/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python
+9: UR=/mnt/evo/thsxw/unitraj_av2_v1/isolation/task_E_read_acceptance_v0_10/source/UniTraj_dea7c744_worker_patch
+10: CK=$C/ckpt/epoch=048-b32f9d9371c094e85.ckpt; CS=58d964f49dfe18e341c3e726fbad50b097d5a3757ef0a8299611b9065f3cdf04
+11: cd $C/code; mkdir -p $C/out
+12: COMMON="--unitraj-root $UR --bound-json bound_seed2.json --checkpoint $CK --checkpoint-sha256 $CS --device cuda:0"
+13: $PY -B -m cl131.speed --cache $C/cache_probe --out $C/out/speed_probe.json --batch-sizes 64,128,256,512 --label "shared host with seeds 2/3 (CL131 phase B); not the formal 7b-T measurement" $COMMON --matmul-precision highest --windows probe_windows_h5.txt < /dev/null 2>&1 | tail -3
+14: echo "speed rc=${PIPESTATUS[0]}"
+15: nvidia-smi --query-gpu=index,memory.used --format=csv,noheader
+16: date -Iseconds
+17: echo === end
+FILE cl471_wayformer_training/remote/formal_daemon_v3_2.py SHA256 07ed3b73cab807b3278c335d6d7e6cc467b44ac19bd271086a19b91dd1dd1053 LINES 395
+24: W = '/tmp3/thsxw_wf/formal_v3_2'  # CL528: everything the daemon writes or derives a path from
+25: CODE = '/home/thsxw/wf_train'  # CL528: code, only read
+26: PY = '/home/thsxw/cl464/venv310/bin/python'
+27: LZF = '/tmp3/thsxw_wf/repack/lzf'
+28: OUT = '/tmp3/thsxw_wf/train'
+29: STATUS = OUT + '/STATUS_CL471.md'
+30: STATE = W + '/daemon_state.json'
+31: LOGS = '/tmp3/thsxw_wf/formal_logs'  # supplement 06: training .out/.err; outside OUT, created before the daemon starts
+32: CARDS = {'gpu1': {'uuid': 'GPU-548f003a-9a75-caeb-c967-b1b0a2eda7fe', 'bus': '00000001:01:00.0', 'index': '1',
+33:                   'parent': 'GPU-548f003a-9a75-caeb-c967-b1b0a2eda7fe'},
+34:          'mig0': {'uuid': 'MIG-1f985427-c4d5-5325-8248-9d6294931ce8', 'bus': '00000000:01:00.0', 'index': '0',
+35:                   'parent': 'GPU-d675772b-2b14-5155-8855-14786b425f58'}}
+36: FIRST = [(20261006, 'gpu1'), (20261007, 'mig0')]
+37: THIRD = 20261008
+38: ALERT_WINDOW_S = 6 * 3600  # supplement 01
+39: RM = '/tmp3/thsxw_wf/repack/markers'  # supplement 05
+108:     fz = W + '/frozen'
+109:     files = {'manifest': fz + '/frozen_h_manifest_f20.jsonl', 'roots_record': fz + '/frozen_roots_f20.json', 'train_roots': fz + '/train_roots_f20.json'}
+110:     record = fz + '/FREEZE_RECORD_f20.json'
+111:     for path in list(files.values()) + [record]:
+112:         if os.path.lexists(path):
+113:             raise RuntimeError('frozen file already exists, not overwriting: %s' % path)
+114:     sums = LZF + '/SHA256SUMS_LZF.txt'
+115:     sums_sha = sha(sums)
+116:     r = subprocess.run([PY, '-B', CODE + '/tools/make_frozen.py', CODE + '/entry', W + '/frozen', 'f20'] + prods, capture_output=True, text=True)
+117:     log('make_frozen', r.returncode, r.stdout[-800:], r.stderr[-800:])
+118:     assert r.returncode == 0
+119:     s['frozen'] = json.loads(r.stdout.strip().splitlines()[-1])
+120:     rec = {'manifest': {'path': files['manifest'], 'sha256': s['frozen']['manifest_sha256']},
+121:            'roots_record': {'path': files['roots_record'], 'sha256': s['frozen']['roots_sha256']},
+122:            'train_roots': {'path': files['train_roots'], 'sha256': sha(files['train_roots'])},
+123:            'sums': {'path': sums, 'sha256': sums_sha}}
+124:     with open(record, 'x', encoding='utf-8') as f:
+125:         json.dump({'schema': 'cl471-freeze-record-v1', 'frozen_at': now(), 'files': rec}, f, indent=1, sort_keys=True)
+126:     s['freeze'] = {'path': record, 'sha256': sha(record)}
+127:     s['prepared'] = True
+128:     save_state(s)
+129: 
+130: 
+233:         return json.loads(lines[-1]) if lines else {}
+234:     except Exception as exc:
+235:         return {'parse_error': repr(exc)}
+236: 
+237: 
+238: def run_dir(rid):
+239:     d = glob.glob(OUT + '/%s/runs/*/' % rid)
+240:     return d[0] if d else None
+241: 
+242: 
+243: def loss_finite(hexs):
+244:     try:
+245:         return all(math.isfinite(struct.unpack('<f', bytes.fromhex(h))[0]) for h in hexs)
+246:     except Exception:
+247:         return None
+248: 
+249: 
+250: def status_lines(s):
+251:     for rid, info in s['runs'].items():
+252:         d = run_dir(rid)
+253:         if not d:
+254:             continue
+255:         lin = OUT + '/%s/RUN_LINEAGE.jsonl' % rid
+256:         epochs = 0
+257:         if os.path.exists(lin):
+258:             epochs = sum(1 for l in open(lin) if '"checkpoint_complete"' in l)
+259:         done = s['reported'].get(rid, 0)
+260:         while epochs >= done + 10:
+261:             lo, hi = done + 1, done + 10
+262:             times, losses = [], []
+263:             tp, sp = d + 'timing_rank0.jsonl', d + 'step_log_rank0.jsonl'
+264:             if os.path.exists(tp):
+265:                 for l in open(tp):
+266:                     r = json.loads(l)
+267:                     if lo <= r['epoch'] <= hi:
+268:                         times.append(r['before_batch_s'] + r['batch_s'])
+269:             if os.path.exists(sp):
+270:                 for l in open(sp):
+271:                     r = json.loads(l)
+272:                     if lo <= r['epoch'] <= hi:
+273:                         losses.append(r['loss_hex'])
+274:             mean = sum(times) / len(times) if times else None
+275:             fin = loss_finite(losses)
+276:             line = '| %s | %s | seed %d | epoch %d | mean %.4f s/step (%d steps) | loss finite: %s |' % (now(), rid, info['seed'], hi, mean or float('nan'), len(times), fin)
+277:             if not os.path.exists(STATUS):
+278:                 with open(STATUS, 'w') as f:
+279:                     f.write('| time | run | seed | epoch | mean step time | loss |\n|---|---|---|---|---|---|\n')
+280:             with open(STATUS, 'a') as f:
+281:                 f.write(line + '\n')
+282:             done = hi
+283:             s['reported'][rid] = done
+308:             json.dump(res, f, indent=1)
+309:         log('first1000', json.dumps(res))
+310:     return pending
+311: 
+312: 
+313: def main():
+314:     s = load_state()
+315:     log('daemon start; state', json.dumps({k: v for k, v in s.items() if k != 'frozen'})[:500])
+316:     while True:
+317:         try:
+318:             if not s['prepared'] and not s.get('blocked'):
+319:                 a = os.path.exists(LZF + '/SHA256SUMS_LZF.txt')
+320:                 b = os.path.exists(W + '/GATES_PASSED.json') and json.load(open(W + '/GATES_PASSED.json')).get('gate1_passed') is True
+321:                 log('conditions A(lzf sums)=%s B(gate1)=%s' % (a, b))
+322:                 if a and b:
+323:                     try:
+324:                         prepare(s)
+325:                     except Exception as exc:
+326:                         block(s, 'prepare', '%s: %s' % (type(exc).__name__, exc))
+327:             if s['prepared'] and not s['runs'] and not s.get('blocked'):
+328:                 ok = [card_idle(c) for _, c in FIRST]
+329:                 log('idle check', json.dumps([o[1] for o in ok]))
+330:                 if all(o[0] for o in ok):
+331:                     launch(s, [(seed, card, 1) for seed, card in FIRST], 'first')
+332:             # monitor
+333:             for rid, info in list(s['runs'].items()):
+334:                 if info['state'] != 'running' or alive(rid, info):
+335:                     continue
+336:                 res = result_of(rid)
+337:                 info['ended'] = now()
+338:                 info['result'] = {k: res.get(k) for k in ('status', 'exit_code', 'completed_epochs', 'refused', 'failed', 'stopped')}
+339:                 if res.get('status') == 'finished' and res.get('exit_code') == 0:
+340:                     info['state'] = 'finished'
+341:                     log('finished', rid)
+342:                 else:
+343:                     info['state'] = 'interrupted_unused'
+344:                     with open(OUT + '/%s.INTERRUPTED_UNUSED.txt' % rid, 'w') as f:
+345:                         f.write('中断，未使用 / interrupted, not used. ended %s; result %s\n' % (info['ended'], json.dumps(info['result'], ensure_ascii=False)))
+346:                     log('interrupted', rid, json.dumps(info['result'], ensure_ascii=False))
+365:             for rid, info in list(s['runs'].items()):
+366:                 if info.get('restart_pending') and info['card'] not in busy and card_idle(info['card'], own)[0]:
+367:                     info['restart_pending'] = False
+368:                     if launch(s, [(info['seed'], info['card'], info['version'] + 1)], 'restart'):
+369:                         busy.add(info['card'])
+370:             if not s['third_started']:
+371:                 for rid, info in list(s['runs'].items()):
+372:                     if info['state'] == 'finished' and info['seed'] != THIRD and info['card'] not in busy and card_idle(info['card'], own)[0]:
+373:                         s['third_started'] = True
+374:                         launch(s, [(THIRD, info['card'], 1)], 'third')
+375:                         break
+376:             # peaks while young runs exist, status lines
+377:             used, _ = card_state()
+378:             for name, c in CARDS.items():
+379:                 if name in busy:
+380:                     s['peaks'][name] = max(s['peaks'].get(name, 0), used.get(c['index'], 0))
+381:             young = first1000(s)
+382:             status_lines(s)
+383:             save_state(s)
+384:             if s['runs'] and all(i['state'] != 'running' and not i.get('restart_pending') for i in s['runs'].values()) and \
+385:                     sum(1 for i in s['runs'].values() if i['state'] == 'finished') >= 3:
+386:                 log('all three seeds finished; daemon exits')
+FILE cl471_wayformer_training/remote/watch_probe_v5_3.py SHA256 ad0662e95a45e71bbbbd074c0678a114c5c91ce29d82bb7f3ad5a8b785a212d8 LINES 248
+93: 
+94: 
+95: def timing(out, rid):
+96:     """v5.2: the daemon's run_dir (formal_daemon_v3_2.py:238-240: glob <out>/<run>/runs/*/, first match) and its timing_rank0.jsonl."""
+97:     if not re.match(r'^formal-s\d+-v\d+$', rid):
+98:         return 'unexpected run id'
+99:     found = glob.glob(out + '/%s/runs/*/' % rid)
+100:     row = {'dirs': len(found), 'mtime': None, 'bytes': None}
+101:     if found:
+102:         try:
+103:             v = os.stat(found[0] + 'timing_rank0.jsonl')
+104:         except FileNotFoundError:
+105:             return row
+106:         row['mtime'], row['bytes'] = v.st_mtime, v.st_size
+107:     return row
+108: 
+109: 
+110: def line_epoch(line):
+111:     """v5.2: the daemon log's own stamp (%Y-%m-%dT%H:%M:%S%z, formal_daemon_v3_2.py:47) as an epoch, or None."""
+174: def main():
+175:     server_epoch = time.time()
+176:     started = time.monotonic()
+177:     listed = subprocess.run(['nvidia-smi', '-L'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=True)
+178:     d = {'server_epoch': server_epoch, 'gpu_list': listed.stdout.decode('utf-8', 'replace').splitlines()}
+179:     formal = roots(pids('[f]ormal_daemon[^ ]*[.]py'))
+180:     d['daemon'] = [p for p in formal if argv(p) == [PY, '-B', 'tools/formal_daemon_v3_2.py']]
+181:     d['other_daemons'] = [p for p in formal if p not in d['daemon']]
+182:     repack = pids('[r]epack_daemon[.]sh')
+183:     d['repack'] = len([p for p in roots(repack) if argv(p) == ['bash', T + '/cl471/code/repack_daemon.sh']])
+184:     d['repack_processes'] = len(repack)
+185:     training = pids('[t]rain_entry[.]py')
+186:     d['trainers'] = len(roots(training))
+187:     d['trainer_processes'] = len(training)
+188: 
+189:     log = read(LOG)
+190:     lines = [] if log is None else log[:log.rfind('\n') + 1].splitlines()
+191:     errors = [x for x in lines if re.match(r'^\S+ loop error ', x)]
+192:     d['log_present'] = log is not None
+193:     d['loop_errors'] = len(errors)
+194:     d['loop_error_last'] = errors[-1][:240] if errors else None
+195:     d['last'] = lines[-1][:240] if lines else ''
+196:     d['log_last_epoch'] = last_epoch(lines)
+197:     d['exit_line'] = any(x.endswith(' all three seeds finished; daemon exits') for x in lines)
+198:     d['alert_lines'] = len([x for x in lines if re.match(r'^\S+ ALERT', x)])
+199:     launched = [m.group(1) for m in (re.match(r'^\S+ launched (\S+) pid ', x) for x in lines) if m]
+200:     stopped = [m.group(1) for m in (re.match(r'^\S+ interrupted (\S+) ', x) for x in lines) if m]
+201: 
+202:     runs, state = {}, None
+203:     text = read(R + '/daemon_state.json')
+204:     if text is not None:
+205:         try:
+206:             state = json.loads(text)
+207:         except ValueError:
+208:             pass
+209:     d['state_readable'] = state is not None
+210:     d['state_mtime'] = mtime(R + '/daemon_state.json')
+211:     state = state or {}
+212:     d['prepared'] = bool(state.get('prepared'))
+213:     d['blocked'] = (state.get('blocked') or {}).get('where')
+214:     d['restart_pending'], d['third_started'], d['alerted'] = flags(state)
+215:     for rid, info in (state.get('runs') or {}).items():
+216:         runs[rid] = info.get('state')
+217:     d['finished'] = sorted(r for r, s in runs.items() if s == 'finished')
+218:     d['timing'] = {r: timing(OUT, r) for r in runs}
+219:     for rid in launched:
+220:         runs.setdefault(rid, 'in_log_only')
+221:     d['runs'] = runs
+222: 
+223:     out = names(OUT)
+224:     suffix = '.INTERRUPTED_UNUSED.txt'
+225:     d['interrupted'] = sorted({n[:-len(suffix)] for n in out if n.endswith(suffix)} | set(stopped)
+226:                               | {r for r, s in runs.items() if s == 'interrupted_unused'})
+227:     d['alerts'] = [n for n in out if n.startswith('ALERT_') and n.endswith('.txt')]
+228:     d['first1000'] = [n[:-len('.first1000.json')] for n in out if n.endswith('.first1000.json')]
+229:     status = read(OUT + '/STATUS_CL471.md')
+230:     d['status_lines'] = len([x for x in status.splitlines() if '| formal-s' in x]) if status else 0
+231: 
+232:     d['nonfinite'] = len([x for x in status.splitlines() if 'loss finite: False' in x]) if status else 0
+233: 
+234:     marks = names(MK)
+235:     d['ok'] = [n[:-3] for n in marks if n.endswith('.ok')]
+236:     d['failed'] = [n for n in marks if n.endswith('.FAILED')]
+237:     d['running'] = [n for n in marks if n.endswith('.running') and n != 'HOLD_CL522.running']
+238:     d['hold'] = 'HOLD_CL522.running' in marks
+239:     d['verified'] = [n[:-9] for n in names(XM) if n.endswith('.verified')]
+240:     d['sums'] = os.path.exists(SUMS)
+241: 
+242:     d['home_avail'], d['tmp3_avail'], d['root_avail'] = avail('/home'), avail('/tmp3'), avail('/')
+243:     d['identity'] = {'task_dir': ident(T), 'new_root': ident(R)}
+244:     d['ecc_gpu0'], d['ecc_gpu1'] = ecc_both(time.monotonic() - started)
+FILE cl471_wayformer_training/entry/entry_checkpoint.py SHA256 c9ab6d4a26f023afb3ddd7f59bc6f078eb9613efb12c69ed9aea8e1036bfe400 LINES 347
+1: #!/usr/bin/env python3
+2: """CL v0.94 checkpoint publishing, cross-root resume checks (rulings 23:14, 23:20, 23:24, 23:36; RESUME_STATE_PLAN.md).
+3: 
+4: Order of one save: budget check, write `<name>.part` through BoundedWriter, hash, rename, re-hash the published file,
+5: post-save accounting, THEN the completion line, then the post-completion accounting of that line and its log rows.  A failure
+6: before the append leaves no line.  A failure after it leaves a line the checker will not accept, because the budget log has
+7: no passing post_complete row for that SHA.  Either way the file stays out of every candidate set.
+8: 
+9: A custom publisher is chosen so these steps sit in one controlled flow; nothing here shows ModelCheckpoint could not do it.
+10: 
+11: Hook points: CL92 report section 8 cites the same-SHA 2.6.6 fit_loop.py lines 482-491 (on_train_epoch_end, then the epoch
+12: scheduler update) and training_epoch_loop.py lines 360-362.  Those are source positions only.  What the server really does on
+13: save and resume is for server tests T5 and T6; an actual state that differs from what this file expects stops the run so the
+14: cause can be looked into, whichever side it turns out to be on."""
+15: import hashlib
+16: import json
+17: import os
+18: import random
+19: 
+20: import lineage_check
+21: import entry_verification
+22: from entry_budget import BudgetStop, save_state_bounded
+23: 
+24: 
+25: class ResumeRefused(RuntimeError):
+26:     pass
+27: 
+28: 
+29: class SchedulerMisaligned(RuntimeError):
+30:     pass
+31: 
+32: 
+33: REQUIRED_STATE_KEYS = ('state_dict', 'optimizer_states', 'lr_schedulers', 'epoch', 'global_step', 'cl89_rng', 'cl89_meta')
+34: BINDING_OUT = ('output_dir', 'write_domain', 'run_identity', 'parent_roots', 'verification_roots', 'approved_verification_rule_version', 'test_application',
+35:                'budget_reservation_bytes', 'budget_save_hard_limit_bytes', 'budget_log_reserve_bytes',
+36:                'budget_recovery_copy_reserve_bytes', 'budget_failure_retention_reserve_bytes',
+37:                'budget_verification_reserve_bytes', 'coverage_declared', 'entry_code_sha256',
+38:                'formal_run_application', 'controlled_stop', 'formal_stage_cap_bytes')  # rev10: approval, stop path and billing of one run, like test_application
+39: 
+40: 
+41: def sha256_bytes(data):
+42:     return hashlib.sha256(data).hexdigest()
+43: 
+44: 
+45: def capture_rng_state(torch, np, generator, cuda_device):
+46:     """Every random source the entry knows of.  torch.cuda is touched only when the trainer's device is cuda."""
+47:     state = {'python': random.getstate(), 'numpy': np.random.get_state(), 'torch': torch.get_rng_state(),
+48:              'loader_generator': generator.get_state()}
+49:     if cuda_device:
+50:         state['cuda'] = torch.cuda.get_rng_state_all()
+51:     return state
+52: 
+53: 
+54: def restore_global_rng(state, torch, np, cuda_device):
+55:     """Everything except the loader generator, which is restored earlier (see RESUME_STATE_PLAN.md section 3)."""
+56:     if cuda_device != ('cuda' in state):
+57:         raise ResumeRefused('checkpoint CUDA RNG state does not match the current device')
+58:     random.setstate(state['python'])
+59:     np.random.set_state(state['numpy'])
+60:     torch.set_rng_state(state['torch'])
+61:     if cuda_device:
+62:         torch.cuda.set_rng_state_all(state['cuda'])
+63: 
+64: 
+65: def verify_resume_binding(meta, expected):
+66:     """Refuse a checkpoint from another config, data order, code or seed, or one saved away from an epoch boundary."""
+67:     problems = []
+68:     if not isinstance(meta, dict):
+69:         raise ResumeRefused('checkpoint has no cl89_meta')
+70:     if meta.get('at_epoch_boundary') is not True:
+71:         problems.append('checkpoint was not saved at an epoch boundary')
+72:     for key in ('binding_config_sha256', 'manifest_sha256', 'source_sha256', 'seed'):
+73:         if meta.get(key) != expected[key]:
+74:             problems.append('%s differs from this run' % key)
+75:     if problems:
+76:         raise ResumeRefused('; '.join(problems))
+77: 
+78: 
+79: def _is_under(root, path):
+80:     base = os.path.normcase(os.path.abspath(root))
+81:     return os.path.normcase(os.path.abspath(path)).startswith(base + os.sep)
+82: 
+83: 
+84: def resolve_resume(view, root_id, checkpoint_path, sha256, run_id):
+85:     """Only a checkpoint registered in an explicitly bound parent root, named by root, path, SHA and run identity."""
+86:     if not (root_id and checkpoint_path and sha256 and run_id):
+87:         raise ResumeRefused('resume needs --resume-root-id, --resume-checkpoint, --resume-sha256 and --resume-run-id')
+88:     if root_id not in view['roots']:
+89:         raise ResumeRefused('root %s is not bound as a parent root' % root_id)
+90:     problems = view['problems'] + lineage_check.check_structure(view['rows'])
+91:     if problems:
+92:         raise ResumeRefused('lineage has problems: %s' % '; '.join(problems))
+93:     for row in lineage_check.checkpoints(view['rows']):
+94:         if row['checkpoint_sha256'] == sha256 and row['root_id'] == root_id:
+95:             if os.path.normcase(os.path.abspath(row['checkpoint_path'])) != os.path.normcase(os.path.abspath(checkpoint_path)):
+96:                 raise ResumeRefused('path differs from the registered line %d' % row['_line'])
+97:             if row['run_id'] != run_id:
+98:                 raise ResumeRefused('run identity differs from the registered line %d' % row['_line'])
+99:             if not os.path.exists(checkpoint_path) or lineage_check.sha256_file(checkpoint_path) != sha256:
+100:                 raise ResumeRefused('file SHA differs from the registered line %d' % row['_line'])
+101:             return row
+102:     raise ResumeRefused('checkpoint %s is not registered in RUN_LINEAGE of root %s' % (sha256, root_id))
+103: 
+104: 
+105: def qualify_row(view, row, expected, require_state=None):
+106:     """One checkpoint in a settled root, on its own evidence (23:20 point 2).  Returns the problems; empty means qualified.
+107: 
+108:     Settled billing neither grants nor denies this.  Checked: the actual file SHA, a clean completion line, the training
+109:     identity and configuration binding, the publication and budget evidence, and, for the resume origin, the recovery state."""
+110:     problems = []
+111:     path = row['checkpoint_path']
+112:     root = view['roots'][row['root_id']]['path']
+113:     label = 'epoch %d in root %s' % (row['epoch'], row['root_id'])
+114:     if path.endswith('.part') or not _is_under(root, path):
+115:         problems.append('%s: not a published file of that root' % label)
+116:     if not os.path.exists(path):
+117:         problems.append('%s: file missing' % label)
+118:     elif lineage_check.sha256_file(path) != row['checkpoint_sha256']:
+119:         problems.append('%s: file SHA differs from the completion line' % label)
+120:     problems.extend(lineage_check.publication_problems(row, view['budget_rows']))
+121:     starts = [r for r in view['rows'] if r['kind'] == 'run_start' and r.get('run_id') == row['run_id'] and r.get('root_id') == row['root_id']]
+122:     if len(starts) != 1:
+123:         problems.append('%s: no single run_start line for run %s' % (label, row['run_id']))
+124:     else:
+125:         for key in ('binding_config_sha256', 'manifest_sha256'):
+126:             if starts[0].get(key) != expected.get(key):
+127:                 problems.append('%s: %s differs from this run' % (label, key))
+128:     if require_state is not None and not problems:
+129:         problems.extend('%s: %s' % (label, p) for p in require_state(path, row, expected))
+130:     return problems
+131: 
+132: 
+133: def recovery_state_problems(load):
+134:     """Bound to a loader so the check itself stays free of torch."""
+135: 
+136:     def check(path, row, expected):
+137:         state = load(path)
+138:         problems = ['recovery state has no %s' % key for key in REQUIRED_STATE_KEYS if key not in state]
+139:         if not problems:
+140:             try:
+141:                 verify_resume_binding(state['cl89_meta'], expected)
+142:             except ResumeRefused as exc:
+143:                 problems.append(str(exc))
+144:             meta = state['cl89_meta']
+145:             if meta.get('epoch_completed') != row['epoch'] or meta.get('run_id') != row['run_id']:
+146:                 problems.append('checkpoint meta names another epoch or run than the completion line')
+147:         return problems
+148: 
+149:     return check
+150: 
+151: 
+152: def verify_parent_chain(view, origin, expected, records, approved_rule, store, check_state):
+153:     """Every chain row up to the origin is judged on its own.  Records are appended only where none exists yet, so an old
+154:     revocation or a conflict still blocks; a failing row gets a fail record and refuses the resume."""
+155:     chain = lineage_check.main_chain(view['rows'], origin['checkpoint_sha256'])
+156:     gaps = lineage_check.check_running_prefix(chain)
+157:     if gaps:
+158:         raise ResumeRefused('; '.join(gaps))
+159:     if approved_rule != entry_verification.CURRENT_RULE_VERSION:
+160:         raise ResumeRefused('verification rule %r is not the rule this code implements' % (approved_rule,))
+161:     written = []
+162:     all_records = list(records)
+163:     for row in chain:
+164:         state = check_state if row['checkpoint_sha256'] == origin['checkpoint_sha256'] else None
+165:         existing = entry_verification.current_result(all_records, row['root_id'], row['checkpoint_sha256'], approved_rule)
+166:         if existing['state'] != 'none':
+167:             if not existing['usable']:
+168:                 raise ResumeRefused('epoch %d in root %s: no usable pass (%s) %s' % (row['epoch'], row['root_id'], existing['state'], existing['problems']))
+169:             if state is None:
+170:                 continue
+171:         problems = qualify_row(view, row, expected, state)
+172:         if existing['state'] == 'none':
+173:             record = entry_verification.make_record(
+174:                 'v-%s-%s' % (row['root_id'], row['checkpoint_sha256'][:16]), 'verification', row['root_id'], row['checkpoint_sha256'],
+175:                 approved_rule, 'fail' if problems else 'pass',
+176:                 {'lineage_line': row['_line'], 'lineage_sha256': view['roots'][row['root_id']]['lineage_sha256'],
+177:                  'budget_log_run_id': row['run_id'], 'file_sha256_checked': True, 'problems': problems})
+178:             all_records.append(dict(store.append(record)))
+179:             written.append(record['record_id'])
+180:         if problems:
+181:             raise ResumeRefused('; '.join(problems))
+182:     return {'chain_epochs': [r['epoch'] for r in chain], 'records_written': written,
+183:             'chain_roots': sorted({r['root_id'] for r in chain})}
+184: 
+185: 
+186: def build_checkpoint_io(base_class, torch, limit_bytes, recheck):
+187:     """Lightning CheckpointIO plugin: every byte goes through BoundedWriter, and deleting is refused."""
+188: 
+189:     class BoundedCheckpointIO(base_class):
+190:         def save_checkpoint(self, checkpoint, path, storage_options=None):
+191:             if storage_options:
+192:                 raise ValueError('storage_options are not supported')
+193:             save_state_bounded(torch, checkpoint, path, limit_bytes, recheck)
+194: 
+195:         def load_checkpoint(self, path, map_location=None, weights_only=None):
+196:             # Same-SHA 2.6.6 trainer.py line 1046 carries a weights_only argument; the RNG state always needs a full load.
+197:             return torch.load(path, map_location=map_location or 'cpu', weights_only=False)
+198: 
+199:         def remove_checkpoint(self, path):
+200:             raise BudgetStop('refusing to delete a checkpoint: %s' % path)
+201: 
+202:     return BoundedCheckpointIO()
+203: 
+204: 
+205: class PublishContext:
+206:     """State shared by the publisher and the recorder: identity, bindings and the completed-epoch count."""
+207: 
+208:     def __init__(self, torch, np, generator, lineage_path, checkpoint_dir, run_id, branch_id, guard, binding, origin, events, files, root_id):
+209:         self.torch, self.np, self.generator = torch, np, generator
+210:         self.lineage_path, self.checkpoint_dir = lineage_path, checkpoint_dir
+211:         self.run_id, self.branch_id, self.guard = run_id, branch_id, guard
+212:         self.files, self.root_id = files, root_id
+213:         self.binding, self.origin, self.events = binding, origin, events
+214:         self.completed = origin['epoch'] if origin else 0
+215:         self.prev_ref = None
+216:         self.saved_epochs = []
+217:         self.pending_rng = None
+218:         self.resumed = origin is not None
+219:         self.parent_rows = []
+220:         self.stop_watch = None  # rev10, formal branch only: entry_stop.StopWatch
+221:         self.last_complete = None
+222: 
+223: 
+224: def _cuda_device(pl_module):
+225:     return getattr(getattr(pl_module, 'device', None), 'type', None) == 'cuda'
+226: 
+227: 
+228: def _origin_ref(origin):
+229:     return None if origin is None else {'checkpoint_sha256': origin['checkpoint_sha256'], 'epoch': origin['epoch'],
+230:                                         'branch_id': origin['branch_id'], 'run_id': origin['run_id'], 'root_id': origin['root_id']}
+231: 
+232: 
+233: def build_publisher(checkpoint_base, ctx):
+234:     """Subclass Lightning's public Checkpoint base, so it runs last in on_train_epoch_end; no monitor, nothing culled."""
+235: 
+236:     class EpochPublishCheckpoint(checkpoint_base):
+237:         monitor = None
+238:         save_top_k = -1
+239:         every_n_epochs = 1
+240:         save_on_train_epoch_end = True
+241: 
+242:         def __init__(self):
+243:             self._in_publish = False
+244:             self._epoch = None
+245:             self._name = None
+246: 
+247:         def on_save_checkpoint(self, trainer, pl_module, checkpoint):
+248:             checkpoint['cl89_rng'] = capture_rng_state(ctx.torch, ctx.np, ctx.generator, _cuda_device(pl_module))
+249:             checkpoint['cl89_meta'] = dict(
+250:                 ctx.binding, run_id=ctx.run_id, branch_id=ctx.branch_id, root_id=ctx.root_id, checkpoint_name=self._name,
+251:                 resume_origin=_origin_ref(ctx.origin), epoch_completed=self._epoch, at_epoch_boundary=self._in_publish,
+252:                 global_step=trainer.global_step, lightning_current_epoch=trainer.current_epoch,
+253:                 scheduler_last_epoch=[c.scheduler.last_epoch for c in trainer.lr_scheduler_configs],
+254:                 lr_hex=[float(g['lr']).hex() for o in trainer.optimizers for g in o.param_groups])
+255: 
+256:         def on_load_checkpoint(self, trainer, pl_module, checkpoint):
+257:             verify_resume_binding(checkpoint.get('cl89_meta'), ctx.binding)
+258:             meta = checkpoint['cl89_meta']
+259:             if ctx.origin is None or meta['epoch_completed'] != ctx.origin['epoch'] or meta['run_id'] != ctx.origin['run_id']:
+260:                 raise ResumeRefused('checkpoint meta does not match the registered resume origin')
+261:             rng = checkpoint.get('cl89_rng')
+262:             if not isinstance(rng, dict):
+263:                 raise ResumeRefused('checkpoint has no RNG state')
+264:             # The loader iterator may be created before any later hook (same-SHA 2.6.6 trainer.py line 1046, then fit_loop.py line 276): restore it now.
+265:             ctx.generator.set_state(rng['loader_generator'])
+266:             ctx.pending_rng = rng
+267: 
+268:         def on_train_epoch_start(self, trainer, pl_module):
+269:             if ctx.stop_watch is not None and ctx.stop_watch.accepted is not None:  # rev10: Lightning should have stopped; a further epoch is a failure
+270:                 raise RuntimeError('the trainer began epoch %d after an accepted stop request at epoch %d' % (ctx.completed + 1, ctx.stop_watch.accepted['epoch']))
+271:             if ctx.pending_rng is not None:
+272:                 restore_global_rng(ctx.pending_rng, ctx.torch, ctx.np, _cuda_device(pl_module))
+273:                 ctx.events({'kind': 'rng_restored', 'at_completed_epoch': ctx.completed})
+274:                 ctx.pending_rng = None
+275:             elif ctx.resumed and ctx.completed == ctx.origin['epoch']:
+276:                 raise ResumeRefused('resumed run reached its first epoch without restoring RNG state')
+277:             # MultiStepLR milestones count scheduler steps.  An actual state other than expected stops the run so the cause
+278:             # can be looked into: this file's reading of epochs and hooks may be the wrong side.  No step is ever added here.
+279:             for config in trainer.lr_scheduler_configs:
+280:                 if config.scheduler.last_epoch != ctx.completed:
+281:                     raise SchedulerMisaligned('actual scheduler last_epoch %d differs from what the entry expects, %d completed epochs; stopping to look into the cause' % (config.scheduler.last_epoch, ctx.completed))
+282: 
+283:         def on_train_epoch_end(self, trainer, pl_module):
+284:             self._publish(trainer)
+285: 
+286:         def _publish(self, trainer):
+287:             epoch = ctx.completed + 1
+288:             self._epoch = epoch
+289:             self._name = 'epoch=%03d-%s.ckpt' % (epoch, ctx.branch_id)
+290:             final = os.path.join(ctx.checkpoint_dir, self._name)
+291:             part = final + '.part'
+292:             if os.path.exists(final) or os.path.exists(part):
+293:                 raise BudgetStop('refusing to overwrite %s' % final)
+294:             top = getattr(trainer, 'is_global_zero', True)
+295:             if top:
+296:                 ctx.guard.before_save(epoch)
+297:             self._in_publish = True
+298:             try:
+299:                 trainer.save_checkpoint(part)
+300:             finally:
+301:                 self._in_publish = False
+302:             if top:
+303:                 digest = lineage_check.sha256_file(part)
+304:                 os.rename(part, final)
+305:                 if lineage_check.sha256_file(final) != digest:
+306:                     raise BudgetStop('published checkpoint SHA differs from the temporary file: %s' % final)
+307:                 after = ctx.guard.after_save(final, epoch, digest)
+308:                 row = {'kind': 'checkpoint_complete', 'run_id': ctx.run_id, 'root_id': ctx.root_id, 'branch_id': ctx.branch_id, 'epoch': epoch,
+309:                        'global_step': trainer.global_step, 'checkpoint_path': final, 'checkpoint_sha256': digest,
+310:                        'prev_same_branch': ctx.prev_ref, 'resume_origin': _origin_ref(ctx.origin),
+311:                        'publication': {'sha_readback': True, 'logical_bytes': after['logical_bytes'], 'allocated_bytes': after['allocated_bytes']}}
+312:                 ctx.files.append_row(ctx.lineage_path, row)
+313:                 ctx.guard.post_complete(epoch, digest)
+314:                 self._check_prefix()
+315:                 ctx.prev_ref = {'checkpoint_sha256': digest, 'epoch': epoch, 'branch_id': ctx.branch_id}
+316:                 ctx.saved_epochs.append(epoch)
+317:                 ctx.last_complete = {'epoch': epoch, 'checkpoint_path': final, 'checkpoint_sha256': digest, 'global_step': trainer.global_step}
+318:             ctx.completed = epoch
+319:             # rev10: the only place a stop request is read, after save, SHA read-back and the lineage line with its accounting (14:23 point 1).
+320:             if top and ctx.stop_watch is not None and ctx.stop_watch.at_epoch_boundary(epoch):
+321:                 trainer.should_stop = True
+322: 
+323:         def _check_prefix(self):
+324:             """Only the completed prefix is required here; epoch 1 with 99 still to come is normal (note line 16)."""
+325:             rows = ctx.parent_rows + lineage_check.load_lines(ctx.lineage_path)
+326:             rows = [dict(r, _line=i + 1) for i, r in enumerate(rows)]
+327:             problems = lineage_check.check_structure(rows)
+328:             tip = lineage_check.branch_tip(rows, ctx.branch_id)
+329:             problems.extend(lineage_check.check_running_prefix(lineage_check.main_chain(rows, tip['checkpoint_sha256'])))
+330:             if problems:
+331:                 raise lineage_check.LineageError('; '.join(problems))
+332: 
+333:     return EpochPublishCheckpoint()
+334: 
+335: 
+336: def binding_config_sha256(values):
+337:     """Config identity for resume and comparison.  Left out: where and under which reservation this run writes, because a
+338:     resume has a new identity, root and reservation, and how long this segment runs, because a stopped run and its
+339:     continuation differ only there.  The whole config file's SHA is recorded as well."""
+340:     kept = {k: v for k, v in values.items() if k not in BINDING_OUT}
+341:     if isinstance(kept.get('segment'), dict):
+342:         kept['segment'] = {'sample_indices_file': kept['segment']['sample_indices_file']}
+343:     return sha256_bytes(json.dumps(kept, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8'))
+344: 
+345: 
+346: def recheck_callback(guard):
+347:     return guard.recheck_during_write
+FILE cl471_wayformer_training/entry/train_entry.py SHA256 84f288925bb5565264219f56bbede594c452479e16afd097768961cbc20a8955 LINES 1009
+168:         loaded[name] = {'file': rel, 'sha256': got}
+169:     return loaded
+170: 
+171: 
+172: def load_wayformer_route(values):
+173:     """The one way this entry reaches UniTraj, for T1, the later tests and real training alike.  Same dispatch and arguments as the wayformer branch of upstream build_dataset and build_model; that is all
+174:     this shows.  Numerics, forward and training are for T2-T4.  A real dependency that is missing still raises ImportError here."""
+175:     root, bound = values['unitraj_root'], values['bound_source_sha256']
+176:     bypassed, chain = check_route_sources(values)
+177:     install_route_packages(root)
+178:     dataset_class = importlib.import_module('unitraj.datasets.wayformer_dataset').WayformerDataset
+179:     wayformer_module = importlib.import_module('unitraj.models.wayformer.wayformer')
+180:     model_class = wayformer_module.Wayformer
+181:     loaded = check_route_modules(root, bound)
+182:     # Wayformer's configure_optimizers builds AdamW + OneCycleLR (no verbose keyword): only adapter none is accepted.
+183:     if values.get('multistep_lr_adapter', entry_lr_adapter.ADAPTER_NONE) != entry_lr_adapter.ADAPTER_NONE:
+184:         raise Refused(EXIT_CONFIG, 'the wayformer route takes multistep_lr_adapter none only')
+185:     lr_adapter = {'mode': entry_lr_adapter.ADAPTER_NONE, 'replaced': False}
+186: 
+187:     def build_dataset(config, val=False):
+188:         only_wayformer(config)
+189:         return dataset_class(config=config, is_validation=val)
+190: 
+191:     def build_model(config):
+192:         only_wayformer(config)
+193:         return model_class(config=config)
+194: 
+195:     record = {'model_name': WAYFORMER_MODEL_NAME, 'bypassed_init': bypassed, 'chain': chain, 'loaded': loaded, 'lr_adapter': lr_adapter,
+196:               'scope': 'dispatch and constructor arguments match the upstream wayformer branch; numerics, forward and training are not shown here'}
+197:     return record, build_dataset, build_model
+198: 
+199: 
+200: UPSTREAM_ADAMW_EPS = 0.0001  # wayformer.py configure_optimizers
+201: UPSTREAM_ONECYCLE = {'max_lr': 0.0002, 'total_steps': 150, 'pct_start': 0.02, 'div_factor': 100.0, 'final_div_factor': 10}
+202: 
+203: 
+204: def _class_name(value):
+205:     return '%s.%s' % (type(value).__module__, type(value).__qualname__)
+206: 
+207: 
+208: def optimizer_construction_check(rt, model, cfg):
+209:     """Note 2875e012... point 3, T2 only: one real configure_optimizers(), to find an interface problem before any data read or GPU run.  The objects are
+210:     looked at and dropped, T4 gets its own from Lightning.  Nothing here calls optimizer.step or scheduler.step; the scheduler's constructor makes its own initial
+211:     step, as it does for Lightning, and no weight changes.  Called before the reservation, so a refusal here leaves no root; what comes after still can."""
+212:     try:
+213:         built = model.configure_optimizers()
+214:     except Exception as exc:  # the point of the check: name the failure here, not at T4
+215:         raise Refused(EXIT_CONFIG, 'configure_optimizers failed: %s: %s' % (type(exc).__name__, exc))
+830:     if args.stop_after == 'data':
+831:         return _settle_stopped(guard, state, events, lineage_path, run_id, root_id, run_dir, 'data')
+832:     short_flow = entry_config.is_short_test_flow(values, flow)
+833:     max_epochs = values['segment']['max_epochs'] if short_flow else cfg.method.max_epochs
+834:     formal = entry_config.is_formal_branch(values)
+835:     if formal:
+836:         if short_flow or max_epochs != entry_config.FIXED_MAX_EPOCHS:
+837:             raise Refused(EXIT_CONFIG, 'the formal branch runs to %d epochs, found %r' % (entry_config.FIXED_MAX_EPOCHS, max_epochs))
+838:         ctx.stop_watch = entry_stop.StopWatch(values['controlled_stop'], {'run_identity': root_id, 'run_id': run_id, 'branch_id': branch_id},
+839:                                               events, max_epochs)
+840:         events(dict(state['stop_start'], kind='controlled_stop_bound', run_identity=root_id, run_id=run_id, branch_id=branch_id,
+841:                     note='read only at complete epoch boundaries; the entry never writes or removes it'))
+842:     plugin = entry_checkpoint.build_checkpoint_io(rt.CheckpointIO, rt.torch, limits.save_hard_limit_bytes,
+843:                                                   entry_checkpoint.recheck_callback(guard))
+844:     recorder = build_recorder(rt, ctx, values, run_dir, files)
+845:     publisher = entry_checkpoint.build_publisher(rt.CheckpointBase, ctx)
+846:     kwargs = build_trainer_kwargs(rt, values, [recorder, publisher], plugin, max_epochs, run_dir)
+847:     if short_flow and isinstance(values.get('segment'), dict) and values['segment'].get('max_steps'):  # CL471 gate runs only
+848:         kwargs['max_steps'] = values['segment']['max_steps']
+849:     kwargs['gradient_clip_val'] = cfg.method.grad_clip_norm
+850:     events({'kind': 'trainer_kwargs', 'kwargs': {k: repr(v) for k, v in kwargs.items() if k not in ('callbacks', 'plugins')}})
+851:     trainer = rt.pl.Trainer(**kwargs)
+852:     resolved, problems = check_built_trainer(trainer, values, publisher)
+853:     events(dict(resolved, kind='trainer_resolved', problems=problems))
+854:     if problems:
+855:         raise Refused(EXIT_CONFIG, 'trainer differs from the application: %s' % '; '.join(problems))
+856:     entry_determinism.assert_mode(rt.torch, values['deterministic'], values['benchmark'])
+857:     if args.stop_after == 'trainer':
+858:         return _settle_stopped(guard, state, events, lineage_path, run_id, root_id, run_dir, 'trainer')
+859:     if flow == 'segment':
+860:         initial = os.path.join(run_dir, 'initial_model_state.pt')
+861:         guard.before_save('initial_state', needed=limits.save_hard_limit_bytes)
+862:         entry_budget.save_state_bounded(rt.torch, model.state_dict(), initial, limits.save_hard_limit_bytes,
+863:                                         entry_checkpoint.recheck_callback(guard))
+864:         guard.after_save(initial, 'initial_state', lineage_check.sha256_file(initial))
+865:     ckpt_path = origin['checkpoint_path'] if origin else None  # a fresh run passes None explicitly (1357 line 15)
+866:     try:
+867:         run_fit(trainer, model, loader, ckpt_path)
+868:     finally:
+869:         record_gpu_peak(rt, values, events)
+870:     final_name = values['segment'].get('final_checkpoint_name') if short_flow and isinstance(values.get('segment'), dict) else None
+871:     if final_name:  # CL471 gate runs only: the state at the step cap, saved by the trainer like the CL465 pilot's trainer.save_checkpoint
+872:         final = os.path.join(run_dir, final_name)
+873:         guard.before_save('final_state', needed=limits.save_hard_limit_bytes)
+874:         trainer.save_checkpoint(final)
+875:         guard.after_save(final, 'final_state', lineage_check.sha256_file(final))
+876:         events({'kind': 'final_checkpoint', 'path': final, 'sha256': lineage_check.sha256_file(final), 'global_step': trainer.global_step})
+877:     entry_determinism.assert_mode(rt.torch, values['deterministic'], values['benchmark'])
+878:     if formal:
+879:         return _formal_end(values, files, guard, state, events, ctx, lineage_path, run_id, branch_id, root_id, run_dir, max_epochs)
+880:     events({'kind': 'run_end', 'completed_epochs': ctx.completed, 'saved_epochs': ctx.saved_epochs})
+881:     # Last on purpose: nothing more is written after the commit, and COMMITTED is billing, not acceptance of anything inside.
+882:     settlement = guard.backend.settle_success(lineage_check.sha256_file(lineage_path))
+883:     state['settled'] = True
+884:     return {'status': 'finished', 'run_id': run_id, 'branch_id': branch_id, 'root_id': root_id, 'run_dir': run_dir, 'lineage': lineage_path,
+885:             'completed_epochs': ctx.completed, 'settlement': settlement, 'notice': 'finishing a run is not a verified environment'}
+886: 
+887: 
+888: class EarlyReturn(RuntimeError):
+889:     """rev10: the trainer came back before the target with no effective stop request.  Never settled as a success."""
+890: 
+891: 
+892: def terminal_state(ctx, target, start_epoch):
+893:     """finished, controlled_stopped, or the reason it is neither.  Every epoch from the start to the end must have its own complete checkpoint."""
+894:     expected = list(range(start_epoch + 1, ctx.completed + 1))
+895:     if ctx.saved_epochs != expected or (ctx.last_complete or {}).get('epoch') != (ctx.completed if expected else None):
+896:         return None, 'saved epochs %r, last complete %r, completed %d' % (ctx.saved_epochs, ctx.last_complete, ctx.completed)
+897:     accepted = ctx.stop_watch.accepted if ctx.stop_watch is not None else None
+898:     if ctx.completed == target:
+899:         return 'finished', None
+900:     if accepted is not None and accepted['epoch'] == ctx.completed and ctx.completed < target:
+901:         return 'controlled_stopped', None
+902:     if accepted is not None:
+903:         return None, 'an accepted stop at epoch %d, the trainer ended at %d' % (accepted['epoch'], ctx.completed)
+904:     return None, 'the trainer returned at epoch %d of %d without an effective stop request' % (ctx.completed, target)
+905: 
+906: 
+907: def _formal_end(values, files, guard, state, events, ctx, lineage_path, run_id, branch_id, root_id, run_dir, target):
+908:     """Three terminal states.  Only finished and controlled_stopped settle; anything else raises into the failure path (14:23 point 3)."""
+909:     start_epoch = ctx.origin['epoch'] if ctx.origin else 0
+910:     state_name, why = terminal_state(ctx, target, start_epoch)
+911:     if state_name is None:
+912:         raise EarlyReturn(why)
+913:     accepted = ctx.stop_watch.accepted if ctx.stop_watch is not None else None
+914:     record = {'schema': 'cl99-run-end-record-v1', 'terminal_state': state_name, 'target_epochs': target, 'start_epoch': start_epoch,
+915:               'completed_epochs': ctx.completed, 'saved_epochs': ctx.saved_epochs, 'last_complete_checkpoint': ctx.last_complete,
+916:               'controlled_stop': accepted, 'run_id': run_id, 'branch_id': branch_id, 'run_identity': root_id,
+917:               'notice': ('the target epoch was reached' if state_name == 'finished' else
+918:                          'a planned early interruption at a complete epoch boundary: %d of %d epochs, not a finished run; the stop request grants no resume' % (ctx.completed, target)) +
+919:                         '; COMMITTED is ledger billing, not training completion'}
+920:     files.write_new(os.path.join(run_dir, 'run_end_record.json'), json.dumps(record, ensure_ascii=False, indent=1, sort_keys=True).encode('utf-8'))
+921:     events({'kind': 'run_end', 'completed_epochs': ctx.completed, 'saved_epochs': ctx.saved_epochs, 'terminal_state': state_name})
+922:     settlement = guard.backend.settle_success(lineage_check.sha256_file(lineage_path))
+923:     state['settled'] = True
+924:     return {'status': state_name, 'run_id': run_id, 'branch_id': branch_id, 'root_id': root_id, 'run_dir': run_dir, 'lineage': lineage_path,
+925:             'target_epochs': target, 'completed_epochs': ctx.completed, 'last_complete_checkpoint': ctx.last_complete, 'controlled_stop': accepted,
+926:             'settlement': settlement, 'notice': record['notice']}
+927: 
+928: 
+929: def parse_args(argv):
+930:     parser = argparse.ArgumentParser(description='CL v0.94 training entry (candidate)')
+931:     parser.add_argument('--mode', required=True, choices=entry_config.MODES)
+932:     parser.add_argument('--config', required=True)
+933:     parser.add_argument('--config-sha256', required=True)
+934:     parser.add_argument('--test-submode', choices=('train', 'resume', 'segment'))
+935:     parser.add_argument('--resume-checkpoint')
+936:     parser.add_argument('--resume-sha256')
+937:     parser.add_argument('--resume-run-id')
+938:     parser.add_argument('--resume-root-id')
+939:     parser.add_argument('--stop-after', choices=('imports', 'trainer', 'data'))
+940:     return parser.parse_args(argv)
+941: 
+942: 
+943: def _with_settlement(payload, exc):
+944:     settlement = getattr(exc, 'settlement', None)
+945:     return dict(payload, settlement=settlement) if settlement else payload
+946: 
+947: 
+948: def main(argv=None):
+949:     args = parse_args(argv)
+950:     code, payload = 1, {}
+951:     try:
+952:         flow = args.test_submode if args.mode == 'test' else args.mode
+953:         if args.mode == 'test' and not flow:
+954:             raise Refused(EXIT_CONFIG, 'test mode needs --test-submode')
+955:         if args.mode != 'test' and args.test_submode:
+956:             raise Refused(EXIT_CONFIG, '--test-submode is only for test mode')
+957:         supplied = [args.resume_checkpoint, args.resume_sha256, args.resume_run_id, args.resume_root_id]
+958:         if flow == 'resume' and not all(supplied):
+959:             raise Refused(EXIT_RESUME, 'resume needs --resume-checkpoint, --resume-sha256, --resume-run-id and --resume-root-id')
+960:         if flow != 'resume' and any(supplied):
+961:             raise Refused(EXIT_CONFIG, 'resume arguments are only for resume')
+962:         config_sha = sha256_file(args.config)
+963:         if config_sha != args.config_sha256:
+964:             raise Refused(EXIT_CONFIG, 'config SHA %s differs from --config-sha256' % config_sha)
+965:         with open(args.config, encoding='utf-8') as handle:
+966:             doc = json.load(handle)
+967:         imports_only = args.mode == 'segment' and args.stop_after == 'imports'  # 18:11 point 3: only what T1 really uses; T2 onward stays on the full path
+968:         if imports_only:
+969:             values = entry_config.resolve_imports_only(doc)
+970:         else:
+971:             values = entry_config.resolve(doc, args.mode)
+972:             entry_config.check_flow(values, flow, args.mode)
+973:         if args.stop_after and flow != 'segment':
+974:             raise Refused(EXIT_CONFIG, '--stop-after is only for the segment flow')
+975:         # Launcher and environment come before every heavy import; run_inner holds the first one (13:20 point 4).
+976:         launch = {'state': 'not_used: test mode without the launcher'}
+977:         if args.mode != 'test' or STARTUP['launch_record_raw'] is not None:
+978:             launch = entry_env.check_startup(STARTUP, config_sha, values['required_process_env'], args.mode)
+979:         entry_determinism.check_required_env(values['required_process_env'])
+980:         fixture = (doc.get('synthetic_test_values') or {}).get('fixture_budget') if args.mode == 'test' else None
+FILE cl471_wayformer_training/records/codex_status_once_20261128_01.log SHA256 d128e3a6bc12f5fc1656323dec930db9e8b0a971b03fd576f9e854e1378fe282 LINES 1
+1: ROUND {"seq": 1, "probe_sha256_16": "ad0662e95a45e71b", "data": {"alert_lines": 0, "alerted": [], "alerts": [], "blocked": null, "daemon": [365346], "ecc_gpu0": {"corrected": 0, "mode": "Enabled", "uncorrected": 0}, "ecc_gpu1": {"corrected": 0, "mode": "Enabled", "uncorrected": 0}, "exit_line": false, "failed": [], "finished": ["formal-s20261006-v1", "formal-s20261007-v1"], "first1000": ["formal-s20261006-v1", "formal-s20261007-v1", "formal-s20261008-v1"], "gpu_list": ["GPU 0: NVIDIA A100-PCIE-40GB (UUID: GPU-d675772b-2b14-5155-8855-14786b425f58)", "  MIG 7g.40gb     Device  0: (UUID: MIG-1f985427-c4d5-5325-8248-9d6294931ce8)", "GPU 1: NVIDIA A100-PCIE-40GB (UUID: GPU-548f003a-9a75-caeb-c967-b1b0a2eda7fe)"], "hold": false, "home_avail": 35836370944, "identity": {"new_root": "2080:147861444:1000090:40700", "task_dir": "2080:137297921:1000090:40755"}, "interrupted": [], "last": "2026-11-28T09:38:01+0800 status | 2026-11-28T09:38:01+0800 | formal-s20261007-v1 | seed 20261007 | epoch 150 | mean 0.4187 s/step (55150 steps) | loss finite: True |", "log_last_epoch": 1795829881.0, "log_present": true, "loop_error_last": null, "loop_errors": 0, "nonfinite": 0, "ok": ["train-s02-batch-0001-wayformer-full-a2", "train-s02-batch-0002-wayformer-full", "train-s02-batch-0003-wayformer-full", "train-s02-batch-0004-wayformer-full", "train-s02-batch-0005-wayformer-full", "train-s02-batch-0006-wayformer-full", "train-s02-batch-0007-wayformer-full", "train-s02-batch-0008-wayformer-full", "train-s02-batch-0009-wayformer-full", "train-s02-batch-0010-wayformer-full", "train-s02-batch-0011-wayformer-full-a3", "train-s02-batch-0012-wayformer-full", "train-s02-batch-0013-wayformer-full", "train-s02-batch-0014-wayformer-full", "train-s02-batch-0015-wayformer-full", "train-s02-batch-0016-wayformer-full", "train-s02-batch-0017-wayformer-full", "train-s02-batch-0018-wayformer-full", "train-s02-batch-0019-wayformer-full", "train-s02-batch-0020-wayformer-full"], "other_daemons": [], "prepared": true, "repack": 0, "repack_processes": 0, "restart_pending": [], "root_avail": 51038425088, "running": [], "runs": {"formal-s20261006-v1": "finished", "formal-s20261007-v1": "finished", "formal-s20261008-v1": "running"}, "server_epoch": 1795839701.7293808, "state_mtime": 1795839484.2915542, "state_readable": true, "status_lines": 30, "sums": true, "third_started": true, "timing": {"formal-s20261006-v1": {"bytes": 113292789, "dirs": 1, "mtime": 1795822765.0451918}, "formal-s20261007-v1": {"bytes": 113293074, "dirs": 1, "mtime": 1795829276.2649665}, "formal-s20261008-v1": {"bytes": 5361842, "dirs": 1, "mtime": 1795839701.540744}}, "tmp3_avail": 3513669308416, "trainer_processes": 9, "trainers": 1, "verified": ["train-s02-batch-0001-wayformer-full-a2", "train-s02-batch-0002-wayformer-full", "train-s02-batch-0003-wayformer-full", "train-s02-batch-0004-wayformer-full", "train-s02-batch-0005-wayformer-full", "train-s02-batch-0006-wayformer-full", "train-s02-batch-0007-wayformer-full", "train-s02-batch-0008-wayformer-full", "train-s02-batch-0009-wayformer-full", "train-s02-batch-0010-wayformer-full", "train-s02-batch-0011-wayformer-full-a3", "train-s02-batch-0012-wayformer-full", "train-s02-batch-0013-wayformer-full", "train-s02-batch-0014-wayformer-full", "train-s02-batch-0015-wayformer-full", "train-s02-batch-0016-wayformer-full", "train-s02-batch-0017-wayformer-full", "train-s02-batch-0018-wayformer-full", "train-s02-batch-0019-wayformer-full", "train-s02-batch-0020-wayformer-full"]}, "at": "2026-11-28T12:21:41+08:00", "epoch": 1795839701.970126}
+FILE cl471_wayformer_training/remote/ssh142_log/0162_10.2.15.142/stdout.txt SHA256 f7f95e99112b24f0e5fa9157df329699f1556a110aaf5c67f8a1421b94ca6d88 LINES 3
+1: 2026-11-29T21:33:46+08:00
+2: | 2026-11-29T21:08:50+0800 | formal-s20261008-v1 | seed 20261008 | epoch 60 | mean 0.4049 s/step (55150 steps) | loss finite: True |
+3: 60
+FILE cl471_wayformer_training/remote/ssh142_log/0162_10.2.15.142/request.txt SHA256 4708ea626c82bc737fb5e27ff8effb7d8027d59bb1287f82eb9e9cd591b6d21d LINES 1
+1: nvidia-smi -L >/dev/null && date -Iseconds && grep -F '| formal-s20261008-v1 | seed 20261008 |' /tmp3/thsxw_wf/train/STATUS_CL471.md | tail -n 1; grep -cF '"checkpoint_complete"' /tmp3/thsxw_wf/train/formal-s20261008-v1/RUN_LINEAGE.jsonl
+FILE cl471_wayformer_training/remote/ssh142_log/0162_10.2.15.142/meta.json SHA256 fa147564735a3c8e23ea4ada48b1d15410eac73c3df228cee4f971ead3715137 LINES 10
+1: {
+2:  "n": 162,
+3:  "host": "10.2.15.142",
+4:  "start": "2026-11-29T21:33:45+08:00",
+5:  "request_sha256": "4708ea626c82bc737fb5e27ff8effb7d8027d59bb1287f82eb9e9cd591b6d21d",
+6:  "end": "2026-11-29T21:33:46+08:00",
+7:  "rc": 0,
+8:  "stdout_sha256": "f7f95e99112b24f0e5fa9157df329699f1556a110aaf5c67f8a1421b94ca6d88",
+9:  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+10: }
+FILE cl443_wayformer_plan_v0_3/out/WAYFORMER_REPLICATION_PLAN_NUPLAN_v1_0_CANDIDATE_2.md SHA256 405f50ad76e8516c7698a1e8c42f4221807cf4481e0422e272f9b4ee0f99a69e LINES 503
+128: | A13 影响最大五日 | A:243 | 同。按距均值绝对差降序，平手按车日键。五日各自的贡献逐日列出。 | 是 |
+129: | A13 窗数及窗等权均值 | A:244 | 同。保留日等权主估计。 | 是 |
+130: | A13 正收益份额 | A:245 | 同。按日、编号、日期分别统计。 | 是 |
+131: 
+132: 非自车的共同覆盖和停止线照 NE:59–87,118–143：无合格中心、缓存无效、评分掩码不全依序排除不补抽；中心选择允许用资格字段，决策张量仍限历史。有效窗少于 2,400 或任一车日没有有效窗则停。历史文件的 K=14 动作总数不能作 K=31 的硬核对目标，要先按相同 R1 映射以无标签计数重建。结论只及两颗指定种子、该中心抽样和 oracle 层；不一致时把规律限回 ego。〔NE:116–125,145–149〕 两颗均须 batch 128、full store、highest 与确定性，已定的 ego 全输出留存方案不改此约定。逐日分原因列排除、有效窗／录制／日。R1 计数和有效总体两门逐项验收；动作键／账本头或断言不符也停。掩码预读前修复须按版本重测并重封，预读后发现错误停止报告，恢复须另裁、另版并取时间戳。〔NE:55,59–62,72–85,91–116,120–125〕
+133: 
+134: 非自车动作实验在策略报告完成或策略阶段触发停止后开始。两颗限制只用于该实验，B6 基线用三颗正式 checkpoint。〔NE:12,14；A:326–331〕
+135: 
+136: For Wayformer, bind model-specific versions of every frozen program reused by this plan that fixes the AutoBot slot count, slot layout, swap count, L tiers, m or printed English, at the existing pre-read code-freeze points: (i) the cl131 toolkit constants and the modules that import them (`common.py:11–12`, `semantics.py`, `ledger.py`, `scoring.py`, `cache_build.py`, `native_rows.py`) and `s0_readonly_stats.sh`; (ii) the CL152 description, the CL168 transfer wrapper and reader, the CL169 store, and the CL172/CL176 additivity runner, sampler, readers and wrappers; (iii) the CL155, CL158 and CL160 post-hoc scripts and the CL169 wrappers; (iv) the CL137 writeback test and the CL143 T3 script; (v) the CL162 v1.1 policy pipeline and the CL173 label converter; (vi) the CL240/CL244/CL253/CL259/CL290 functions reused by the blind final fit and its entry under F2:23,28,87,102,126; (vii) the CL286 noise production, gates and analysis. Record the implementation and dependency SHA-256 values. Use 32 total slots including the target, 31 non-target slots on replaceable windows, one native row, one deletion per occupied slot, 31L ordered swaps, 31 policy-deletion rows, rank o/31 and rᵢ = 31 + place, 31-slot context means, 992 aligned N1b draws, the Wayformer development L cuts from §3, the m values from §3 and the signed Wayformer English of the signing table. Replace each model-specific AutoBot count assertion, including the 423 underfull windows, the 1,647,996 draws and the fold replaceable counts, by the corresponding Wayformer label-free count recorded before labels. Rebind model-specific digest assertions to the expected SHA-256 values of the corresponding Wayformer artifacts and verify them at the registered stages. Reconcile each input against its own Wayformer ledger and full-precision reference tables. Preserve the frozen action identities, tie and abstention rules, signed gains, aggregation, reporting domains, tolerances and failure branches, including the independent transfer and self checks. Where a frozen text requires the original code unchanged or only wrapped (A7:14, NE:40, P3:5, A6:17, NC:56, A:377), record this binding as a disclosed model substitution that changes no computation other than the listed constants. Rebind the per-seed scoring unlocks of F2:112 to this plan and the Wayformer seeds. Keep the non-ego wrapper threshold as an interface argument under NE:104.
+299: “无标签”只指推导形状、计数或切点时所能用的输入。Δ、偏差表、残差轴及选中的阈值均依赖真实误差；能先固定的是它们的算法。切分、额度、文件身份、门及真实输出适配须先核对。取值有分歧者以第 7 节为准。
+300: 
+301: | 常数或拟合物 | AutoBot → Wayformer 及执行规则 | 取值来源（标签状态） |
+302: |---|---|---|
+303: | 对象预算与原生地图 | AutoBot K=14／总槽 15 → Wayformer 31／32（目标单独计）；地图按正式 Wayformer 配置，range 100、384 条路、每条 30 点。 | 模型配置 CFG:7,32–38；RD:37–39,159。 |
+304: | 动作身份与 N,L | 1–14→1–31，n_occ 为实际占用数；历史合法候选决定 L；正常截断时 L=max(0,N−31)，N>31 才可替换。先删压紧再补最后占用槽；o 升序、候选 ID UTF-8 升序，正最大并列取首，最大≤0 弃权。 | 历史与键，逐窗登记；V:40–45,64；A:92–100；A1:14–17；P:48–52。 |
+305: | 动作数与结构零 | 每窗账本 1 条原生、n_occ 条实际删除、31L 条替换。仅 N>31（L>0）有 31 条策略删除训练行、合法 P_del 及同门均匀均值。满 31 槽但 L=0 仍弃权，该窗对 θ1、θ2 的贡献及策略 Hdel 为 0。全槽参照取所有占用槽。 | 7a 按实际键独立枚举；A:152–166,269–282,361–365；P:42,48,115–120；V:41–45。 |
+306: | rank / ctx | o/31；rᵢ=31+外部距离名次，其余除以 N 的相对名次及 N/100、L/100 不变。外部排名先排锚帧有效候选（距离再 ID 字节），再排无效候选（只按 ID 字节）。候选账本顺序与距离名次分别构造；ctx=31 槽 h 的均值 16 列＋ego 差分速率和路径长。 | 可替换窗决策时历史；P:63–90；F2:23。 |
+307: | G_direct / P_del | 先绑定三颗共用的一份仅历史特征表与日折表，ID 只用于排序与连接。核对各折的日／录制／全窗数，重算 K=31 可替换数；锚帧 ego 无效、必需特征非有限或训练权重和为零即停。每次回归按日→录制→全窗的份量平分本窗动作，在全训练表归一；保存派生种子与训练表摘要。〔P:48–59,84–94,124–135〕111=5+64+18+24；43=3+16+18+6，不随 K 增加。按 K=31 重建列清单和每槽跨 i 逐位相同检查。每次拟合用本系统训练表权重重算标准化和常数掩码（SD<1e−6，截 ±10）；真实收益训练网络，不搬权重。 | 形状由历史列定义，拟合数值由训练支持；P:84–94,124–134。 |
+308: | 原生输出与六模式 | 配置 num_modes=6，仍为 minADE@6。ego 账本留存完整六模态输出（每动作 6×60×5、六模态概率及 Top-1 身份）。原生轨迹 [B,6,T,5]，取前 30 帧 xy，模式概率用原生 logits 经一次 softmax 后的 [B,6]；取首个最高，保留原序，不把 logits 当概率、不二次 softmax。标签前入口只用历史张量，等价核对绕开含真值的 loss 路径。 | CFG:7；OUT:34–35,145–155,160–185；F2:23,28；A1:27；R0121:10,14,18。 |
+309: | F0 / P_diff | F0=36：18 ctx、N/100、L/100、缓存锚点 v₀、各系统自身 15 个 S0 摘要。六概率用存储序，前二差 1，Top-1 在 1/2/3 s 的 xy 共 6，3 s 六终点横纵总体 SD 共 2。P_diff 只取前 20；不同于额外缓存 v₀，也不用后 15 列。 | 本系统无标签 S0、历史；F2:21–24；CC:46–56。 |
+310: | L 三档 | Open 3 已关闭。审查方依负责人“第2、3件事如果你对你的建议有把握的话，那就照办”写定算法。标签前固定同一段代码，先在 AutoBot 可替换 dev 窗的正 L 无标签计数上复现切点 26、52 及三档窗数 837／818／800，任一不符即停止报告，不换算法。本计划未执行该检查。对 Wayformer 相应正 L 按窗等权取 Hyndman–Fan 第 7 型 p=1/3、2/3 分位数；打分前记录未取整的 c₁、c₂。L=0 单列，正档为 (0,c₁]、(c₁,c₂]、(c₂,+∞)，等号入低档，重界时中档为空。无正 L 则列可替换窗 0、正切点及正档未定义。B5、B7 和留出表沿用同一对开发切点。 | A:164,320,347；V:46；R:149,284；R0121:9,18；R1157:7,11,19–20。 |
+311: | 速度与难度 | P3 v₀<0.5、[0.5,5)、≥5 m/s 不变；P10 为训练侧可替换窗窗等权线性十分位，等号入高层；C-med 回退 P3。P_diff 五分位仅留出有限盲分数，实际 J/双系统 J 分位在唯一接标签后；R 的等号归低档。 | 历史锚点速度、模型输出、标签后三类出处不同；F2:29；R:213–217,232。 |
+312: | Δ、m 与训练侧误差 | Δ_WF = 0.01 × 三颗登记的 Wayformer 系统（20261006、20261007、20261008）各自 dev 原生 S0 Top-1 ADE 日等权均值的算术平均，单位 mm。必须在查看任何 Wayformer 策略收益前锁定，比较用全精度，展示用三位小数。依 A7 与 PH3 作模型替换，补充分析主 m 取 Wayformer 20261007 同口径基线的 1%，辅 m 取各自种子的 1%；CL158(c) 两个容差各取本颗对应次指标 S0 日等权均值的 1%。原暴露 T3 的精度参照映射为 Δ_WF；§2.3 已裁定不复现重训层，本模型不计算 T3 半宽或触发追加。Wayformer 自车跨种子 CL168 运行及 N2 包装的 `--m-mm` 均取上述主 m（Wayformer 20261007 同口径基线的 1%），CL168 表 4 第 2 项按此 m 报告；非自车仍按 NE:104 只作接口核对。 | V:54–56；A:73；R:25,95；A7:15–18；PH3:39–49；X:173；Late:12,19；R0121:8,18。 |
+313: | 第一轮拟合与网格 | 按城市的 vehicle-day 哈希轮转五折，未认证层单独保留。P5 网络 LN→64→32→1，SiLU、MSE、目标 /100、两回归臂每步 8192 行、AdamW FP32、无梯度裁剪；T={1000,3000,10000}。阈值原序 +∞，ρ=.01,.02,.05,.10,.15,.25,.35,.50,.75,1（最后为−∞），0。第 7 型，严格 >τ，不打散并列。Umax−U≤1e−6 mm 后低日等权率、小 T、小编号。保留所有重复行；无有限分时全弃权。 | 选择候选不依赖本次标签，T* 与数值 τ 依本系统内层 OOF 收益；P:40,122–168；P2:7–9,26–27。 |
+314: | 第一轮预算与候选数对齐 | B8 的 1、5、10、⌈5%M⌉、⌈10%M⌉、⌈25%M⌉ 以 M=31L；B7 E-add 未抽格按定义截断去重，P8 报告保留六个预算标签。CL155 n={1,2,4,8,16,32}，每窗每 n 无放回抽 n 候选 200 次，全部 31 个 o。固定随机流 [20261113,155,窗口序号,n]；六行的共同支持固定 L≥32；各自支持表仍用 L≥n。噪声 U32 复用固定 L≥32 同支持行。 | A:337–356；P2:20–22；PH:22–29；NC2:9–15；V:71；R0121:9,14,18。 |
+315: | 第二轮岭与门槛 | α={0.1,10,10³,10⁵,10⁷}；κ={0.05,0.1,0.2,0.3,0.5,0.75,1}；λ={0.1,0.2,0.3,0.5,0.7,1,1.5,2}。每组合原 12 门，N6 420 行，S 480 行。先 U 容差 1e−6 mm，再小 κ 或 λ、大 α、低动作率、小编号。空分数时 12 行均 +∞。 | 网格与平手固定；各系统各家族独立选，数值来自本模型；N:52–57；S:73–79；F2:29–35。 |
+316: | 第二轮拟合物 | P10 各层中位轨迹 30×2、九切点、P3 后备、占用标记；同排除集用训练窗交叉校准残差，F0 岭在共同索引顺序的训练行以 float64 计算列均值和总体 SD，仅保留计算值 SD>0 的列；舍弃列的安全除数为 1，每次应用均将其标准化值置零。每个岭独立保存列均值、安全除数、保留掩码、60 维目标均值及 36×60 系数；N6 层轴和幅度、S 独立 α/λ。N6-1se 只改阈值，M1/M2 只继承已选本系统 N6。 | 误差由本系统 dev 授权生成；绝非无标签常数。F2:28–35,41–53；R:58–66,121–125。 |
+317: | P_diff 单独拟合 | 20 列每可替换窗一行，目标 J/100；全窗三级份额先确定，保留后一次归一，无 1/(31L)。每系统只用首份成功封存的拟合，中断按 §5 披露，100s+55，LN→64→32→1、MSE、AdamW lr=.001、8192 行有放回、3000 步，无搜索／裁剪。 | 输入为决策时历史；标准化、掩码与权重为本系统 dev 拟合物。F2:83–91；R:131–133。 |
+318: | 数值门与名义带 | T5 重复前向轨迹≤1e−5 m、分差≤1e−6、Top-1 相同；置换／批次翻转≤1e−3 m 且 Top-1 相同。评估 highest、确定性。概率加权用存储概率，和偏离 1 超过 1e−6 即停。nuPlan F3 两比较各自均值及双侧 95% 上界严格 <0。各读数保留其登记水平与单位。 | 规则固定；本模型重新验收，不以另一模型通过替代。A:79–81,133–143；A1:27；X:122。 |
+319: | 训练预算、运行身份 | nuPlan 100→150 epoch，最后一轮，原生 AdamW eps=1e−4、OneCycleLR max_lr=2e−4，按 epoch 步进，pct_start=.02，div_factor=100，final_div_factor=10。换本模型 checkpoint、配置／缓存／工具／列／账本摘要。数据构建的无标签试跑报告实测显存后、训练启动前锁定 batch、精度及训练主机；workers 等设置见 Open 5；训练精度与评估 highest 分开。 | G2:7–9；V:55–58；RD:48–66；OUT:187–193。 |
+327: | nuPlan 训练及标签前验收 | 逐种子使用固定末 epoch，核对 H5 身份、相同锚点、无标签 S0／动作身份、列与折表、压紧及置换测试。7a 计算 K=31 的逐窗计数和数据依赖常数；依 §3 已裁定的 L 算法及其复现门记录无标签数值。依访问门在 matched 作 F3，再按登记打分、T6、描述、基线 Δ、一次策略运行。7a 分全部、原缓存与补齐窗列 n、零 L 份额、L 中位数／90 分位／最大及满槽名义动作总数；对账原生／删除／替换实际数、未满槽、满槽无候选、N=0、锚帧无效候选、逐日窗数与零 L 覆盖。测速或账本前向前锁确定性测速名单 SHA。固定 H5 样本验收不证明训练与评估 ego 预处理等同。各颗 oracle 描述可按登记查看并记录；三颗全部到齐才选阈值、B* 和冻结策略。真实 Δ 在任何策略收益前确定，显式传给已登记真实标签入口。 | V:55–64,90–96；A:74–86,369–383；P:38–55；P3:3–8；A:145–166,426,438–439；P:38–44 |
+414: | 5　主机与训练设置（Q6） | RULINGS_2026-11-20_2343_wayformer_scope_and_host.md:13–29；WAYFORMER_READINESS.md:21–23,55–66,204–215；RULINGS_2026-11-14_1422_wayformer_timing_seed_host.md:9–13；WAYFORMER_REPLICATION_PLAN_v0_2_DRAFT.md:111；Survey:14–15,105–110；Gate:27–39；Late:14,21,28 | 候选 243 或 139，各为共享单卡 32 GB；CL441 摸底已完成，两机当时空余显存均低于 28.5 GB 的估算，训练主机和排期仍待裁。上游 batch 128 的先验峰值约 28.5 GB；按原设置、协商整卡时段，或以事先固定的无标签资源试验比较 64/128、训练数值精度与共卡条件。数据构建的无标签试跑报告实测显存后、训练启动前，锁定训练主机、批量和精度（吞吐／显存不能用策略收益筛选）。需签实际 train/eval batch、精度与 matmul、workers、累积／更新、OOM/恢复、占卡时段；核定顺序 A 重放或身份映射等 R6 方案、缓存重写／直接写、按已定空间上限执行、限速、dev H5 开训前或训练时建、无验证与保存配置、代码和环境绑定。150 epoch、末轮、原生调度已定。提前在 243 建缓存已裁，见 §5。 |
+FILE cl134_registration_amendment/REGISTRATION_AMENDMENT_STAGE2_v1_0_FROZEN.md SHA256 9bc95cf8b327f73cb0d9077c63e60ef1116cfde286b4c7d3f52ea685de3390fd LINES 513
+135: - 所有评估（最低可用性门、动作账本、打分）统一用 `float32_matmul_precision = highest`，确定性算法开启，`CUBLAS_WORKSPACE_CONFIG=:4096:8`。训练仍是 `medium`。
+136: - 理由 [已核，CL131 B4，epoch 48 中间 checkpoint，数字不作结果]：`medium` 下同一窗口换批内位置差 3.7 cm、打乱非目标槽位差 4.5 cm，S0 在两种精度之间最大差 15.4 cm，与要测的效应同量级；`highest` 下对应为 0.19 mm 与 0.02 mm。
+137: - 两种容差：
+138:   - **T5（同一输入重复前向）**：轨迹最大差 ≤ 1e-5 m，模态分数差 ≤ 1e-6，Top-1 槽位相同（V1.2 原规则不变）。
+139:   - **置换不变性与批次组成翻转**：轨迹最大差 ≤ 1e-3 m 且 Top-1 槽位相同。这两项改变浮点累加顺序，不适用 T5 的容差。
+140:   - 这两种容差的数值来自乙类记录（11-11 约 15:45），用户 11-13 10:52 确认。
+141: - 判读：两项都在容差内 → "AutoBot 在数值精度内对非目标槽位顺序与批次组成不敏感"；任一项超出 → 先查原因，不进入科学判读（并入 v0.70 §4 的不变量门）。结果无论如何都登记。
+142: - 论文中报告任何 ADE 时写明 matmul 精度。
+143: - 账本把批大小绑定进头部，批次不跨窗口；同一窗口内不同动作的 D 带约 1e-4 m 量级以内的数值噪声 [已核，B4 批次翻转实测上界 1.87e-4 m]。
+144: 
+145: ## A5. 7a 的 dev 逐窗登记与 7b-T 测速窗口名单 [已对账，CL135 第 2 步]
+146: 
+147: - 逐窗 N/L/A 没有在训练前产出不是新的偏离：11-03 16:40 已裁定把它调整到正式策略评估／7b 前（A0）。
+148: - 登记的 7a 工具链 `cl78_window_counts_v2.py`（c5a099e5）加 `seven_a_tools.py`（b895a371）已在 dev 的 2,915 个窗口上运行，与 CL131 的 `LW_WINDOWS.csv` **逐窗一致**；它自己抽出的测速名单与按 V1.2 §4.3 规则生成的名单逐行相同。A6 的数字据此成为登记值。
+149: - 测速名单 SHA 以 CL135 报告为准（前缀 01b3d9c8），在任何测速或账本前向之前写定。
+150: - 偏离登记：V1.2 §4.3 写"测速抽样名单在训练前哈希"；名单依赖逐窗 L_w，随逐窗统计一起后移到了训练之后、任何前向之前。规则是确定性的，只用 L_w 与窗口 ID。
+151: 
+FILE cl779_wayformer_amendment_03_packing/AMENDMENT_03_WAYFORMER_NUPLAN_v1_0_DRAFT_r10.md SHA256 6dd9cd9f6bf709eb7411301db7fde4d92d42d2dcf8dc5e0c465da15dfd3cf301 LINES 95
+1: # Wayformer nuPlan secondary replication plan | Amendment 03 (draft r10, not registered): evaluation packing
+2: 
+3: Apply this amendment together with the frozen v1.0 plan from registration push 57 (SHA-256 405f50ad76e8516c7698a1e8c42f4221807cf4481e0422e272f9b4ee0f99a69e) and Amendment 01 (SHA-256 756e5335b1564ba310a140b7e929b4215e99ac495313c93bc7ecd18902d0a1df). Amendment 02 (the cross-model theta reading) is a separate subject; neither amendment depends on the other. The sections below are the complete normative delta of this amendment. Authority to access labels or run experiments follows the existing site procedures.
+4: 
+5: ## 1. What is changed
+6: 
+7: 1. **Evaluation batch (v1.0, line 414).** The plan lists the actual evaluation batch among the settings still to be signed. This amendment fixes it. Within each window, the actions of the formal ledger are forwarded in ledger order in consecutive groups of exactly 128 actions; the last group of the window holds the remaining 1 to 128 actions. No group crosses a window, no group is empty, and no companion rows are added.
+8: 2. **Certificate ledger (new).** For each seed, every action of the formal ledger is also forwarded alone (one action per forward pass), with the same checkpoint, inputs, numerical precision and deterministic settings, keeping the complete six-mode output in the same form as the formal ledger (v1.0, line 308). This is the single-sample certificate ledger. It replaces the formal ledger in no reading. It is used to bound how far the readings of section 5 can move between the two packings, and it is scored in the same registered development label access as the formal ledger, after the formal outputs are written, to compute each registered first-round reading under the second packing (section 5A).
+9: 3. **Changed-batch criterion (v1.0, lines 318 and 500; B10, line 72), for packing comparisons.** A packing comparison is any registered comparison of the same actions forwarded under two packings: the formal ledger against the certificate ledger (section 1 item 2), and the B10 changed-batch test. The coordinate line is unchanged: a six-mode first-30-frame coordinate difference above 1 mm between the two passes means the comparison does not enter scientific reading until the cause is found; above 0.1 mm requires investigation before freeze. For packing comparisons, the words "with identical Top-1" are replaced by section 3. Repeat forwards, the fixed permutation control of B10 and the map-order control of Amendment 01 keep their original Top-1 identity requirement.
+10: 4. **Noise controls (v1.0, line 276) are unchanged.** They follow the batching of the seed's formal ledger. Their readings are outside section 5.
+11: 
+12: ## 2. Integrity and per-action difference
+13: 
+14: 1. **Integrity (both passes of every packing comparison, every action).** Keys, window, action identity and type, slot and candidate index are identical between the two passes; the six probabilities are finite and sum to one within the registered 1e-6; modes are compared index by index; the stored Top-1 equals the first maximum recomputed from the stored probabilities. Any failure stops that comparison for that seed.
+15: 2. **Per-action difference.** For each action a, e(a) is the mean over the 30 scoring frames of the Euclidean distance between the Top-1 trajectory of the formal ledger and the Top-1 trajectory of the certificate ledger, in millimetres, with Top-1 chosen in each ledger by the first highest mode probability (v1.0, line 308). When the two Top-1 indices differ, e(a) is computed from the two selected trajectories.
+16: 3. **Six-mode difference.** For each action a, e6(a) is the largest, over the six mode indices, of the 30-frame mean Euclidean distance between the same-index trajectories of the two ledgers, in millimetres.
+17: 
+18: ## 3. Top-1 changes in packing comparisons
+19: 
+20: For each packing comparison, the reference pass is the formal ledger and the comparison pass is the other packing. Every action whose Top-1 index differs between the two passes is counted for that comparison, reported with its top-two probability margin in each pass and the largest absolute difference of its six mode probabilities. A Top-1 change does not by itself fail the comparison. A change for which the reference margin exceeds twice that largest difference cannot arise from consistent data (if Top-1 moves from mode i to mode j, the reference margin is at most |p_i − p'_i| + |p_j − p'_j|); it is an integrity failure under section 2.1. For the formal-versus-certificate comparison, the changed actions enter e(a) and every bound of sections 4 and 5; the certificate and the bounds use this comparison only.
+21: 
+22: ## 4. Best-action certificate
+24: Gains are taken from the stored scoring of the formal ledger, on the registered scoring support. For each scorable window with at least one legal replacement, let a* be the replacement with the largest gain (ties as registered). The window's best action is certified as identical under both packings when, for every other replacement b, the gain of a* exceeds the gain of b by more than e(a*) + e(b), and the gain of a* exceeds e(S0) + e(a*), where S0 is the original input. A window whose stored best is to abstain (no replacement with positive gain) is certified when every replacement b has a gain below −(e(S0) + e(b)). Report per system the number of certified windows, the number of scorable windows with at least one replacement, the number of windows with no replacement (structural, outside the denominator), and the day-weighted certified share; for the remaining windows report the number of competitors within the bound. Where both ledgers are scored (section 5A), the per-window best action of each ledger (a replacement or abstention, with the registered tie order) is also recorded, and a certified window whose two best actions differ is an integrity hold under section 5A item 7. Where the certificate-ledger scores are unavailable, a window enters the certified count only when the rigorous enclosure of section 6 (axis 1), built from the enclosed action losses, satisfies every strict inequality above, including the comparison with abstention; otherwise it stays in the denominator and outside the count. The same validated status governs the certified-source branch of the transfer bound in section 5 item 3.
+25: 
+26: ## 5. Bounds on the readings
+68: The integrity checks of section 2.1, the coordinate line of section 1 item 3 and an integrity hold under section 5A item 7 take precedence: if any of them fails for a seed, nothing below is published for that seed until the cause is found. Axis 0 is the published statement wherever the exact comparison is available; axis 1 replaces it only where it is not.
+69: 
+70: **Axis 1, the a-priori bound, written only for a covered reading of section 5.1 whose exact comparison (axis 0) is unavailable.** Its numbers are rigorous enclosures: b, S and the ranges are computed in interval arithmetic with outward rounding from the label-free e (recomputed from the stored trajectories) and the stored registered values widened by their recorded error radii; positivity is proved for the original and every required resample before any division; the lower and upper order statistics are taken; a transfer reading encloses every feasible source branch. The printed b and ranges are the upper and outer ends of these enclosures. If any required radius or enclosure is unavailable, or a denominator enclosure contains zero, the reading is "undetermined" and no axis-1 sentence is written.
+71: 
+72: 
+73: | Status | The paper may write | The paper may not write |
+74: |---|---|---|
+75: | Certified unchanged, class (d) | "The point estimate of this reading differs between the formal batched forward and the per-action single-sample forward by at most b, and its band ends lie within the reported ranges, with the fitted policies' choices and Delta fixed; its position and the position of each band end relative to [the registered thresholds for this quantity] are the same under both packings." | "Not affected by any batching" (two packings were compared); "no directional bias". |
+76: | Certified unchanged on the point, classes (a) and (b) | "The point estimate of this reading differs between the two packings by at most b, with the fitted policies' choices and Delta fixed, and its position relative to [the registered thresholds] is the same under both"; in class (b) also the band's registered unavailability and reason. | Any statement about band ends. |
+77: | The bound does not establish invariance | "The bound does not establish that this reading is unchanged by packing", with b and the ranges. | "This reading depends on packing" (an envelope crossing a threshold is not an observed change); the exact comparison of section 5A decides. |
+78: | Existence not certified, band artefact missing, or reproduction failed | The status and its cause. | Any statement of invariance for that reading. |
+79: 
+80: **Axis 0, exact comparison (section 5A), each covered reading:** when every applicable registered comparison is defined and takes the same value under both packings: "On the formal support, with the fitted policies' choices, memberships and Delta fixed, this reading takes [values] under the formal batched forward and the per-action single-sample forward; its position relative to [the registered thresholds] is the same." When a comparison differs: "On the formal support, with the fitted policies' choices, memberships and Delta fixed, this reading depends on packing: [both values and positions]; the formal batched value is the registered reading." For a covered reading with no applicable registered comparison, the defined numerical pair and its difference are reported without a position sentence. Neither sentence says "not affected by any batching". Where the exact comparison is available, axis 0 is published and axis 1 is not.
+81: 
+82: **Axis 2, best actions.** Where both ledgers are scored: the number of scorable windows whose recorded best actions are identical in the two ledgers, with its denominators and the day-weighted share ("the best action is identical under both packings in X of N scorable windows"); the certified count is reported beside it as the a-priori statement. Where the certificate-ledger scores are unavailable: the enclosure-validated certified count with its denominators and the day-weighted share, stated as a lower bound ("the best action is certified identical under both packings in at least X of N scorable windows"). No threshold is set on this share. A sensitivity analysis on certified windows only, if reported, names its new support and does not replace the registered full-population reading.
+83: 
+FILE cl779_wayformer_amendment_03_packing/SIGNATURE_2026-11-30_0129_WAYFORMER_AMENDMENT03_r10.md SHA256 f2dd26e597e79203137666ad1dbd42e22b918b61ef6ba938b73c63de90e7b39d LINES 38
+1: # 签字记录：Wayformer 修订 03 r10 与设计页 r10（负责人 01:29）
+2: 
+3: Tier 3 - if this is wrong, the registered packing clauses are not the bytes the owner signed; recovered by the digest check below before the first Wayformer ledger is built.
+4: Action: none
+5: Written 2026-11-30 01:30 by the CL779 reviewer. The signature is recorded here, outside the files it binds.
+6: 
+7: ## 1 负责人原话
+8: 
+9: "签字：Wayformer 修订 03 r10 与设计页 r10，按以下精确字节；MTR 条款 r5 不签，随 MTR 设计页 r10 签。"
+10: 
+11: ## 2 签字所绑的字节
+12: 
+13: - 修订 03 r10 [C01]，与 v1.0（405f50ad…）、修订 01（756e5335…）一起适用（见修订第 3 行）。
+14: - 设计页 r10 [C02]。
+15: - 签字时连同签下的审查方选择（签字请求 [C04] 第 2 节，以及 01:21 裁定记录 [C05]）：正式账本窗口内满 128 个一组，末组为余数（审查方的选择）；r4 第 7 节第 2、3、4 条留到 7b；WOMD 不在本修订内；事先界只覆盖第 5.1 节九项读数；三轴发表口径；误差半径失败的处理按 r10 第 5A 节第 2 条。
+16: - 不在签字范围内：MTR 条款 r5 [C06]，仍是草稿，随 MTR 设计页 r10 签。
+17: 
+18: ## 3 签字前的核对（项、来源、结果）
+19: 
+20: | # | 项 | 来源 | 结果 |
+21: |---|---|---|---|
+22: | 1 | 两份文件盘上摘要等于负责人所写 | [C01][C02] | 成立（01:29 重算） |
+23: | 2 | r9 到 r10 只有两处差异：标题、第 5A 节第 2 条 | diff；CONFIRM9 [C03] 第 5 行 | 成立 |
+24: | 3 | 复审结论 CONFIRMED，无 MUST | [C03] 第 1、7 行 | 成立 |
+25: 
+26: ## 4 之后
+27: 
+28: - 执行方实现规格（下一份交付）要绑定 [C01] 的摘要；规格须写明误差半径怎么推导、记录逐窗最佳动作 ID、半径的独立回执。
+29: - MTR 设计页 r10 并入条款 r5（届时改成绑定 [C01]），并核对概率加权 ADE 用 64 路概率是否与 MTR r9 登记的口径一致。
+30: 
+FILE cl704_wayformer_line_roadmap/ROADMAP_WAYFORMER_NUPLAN_LINE_20261128.md SHA256 824c95b38ac76dbaa0b428a8b33666d6f4abed519f72ad2226d356d94032ea9e LINES 70
+9: ## 一 现在在哪
+10: 
+11: | 项 | 状态 | 出处 |
+12: |---|---|---|
+13: | 计划冻结并对外登记时间戳 | 没查（记忆里是已登记，本轮没有重读回执） | 计划第 5 节首行的要求 [W02] |
+14: | 训练输入 20 批 | 没查（台账 11-23 记为已收尾） | 台账 |
+15: | 种子 20261006、20261007 的训练 | 执行方读数：进程 11-28 11:50 已不在 142；是正常训完还是中途停的，没有核 | 台账 11-28 12:05 条 |
+16: | 种子 20261008 的训练 | 执行方读数：约 07:47 起训，11:39 的最新完整检查点编号 006，外推约 12 月 1 日结束 | 同上 |
+17: | 开发集的 31 槽输入、31 槽版的账本与分析工具 | 没查 | 台账 11-21 记过原有七组冻结程序把槽数写死为 14 |
+18: 
+19: ## 二 计划里的路线（按先后）
+20: 
+21: 1. **两颗已停的种子：确认终态。** 终态记录、轮数、末轮检查点及其摘要。计划取固定的末轮 [W03]。原训练输入在 142 与 243 都留到三颗训完（11-21 的训练设置裁定）。
+22: 2. **标签前验收，逐颗做 [W03]。** 核训练输入身份、相同锚点、无标签的原始输入与动作身份、列与折表、压紧与置换测试；按 31 槽算逐窗计数与数据依赖常数；复现候选数三档的切点算法；账本前向之前锁定测速名单的摘要。
+23: 3. **评估装批签字。** 计划把实际评估批大小列为待签 [W04]。11-28 的裁定是 Wayformer 的单样本前向吞吐与 MTR 的一并测，读数回来再定装批；这一步排在账本前向之前。
+24: 4. **无标签账本前向，三颗各一份。** 完整六模态输出。装批定了才能做。
+25: 5. **开发集第一轮读数。** 照访问门在匹配子集做 F3，再按登记打分、T6、描述、基线 Δ、一次策略运行 [W03]。两条先后要守：
+26:    - Δ 取三颗种子开发集原生误差均值的平均的 1%，要在看任何策略收益之前锁定 [W05]。**所以策略阶段要等第三颗种子。**
+27:    - 各颗的事后收益空间描述可以按登记先看并记录；三颗全部到齐才选阈值、基线与冻结策略 [W06]。
+28: 6. **开发阶段的策略拟合 [W07]。** 五折嵌套；策略接触真实标签之前，先用合成输入走通特征、训练、选择、报告全流程，并冻结入口、分析代码与列哈希。
+29: 7. **噪声对照（开发集）[W08]。** 三颗都做：单对象平移四个幅度、全对象平移四个幅度、重测两个幅度、扰动目标一支、全部零幅核对、正幅封存。零幅一支与原账本的装批要一致 [W09]。
+30: 8. **暴露 [W10]。** 历史普查、四项标志、两种命中键。不做重训、安慰剂与 T3。
+31: 9. **全开发集盲终拟合 [W11]。** 真实拟合之前先在替身标签上启动两次、两次输出摘要逐位相同 [W12]；中断与重启照已裁的五个条件。
+32: 10. **留出集 [W13]。** 十三项回执齐备、负责人批准之后，才在一台机器上构建同一批 243 段录制；无标签前向；先封存动作、参照、难度分等，之后接标签，只接一次。批准之前不列、不读确认集。
+33: 
+34: ## 三 11-28 新加的、与这条线有关的
+35: 
+36: | 新增 | 对这条线的要求 | 状态 |
+37: |---|---|---|
+38: | 跨模型 θ 读法的修订（修订 02） | 要在首个正式 Wayformer 标签之前对外登记；负责人 10:51 原话“Wayformer 的开发集打分等修订登记完再做” | 草稿已写、待 GPT 一侧复审与负责人对确切字节签字（另一个审查会话的读数） |
+39: | 单样本前向吞吐 | 与 MTR 的试训一并测；见第二节第 3 步 | 试训派发还没写，等 243 那一批的检查结果 |
+40: | 位置方向性检查 | 对象是 AutoBot，排在 AutoBot 留出集揭示之前；结果也用来定 Wayformer 的装批 | 派发还没写 |
+41: | “加强跨模型结论”与植入信号的设计 | 另一个审查会话 11:39 之后的工作，目录 cl698 至 cl703；我没有读 | 没查 |
+42: 
+43: ## 四 不在这份计划里、但别漏的
+44: 

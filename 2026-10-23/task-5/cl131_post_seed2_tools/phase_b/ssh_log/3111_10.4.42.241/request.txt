@@ -1,0 +1,25 @@
+nvidia-smi --query-gpu=index,memory.used,memory.free --format=csv,noheader
+# CL739: stage 0 on the real label-free input (object IDs from cache_v2; PUSH63_DONE verified locally).
+# Reads no gain.  Writes only R/inputs/PUSH63_DONE.md and the new directory R/runs/stage0_real.
+date -Iseconds
+R=/home/thsxw/cl131/planted_signal_cl739
+F=/home/thsxw/cl131/policy_pipeline_v1_0/features
+PY=/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python
+test -e $R/runs/stage0_real && { echo "STOP: stage0_real exists"; exit 3; }
+test -e $R/inputs/PUSH63_DONE.md && { echo "STOP: gate copy exists"; exit 3; }
+echo 'IyBQVVNINjNfRE9ORe+8muesrCA2MyDmrKHmjqjpgIHlt7LmoLjlrp7vvIjooaXlhYXor7TmmI4gMDYg5Ya757uT54mI5LiO56ys5LqM5peP5Y+v6KGM5oCn5o6o5a+8IHYxLjIg5bey5Y+W5b6X5aSW6YOo5pe26Ze05oiz77yJCgrnuqfliKsgMSAtIOWGmemUmeeahOS7o+S7t+aYr+mYtuautSAwIOWcqOinhOWImeWFrOW8gOS5i+WJjeWwseWcqOecn+WunuaXoOagh+etvui+k+WFpeS4iueul+WHuuabv+i6q+S/neaMgeeOh++8m+aBouWkjemAlOW+hOaYr+acrOiusOW9lemAkOmhueWvueeFp+WuoeafpeaWueWcqOiuvuWkh+S4iuWBmueahOWFi+mahuaguOWvue+8jOmYtuautSAwIOacrOi6q+aXoOagh+etvuOAgeWPr+mHjeeul+OAggpBY3Rpb246IG5vbmUK5YaZ5LqOIDIwMjYtMTEtMjggMjI6MDHvvIzlrqHmn6XmlrnvvIjor7vkuqTmjqUgQ0w3NDQgW0MwMV0g5ZCO55qE5a6h5p+l5Lya6K+d77yJ77yMc2tpbGxzIOWPkeW4gyBgVDVcY2w2MzVfc2tpbGxzX3JlbGVhc2VfYWN0aXZlYOOAgui/meaYryBDTDczOSByMiDnrKwgMyDoioLnrKwgNSDmnaHmiYDopoHnmoTorrDlvZUgW0MwMl3jgIIKCiMjIOaguOWvue+8iOWuoeafpeaWueWcqOiuvuWkh+S4iuWBmu+8jOS4jeWPqueci+WbnuaKpe+8iQoKLSDmjqjpgIHlm57miqUgW0MwM13vvJrmj5DkuqQgYDFjOGY3YzYwMjIzNTBiNmUwZGJhMjFjZTNjZjkxYjNmNjY5Njg3NDJg77yMR2l0IOaPkOS6pOaXtumXtCAyMDI2LTExLTI4IDIxOjUxOjU1ICswODowMO+8jOi/nOerryBtYWluIOS7jiA0ODFhMzU0IOabtOaWsOWIsCAxYzhmN2M2IFtDMDRd44CCCi0g5paw5YWL6ZqGIGBUNVxjbDc0MV9ydWxpbmdzXzIxMTFfZnJlZXplX2FkZGVuZHVtMDZfcHVzaDYzXHZlcmlmeWAg6YeM77yMYGdpdCByZXYtcGFyc2UgSEVBRGAg5LiOIGBvcmlnaW4vbWFpbmAg6YO95piv5LiK6Z2i55qE5ZOI5biM77ybYHB1c2g2M18yMDI2LTExLTI4L1NIQTI1NlNVTVNfcHVzaDYzLnR4dGAg5pGY6KaB5LiO5rS+5Y+R57uR5a6a55qE5riF5Y2V55u45ZCMIFtDMDVd77yMYHNoYTI1NnN1bSAtY2AgOC84IE9L44CCCi0g5YWL6ZqG6YeM55qE5Lik5Lu95paH5Lu25Y2z5Ya757uT54mI77ya6KGl5YWF6K+05piOIDA2IFtDMDZd44CB5o6o5a+8IHYxLjIgW0MwN13jgIIKCiMjIOWQq+S5iQoKLSDpmLbmrrUgMCDnjrDlnKjlj6/ku6XlnKjnnJ/lrp7ml6DmoIfnrb7ovpPlhaXkuIrnrpfmm7/ouqvkv53mjIHnjofvvIhDTDczOSByMiDnrKwgMyDoioLnrKwgNSDmnaHvvInjgIIKLSDov5nkuI3mmK/op6PplIHvvJrmtL7nlJ/lhaXlj6Pku43opoHnrKwgNyDoioLnmoTmlrDop6PplIHvvIzooaXlhYUgMDcg6KeB5Y+m5LiA5Lu96K6w5b2V44CCCgpgYGBjbGFpbXMKQzAxIHwgc2hhIHwgVDVcY2w3NDRfaGFuZG9mZl9wbGFudGVkX3NpZ25hbF9hZnRlcl9wdXNoNjNfcmV2aWV3XEhBTkRPRkZfQ0w3NDRfUExBTlRFRF9TSUdOQUxfQUZURVJfUFVTSDYzX1JFVklFV19yMi5tZCB8IDQwYTM1OTkxMWJiNTBkZGVjMmI1OTE3MzljNDczMjMwOTE0YjVjYTEwYjkwYWEyOGIxMDAzMjg1ZDY1NmI4NTYKQzAyIHwgbGluZSB8IFQ1XGNsNzM5X3YxXzNfYW5kX3N0YWdlMF9kaXNwYXRjaFxQUk9NUFRfQ0w3MzlfdjFfM19hbmRfc3RhZ2UwX3IyLm1kIHwgNDAgfCBjb250YWlucyAiUFVTSDYzX0RPTkUubWQiCkMwMyB8IHNoYSB8IFQ1XGNsNzQxX3J1bGluZ3NfMjExMV9mcmVlemVfYWRkZW5kdW0wNl9wdXNoNjNcUkVQT1JUX0NMNzQyX1BVU0g2My5tZCB8IDY3ODM0ZmYwNzJkMDk3YzQ4NWZkZTU0MjgwYmZjZGUyMmNjOGU1M2VkODU1NmI1ZDBlZWJlY2MwOWUwZDU3NWIKQzA0IHwgbGluZSB8IFQ1XGNsNzQxX3J1bGluZ3NfMjExMV9mcmVlemVfYWRkZW5kdW0wNl9wdXNoNjNcUkVQT1JUX0NMNzQyX1BVU0g2My5tZCB8IDI5IHwgY29udGFpbnMgIjQ4MWEzNTQuLjFjOGY3YzYgIEhFQUQgLT4gbWFpbiIKQzA1IHwgc2hhIHwgVDVcY2w3NDFfcnVsaW5nc18yMTExX2ZyZWV6ZV9hZGRlbmR1bTA2X3B1c2g2M1x2ZXJpZnlccHVzaDYzXzIwMjYtMTEtMjhcU0hBMjU2U1VNU19wdXNoNjMudHh0IHwgMDZjMDU0YzFkOTI0ZDM0ZDVjMGIzOWJmMmYzMWFlMmY2YmY2ZGQ4MWY1MWFmNGJkMWVmN2EyYWQ5MWE2NTU0ZQpDMDYgfCBzaGEgfCBUNVxjbDc0MV9ydWxpbmdzXzIxMTFfZnJlZXplX2FkZGVuZHVtMDZfcHVzaDYzXHZlcmlmeVxwdXNoNjNfMjAyNi0xMS0yOFxwb2xpY3lfYWRkZW5kdW0wNlxQT0xJQ1lfU1RBR0VfUkVHSVNUUkFUSU9OX3YxXzBfQURERU5EVU1fMDYubWQgfCA4NjZkZGVhODMwYjI3MWNiYzVhZTEwMDNkZDg3ZWIxMDVhYWJhMmUxYWMxY2FkNjFlMTZkYWUwOTUxNDRhMWRjCkMwNyB8IHNoYSB8IFQ1XGNsNzQxX3J1bGluZ3NfMjExMV9mcmVlemVfYWRkZW5kdW0wNl9wdXNoNjNcdmVyaWZ5XHB1c2g2M18yMDI2LTExLTI4XHBsYW50ZWRfc2lnbmFsXERFUklWQVRJT05fRkFNSUxZMl9GRUFTSUJJTElUWV92MV8yLm1kIHwgYWI5MjhlMzc4YWEyYjFhYTk4OWM3YTk5NDA5NTU1YzFlZTc5MGU0YzQ3MGUxNGJmOGZmY2FkMjgyMTNhNjA5YwpgYGAK' | base64 -d > $R/inputs/PUSH63_DONE.md
+G=$(sha256sum $R/inputs/PUSH63_DONE.md | cut -c1-64); echo "gate_sha=$G"
+[ "$G" = "d2efe6e5a7087a034636d54ad540877dfe372252de13fd432be4c1554463a2bd" ] || { echo "STOP: gate SHA"; exit 4; }
+sha256sum $R/inputs/object_ids_cache.json $R/code/cl162/stage0.py $R/code/cl162/planted.py $F/MANIFEST.json
+cd $R/code && /usr/bin/time -v -o $R/logs/stage0_real.time nice -n 19 $PY -B -m cl162.stage0 --features $F --object-ids $R/inputs/object_ids_cache.json --out $R/runs/stage0_real --draws 19 --retention-gate $R/inputs/PUSH63_DONE.md --retention-gate-sha $G < /dev/null > $R/logs/stage0_real.stdout 2> $R/logs/stage0_real.stderr
+echo "stage0_real_rc=$?"
+tail -3 $R/logs/stage0_real.stderr
+grep -E "Elapsed|Maximum resident" $R/logs/stage0_real.time
+ls -la $R/runs/stage0_real
+sha256sum $R/runs/stage0_real/*
+echo "--- base64 of stage0.json"
+base64 -w0 $R/runs/stage0_real/stage0.json; echo
+echo "--- base64 of overlap_pairs.csv.gz"
+gzip -c -n $R/runs/stage0_real/overlap_pairs.csv | base64 -w0; echo
+date -Iseconds
+echo === end

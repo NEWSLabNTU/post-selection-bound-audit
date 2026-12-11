@@ -1,0 +1,1132 @@
+cl286_noise_controls_execution\amendment04_revision09_candidate_r1\amendment04\cl286_truth.py
+   1  """Authenticated CPU truth-stage entry. A subsequent, separately dispatched run supplies the two pinned digests."""
+   2  import argparse
+   3  import base64
+   4  import contextlib
+   5  import hashlib
+   6  import json
+   7  import math
+   8  import multiprocessing
+   9  import os
+  10  import re
+  11  import shlex
+  12  import shutil
+  13  import subprocess
+  14  import sys
+  15  import threading
+  16  import time
+  17  import uuid
+  18  from pathlib import Path
+  19  
+  20  import cl286_analysis as AN
+  21  from cl286_roles import Roles
+  22  from cl286_runtime import (Access, authenticated, checked, csv_rows, digest, load, now, resolved, save_new, write_json)
+  23  
+  24  
+  25  def document_bytes(value):
+  26      return (json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2) + '\n').encode('utf-8')
+  27  
+  28  
+  29  def atomic_bytes(path, body, replace=False):
+  30      """Durable publication; an immutable receipt/ack may only be repeated byte-for-byte."""
+  31      path = Path(path)
+  32      path.parent.mkdir(parents=True, exist_ok=True)
+  33      temporary = path.with_name('.' + path.name + '.' + uuid.uuid4().hex + '.tmp')
+  34      try:
+  35          with temporary.open('xb') as stream:
+  36              stream.write(body)
+  37              stream.flush()
+  38              os.fsync(stream.fileno())
+  39          if replace:
+  40              os.replace(temporary, path)
+  41          else:
+  42              try:
+  43                  os.link(temporary, path)
+  44              except FileExistsError:
+  45                  if path.read_bytes() != body:
+  46                      raise ValueError('conflicting durable record: ' + str(path))
+  47          descriptor = os.open(str(path.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+  48          try:
+  49              os.fsync(descriptor)
+  50          finally:
+  51              os.close(descriptor)
+  52      finally:
+  53          if temporary.exists():
+  54              temporary.unlink()
+  55      return hashlib.sha256(body).hexdigest()
+  56  
+  57  
+  58  def atomic_record(path, value, replace=False):
+  59      return atomic_bytes(path, document_bytes(value), replace)
+  60  
+  61  
+  62  def optional_record(path):
+  63      try:
+  64          return load(path)
+  65      except FileNotFoundError:
+  66          return None
+  67  
+  68  
+  69  def replace_report(path, body):
+  70      path = Path(path)
+  71      if path.exists():
+  72          prior = path.read_bytes()
+  73          atomic_bytes(path.parent / 'report_history' / (path.stem + '.' + hashlib.sha256(prior).hexdigest() + path.suffix), prior)
+  74      atomic_bytes(path, body.encode('utf-8'), replace=True)
+  75  
+  76  
+  77  
+  78  
+  79  def persist_role_result(directory, role, result, cfg, auth, synthetic_root=None):
+  80      """The existing reduced scalar IPC goes only into the bound DATA area."""
+  81      rows = []
+  82      if result is not None:
+  83          fields = {'P', 'mean', 'worst', 'P32', 'n', 'window_id', 'vehicle_day', 'recording_id', 'L_w', 'H'}
+  84          for (method, index), values in result.items():
+  85              if method not in AN.METHODS or type(index) is not int or any(set(v) != fields for v in values):
+  86                  raise ValueError('invalid scalar-only continuation payload')
+  87              rows.append(dict(method=method, index=index, values=values))
+  88      root = Path(cfg['paths']['data']).resolve()
+  89      if synthetic_root is not None:
+  90          attempt = Path(directory)
+  91          work = Path(cfg['launch']['work']).resolve()
+  92          root = Path(synthetic_root)
+  93          relative = attempt.resolve().relative_to(work / 'preflight_runs')
+  94          if (attempt != attempt.resolve() or root != attempt or
+  95                  len(relative.parts) != 4 or relative.parts[1] != 'h_attempts' or
+  96                  relative.parts[3] != 'rehearsal' or
+  97                  any(p.is_symlink() for p in (attempt, *attempt.parents)) or
+  98                  not (attempt / 'SYNTHETIC_NOT_RESULTS.txt').is_file()):
+  99              raise ValueError('synthetic continuation must use the current preflight attempt')
+ 100      token = hashlib.sha256(document_bytes(dict(directory=str(Path(directory).resolve()), freeze=auth[1], binding=auth[3]))).hexdigest()
+ 101      target = root / 'continuation' / token / (role + '.result.json')
+ 102      if not target.resolve().is_relative_to(root) or any(p.is_symlink() for p in (root/'continuation', target.parent, target)):
+ 103          raise ValueError('continuation destination outside bound DATA')
+ 104      if shutil.disk_usage(root).free < cfg['free_bytes']:
+ 105          raise ValueError('insufficient DATA continuation capacity')
+ 106      value = dict(schema=1, role=role, rows=rows, is_none=result is None)
+ 107      digest_value = atomic_record(target, value)
+ 108      atomic_record(Path(directory)/(role+'.result.json'), dict(path=str(target), sha256=digest_value,
+ 109                    freeze_sha256=auth[1], bindings_sha256=auth[3], role=role))
+ 110      return digest_value
+ 111  
+ 112  
+ 113  
+ 114  
+ 115  def recover_role_result(directory, receipt, cfg, auth):
+ 116      reference = load(Path(directory) / (receipt['role'] + '.result.json'))
+ 117      if (reference['role'], reference['freeze_sha256'], reference['bindings_sha256'], reference['sha256']) != (
+ 118              receipt['role'], receipt['freeze_sha256'], receipt['source_sha256'], receipt['resume_result_sha256']):
+ 119          raise ValueError('continuation reference identity mismatch')
+ 120      root = Path(cfg['paths']['data']).resolve()
+ 121      token = hashlib.sha256(document_bytes(dict(directory=str(Path(directory).resolve()), freeze=auth[1], binding=auth[3]))).hexdigest()
+ 122      expected = root / 'continuation' / token / (receipt['role'] + '.result.json')
+ 123      if Path(reference['path']) != expected or expected.resolve() != expected:
+ 124          raise ValueError('continuation payload outside bound DATA identity')
+ 125      value = load(checked(reference['path'], reference['sha256']))
+ 126      if value['schema'] != 1 or value['role'] != receipt['role']:
+ 127          raise ValueError('continuation payload identity mismatch')
+ 128      return None if value['is_none'] else {(r['method'], r['index']): r['values'] for r in value['rows']}
+ 129  
+ 130  
+ 131  
+ 132  
+ 133  def process_identity(pid, include_command=True):
+ 134      """Collect basic stat/UID first; optional restricted metadata never erases that identity."""
+ 135      identity = dict(pid=int(pid))
+ 136      try:
+ 137          identity['uid'] = Path('/proc', str(pid)).stat().st_uid
+ 138          row = Path('/proc', str(pid), 'stat').read_text().rsplit(')', 1)[1].split()
+ 139          boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+ 140          btime = next(int(x.split()[1]) for x in Path('/proc/stat').read_text().splitlines() if x.startswith('btime '))
+ 141          identity.update(parent_pid=int(row[1]), process_group=int(row[2]), session=int(row[3]),
+ 142                          start_ticks=row[19], started_epoch=btime + int(row[19]) / os.sysconf('SC_CLK_TCK'),
+ 143                          state=row[0], boot_id=boot)
+ 144          if include_command:
+ 145              identity['command'] = Path('/proc', str(pid), 'cmdline').read_bytes().replace(b'\0', b' ').decode('utf-8', 'replace')
+ 146          return identity
+ 147      except (FileNotFoundError, ProcessLookupError):
+ 148          return None
+ 149      except PermissionError as exc:
+ 150          return dict(identity, observed_state=identity.get('state'), state='unknown',
+ 151                      error='process metadata permission denied for PID ' + str(pid) + ': ' + str(exc))
+ 152  
+ 153  
+ 154  def process_paths():
+ 155      try:
+ 156          return [path for path in Path('/proc').iterdir() if path.name.isdigit()]
+ 157      except OSError as exc:
+ 158          raise ValueError('cannot enumerate /proc; ownership unresolved: ' + str(exc)) from exc
+ 159  
+ 160  
+ 161  def process_metadata(identity, name):
+ 162      try:
+ 163          return Path('/proc', str(identity['pid']), name).read_bytes()
+ 164      except (FileNotFoundError, ProcessLookupError):
+ 165          return None
+ 166      except PermissionError as exc:
+ 167          raise ValueError('process ownership unresolved for PID ' + str(identity['pid']) + ': cannot read ' + name) from exc
+ 168  
+ 169  
+ 170  
+ 171  
+ 172  def same_process(record):
+ 173      actual = process_identity(record['pid'], include_command=False)
+ 174      if actual is not None and actual['state'] == 'unknown':
+ 175          raise ValueError('process ownership unresolved for PID ' + str(record['pid']) + ': basic identity unreadable')
+ 176      return actual is not None and (actual['state'] == 'unknown' or actual['state'] != 'Z' and all(
+ 177          actual.get(key) == record.get(key) for key in ('pid', 'start_ticks', 'boot_id')))
+ 178  
+ 179  
+ 180  
+ 181  
+ 182  def group_present(record):
+ 183      """Read-only session ownership check; never signal a numeric group."""
+ 184      try:
+ 185          if Path('/proc/sys/kernel/random/boot_id').read_text().strip() != record['boot_id']:
+ 186              return False
+ 187          leader_pid = record.get('session', record['process_group'])
+ 188          leader = process_identity(leader_pid, include_command=False)
+ 189          if leader and leader['state'] == 'unknown':
+ 190              raise ValueError('process ownership unresolved for PID ' + str(leader_pid) + ': basic identity unreadable')
+ 191          if leader and str(leader['start_ticks']) != str(record['start_ticks']):
+ 192              return False  # a new session leader reused the old numeric ID
+ 193          for path in process_paths():
+ 194              member = process_identity(int(path.name), include_command=False)
+ 195              if member is None or member['state'] == 'Z':
+ 196                  continue
+ 197              if member.get('session') is not None and member['session'] != leader_pid:
+ 198                  continue
+ 199              if member.get('start_ticks') is not None and int(member['start_ticks']) < int(record['start_ticks']):
+ 200                  continue
+ 201              if member['state'] == 'unknown':
+ 202                  raise ValueError('process ownership unresolved for PID ' + path.name + ': basic identity unreadable')
+ 203              if member['boot_id'] == record['boot_id']:
+ 204                  if record.get('owner_token'):
+ 205                      raw = process_metadata(member, 'environ')
+ 206                      if raw is None:
+ 207                          continue
+ 208                      environment = raw.split(b'\0')
+ 209                      if ('CL286_RUN_OWNER=' + record['owner_token']).encode() not in environment:
+ 210                          continue
+ 211                  return True
+ 212          return False
+ 213      except OSError as exc:
+ 214          raise ValueError('cannot read /proc ownership metadata: ' + str(exc)) from exc
+ 215  
+ 216  
+ 217  def transport_config(cfg):
+ 218      value = cfg['transport']
+ 219      required = ('poll_seconds', 'reconnect_seconds', 'ack_wait_hours', 'heartbeat_seconds')
+ 220      if set(value) != set(required) or any(type(value[k]) not in (int, float) or not math.isfinite(value[k]) or value[k] <= 0 for k in required):
+ 221          raise ValueError('invalid transport configuration')
+ 222      return value
+ 223  
+ 224  
+ 225  def run_directory(cfg, run_id, preflight):
+ 226      if not re.fullmatch('[A-Za-z0-9_-]+', run_id):
+ 227          raise ValueError('invalid run id')
+ 228      root = Path(cfg['launch']['work']).resolve()
+ 229      directory = root / 'preflight_runs' / run_id if preflight else Path(cfg['paths']['run'])
+ 230      if not preflight and run_id != 'truth_run_01':
+ 231          raise ValueError('truth run id must be truth_run_01')
+ 232      if not directory.resolve().is_relative_to(root) or directory.is_symlink():
+ 233          raise ValueError('run directory outside this task')
+ 234      return directory
+ 235  
+ 236  
+ 237  def run_identity(auth, run_id, preflight):
+ 238      return dict(run_id=run_id, freeze_sha256=auth[1], bindings_sha256=auth[3],
+ 239                  mode='preflight' if preflight else 'truth')
+ 240  
+ 241  
+ 242  def reject_incomplete_open(directory):
+ 243      for suffix in ('.draft.json', '.opened.json', '.interrupted.json'):
+ 244          for marker in Path(directory).glob('*' + suffix):
+ 245              actual = optional_record(marker.with_name(marker.name[:-len(suffix)] + '.actual.json'))
+ 246              if actual is None or actual.get('status') != 'completed':
+ 247                  raise ValueError('opened or possibly opened role has no completed actual receipt; no automatic reopen: ' + marker.name)
+ 248  
+ 249  
+ 250  @contextlib.contextmanager
+ 251  def startup_lock(directory):
+ 252      import fcntl
+ 253      folder = Path(directory).parent / '.cl286_startup' / Path(directory).name
+ 254      folder.mkdir(parents=True, exist_ok=True)
+ 255      with (folder / 'lock').open('a+b') as stream:
+ 256          fcntl.flock(stream, fcntl.LOCK_EX)
+ 257          yield folder
+ 258  
+ 259  
+ 260  def reconcile_launch(directory, expected, run_lock_held=False):
+ 261      """Caller holds startup lock. Immutable history is the commit, current is its cache."""
+ 262      history = sorted((Path(directory) / 'launches').glob('*.json'))
+ 263      records = []
+ 264      for generation, path in enumerate(history, 1):
+ 265          row = load(path)
+ 266          if (path.name != '%04d.json' % generation or row['generation'] != generation or
+ 267                  any(row.get(k) != v for k, v in expected.items())):
+ 268              raise ValueError('launch history identity/generation conflict')
+ 269          records.append(row)
+ 270      current = optional_record(Path(directory) / 'launch.json')
+ 271      if current is not None and current not in records:
+ 272          raise ValueError('current launch has no immutable history commit')
+ 273      latest = records[-1] if records else None
+ 274      if latest is not None and current != latest:
+ 275          if run_lock_held:
+ 276              atomic_record(Path(directory) / 'launch.json', latest, replace=True)
+ 277          else:
+ 278              import fcntl
+ 279              with (Path(directory) / 'run.lock').open('a+b') as stream:
+ 280                  try:
+ 281                      fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+ 282                  except BlockingIOError:
+ 283                      return latest  # read-only snapshot while a live owner holds the run lock
+ 284                  atomic_record(Path(directory) / 'launch.json', latest, replace=True)
+ 285      return latest
+ 286  
+ 287  
+ 288  def starter_present(directory, expected):
+ 289      requests = {p.stem for p in (Path(directory) / 'launch_requests').glob('*.json')}
+ 290      if not requests:
+ 291          return False
+ 292      for path in process_paths():
+ 293          row = process_identity(int(path.name), include_command=False)
+ 294          if row is None or row['state'] == 'Z':
+ 295              continue
+ 296          if row.get('uid') is not None and row['uid'] != os.getuid():
+ 297              continue
+ 298          if row['state'] == 'unknown':
+ 299              raise ValueError('process ownership unresolved for PID ' + path.name + ': basic identity unreadable')
+ 300          command = process_metadata(row, 'cmdline')
+ 301          if command is None:
+ 302              continue
+ 303          args = command.replace(b'\0', b' ').decode('utf-8', 'replace').split()
+ 304          if '--request' in args and args[args.index('--request') + 1:args.index('--request') + 2] in [[r] for r in requests]:
+ 305              if expected['freeze_sha256'] in args and expected['bindings_sha256'] in args:
+ 306                  return True
+ 307      return False
+ 308  
+ 309  
+ 310  def no_role_attempt(directory, expected):
+ 311      launch = optional_record(Path(directory) / 'launch.json')
+ 312      if launch is None or any(launch.get(k) != v for k, v in expected.items()):
+ 313          raise ValueError('truth-free preparation has no matching launch identity')
+ 314      if any(list(Path(directory).glob(pattern)) for pattern in ('*.draft.json', '*.opened.json', '*.actual.json', '*.interrupted.json', 'journal/*_[ABC]*.receipt.json')):
+ 315          raise ValueError('role evidence forbids preparation replay')
+ 316  
+ 317  
+ 318  def continuation_eligible(directory, expected):
+ 319      """Eligibility is deliberately separate from access reconciliation."""
+ 320      if expected['mode'] == 'truth':
+ 321          reject_incomplete_open(directory)
+ 322          for path in Path(directory).glob('*.actual.json'):
+ 323              actual = load(path)
+ 324              stem = '%03d_%s' % (FileJournal.sequence(actual['role']), actual['role'])
+ 325              if actual.get('status') != 'completed' or not (Path(directory) / 'journal' / (stem + '.receipt.json')).exists():
+ 326                  raise ValueError('every attempted role must be completed and reconciled before continuation')
+ 327      terminal = optional_record(Path(directory) / 'terminal.json')
+ 328      if terminal and terminal['status'] not in ('interrupted', 'paused_training', 'ack_timeout'):
+ 329          raise ValueError('completed/failed run cannot continue; inspect or attach instead')
+ 330      for path in sorted((Path(directory) / 'journal').glob('*.receipt.json')):
+ 331          envelope = load(path)
+ 332          ack_path = path.with_name(path.name.replace('.receipt.json', '.ack.json'))
+ 333          if not ack_path.exists():
+ 334              raise ValueError('reconcile and acknowledge all accesses before continuation')
+ 335          validate_ack(envelope, load(ack_path))
+ 336          if expected['mode'] == 'truth':
+ 337              actual = optional_record(Path(directory) / (envelope['role'] + '.actual.json'))
+ 338              if actual is None or actual.get('status') != 'completed' or envelope['payload'].get('status') != 'completed':
+ 339                  raise ValueError('incomplete logged role cannot continue')
+ 340  
+ 341  
+ 342  def reconcile_accesses(directory, expected, transport, launch):
+ 343      """Only metadata is inspected; payloads/outputs are never opened here."""
+ 344      import fcntl
+ 345      with (Path(directory) / 'run.lock').open('a+b') as stream:
+ 346          try:
+ 347              fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+ 348          except BlockingIOError:
+ 349              return
+ 350          if launch and (same_process(launch) or group_present(launch)) or starter_present(directory, expected):
+ 351              return
+ 352          if expected['mode'] == 'preflight':
+ 353              return
+ 354          roles = [(f'A{i}', seed, None) for i, seed in enumerate(AN.SEEDS, 1)] + [
+ 355              (r + str(i), seed, eps) for i, (seed, eps) in enumerate(((s, e) for s in AN.SEEDS for e in AN.EPS), 1) for r in ('B', 'C')]
+ 356          for role, seed, eps in roles:
+ 357              path = Path(directory) / 'journal' / ('%03d_%s.receipt.json' % (FileJournal.sequence(role), role))
+ 358              if path.exists():
+ 359                  continue  # the published receipt is authoritative, even when child exit altered its status
+ 360              if not any((Path(directory) / (role + s)).exists() for s in ('.actual.json', '.draft.json', '.opened.json', '.interrupted.json')):
+ 361                  continue
+ 362              payload = interrupted_receipt(directory, role, seed, eps)
+ 363              for key, value in (('freeze_sha256', expected['freeze_sha256']), ('source_sha256', expected['bindings_sha256'])):
+ 364                  if key in payload and payload[key] != value:
+ 365                      raise ValueError('orphan receipt identity differs')
+ 366                  payload[key] = value
+ 367              envelope = dict(expected, sequence=FileJournal.sequence(role), role=role, payload=payload,
+ 368                              created_at=now(), expires_epoch=time.time() + 3600 * transport['ack_wait_hours'],
+ 369                              reconciled_from='retained actual/draft/open metadata')
+ 370              envelope['payload_sha256'] = hashlib.sha256(document_bytes(payload)).hexdigest()
+ 371              atomic_record(path, envelope)
+ 372  
+ 373  
+ 374  class AcknowledgementTimeout(TimeoutError):
+ 375      """Only FileJournal.exchange raises this when its retained acknowledgement deadline expires."""
+ 376  
+ 377  
+ 378  class RunSession:
+ 379      """A process-held lock and append-only launch history surround one execution attempt."""
+ 380      def __init__(self, auth, cfg, run_id, preflight, continuing=False, request=None, journal_sha=None):
+ 381          self.directory = run_directory(cfg, run_id, preflight)
+ 382          self.identity = run_identity(auth, run_id, preflight)
+ 383          self.transport = transport_config(cfg)
+ 384          self.auth = auth
+ 385          self.continuing, self.request, self.journal_sha = continuing, request, journal_sha
+ 386          self.phase, self.error = 'starting', None
+ 387          self.done = threading.Event()
+ 388  
+ 389      def __enter__(self):
+ 390          import fcntl
+ 391          self.directory.mkdir(parents=True, exist_ok=True)
+ 392          self.lock = (self.directory / 'run.lock').open('a+b')
+ 393          try:
+ 394              fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+ 395              with startup_lock(self.directory) as folder:
+ 396                  previous = reconcile_launch(self.directory, self.identity, run_lock_held=True)
+ 397                  if self.continuing:
+ 398                      intent = optional_record(folder / 'identity.json')
+ 399                      if previous is None and (intent != self.identity or any(self.directory.glob('*.actual.json'))):
+ 400                          raise ValueError('continue identity differs or launch record missing')
+ 401                      if previous and (same_process(previous) or group_present(previous)):
+ 402                          raise ValueError('original run or its child process group is still alive')
+ 403                      continuation_eligible(self.directory, self.identity)
+ 404                      self.journal_sha = previous.get('journal_sha256') if previous else self.journal_sha
+ 405                  elif previous is not None:
+ 406                      raise ValueError('run directory already launched; use attach or reviewed continue')
+ 407                  self.generation = previous['generation'] + 1 if previous else 1
+ 408                  self.launch = dict(self.identity, **process_identity(os.getpid()), generation=self.generation,
+ 409                                     started=now(), request=self.request, journal_sha256=self.journal_sha,
+ 410                                     owner_token=os.environ.get('CL286_RUN_OWNER'))
+ 411                  atomic_record(self.directory / 'launches' / ('%04d.json' % self.generation), self.launch)
+ 412                  atomic_record(self.directory / 'launch.json', self.launch, replace=True)
+ 413              self.beat()
+ 414              self.thread = threading.Thread(target=self.pulse, daemon=True)
+ 415              self.thread.start()
+ 416              return self
+ 417          except BaseException:
+ 418              self.lock.close()
+ 419              raise
+ 420  
+ 421      def beat(self):
+ 422          atomic_record(self.directory / 'heartbeat.json', dict(self.identity, pid=os.getpid(),
+ 423                        generation=self.generation, at=now(), phase=self.phase), replace=True)
+ 424  
+ 425      def pulse(self):
+ 426          while not self.done.wait(self.transport['heartbeat_seconds']):
+ 427              try:
+ 428                  self.beat()
+ 429              except BaseException as exc:
+ 430                  self.error = str(exc)
+ 431                  return
+ 432  
+ 433      def __exit__(self, kind, error, tb):
+ 434          self.done.set()
+ 435          self.thread.join()
+ 436          heartbeat_failure = error is None and self.error is not None
+ 437          if heartbeat_failure:
+ 438              error = ValueError('heartbeat persistence failed: ' + self.error)
+ 439          status = 'completed' if error is None else ('ack_timeout' if isinstance(error, AcknowledgementTimeout) else 'paused_training' if getattr(error, 'training_pause', False) else 'failed')
+ 440          terminal = dict(self.identity, generation=self.generation, ended=now(), status=status,
+ 441                          rc=0 if error is None else 75 if status == 'paused_training' else 1,
+ 442                          error=None if error is None else str(error), heartbeat_error=self.error)
+ 443          try:
+ 444              atomic_record(self.directory / 'terminals' / ('%04d.json' % self.generation), terminal)
+ 445              atomic_record(self.directory / 'terminal.json', terminal, replace=True)
+ 446              if error is not None and not (self.directory / 'STOP_REPORT_CL286.md').exists():
+ 447                  save_new(self.directory / 'STOP_REPORT_CL286.md', '# CL286 stopped\n\n' + str(error) + '\n')
+ 448          finally:
+ 449              self.lock.close()
+ 450          if heartbeat_failure:
+ 451              raise error
+ 452  
+ 453  
+ 454  class FileJournal:
+ 455      def __init__(self, session):
+ 456          self.session = session
+ 457          self.directory = session.directory / 'journal'
+ 458          self.directory.mkdir(exist_ok=True)
+ 459  
+ 460      @staticmethod
+ 461      def sequence(role):
+ 462          roles = ['A1', 'A2', 'A3'] + [r + str(i) for i in range(1, 7) for r in ('B', 'C')]
+ 463          return 1 if role == 'PREFLIGHT' else roles.index(role) + 1
+ 464  
+ 465      def exchange(self, payload, role):
+ 466          seq = self.sequence(role)
+ 467          stem = '%03d_%s' % (seq, role)
+ 468          path = self.directory / (stem + '.receipt.json')
+ 469          if path.exists():
+ 470              envelope = load(path)
+ 471              if envelope['payload'] != payload:
+ 472                  raise ValueError('receipt differs from persisted receipt')
+ 473          else:
+ 474              envelope = dict(self.session.identity, sequence=seq, role=role, payload=payload,
+ 475                              created_at=now(), expires_epoch=time.time() + 3600 * self.session.transport['ack_wait_hours'])
+ 476              envelope['payload_sha256'] = hashlib.sha256(document_bytes(payload)).hexdigest()
+ 477              atomic_record(path, envelope)
+ 478          if any(envelope[k] != v for k, v in self.session.identity.items()):
+ 479              raise ValueError('receipt identity differs from run')
+ 480          deadline = time.monotonic() + max(0, min(3600 * self.session.transport['ack_wait_hours'], envelope['expires_epoch'] - time.time()))
+ 481          self.session.phase = 'waiting for acknowledgement ' + stem
+ 482          ack_path = self.directory / (stem + '.ack.json')
+ 483          while True:
+ 484              if self.session.error:
+ 485                  raise ValueError('heartbeat persistence failed: ' + self.session.error)
+ 486              if ack_path.exists():
+ 487                  ack = load(ack_path)
+ 488                  validate_ack(envelope, ack)
+ 489                  self.session.phase = 'running'
+ 490                  return ack['acknowledgement']
+ 491              if time.monotonic() >= deadline:
+ 492                  raise AcknowledgementTimeout('24-hour acknowledgement deadline expired: ' + stem)
+ 493              time.sleep(min(self.session.transport['poll_seconds'], max(0, deadline - time.monotonic())))
+ 494  
+ 495      def __call__(self, receipt):
+ 496          return self.exchange(receipt, receipt['role'])
+ 497  
+ 498      def preflight(self, run_id):
+ 499          path = self.directory / '001_PREFLIGHT.receipt.json'
+ 500          payload = load(path)['payload'] if path.exists() else dict(id=run_id, nonce=uuid.uuid4().hex)
+ 501          return self.exchange(payload, 'PREFLIGHT')
+ 502  
+ 503  
+ 504  def validate_ack(envelope, response):
+ 505      keys = ('run_id', 'freeze_sha256', 'bindings_sha256', 'mode', 'sequence', 'role', 'payload_sha256')
+ 506      if any(response.get(k) != envelope[k] for k in keys):
+ 507          raise ValueError('acknowledgement does not identify this receipt')
+ 508      ack = response.get('acknowledgement', {})
+ 509      if envelope['role'] == 'PREFLIGHT':
+ 510          if (ack.get('id'), ack.get('nonce')) != (envelope['payload']['id'], envelope['payload']['nonce']):
+ 511              raise ValueError('preflight acknowledgement nonce/id mismatch')
+ 512          if ack.get('desktop_checks_passed') is not True or not re.fullmatch('[0-9a-f]{64}', ack.get('desktop_sha256', '')):
+ 513              raise ValueError('desktop evidence acknowledgement missing')
+ 514          if not re.fullmatch('[0-9a-f]{64}', ack.get('sha256', '')) or type(ack.get('last')) is not int:
+ 515              raise ValueError('preflight journal acknowledgement invalid')
+ 516      elif ack.get('role') != envelope['role'] or not re.fullmatch('[0-9a-f]{64}', ack.get('after_sha256', '')):
+ 517          raise ValueError('authoritative journal acknowledgement invalid')
+ 518  
+ 519  
+ 520  def detached_argv(auth, run_id, preflight, continuing, request, journal_sha):
+ 521      argv = [sys.executable, '-B', str(Path(__file__).resolve())]
+ 522      for name, value in zip(('freeze', 'freeze-sha', 'bindings', 'bindings-sha'), auth[:4]):
+ 523          argv += ['--' + name, value]
+ 524      argv += ['--run-id', run_id, '--request', request]
+ 525      if preflight:
+ 526          argv += ['--preflight', '--journal-sha', journal_sha]
+ 527      if continuing:
+ 528          argv += ['--continue', run_id]
+ 529      return argv
+ 530  
+ 531  
+ 532  def transport_operation(auth, cfg, operation, request):
+ 533      """Short SSH request. No request starts a role except the explicit launch operation."""
+ 534      run_id, preflight = request['run_id'], request['mode'] == 'preflight'
+ 535      if request['mode'] not in ('preflight', 'truth'):
+ 536          raise ValueError('invalid run mode')
+ 537      expected = run_identity(auth, run_id, preflight)
+ 538      directory = run_directory(cfg, run_id, preflight)
+ 539      if operation == 'launch':
+ 540          continuing = request.get('continue', False)
+ 541          nonce = request['request']
+ 542          if not re.fullmatch('[a-f0-9]{32}', nonce):
+ 543              raise ValueError('invalid launch request')
+ 544          with startup_lock(directory) as folder:
+ 545              intent = optional_record(folder / 'identity.json')
+ 546              if directory.exists() and intent is None:
+ 547                  raise ValueError('existing run directory has no authenticated startup intent')
+ 548              atomic_record(folder / 'identity.json', expected)
+ 549              atomic_record(folder / (nonce + '.request.json'), request)
+ 550              directory.mkdir(parents=True, exist_ok=True)
+ 551              prior = reconcile_launch(directory, expected)
+ 552              committed = [load(p) for p in (directory / 'launches').glob('*.json') if load(p).get('request') == nonce]
+ 553              if committed:
+ 554                  return dict(expected, launched_pid=committed[0]['pid'], request=nonce, committed_generation=committed[0]['generation'])
+ 555              if starter_present(directory, expected) or prior and (same_process(prior) or group_present(prior)):
+ 556                  raise ValueError('continue requires the same identity and no living run/group')
+ 557              if continuing:
+ 558                  continuation_eligible(directory, expected)
+ 559              elif prior is not None:
+ 560                  raise ValueError('run directory already launched; use attach or reviewed continue')
+ 561              request_path = directory / 'launch_requests' / (nonce + '.json')
+ 562              saved = optional_record(request_path)
+ 563              if saved and saved['request'] != request:
+ 564                  raise ValueError('launch request differs from retained intent')
+ 565              atomic_record(request_path, saved or dict(expected, at=now(), request=request))
+ 566              argv = detached_argv(auth, run_id, preflight, continuing, nonce, request.get('journal_sha256'))
+ 567              command = shlex.join(['setsid', 'nohup', 'env', 'OPENBLAS_NUM_THREADS=1', 'OMP_NUM_THREADS=1',
+ 568                                    'MKL_NUM_THREADS=1', 'CL286_RUN_OWNER=' + hashlib.sha256(document_bytes(dict(expected, request=nonce))).hexdigest(), 'nice', '-n', '19'] + argv)
+ 569              command += ' >> ' + shlex.quote(str(directory / 'run.log')) + ' 2>&1 < /dev/null & echo $!'
+ 570              child = subprocess.run(['/bin/sh', '-c', command], capture_output=True, text=True, timeout=10, check=True)
+ 571              return dict(expected, launched_pid=int(child.stdout.strip()), request=nonce)
+ 572      if not directory.exists():
+ 573          return dict(expected, state='absent', receipts=[])
+ 574      with startup_lock(directory):
+ 575          launch = reconcile_launch(directory, expected)
+ 576      if launch and any(launch[k] != v for k, v in expected.items()):
+ 577          raise ValueError('remote launch identity differs')
+ 578      if operation == 'ack':
+ 579          stem = request['stem']
+ 580          if not re.fullmatch('[0-9]{3}_(?:[ABC][1-6]|PREFLIGHT)', stem):
+ 581              raise ValueError('invalid acknowledgement name')
+ 582          receipt = load(directory / 'journal' / (stem + '.receipt.json'))
+ 583          validate_ack(receipt, request['ack'])
+ 584          path = directory / 'journal' / (stem + '.ack.json')
+ 585          atomic_record(path, request['ack'])
+ 586          return dict(expected, ack=load(path), sha256=digest(path))
+ 587      if operation not in ('poll', 'reconcile'):
+ 588          raise ValueError('unknown transport operation')
+ 589      if operation == 'reconcile':
+ 590          with startup_lock(directory):
+ 591              launch = reconcile_launch(directory, expected)
+ 592              reconcile_accesses(directory, expected, transport_config(cfg), launch)
+ 593      records = []
+ 594      for path in sorted((directory / 'journal').glob('*.receipt.json')):
+ 595          stem = path.name[:-len('.receipt.json')]
+ 596          ack_path = path.with_name(stem + '.ack.json')
+ 597          records.append(dict(stem=stem, receipt=load(path), ack=load(ack_path) if ack_path.exists() else None))
+ 598      terminal = optional_record(directory / 'terminal.json')
+ 599      if terminal and (not launch or terminal['generation'] != launch['generation']):
+ 600          terminal = None
+ 601      return dict(expected, state='running' if launch and (same_process(launch) or group_present(launch)) else 'starting' if launch is None and starter_present(directory, expected) else 'exited',
+ 602                  launch=launch, heartbeat=optional_record(directory / 'heartbeat.json'),
+ 603                  terminal=terminal, receipts=records,
+ 604                  reports=[n for n in ('PREFLIGHT_REPORT_CL286.md', 'REPORT_CL286.md', 'STOP_REPORT_CL286.md') if (directory / n).exists()])
+ 605  
+ 606  
+ 607  def mean_band(roles, rows, field):
+ 608      agg = AN.M(roles.D, roles.ES, rows, field)
+ 609      if agg is None:
+ 610          return {'point': None, 'band': None, 'reason': 'no eligible windows'}
+ 611      band = roles.D.band(roles.SI, agg, roles.city)
+ 612      return {'point': agg['total'], 'band': [band['ci_low'], band['ci_high']] if band['usable'] else None,
+ 613              'reasons': band['reasons'], 'n_windows': agg['n_windows'], 'n_days': agg['n_days']}
+ 614  
+ 615  
+ 616  def search_summary(roles, seed, data, db):
+ 617      src = roles.seed(seed)
+ 618      want, selected = roles.u32_support(seed)
+ 619      out = {m: {} for m in AN.METHODS}
+ 620      for (m, ai), rows in data.items():
+ 621          aligned = [r for r in rows if r['L_w'] >= 32]
+ 622          if {r['window_id'] for r in aligned} != want:
+ 623              raise ValueError(f'{seed}: U32 window identities differ')
+ 624          rep = [r for r in rows if r['L_w']]
+ 625          ratio = AN.paired_ratios(AN.M(roles.D, roles.ES, rows, 'P'), AN.M(roles.D, roles.ES, rows, 'H'), db)
+ 626          s = {field: mean_band(roles, rows, field) for field in ('P', 'mean', 'worst')}
+ 627          s.update(rho=AN.estimate(ratio['point'], ratio['band']), P32=mean_band(roles, aligned, 'P32'),
+ 628                   U32=AN.number(selected['value']), H=ratio['den_point'], n_replaceable=len(rep),
+ 629                   spearman=roles.X.spearman([r['P'] for r in rep], [r['H'] for r in rep]))
+ 630          out[m][str(roles.F.AMPS[m][ai])] = s
+ 631      return out
+ 632  
+ 633  
+ 634  def persist_raw_gains(directory, role, seed, roles, cfg, auth, synthetic_root=None):
+ 635      """Optional Top-1 gain artifact; an ordinary write failure cannot invalidate a role."""
+ 636      temporary, created = None, False
+ 637      try:
+ 638          import io
+ 639          import numpy as np
+ 640          root = Path(cfg['paths']['data']).resolve()
+ 641          if synthetic_root is not None:
+ 642              attempt = Path(directory)
+ 643              work = Path(cfg['launch']['work']).resolve()
+ 644              root = Path(synthetic_root)
+ 645              relative = attempt.resolve().relative_to(work / 'preflight_runs')
+ 646              if (attempt != attempt.resolve() or root != attempt or
+ 647                      len(relative.parts) != 4 or relative.parts[1] != 'h_attempts' or
+ 648                      relative.parts[3] != 'rehearsal' or
+ 649                      any(p.is_symlink() for p in (attempt, *attempt.parents)) or
+ 650                      not (attempt / 'SYNTHETIC_NOT_RESULTS.txt').is_file()):
+ 651                  raise ValueError('synthetic raw gains must use the current preflight attempt')
+ 652          token = hashlib.sha256(document_bytes(dict(directory=str(Path(directory).resolve()), freeze=auth[1], binding=auth[3]))).hexdigest()
+ 653          target = root / 'raw_gains' / token / (role + '.npz')
+ 654          if not re.fullmatch(r'A[123]', role):
+ 655              raise ValueError('raw gains require a bound A role')
+ 656          if (not target.resolve().is_relative_to(root) or
+ 657                  any(p.is_symlink() for p in (root/'raw_gains', target.parent, target)) or
+ 658                  any('confirmation' in part.casefold() or 'sealed' in part.casefold() for part in target.parent.parts)):
+ 659              raise ValueError('raw gain destination outside allowed DATA identity')
+ 660          if target.exists():
+ 661              raise FileExistsError('raw gain destination already exists')
+ 662          raw = roles.raw_gains
+ 663          windows = raw['windows']
+ 664          arrays, shares = {}, []
+ 665          for (method, index), value in raw['shares'].items():
+ 666              key = method + '_' + str(index)
+ 667              gains = np.concatenate(value['chunks'])
+ 668              offsets = np.asarray(value['offsets'], dtype=np.int64)
+ 669              if (gains.dtype != np.dtype('float64') or gains.ndim != 1 or
+ 670                      len(offsets) != len(windows) + 1 or offsets[0] != 0 or
+ 671                      offsets[-1] != len(gains) or np.any(offsets[1:] < offsets[:-1])):
+ 672                  raise ValueError('invalid raw gain array or offset shape')
+ 673              arrays[key + '_gains'] = gains
+ 674              arrays[key + '_offsets'] = offsets
+ 675              shares.append(dict(method=method, amplitude_index=index, amplitude=value['amplitude'],
+ 676                                 draws=int(len(gains)), gains_key=key + '_gains', offsets_key=key + '_offsets'))
+ 677          metadata = dict(schema=1, metric='Top-1 ADE gain', units='mm', role=role, seed=seed,
+ 678                          freeze_sha256=auth[1], bindings_sha256=auth[3], shares=shares,
+ 679                          window_order='positive-L_w windows in UTF-8 window_id order',
+ 680                          draw_order='score_draws score[1] in original ascending q order; values are not sorted')
+ 681          arrays['window_ids_utf8'] = np.frombuffer(json.dumps(windows, ensure_ascii=False).encode('utf-8'), dtype=np.uint8)
+ 682          arrays['metadata_utf8'] = np.frombuffer(json.dumps(metadata, ensure_ascii=False, sort_keys=True).encode('utf-8'), dtype=np.uint8)
+ 683          buffer = io.BytesIO()
+ 684          np.savez(buffer, **arrays)
+ 685          body = buffer.getbuffer()
+ 686          needed = len(body)
+ 687          available = shutil.disk_usage(root).free
+ 688          if available - needed < cfg['free_bytes']:
+ 689              return dict(status='not_written', reason='insufficient free space for raw gains: available=' + str(available) + '; pending=' + str(needed) + '; threshold=' + str(cfg['free_bytes']))
+ 690          success = dict(status='written', path=str(target), bytes=needed, sha256=hashlib.sha256(body).hexdigest())
+ 691          target.parent.mkdir(parents=True, exist_ok=True)
+ 692          temporary = target.with_name('.' + target.name + '.' + uuid.uuid4().hex + '.tmp')
+ 693          with temporary.open('xb') as stream:
+ 694              created = True
+ 695              stream.write(body)
+ 696              stream.flush()
+ 697              os.fsync(stream.fileno())
+ 698          os.rename(temporary, target)
+ 699          temporary = None
+ 700          return success
+ 701      except Exception as exc:
+ 702          reason = type(exc).__name__ + ': ' + str(exc)
+ 703          if created and temporary is not None:
+ 704              try:
+ 705                  temporary.unlink(missing_ok=True)
+ 706              except Exception as cleanup:
+ 707                  reason += '; temporary cleanup failed: ' + type(cleanup).__name__ + ': ' + str(cleanup)
+ 708          return dict(status='not_written', reason=reason)
+ 709  
+ 710  
+ 711  def run_role(send, auth_args, create_roles, role, seed, epsilon, run_dir, synthetic_root=None):
+ 712      """One independent child per authorized role, one completion receipt even after an exception."""
+ 713      receipt = {'role': role, 'seed': seed, 'epsilon': epsilon, 'start': now(), 'opens': 0, 'closes': 0,
+ 714                 'gets': 0, 'unique_windows': 0, 'status': 'stopped', 'purpose': 'scoring'}
+ 715      access, result = None, None
+ 716      try:
+ 717          cfg, binding, _ = authenticated(*auth_args)
+ 718          roles = create_roles(cfg, binding)
+ 719          if getattr(roles, 'synthetic', False):
+ 720              receipt.update(kind='合成，不是结果', development_h5_opens=0, development_gets=0,
+ 721                             identity_scope='synthetic stand-in; no measured development H5 identity')
+ 722          windows = roles.roster(seed)
+ 723          wanted = [k for k, w in windows.items() if role[0] != 'A' or int(w['L_w']) > 0]
+ 724          receipt.update(planned_windows=len(wanted), h5_path=roles.paths['h5'], cache=roles.cache,
+ 725                         unlock=roles.seed(seed)['unlock'], unlock_sha256=digest(roles.seed(seed)['unlock']),
+ 726                         source_sha256=auth_args[3], freeze_sha256=auth_args[1], driver_sha256=digest(__file__))
+ 727          receipt.update(driver_path=str(Path(__file__).resolve()), split=cfg['split'],
+ 728                         expected_h5_sha256=cfg['h5_sha256'], inputs=roles.input_identities(seed, epsilon),
+ 729                         authorities=cfg.get('access_authorities', []),
+ 730                         freeze_path=auth_args[0], freeze_signed_at=freeze_time(auth_args[0]),
+ 731                         epsilon_index=None if epsilon is None else AN.EPS.index(epsilon),
+ 732                         clock='241 server local clock, explicit UTC offset', products={},
+ 733                         product_disposition='A: reduced scalar continuation file in bound DATA; WORK contains path/hash metadata only' if epsilon is None else 'pending')
+ 734          if synthetic_root is not None and role.startswith('A'):
+ 735              receipt['product_disposition'] = 'A: synthetic scalar continuation payload and reference in the current preflight attempt'
+ 736          write_json(Path(run_dir) / (role + '.draft.json'), receipt)
+ 737          access = Access(roles.factory, receipt, wanted, cfg['h5_sha256'] if role == 'A1' else None,
+ 738                          Path(run_dir) / (role + '.opened.json'))
+ 739          if role.startswith('A'):
+ 740              result = roles.search(seed, access, windows)
+ 741          elif role.startswith('B'):
+ 742              roles.score(seed, epsilon, access)
+ 743          else:
+ 744              roles.describe(seed, epsilon, access)
+ 745          access.finish()
+ 746          if epsilon is not None:
+ 747              folder = roles.share(seed, epsilon) / ('scoring' if role.startswith('B') else 'desc')
+ 748              receipt['products'] = {str(p): digest(p) for p in sorted(folder.iterdir()) if p.is_file()}
+ 749          receipt['status'] = 'completed'
+ 750      except BaseException as exc:
+ 751          receipt['error'] = f'{type(exc).__name__}: {exc}'
+ 752      finally:
+ 753          if access:
+ 754              try:
+ 755                  access.close()
+ 756              except Exception as exc:
+ 757                  receipt.update(status='stopped', error=f'close failed: {exc}')
+ 758          if epsilon is not None and 'roles' in locals():
+ 759              folder = roles.share(seed, epsilon) / ('scoring' if role.startswith('B') else 'desc')
+ 760              try:
+ 761                  receipt['products'] = {str(p): digest(p) for p in sorted(folder.iterdir()) if p.is_file()} if folder.exists() else {}
+ 762              except Exception as exc:
+ 763                  receipt['product_inventory_error'] = str(exc)
+ 764                  receipt['status'] = 'stopped'
+ 765              receipt['product_disposition'] = 'complete, subject to later reconciliation' if receipt['status'] == 'completed' else 'partial, retained unofficial; do not use'
+ 766          receipt['end'] = now()
+ 767          try:
+ 768              if 'cfg' in locals():
+ 769                  receipt['resume_result_sha256'] = persist_role_result(run_dir, role, result, cfg, auth_args, synthetic_root=synthetic_root)
+ 770                  if role.startswith('A') and receipt['status'] == 'completed':
+ 771                      receipt['raw_gains'] = persist_raw_gains(run_dir, role, seed, roles, cfg, auth_args, synthetic_root=synthetic_root)
+ 772          except BaseException as exc:
+ 773              receipt.update(status='stopped', error='continuation payload persistence failed: ' + str(exc))
+ 774          atomic_record(Path(run_dir) / (role + '.actual.json'), receipt)
+ 775          send.send((receipt, result))
+ 776          send.close()
+ 777  
+ 778  
+ 779  def child_role(auth_args, create_roles, role, seed, epsilon, run_dir):
+ 780      ctx = multiprocessing.get_context('spawn')
+ 781      receive, send = ctx.Pipe(duplex=False)
+ 782      child = ctx.Process(target=run_role, args=(send, auth_args, create_roles, role, seed, epsilon, run_dir))
+ 783      child.start()
+ 784      send.close()
+ 785      try:
+ 786          try:
+ 787              receipt, result = receive.recv()
+ 788          except EOFError:
+ 789              receipt, result = interrupted_receipt(run_dir, role, seed, epsilon), None
+ 790      finally:
+ 791          receive.close()
+ 792          child.join()
+ 793      if child.exitcode:
+ 794          receipt.update(status='stopped', child_exitcode=child.exitcode,
+ 795                         error=receipt.get('error', '') + f'; child exit {child.exitcode}')
+ 796      return receipt, result
+ 797  
+ 798  
+ 799  def freeze_time(path):
+ 800      text = Path(path).read_text(encoding='utf-8')
+ 801      marker = '\n\u0060\u0060\u0060json\n'
+ 802      return json.loads(text.split(marker)[1].split('\n\u0060\u0060\u0060')[0]).get('signed_at', 'synthetic / see signed record')
+ 803  
+ 804  
+ 805  
+ 806  
+ 807  def interrupted_receipt(run_dir, role, seed, epsilon):
+ 808      base = Path(run_dir)
+ 809      actual = base / (role + '.actual.json')
+ 810      if actual.exists():
+ 811          return load(actual)
+ 812      retained = base / (role + '.interrupted.json')
+ 813      if retained.exists():
+ 814          return load(retained)
+ 815      r = dict(role=role, seed=seed, epsilon=epsilon, opens=None, gets=None, unique_windows=None, closes=None)
+ 816      evidence = {}
+ 817      for suffix in ('.draft.json', '.opened.json'):
+ 818          path = base / (role + suffix)
+ 819          if path.exists():
+ 820              evidence[path.name] = dict(bytes=path.stat().st_size, sha256=digest(path))
+ 821              try:
+ 822                  r.update(load(path))
+ 823              except (ValueError, UnicodeError):
+ 824                  evidence[path.name]['incomplete_json'] = True
+ 825      marker = evidence.get(role + '.opened.json')
+ 826      confirmed = marker is not None and not marker.get('incomplete_json')
+ 827      r.update(opens=1 if confirmed else None, gets=None, unique_windows=None, closes=None,
+ 828               access_uncertain=not confirmed, read_state='已打开，读取数未知' if confirmed else '可能已打开，次数不明',
+ 829               error='已打开，读取数未知；读取数 ≤ 计划数' if confirmed else '不确定访问：构造函数可能已打开，缺失完整打开标记',
+ 830               status='stopped', end=now(), recovery='preserve evidence; no automatic reopen', recovery_evidence=evidence)
+ 831      if not evidence:
+ 832          r.update(opens=0, access_uncertain=False, read_state='未打开', error='child exited before any pre-open intent was retained')
+ 833      atomic_record(retained, r)
+ 834      return r
+ 835  
+ 836  
+ 837  def verify_products(products):
+ 838      for name, sha in products.items():
+ 839          checked(name, sha)
+ 840  
+ 841  
+ 842  def extra_retest(roles, rows):
+ 843      valid = [r for r in rows if int(r['L_w']) > 0]
+ 844      rho = [dict(r, rho_D=float(r['rho_D'])) for r in valid if r['rho_D'] != '']
+ 845      same = sum(int(r['same_a']) for r in valid)
+ 846      err = [dict(r, absdJ0=float(r['absdJ0'])) for r in rows]
+ 847      return {'headroom_spearman': roles.X.spearman([float(r['H_s']) for r in valid], [float(r['H_t']) for r in valid]),
+ 848              'rho_D': mean_band(roles, rho, 'rho_D'), 'rho_excluded': len(valid) - len(rho),
+ 849              'same_action': [same, len(valid), same / len(valid) if valid else None],
+ 850              'native_abs_change': mean_band(roles, err, 'absdJ0')}
+ 851  
+ 852  
+ 853  def point_average(values):
+ 854      return sum(values) / len(values) if all(AN.finite(x) for x in values) else None
+ 855  
+ 856  
+ 857  def render(report):
+ 858      lines = ['# CL286 noise controls', '', '## Search', ''] + report['search_sentences']
+ 859      lines += ['', '## Retest', ''] + report['retest_sentences']
+ 860      if report['retest_rule'][0] == 'N2-0':
+ 861          lines.append('Retest prerequisite failed or unavailable. Investigate the recorded gate and checkpoint status.')
+ 862      numbers = {k: v for k, v in report.items() if k not in ('search_sentences', 'retest_sentences')}
+ 863      lines += ['', '## Registered aggregate results', '', '\u0060\u0060\u0060json',
+ 864                json.dumps(numbers, ensure_ascii=False, indent=2, allow_nan=False), '\u0060\u0060\u0060', '']
+ 865      return '\n'.join(lines)
+ 866  
+ 867  
+ 868  def cross_output_verified(roles, seed, epsilon, base):
+ 869      """Adoption requires the unchanged wrapper's complete promotion and reconciliation evidence."""
+ 870      out, staging, src = base / 'out', base / 'staging', roles.seed(seed)
+ 871      values = load(out / 'WRAPPER_VALUES.json')
+ 872      checks = load(out / 'RUN_CHECKS.json')
+ 873      files = values['copied_files']
+ 874      if (not files or len(set(files)) != len(files) or any(Path(n).name != n for n in files) or
+ 875              set(p.name for p in out.iterdir()) != set(files) | {'WRAPPER_VALUES.json'} or
+ 876              set(p.name for p in staging.iterdir()) != set(files)):
+ 877          raise ValueError('incomplete CL168 promoted set')
+ 878      for name in files:
+ 879          if (out / name).is_symlink() or (staging / name).is_symlink() or digest(out / name) != digest(staging / name):
+ 880              raise ValueError('CL168 promotion bytes differ')
+ 881      m = 3.2495481599264366
+ 882      if (values['original'] != dict(path=roles.paths['cross'], sha256=roles.W.CL168_SHA) or
+ 883              values['original_rc'] != 0 or checks['reconcile']['ok'] is not True or
+ 884              values['m_consistency'] != dict(module_M_MM=m, classify_default_m=m, RUN_CHECKS_m_mm=m, equal=True) or
+ 885              checks['checks']['m_mm'] != m or values['staging'] != str(staging) or
+ 886              values['replaced']['SEED_S'] != seed or values['replaced']['SEED_T'] != f'{seed}-eps{AN.EPS.index(epsilon)}'):
+ 887          raise ValueError('CL168 wrapper reconciliation/identity differs')
+ 888      inputs = dict(actions_a=src['actions'], windows_a=src['windows'],
+ 889                    actions_b=str(base / 'scoring/actions.csv'), windows_b=str(base / 'scoring/windows.csv'))
+ 890      if values['inputs'] != inputs:
+ 891          raise ValueError('CL168 wrapper input paths differ')
+ 892      for key, path in inputs.items():
+ 893          registered = key.replace('_a', '_s').replace('_b', '_t')
+ 894          if values['replaced']['REGISTERED'][registered]['value'] != digest(path):
+ 895              raise ValueError('CL168 wrapper input digest differs')
+ 896      for label, path in ((seed, src['t1']), (f'{seed}-eps{AN.EPS.index(epsilon)}', str(base / 'desc/T1_B1.csv'))):
+ 897          if values['replaced']['RECON'][label]['value'] != roles.W.read_t1b1(path)[0]:
+ 898              raise ValueError('CL168 wrapper T1 reconciliation differs')
+ 899      roles.verify_scores(base)
+ 900      roles.cross_guard(src, base)
+ 901      return {str(p): digest(p) for p in out.iterdir() if p.is_file()}
+ 902  
+ 903  
+ 904  def cross_transaction(roles, seed, epsilon, index, directory, identity, continuing, sys_path_baseline):
+ 905      base = roles.share(seed, epsilon).resolve()
+ 906      checkpoint = Path(directory) / ('cross_' + str(index) + '.completed.json')
+ 907      inputs = {str(p): digest(p) for p in list((base / 'scoring').iterdir()) + list((base / 'desc').iterdir()) if p.is_file()}
+ 908      src = roles.seed(seed)
+ 909      inputs.update({src[k]: digest(src[k]) for k in ('actions', 'windows', 't1')})
+ 910      expected = dict(identity, base=str(base), seed=seed, epsilon=epsilon, inputs=inputs)
+ 911      history = Path(directory) / ('cross_' + str(index) + '.attempts')
+ 912      attempts = sorted(history.glob('*.json'))
+ 913      attempt = load(attempts[-1]) if attempts else None
+ 914      if attempt and attempt['identity'] != expected:
+ 915          raise ValueError('CL168 attempt identity/input digest differs')
+ 916      if checkpoint.exists():
+ 917          saved = load(checkpoint)
+ 918          if not continuing or any(saved.get(k) != v for k, v in identity.items()) or attempt is None or saved['attempt_sha256'] != digest(attempts[-1]):
+ 919              raise ValueError('cross continuation identity mismatch')
+ 920          verify_products(saved['products'])
+ 921          return saved['products']
+ 922      occupied = [base / name for name in ('staging', 'authorized-out', 'out') if (base / name).exists()]
+ 923      if occupied:
+ 924          if not continuing or attempt is None:
+ 925              raise ValueError('CL168 output has no owned continuation attempt')
+ 926          try:
+ 927              products = cross_output_verified(roles, seed, epsilon, base)
+ 928          except (ValueError, KeyError, FileNotFoundError, json.JSONDecodeError):
+ 929              archive = base / 'cross_attempt_history' / (str(time.time_ns()) + '-' + uuid.uuid4().hex)
+ 930              if not archive.resolve().is_relative_to(base) or any(p.is_symlink() or not p.resolve().is_relative_to(base) for p in occupied):
+ 931                  raise ValueError('CL168 archival target outside this task')
+ 932              archive.mkdir(parents=True)
+ 933              atomic_record(archive / 'attempt.json', attempt)
+ 934              for path in occupied:
+ 935                  os.rename(path, archive / path.name)
+ 936          else:
+ 937              atomic_record(checkpoint, dict(identity, products=products, attempt_sha256=digest(attempts[-1]), adopted=True))
+ 938              return products
+ 939      generation = len(attempts) + 1
+ 940      attempt_path = history / ('%04d.json' % generation)
+ 941      atomic_record(attempt_path, dict(identity=expected, generation=generation, started=now()))
+ 942      try:
+ 943          roles.cross(seed, epsilon)
+ 944      finally:
+ 945          sys.path[:] = sys_path_baseline
+ 946      products = cross_output_verified(roles, seed, epsilon, base)
+ 947      atomic_record(checkpoint, dict(identity, products=products, attempt_sha256=digest(attempt_path), adopted=False))
+ 948      return products
+ 949  
+ 950  
+ 951  def run_truth_stage(auth_args, run_dir, journal, create_roles=Roles, worker=child_role, continuing=False, session=None):
+ 952      """Completed roles are recovered from durable scalar state; an incomplete open is never repeated."""
+ 953      run_dir = Path(run_dir)
+ 954      if session is None and not continuing:
+ 955          run_dir.mkdir(exist_ok=False, parents=False)
+ 956      elif not run_dir.is_dir():
+ 957          raise ValueError('continuation run directory missing')
+ 958      receipts, provenance, stage = [], {}, 'authenticate'
+ 959      try:
+ 960          cfg, binding, manifest = authenticated(*auth_args)
+ 961          if create_roles is Roles:
+ 962              if run_dir.resolve() != Path(cfg['paths']['run']).resolve() or cfg['split'] != 'dev':
+ 963                  raise ValueError('unexpected production run path or split')
+ 964              if Path(sys.executable).resolve() != Path(cfg['launch']['python']).resolve():
+ 965                  raise ValueError('unexpected production interpreter')
+ 966              resolved(AN, Path(__file__).with_name('cl286_analysis.py'))
+ 967          roles = create_roles(cfg, binding)
+ 968          sys_path_baseline = tuple(sys.path)
+ 969          identity = dict(freeze_sha256=auth_args[1], bindings_sha256=auth_args[3])
+ 970          prepared = run_dir / 'prepared.json'
+ 971          if continuing:
+ 972              if prepared.exists() and load(prepared) != identity:
+ 973                  raise ValueError('prepared continuation identity missing or different')
+ 974              if not prepared.exists():
+ 975                  no_role_attempt(run_dir, run_identity(auth_args, 'truth_run_01', False))
+ 976                  roles.prepare()
+ 977                  roles.late_checks()
+ 978                  atomic_record(prepared, identity)
+ 979              reject_incomplete_open(run_dir)
+ 980              for item in binding['files'].values():
+ 981                  checked(item['path'], item['sha256'])
+ 982          else:
+ 983              roles.prepare()
+ 984              roles.late_checks()
+ 985              atomic_record(prepared, identity)
+ 986          if shutil.disk_usage(run_dir).free < cfg['free_bytes']:
+ 987              raise ValueError('insufficient free space before truth access')
+ 988          roster = roles.roster(AN.SEEDS[0])
+ 989          db = AN.DayBundle(roles.SI, roles.city, [r['vehicle_day'] for r in roster.values()])
+ 990          gate = load(checked(cfg['gate_v']['path'], cfg['gate_v']['sha256']))
+ 991          V_ok = gate['passed'] is True and gate['unequal_shards'] == 0
+ 992          provenance = dict(binding['files'])
+ 993          by_role = {}
+ 994          def run(role, seed, eps=None):
+ 995              nonlocal stage
+ 996              stage = f'{role} {seed} {eps}'
+ 997              if shutil.disk_usage(run_dir).free < cfg['free_bytes']:
+ 998                  raise ValueError('insufficient free space')
+ 999              actual = run_dir / (role + '.actual.json')
+1000              recovered = continuing and actual.exists()
+1001              if recovered:
+1002                  receipt, result = load(actual), None
+1003                  if receipt.get('status') != 'completed' or receipt.get('freeze_sha256') != auth_args[1] or receipt.get('source_sha256') != auth_args[3]:
+1004                      raise ValueError('role is not a completed receipt of this freeze; no automatic reopen: ' + role)
+1005                  reference = load(run_dir / (role + '.result.json'))
+1006                  checked(reference['path'], receipt['resume_result_sha256'])
+1007                  verify_products(receipt.get('products', {}))
+1008              else:
+1009                  if any((run_dir / (role + suffix)).exists() for suffix in ('.opened.json', '.actual.json', '.draft.json')):
+1010                      raise ValueError('existing role evidence forbids an automatic reopen: ' + role)
+1011                  sys.path[:] = sys_path_baseline
+1012                  receipt, result = worker(auth_args, create_roles, role, seed, eps, run_dir)
+1013              receipts.append(receipt)
+1014              if receipt.get('access_uncertain'):
+1015                  receipt.setdefault('freeze_sha256', auth_args[1])
+1016                  receipt.setdefault('source_sha256', auth_args[3])
+1017              if receipt['opens'] or receipt.get('access_uncertain'):
+1018                  acknowledged = run_dir / (role + '.acknowledged.json')
+1019                  if recovered and acknowledged.exists() and not isinstance(journal, FileJournal):
+1020                      receipt['log'] = load(acknowledged)['acknowledgement']
+1021                  else:
+1022                      receipt['log'] = journal(receipt)
+1023                  if receipt['status'] == 'completed':
+1024                      atomic_record(acknowledged, dict(identity, role=role, acknowledgement=receipt['log']))
+1025              if receipt['status'] != 'completed':
+1026                  raise ValueError(receipt.get('error', 'child failed'))
+1027              if recovered:
+1028                  result = recover_role_result(run_dir, receipt, cfg, auth_args)
+1029              by_role[role] = receipt
+1030              return result
+1031          search, shares, extras = {}, {}, {}
+1032          for index, seed in enumerate(AN.SEEDS, 1):
+1033              rows = run('A' + str(index), seed)
+1034              search[seed] = search_summary(roles, seed, rows, db)
+1035          for index, (seed, eps) in enumerate(((s, e) for s in AN.SEEDS for e in AN.EPS), 1):
+1036              run('B' + str(index), seed, eps)
+1037              verify_products(by_role['B' + str(index)]['products'])
+1038              run('C' + str(index), seed, eps)
+1039              verify_products(by_role['C' + str(index)]['products'])
+1040              stage = f'CL168 {seed} {eps}'
+1041              base = roles.share(seed, eps)
+1042              products = cross_transaction(roles, seed, eps, index, run_dir, identity, continuing, sys_path_baseline)
+1043              provenance[stage] = products
+1044              for r in ('B', 'C'):
+1045                  provenance[r + str(index)] = by_role[r + str(index)]['products']
+1046          stage = 'authenticated scalar reporting'
+1047          for item in binding['files'].values():
+1048              checked(item['path'], item['sha256'])
+1049          for index, (seed, eps) in enumerate(((s, e) for s in AN.SEEDS for e in AN.EPS), 1):
+1050              base = roles.share(seed, eps)
+1051              verify_products(provenance[f'CL168 {seed} {eps}'])
+1052              verify_products(provenance['B' + str(index)])
+1053              rt = list(csv_rows(base / 'out/window_cross.csv'))
+1054              shares[seed, eps] = {'retest': rt, 'windows': csv_rows(base / 'scoring/windows.csv'),
+1055                                   'actions': csv_rows(base / 'scoring/actions.csv')}
+1056              extras[seed, eps] = extra_retest(roles, rt)
+1057          pairs = {pair: list(csv_rows(binding[key])) for key, pair in zip(('p12', 'p13', 'p23'),
+1058                   ((AN.SEEDS[0], AN.SEEDS[1]), (AN.SEEDS[0], AN.SEEDS[2]), (AN.SEEDS[1], AN.SEEDS[2])))}
+1059          report = AN.report_noise_controls(roles.D, roles.ES, db, pairs, shares, search, V_ok, provenance)
+1060          for (s, e), extra in extras.items():
+1061              entry = report['retest'][s][str(e)]
+1062              entry.update(extra)
+1063              t = report['retest'][s]['0.1']['T']['point']
+1064              r = entry['R']['point']
+1065              entry.update({'1−R': None if r is None else 1 - r, 'R−T': None if r is None or t is None else r - t})
+1066          avg = {}
+1067          for m in AN.METHODS:
+1068              avg[m] = {}
+1069              for amp in roles.F.AMPS[m]:
+1070                  group = [search[s][m][str(amp)] for s in AN.SEEDS]
+1071                  avg[m][str(amp)] = {k: point_average([g[k]['point'] for g in group]) for k in ('rho','P','mean','worst','P32')}
+1072                  avg[m][str(amp)]['spearman'] = point_average([g['spearman'] for g in group])
+1073          for e in AN.EPS:
+1074              group = [report['retest'][s][str(e)] for s in AN.SEEDS]
+1075              avg['N2 at ' + str(e)] = {k: point_average([g[k]['point'] for g in group]) for k in ('R','rho_D','native_abs_change')}
+1076              avg['N2 at ' + str(e)].update(headroom_spearman=point_average([g['headroom_spearman'] for g in group]),
+1077                                            same_action=point_average([g['same_action'][2] for g in group]))
+1078          report['three_seed_point_means'] = avg
+1079          report['accesses'] = [{k: v for k, v in r.items() if k != 'last_window'} for r in receipts]
+1080          replace_report(run_dir / 'REPORT_CL286.md', render(report))
+1081          return report
+1082      except BaseException as exc:
+1083          replace_report(run_dir / 'STOP_REPORT_CL286.md', f'# CL286 stop\n\nStage {stage}\n\n{type(exc).__name__}: {exc}\n\n' +
+1084                   json.dumps([{k: r.get(k) for k in ('role','seed','epsilon','opens','gets','closes','status','read_state','error')} for r in receipts], ensure_ascii=False))
+1085          raise
+1086  
+1087  
+1088  def remote_journal(receipt, session):
+1089      return FileJournal(session)(receipt)
+1090  
+1091  
+1092  def main(argv=None):
+1093      ap = argparse.ArgumentParser(description=__doc__)
+1094      for n in ('freeze','freeze-sha','bindings','bindings-sha'):
+1095          ap.add_argument('--' + n, required=True)
+1096      ap.add_argument('--preflight', action='store_true')
+1097      ap.add_argument('--preflight-id')
+1098      ap.add_argument('--run-id')
+1099      ap.add_argument('--continue', dest='continue_id')
+1100      ap.add_argument('--request')
+1101      ap.add_argument('--journal-sha')
+1102      ap.add_argument('--transport-op', choices=('launch', 'poll', 'ack', 'reconcile'))
+1103      ap.add_argument('--request-json')
+1104      args = ap.parse_args(argv)
+1105      auth = (args.freeze, args.freeze_sha, args.bindings, args.bindings_sha)
+1106      from cl286_preflight import assert_clean_environment, run_preflight
+1107      assert_clean_environment()
+1108      cfg, _, _ = authenticated(*auth)
+1109      transport_config(cfg)
+1110      if args.transport_op:
+1111          request = json.loads(base64.b64decode(args.request_json, validate=True))
+1112          print('CL286_RPC ' + json.dumps(transport_operation(auth, cfg, args.transport_op, request), ensure_ascii=True))
+1113          return 0
+1114      run_id = args.continue_id or args.run_id or args.preflight_id or 'truth_run_01'
+1115      try:
+1116          with RunSession(auth, cfg, run_id, args.preflight, bool(args.continue_id), args.request, args.journal_sha) as session:
+1117              journal = FileJournal(session)
+1118              if args.preflight:
+1119                  run_preflight(auth, run_id, destination=session.directory, journal=journal.preflight,
+1120                                continuing=bool(args.continue_id), session=session)
+1121              else:
+1122                  run_truth_stage(auth, session.directory, journal, continuing=bool(args.continue_id), session=session)
+1123          return 0
+1124      except BaseException as exc:
+1125          import traceback
+1126          traceback.print_exc()
+1127          return 75 if getattr(exc, 'training_pause', False) else 1
+1128  
+1129  
+1130  if __name__ == '__main__':
+1131      sys.exit(main())

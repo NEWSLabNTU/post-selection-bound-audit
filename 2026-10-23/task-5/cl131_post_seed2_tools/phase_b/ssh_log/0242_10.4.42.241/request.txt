@@ -1,0 +1,5 @@
+K=/home/thsxw/cl131/formal_s20261006/cl182
+cd $K || exit 3
+F="posthoc/stage.rc posthoc/run.sh posthoc/tests155.log posthoc/tests158.log posthoc/tests169.log posthoc/gate_s2.json posthoc/gate_s3_A.json posthoc/gate_s3_B.json posthoc/t1/compare_cl155.json posthoc/t1/compare_cl158.json posthoc/t1s3 posthoc/t2/t2make.json posthoc/t2/cl155.rc posthoc/t2/cl158.rc posthoc/t2/cl155/out/RUN_CHECKS.json posthoc/t2/cl158/out/RUN_CHECKS.json posthoc/t2/cl155.stderr posthoc/t2/cl158.stderr posthoc/store/store_s1.json posthoc/store/store_s1.sha256 posthoc/store/store_s1.time posthoc/store/store_s1.stderr posthoc/store/store_check.json posthoc/s1 b6/PREFLIGHT.json b6/preflight.stderr b6/preflight.time b6/stage.rc b6/runs.sha256 b6/run1/SUMMARY.json b6/run2/SUMMARY.json b6/run1.time b6/run2.time b6/run1.stderr b6/run2.stderr b6/run1.stdout b6/run2.stdout b6/common.args b6/preflight.sh b6/runs.sh b6/apps_at_preflight.txt b6/apps_at_runs.txt"
+tar -cf - --exclude='*/t1s3/*/out/T6_extreme_cases.csv.none' $F | base64 -w0
+echo

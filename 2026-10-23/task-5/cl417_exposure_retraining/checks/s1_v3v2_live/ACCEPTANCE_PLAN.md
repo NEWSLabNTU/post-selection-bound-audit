@@ -1,0 +1,17 @@
+# CL417 S1 catch-up and continuation
+
+Tier 1. The exact comparator and judge from the signed dispatch control the decisions. This record precedes the first send in this turn.
+
+- Host `10.4.42.241`, SSH account `thsxw` as set by the frozen wrapper. C07 binds `/home/thsxw/cl417_exposure/mx_r3/runtime` → `cl417-mx-s20261007-v3` and `/home/thsxw/cl417_exposure/mx_r2/runtime` → `cl417-mx-s20261007-v2`. These agree with this chat's v2 termination and v3 launch records. The #3019 sample dated 15:52:48 Taipei records published and present epochs 1–21. It supplies no paired result and no verified cursor.
+- Dispatch SHA-256 `6525fba8a04e68d9187fd84f8ef0135e4cfa42d11e5001d17b793f82089f9ac5`. Claims `a011c365b4170328a7c94c0d34651ef85e64df89508a0d96ff8e5da1335e6f5d`, PASS. Comparator `b90a447ee9423950f56d1559e846156ca139d208bafcb87b54e38ebd71667393`, judge `f7f0c372f88d63c74b432bfdaec25d38f17852ad1bdbc0c5e481318a7d747196`, wrapper `a921bbcccfaa8e6647291d72f8651666ff7786c9a075389d73f832d0a3abe3a2`. Local dispatcher `send_s1_once.ps1` SHA-256 `639934a32eb88db06d9c56db50d269fe3a52e37b8a12624c050d67077c1e727f`. It reserves a distinct local directory, calls the existing wrapper with C07 unchanged, and preserves its actual raw files and meta.
+- The own-chat scope check found no existing comparator send or outstanding handle for S1. The initial local index filter for the exact comparator digest and host returned zero receipts. Recheck count immediately before a send. If a local reservation, existing receipt or ambiguous wrapper result is observed, resolve it from its recorded invocation before allowing another. No generic probe. Wrapper timeout 3000 seconds, a maintained local wait, no re-send on incomplete or ambiguous outcome.
+- Existing C06 §4 acceptance fixtures are credited rather than rerun. The frozen `cases_cmp_cl612_r2.json` SHA-256 `b8ab09a9ef745373a4be8ebf03aba016ba812a3fbe270468747678189b6dfbd9` and C06's saved 16/16 results cover the cases below.
+
+| Property | Existing pass fixture | Existing negative fixture and required outcome |
+| --- | --- | --- |
+| Exact run identity and one checkpoint row | `v3v2_binding_only`, own identity is used | `v3v2_other_identity_ignored` leaves other identity out; `v3v2_duplicate_row` is a registered discrepancy |
+| E1/E2 and common rows E3/E4 | `v3v2_binding_only` | `v3v2_events_unreadable` incomplete; `v3v2_step_row_differs` fails; insufficient row span stays incomplete in `v3v2_coverage_from_global_step` |
+| E5 only pre-authorized distinct binding field | `v3v2_binding_only`, only under C03 config-diff precondition | `v3v2_source_differs` and `v3v2_checkpoint_sha_mismatch` are `NOT_ALL_HOLD` |
+| Publication is established by lineage and file presence | `v3v2_binding_only` | `v3v2_epoch2_file_without_row` cannot advance epoch 2 despite `ALL_HOLD` on epoch 1 |
+
+For every result retain official C08 stdout and exit code, C09 meta and both output files. Extract published and paired epochs, compared epochs, two SHA matches per epoch, paths and skips. Report E1/E2, E3/E4 row counts and first unequal row. Enforce exact published sample coverage and a contiguous verified cursor independently of the judge. Record the configuration-diff evidence before crediting the allowed binding path. A substantive difference stops subsequent comparison sends and goes to the owner. Coalesce subsequent publications while a foreground call runs. Continue on evidenced cadence until 100 or an evidenced stop.

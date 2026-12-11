@@ -1,0 +1,196 @@
+cl286_noise_controls_execution\amendment03\vendor\wrap_cl168.py
+   1  """CL189: wrapper for CL168's cl168_cross.py (ed64ad2a...).  The original file is not changed or copied.
+   2  
+   3  The wrapper imports the original module, replaces only the seed-specific values listed in WRAPPER_BINDING.md, then
+   4  calls the original entry point `main(argv, registered, recon)`:
+   5    REGISTERED['actions_s'/'windows_s'/'actions_t'/'windows_t']  <- expected SHAs read from SHA-list / record files
+   6    SEED_S, SEED_T                                                 <- --seed-a, --seed-b
+   7    RECON                                                          <- H-bar and H-bar^del read from each seed's T1_B1.csv
+   8    M_MM and classify.__defaults__                                 <- --m-mm (both, asserted equal to RUN_CHECKS m_mm)
+   9  No computation is touched.  The original writes into a staging directory; only when it returns 0 are its files copied
+  10  byte for byte into --out, together with WRAPPER_VALUES.json.  On any non-zero return nothing is written into --out
+  11  and the staging directory is kept.
+  12  
+  13  Expected-SHA specs (CL189 supplement 01, item 1; configurable for seed 1):
+  14    list::<sha-list file>::<entry>                         a line "<sha>  <entry>" of a SHA-list file
+  15    json::<json file>::<dotted key>::<sha-list>::<entry>   a field of a JSON record, after checking the JSON file itself
+  16                                                           against "<sha>  <entry>" of the SHA-list file
+  17  """
+  18  import argparse
+  19  import csv
+  20  import hashlib
+  21  import importlib.util
+  22  import json
+  23  import os
+  24  import shutil
+  25  import sys
+  26  
+  27  CL168_SHA = 'ed64ad2adefa0032fb6e03cabbf4853692dc7e24aacef63a69b2798378d00902'
+  28  T1B1_ROWS = {'H': 'H (oracle headroom)', 'Hdel': 'H^del (policy-legal deletion oracle)'}
+  29  
+  30  
+  31  class WrapStop(Exception):
+  32      pass
+  33  
+  34  
+  35  def sha256_file(path):
+  36      h = hashlib.sha256()
+  37      with open(path, 'rb') as f:
+  38          for b in iter(lambda: f.read(1 << 20), b''):
+  39              h.update(b)
+  40      return h.hexdigest()
+  41  
+  42  
+  43  def read_sha_list(path, entry):
+  44      hits = []
+  45      with open(path, encoding='utf-8') as f:
+  46          for line in f:
+  47              line = line.rstrip('\r\n')
+  48              if len(line) < 66 or line[64] != ' ':
+  49                  continue
+  50              sha, name = line[:64], line[65:].lstrip(' ')
+  51              if name.startswith('*'):
+  52                  name = name[1:]
+  53              if name == entry:
+  54                  hits.append(sha)
+  55      if len(set(hits)) != 1:
+  56          raise WrapStop('SHA list %s: entry %r found %d times' % (path, entry, len(hits)))
+  57      return hits[0]
+  58  
+  59  
+  60  def resolve_expected(spec):
+  61      """Returns (expected sha, provenance dict)."""
+  62      parts = spec.split('::')
+  63      if parts[0] == 'list' and len(parts) == 3:
+  64          sha = read_sha_list(parts[1], parts[2])
+  65          return sha, {'kind': 'list', 'list_file': parts[1], 'list_file_sha256': sha256_file(parts[1]), 'entry': parts[2]}
+  66      if parts[0] == 'json' and len(parts) == 5:
+  67          jpath, key, lpath, entry = parts[1:]
+  68          want = read_sha_list(lpath, entry)
+  69          got = sha256_file(jpath)
+  70          if got != want:
+  71              raise WrapStop('record %s SHA %s != %s (from %s)' % (jpath, got, want, lpath))
+  72          v = json.load(open(jpath, encoding='utf-8'))
+  73          for k in key.split('.'):
+  74              v = v[k]
+  75          if not (isinstance(v, str) and len(v) == 64):
+  76              raise WrapStop('record %s key %s is not a SHA-256' % (jpath, key))
+  77          return v, {'kind': 'json', 'record_file': jpath, 'record_file_sha256': got, 'key': key, 'list_file': lpath,
+  78                     'list_file_sha256': sha256_file(lpath), 'entry': entry}
+  79      raise WrapStop('bad expected-SHA spec %r' % spec)
+  80  
+  81  
+  82  def read_t1b1(path):
+  83      """H-bar and H-bar^del (Top-1 ADE, all windows) from a CL152-format T1_B1.csv, full precision, by column name."""
+  84      out = {}
+  85      with open(path, newline='', encoding='utf-8') as f:
+  86          rows = list(csv.DictReader(f))
+  87      for q, item in T1B1_ROWS.items():
+  88          hit = [r for r in rows if r['item'] == item and r['metric'] == 'Top-1 ADE' and r['stratum'] == 'all'
+  89                 and r['stat'] == 'day-equal mean']
+  90          if len(hit) != 1:
+  91              raise WrapStop('%s: %d rows for %r' % (path, len(hit), item))
+  92          out[q] = float(hit[0]['value'])
+  93      return out, {'file': path, 'file_sha256': sha256_file(path), 'column': 'value',
+  94                   'rows': {q: {'item': it, 'metric': 'Top-1 ADE', 'stratum': 'all', 'stat': 'day-equal mean'}
+  95                            for q, it in T1B1_ROWS.items()}}
+  96  
+  97  
+  98  def load_original(path):
+  99      got = sha256_file(path)
+ 100      if got != CL168_SHA:
+ 101          raise WrapStop('cl168_cross.py SHA %s != %s' % (got, CL168_SHA))
+ 102      spec = importlib.util.spec_from_file_location('cl168_cross', path)
+ 103      mod = importlib.util.module_from_spec(spec)
+ 104      sys.modules[spec.name] = mod
+ 105      spec.loader.exec_module(mod)
+ 106      return mod
+ 107  
+ 108  
+ 109  def parser():
+ 110      ap = argparse.ArgumentParser(description='CL189 wrapper for cl168_cross.py')
+ 111      for k in ('cl168', 'seed-a', 'seed-b', 'actions-a', 'windows-a', 'actions-b', 'windows-b',
+ 112                'expect-actions-a', 'expect-windows-a', 'expect-actions-b', 'expect-windows-b', 't1b1-a', 't1b1-b',
+ 113                'm-mm', 'cl152', 'stat-inference', 'city-csv', 'scorer-dir', 'staging', 'out'):
+ 114          ap.add_argument('--' + k, required=True)
+ 115      return ap
+ 116  
+ 117  
+ 118  def run(a, _test_common=None):
+ 119      if a.seed_a == a.seed_b:
+ 120          raise WrapStop('the two seed identifiers are equal')
+ 121      for d in (a.staging, a.out):
+ 122          if os.path.exists(d) and os.listdir(d):
+ 123              raise WrapStop('%s exists and is not empty' % d)
+ 124      X = load_original(a.cl168)
+ 125      m = float(a.m_mm)
+ 126      exp, prov = {}, {}
+ 127      for role, spec in (('actions_s', a.expect_actions_a), ('windows_s', a.expect_windows_a),
+ 128                         ('actions_t', a.expect_actions_b), ('windows_t', a.expect_windows_b)):
+ 129          exp[role], prov[role] = resolve_expected(spec)
+ 130      ra, pa = read_t1b1(a.t1b1_a)
+ 131      rb, pb = read_t1b1(a.t1b1_b)
+ 132      registered = dict(X.REGISTERED)
+ 133      registered.update(exp)
+ 134      if _test_common:                                   # synthetic tests only (not reachable from the CLI)
+ 135          registered.update(_test_common)
+ 136      recon = {a.seed_a: ra, a.seed_b: rb}
+ 137      original = {'SEED_S': X.SEED_S, 'SEED_T': X.SEED_T, 'M_MM': X.M_MM, 'classify_default_m': X.classify.__defaults__[0],
+ 138                  'RECON': X.RECON, 'REGISTERED_seed_keys': {k: X.REGISTERED[k] for k in exp}}
+ 139      # ---- value replacement only
+ 140      X.SEED_S, X.SEED_T = a.seed_a, a.seed_b
+ 141      X.REGISTERED, X.RECON = registered, recon
+ 142      X.M_MM = m
+ 143      X.classify.__defaults__ = (m,)
+ 144      argv = ['--actions-s', a.actions_a, '--windows-s', a.windows_a, '--actions-t', a.actions_b, '--windows-t', a.windows_b,
+ 145              '--cl152', a.cl152, '--stat-inference', a.stat_inference, '--city-csv', a.city_csv, '--scorer-dir', a.scorer_dir,
+ 146              '--out', a.staging]
+ 147      rc = X.main(argv, registered, recon)
+ 148      if rc != 0:
+ 149          print('[wrap_cl168] original returned rc=%s; nothing written to %s; staging kept at %s' % (rc, a.out, a.staging),
+ 150                file=sys.stderr)
+ 151          return rc
+ 152      rcj = json.load(open(os.path.join(a.staging, 'RUN_CHECKS.json'), encoding='utf-8'))
+ 153      m_checks = rcj['checks']['m_mm']
+ 154      if not (X.M_MM == X.classify.__defaults__[0] == m_checks == m):
+ 155          print('[wrap_cl168] M_MM / classify default / RUN_CHECKS m_mm disagree; nothing written to %s' % a.out,
+ 156                file=sys.stderr)
+ 157          return 5
+ 158      os.makedirs(a.out, exist_ok=True)
+ 159      files = sorted(os.listdir(a.staging))
+ 160      for fn in files:
+ 161          shutil.copyfile(os.path.join(a.staging, fn), os.path.join(a.out, fn))
+ 162      values = {
+ 163          'wrapper': 'wrap_cl168.py', 'original': {'path': a.cl168, 'sha256': CL168_SHA},
+ 164          'seeds': {'seed_a (original SEED_S, suffix _s)': a.seed_a, 'seed_b (original SEED_T, suffix _t)': a.seed_b},
+ 165          'replaced': {
+ 166              'SEED_S': a.seed_a, 'SEED_T': a.seed_b,
+ 167              'REGISTERED': {k: {'value': exp[k], 'source': prov[k]} for k in exp},
+ 168              'RECON': {a.seed_a: {'value': ra, 'source': pa}, a.seed_b: {'value': rb, 'source': pb}},
+ 169              'M_MM': {'value': m, 'source': '--m-mm command-line argument %r' % a.m_mm},
+ 170              'classify.__defaults__': [m],
+ 171          },
+ 172          'm_consistency': {'module_M_MM': X.M_MM, 'classify_default_m': X.classify.__defaults__[0],
+ 173                            'RUN_CHECKS_m_mm': m_checks, 'equal': True},
+ 174          'original_values_before_replacement': original,
+ 175          'inputs': {'actions_a': a.actions_a, 'windows_a': a.windows_a, 'actions_b': a.actions_b, 'windows_b': a.windows_b},
+ 176          'staging': a.staging, 'copied_files': files, 'original_rc': rc,
+ 177          'test_only_common_override': _test_common or None,
+ 178      }
+ 179      with open(os.path.join(a.out, 'WRAPPER_VALUES.json'), 'w', encoding='utf-8', newline='\n') as f:
+ 180          json.dump(values, f, indent=1, sort_keys=True, ensure_ascii=False)
+ 181      print('[wrap_cl168] rc=0; %d files copied to %s' % (len(files), a.out), file=sys.stderr)
+ 182      return 0
+ 183  
+ 184  
+ 185  def main(argv=None, _test_common=None):
+ 186      a = parser().parse_args(argv)
+ 187      try:
+ 188          return run(a, _test_common)
+ 189      except WrapStop as e:
+ 190          print('[wrap_cl168] STOP: %s' % e, file=sys.stderr)
+ 191          return 7
+ 192  
+ 193  
+ 194  if __name__ == '__main__':
+ 195      sys.exit(main())

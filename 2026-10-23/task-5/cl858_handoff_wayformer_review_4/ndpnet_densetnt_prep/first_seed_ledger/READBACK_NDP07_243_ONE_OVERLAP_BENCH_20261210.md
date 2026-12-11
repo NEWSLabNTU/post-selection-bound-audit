@@ -1,0 +1,8 @@
+# NDPNet 07 — one 243 overlap benchmark
+Tier 2, only the four-window non-label sample approved by Sentinel_f460a4e0d68881919c3a5d36a3ac64df.
+Action complete; no production 07 launch and no intervention in 06.
+
+- Request #6729 uses the frozen 07 weight and full frozen input index, selects fixed zero-based indices 16, 512, 2048, 4096 only, one action per forward, separate NVMe sample directory. Requested script SHA-256 b2e0615252784ec9e6acea7d542d195a79df4341ae8dfe44f60cec85f2f695a3.
+- Final adapter receipt and independent read-only #6730 agree: 4 distinct windows, 1,941 committed actions, SQLite SHA-256 66b00fce070f4f56ae399a6f3e43cdf3df0ce87e639a2d0f184cad3200ddd3c7. End-to-end including load 150.07 s, 12.93 actions/s. Commit 1 to commit 4: 1,894 actions in 118.10 s, 16.04 actions/s. No population throughput claim.
+- The original timed invocation executed the sample once and completed its SQLite/receipt writes. The wrapper ran under POSIX sh and rejected Bash PIPESTATUS after the pipeline; wrapper RC=2, not a formal result or a benchmark re-run trigger. #6730 independently observed driver and PID 2166145 alive.
+- GPU compute activity baseline 20 one-second points: 14–45%, mean 35.85%. First 55 two-second points during overlap including startup: 0–90%, mean 70.1%. Not a per-job committed throughput measurement. 06 has no contemporaneous validated committed counts, and no comparable standalone 07 rate is available; no slowdown or combined-time benefit can be established. Recommendation: do not start formal concurrent 07 on this evidence alone. Wait for the previously running 06 to finish/verify unless owner explicitly chooses a changed schedule.

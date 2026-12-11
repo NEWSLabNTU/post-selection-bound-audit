@@ -1,0 +1,155 @@
+def _sha(value):
+    return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
+def _provenance(raw, spec, prereg_sha, attempt_id, codec, stage):
+    """The finished worker's provenance (published atomically and last by run v14), checked with the
+    same depth as a success: identity, V0 curve and earliest-minimum selection, loss history, rescale
+    events reconstructed from its own event list and bound to its log pin, counters, finished
+    accounting, and complete curve/checkpoint pins."""
+    value = json.loads(raw)
+    require(isinstance(value, dict) and raw == canonical(value)
+            and value.get("schema") == "skillformer_training_provenance_v3"
+            and value.get("status") == "PENDING_PARENT_ACCEPTANCE"
+            and value.get("attempt_id") == attempt_id and value.get("training_request") == spec
+            and value.get("codec_asset") == codec
+            and isinstance(value.get("input_control_sha256"), dict)
+            and value["input_control_sha256"].get("preregistration") == prereg_sha
+            and _sha(value.get("checkpoint_sha256")),
+            "failure provenance identity differs")
+    result, updates = value["result"], spec["updates"]
+    validate_curve(result, spec, stage)
+    _losses(result["losses"], updates)
+    events = result["gradient_norm_rescaled_steps"]
+    require(isinstance(events, list) and type(result["gradient_norm_rescaled_count"]) is int
+            and len(events) == result["gradient_norm_rescaled_count"], "failure provenance rescale count differs")
+    logged = _event_bytes(events)
+    require((validate_events(logged, updates) if logged else []) == events
+            and result["gradient_norm_rescaled_log"] == ({"name": LOG, "bytes": len(logged), "sha256": digest(logged)}
+                                                         if logged else None),
+            "failure provenance rescale events differ from their log pin")
+    _counters(len(events), result["ordinary_clip_count"], updates, "failure provenance")
+    _accounting(result["accounting"], updates, finished=True)
+    pin = value["prefix"]
+    require(_finite_nonneg(result["training_seconds"]) and isinstance(pin, dict)
+            and set(pin) == {"curve", "checkpoint"}, "failure provenance prefix pin differs")
+    curve_pin, checkpoint_pin = pin["curve"], pin["checkpoint"]
+    require(isinstance(curve_pin, dict) and set(curve_pin) == {"name", "bytes", "sha256"}
+            and curve_pin["name"] == CURVE and type(curve_pin["bytes"]) is int and 0 < curve_pin["bytes"] <= CURVE_CAP
+            and _sha(curve_pin["sha256"])
+            and isinstance(checkpoint_pin, dict) and set(checkpoint_pin) == {"name", "sha256", "bytes", "best_update"}
+            and checkpoint_pin["sha256"] == value["checkpoint_sha256"]
+            and type(checkpoint_pin["bytes"]) is int and checkpoint_pin["bytes"] > 0
+            and checkpoint_pin["best_update"] == result["best_update"]
+            and checkpoint_pin["name"] == "prefix/prefix_best_checkpoint_u%d.pt" % result["best_update"],
+            "failure provenance curve or checkpoint pin differs")
+    return value, logged
+
+
+def validate_prefix_failure(curve_raw, failure_raw, log_raw, spec, prereg_sha, attempt_id, codec,
+                            provenance_raw=None):
+    """Optional failure evidence: the committed curve, the failure record, the rescale log and the
+    finished worker's provenance, each when returned. Returns a summary; never establishes a product.
+
+    Every piece is checked alone and against every other returned piece. Pieces also make claims about
+    pieces that were not returned (the record and the provenance both describe the log; the curve claims
+    how many events precede its last validation); those claims are compared with the best available
+    event list (the returned log, else the provenance's own events) and with each other. Legitimate
+    in-flight states (one uncommitted validation during training; one unlogged event, possibly partly
+    or wholly written but not fsynced) are accepted; any other disagreement makes the whole set invalid,
+    because it is then unknown which piece is right. An empty log file and an absent one carry the
+    same claim (no bytes)."""
+    summary = {"prefix_curve": None, "failure_record": None, "rescale_log": None, "provenance": None}
+    identity = expected_identity(attempt_id, spec, prereg_sha, codec)
+    updates = spec["updates"]
+    stage = next(name for name, head in HEADS.items() if head == spec["head"])
+    curve = record = provenance = provenance_events = None
+    if curve_raw is not None:
+        curve = json.loads(curve_raw)
+        _curve_shape(curve, identity)
+        _counters(curve["rescaled_count"], curve["ordinary_clip_count"], curve["validations"][-1]["update"],
+                  "prefix curve")
+        summary["prefix_curve"] = {"sha256": digest(curve_raw), "validations": len(curve["validations"]),
+                                   "best_update": curve["best_update"],
+                                   "checkpoint_sha256_on_server": curve["checkpoint"]["sha256"]}
+    if failure_raw is not None:
+        record = _record(json.loads(failure_raw), identity, updates)
+        if curve is not None:
+            boundary, last = curve["validations"][-1]["update"], record["last_completed_update"]
+            lag = len(record["validations"]) - len(curve["validations"])
+            rescaled = record["rescaled_count"] - curve["rescaled_count"]
+            ordinary = record["ordinary_clip_count"] - curve["ordinary_clip_count"]
+            require(curve["validations"] == record["validations"][:len(curve["validations"])] and lag in (0, 1)
+                    # only the validation whose own commit failed can be missing, and only during training
+                    and (lag == 0 or (record["phase"] == "training" and record["validations"][-1]["update"] == last))
+                    # after the curve's last validation at most min(H, last + 1) - boundary updates were attempted,
+                    # each counted as rescaled or ordinarily clipped at most once
+                    and rescaled >= 0 and ordinary >= 0 and rescaled + ordinary <= min(updates, last + 1) - boundary,
+                    "prefix curve and failure record progress differ")
+        summary["failure_record"] = {"sha256": digest(failure_raw), "phase": record["phase"],
+                                     "last_completed_update": record["last_completed_update"],
+                                     "validations": len(record["validations"]),
+                                     "rescaled_count": record["rescaled_count"],
+                                     "unlogged_event_update": (record["unlogged_event"] or {}).get("update")}
+    if provenance_raw is not None:
+        provenance, provenance_events = _provenance(provenance_raw, spec, prereg_sha, attempt_id, codec, stage)
+        result = provenance["result"]
+        if curve is not None:  # the worker finished, so the committed curve is the final one
+            require(provenance["prefix"]["curve"] == {"name": CURVE, "bytes": len(curve_raw),
+                                                      "sha256": digest(curve_raw)}
+                    and curve["validations"] == result["validations"]
+                    and curve["best_update"] == result["best_update"]
+                    and curve["rescaled_count"] == result["gradient_norm_rescaled_count"]
+                    and curve["ordinary_clip_count"] == result["ordinary_clip_count"]
+                    and dict(curve["checkpoint"], name="prefix/" + curve["checkpoint"]["name"])
+                    == provenance["prefix"]["checkpoint"],
+                    "prefix curve differs from the failure provenance")
+        if record is not None:  # only a post-worker record can coexist with a finished provenance
+            reference = record["rescaled_log"]
+            require(record["phase"] in AFTER_WORKER and record["unlogged_event"] is None
+                    and all(record[key] == result[source] for key, source in (
+                        ("losses", "losses"), ("validations", "validations"),
+                        ("rescaled_count", "gradient_norm_rescaled_count"),
+                        ("ordinary_clip_count", "ordinary_clip_count"), ("accounting", "accounting"),
+                        ("training_seconds", "training_seconds")))
+                    # both describe the same log, whether or not the log itself was returned
+                    and reference["count"] == len(result["gradient_norm_rescaled_steps"])
+                    and reference["complete_bytes"] == reference["bytes"] == len(provenance_events)
+                    and reference["sha256"] == (digest(provenance_events) if provenance_events else None),
+                    "failure record differs from the failure provenance")
+        summary["provenance"] = {"sha256": digest(provenance_raw), "actual_updates": updates,
+                                 "best_update": result["best_update"],
+                                 "rescaled_count": result["gradient_norm_rescaled_count"]}
+    events = None  # best available complete event list
+    if log_raw is not None:
+        if record is not None:
+            reference, unlogged = record["rescaled_log"], record["unlogged_event"]
+            require(reference["bytes"] == len(log_raw)
+                    and reference["sha256"] == (digest(log_raw) if log_raw else None),
+                    "rescale log differs from the failure record reference")
+            complete, tail = log_raw[:reference["complete_bytes"]], log_raw[reference["complete_bytes"]:]
+            require(not tail or canonical(unlogged).startswith(tail),
+                    "rescale log tail is not the unlogged event")
+            limit = min(updates, record["last_completed_update"] + 1)
+        else:
+            complete, _ = _complete_lines(log_raw)
+            tail = log_raw[len(complete):]
+            limit = updates  # no record: progress beyond the committed curve is unknown
+        events = validate_events(complete, limit) if complete else []
+        if record is not None:
+            require(len(events) == record["rescaled_log"]["count"]
+                    and (record["unlogged_event"] is None
+                         or not events or events[-1]["update"] < record["unlogged_event"]["update"]),
+                    "rescale log count differs from the failure record")
+        if provenance_events is not None:
+            require(log_raw == provenance_events, "rescale log differs from the failure provenance")
+        summary["rescale_log"] = {"sha256": digest(log_raw) if log_raw else None, "events": len(events),
+                                  "partial_tail_bytes": len(tail),
+                                  "last_event_update": events[-1]["update"] if events else None}
+    elif provenance is not None:
+        events = provenance["result"]["gradient_norm_rescaled_steps"]
+    if curve is not None and events is not None:
+        boundary = curve["validations"][-1]["update"]
+        require(sum(1 for event in events if event["update"] <= boundary) == curve["rescaled_count"],
+                "rescale events before the committed curve differ from its count")
+    return summary

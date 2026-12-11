@@ -1,0 +1,77 @@
+# 策略流程代码 v1.3 冻结记录候选 r3（CL739；未冻结）
+
+- **r3 取代 r2**（`FREEZE_RECORD_v1_3_CANDIDATE_r2.md` 7dc69892…）。r3 只加补充 07：补充说明 07 草稿 v0.14（c91eac73…，负责人 2026-11-29 01:06 签字）第 3 节读数的实现（见文末“补充 07”一节）。代码树 `v1_3_r3/code/`，包 `V1_3_PACKAGE_CL739_candidate_r3.tar`（637fcb96…，43 个文件）；与 r2 包相比：新增 `cl162/supp07.py`（95452607…）与 `tests/test_cl739_supp07.py`（7e6c5fc1…），`cl162/run_planted.py` 改（4284b00d → b330a086…：只在恒等运行分支里、已有输出写完之后加 17 行调用），其余文件逐字节相同（`V1_3_R3_FILE_SHA.txt`）。r2 所列 `run_planted.py` 的行号在 `:404`（`mark('report written')`）之前都不变，之后后移 17 行。07 冻结版推送之后才定稿。
+- 下面是 r2 的原文（r2 取代 r1 的说明保留）：
+- **取代** `FREEZE_RECORD_v1_3_CANDIDATE.md`（b5353b35…）。r2 只加补充 05 的三件事（本节下面三条与“补充 05”一节）；其余照原文。代码树改为 `v1_3_r2/code/`，包 `V1_3_PACKAGE_CL739_candidate_r2.tar`（4b45573b…，41 个文件）；与 r1 包相比只改 `cl162/run_planted.py`（eccbdbde → 4284b00d），新增 `inputs/FEASIBILITY_RECORD_MACHINE.md`（5edaea1e…）与 `tests/test_cl739_supp05.py`（8717da3d…）。下文 `run_planted.py` 的行号指 r1 字节（eccbdbde）；r2 在 `pre_checks` 之前插入了 `grid_check`（`run_planted.py:128`），`pre_checks` 移到 `:158`，其首个语句 `:162` 调用 `grid_check`；r1 中 `pre_checks` 之后的各行在 r2 里后移 32 行（例如派生调用 r1 `:259` → r2 `:291`）。仍等补充 07，不定稿。
+- 状态：**候选**，不是冻结版。冻结要：审查方把关、GPT 一侧最终差异审阅一次、负责人签字、与补充说明 05 一起推送外部时间戳（派发 CL739 r2 第 8 节所列次序）。本文件写成后不原地改；改动另存新名。
+- 依据：补充说明 05 冻结版（dcd7b4bc…）；补充说明 06 冻结版（866ddea8…；正文与草稿 v0.2 d61a8b9e… 相同，代码按 v0.2 写，两份摘要都记在 `planted.py`）；推导 v1.2（ab928e37…）；派发 CL739 r2（90f46493…）与补充 01（c11a4306…）；负责人 21:22 更正一。
+- 底：v1.2 部署包 `deploy_v1_2_cl224.tar`（50755974…）。v1.2 的代码与 241 部署目录没有改；v1.3 是新目录 `T5\cl739_v1_3_and_stage0_dispatch\v1_3\code\`，部署包与逐文件 SHA 见 `SHA256SUMS_CL739.txt` 与 `V1_3_FILE_SHA.txt`。
+- 与 v1.2 的差别：`core.py` 只在 `nested()` 加了默认关闭的参数 `keep_del_scores`（只保存本来就算出的外折预测分）；新增 `planted.py`、`run_planted.py`、`stage0.py`、`object_ids.py`、`readout.py`、`driver_planted.py`、`tests/test_cl739_r2.py`；`inputs/` 新增补充说明 05 冻结版副本与两份机时依据文件。其余 v1.2 文件逐字节相同。
+
+行号指本候选所列 SHA 的文件（由 `tools/locate_lines.py` 从最终字节生成，输出 `records/locate_lines_final.out`）；“证据”指 `tests/test_cl739_r2.py` 的检查编号（本机与 241 的运行输出见报告）。
+
+## 补充说明 05 第 7 节逐项
+
+文件 SHA 前 8 位：`run_planted.py` eccbdbde、`planted.py` ecec6b75、`stage0.py` a1da2dc2、`readout.py` 092f2c96、`driver_planted.py` 2b9c5ceb、`core.py` ba43d12e（全长见 `V1_3_FILE_SHA.txt`）。行号由 `tools/locate_lines.py` 生成（`records/locate_lines_final.out`）。证据列的编号是 `tests/test_cl739_r2.py`（P01–P16）与 `tests/test_cl739_p17_r3.py`（P17）的检查；本机与 241 的输出见报告第 4 节。
+
+| 第 7 节所列 | 实现位置 | 合成证据 |
+|---|---|---|
+| 派生只在读表入口之后、在内存里进行，派生表不带合成标记 | `run_planted.py:128` `pre_checks`（表头读一次，解锁、可行性、注入检查都在读数组之前），`:240` 调用；`:103` `open_real`；`:259` 在内存里派生；`:271` 派生表头 = 打开的表头（真实表无合成标记）；派生数组从不写盘 | P01（v1 解锁在读数组前拒绝；真实格式表 `synthetic` = false、`delta_source` = 登记 Δ；合成表仍合成；`--out` 无派生字节，检出器对写盘的派生 D 报出） |
+| 抽次 0 的派生数组与原数组逐字节相同 | `planted.py:223` `family1_window`、`:235` `family2_successor` 的抽次 0 分支；`:313` `derive`（零档不加任何量） | P02（两族 × 两策略逐字节相同；改一个元素即不等） |
+| 两族各一个已知映射的合成例子（含删除表与三系统共用），第二族的例子含对象集合不变的相邻窗口；两角色独立（2×2 同时互换 1/4）；删去一个对象至多一个换替身（06 §1） | 第一族 `planted.py:223`；第二族 `:235`、`:248` `substitutes`；`Permutations.index_arrays` 一组源行用于三系统、三指标与删除表 | P03（共用映射；均匀独立）、P04（对象集合不变的相邻窗口映射相同；按窗口重抽即变；删去一个对象至多 1 个换替身，05 原构造 13 个；同时互换 0.2459 对 1/4，共用 σ 0.291 对 7/24；7 取 4 的 24 个双射均匀） |
+| 派生标签到达训练、内层选择与外折打分三处 | `run_planted.py:298` 把派生表交给 `core.nested`（训练目标 `core.py:455`，内层候选 `core.py:703`），`:264` 报告器用派生表 | P07（训练表摘要、内层所选 U、外折 U 都等于派生表上的值，不等于原表的） |
+| 大小的线性缩放与阶段 0 的停止条件 | `planted.py:117` `size_swap`，`:101` a_k，`:103` 负对照系数 a₈，`:135` `plant`（A 非正有限 → `LadderNotRun`）；`driver_planted.py:83` 阶段 1 清单跳过该阶梯 | P06 |
+| V、V_ref 在各植入面上的计算 | `planted.py:351` `V_of`；`readout.py` `Reader.cell`（V_ref = 同族同抽次零档动作在同一面上） | P09（手算已知答案） |
+| 门、符号与第二族置换的规则 | `planted.py:159` `gate_of`（第 7 型、严格大于），`:167` `sign_of`，`:75` z（`labels._z`），`:77`–`:78` 两个公式，`:109` 窗内中心化 | P05（公式与独立重算；门与 numpy linear 相同；构造数上“≥”与其他分位算法给出不同结果；符号）。**P05.gate 一项在 r2 夹具上失败**：夹具在分位数处没有并列（报告第 4 节，待裁） |
+| 阶段 3 的组由驱动在阶段 2 之后算出 | `driver_planted.py:106` `plan_stage3`，`:501` `run` 中阶段 2 之后调用 `readout.Reader.l1_decisions` | P13（`plan_stage3` 逐项等于条文推出的 8 组；不可行策略无第二族组；整链） |
+| 失败的解锁、缺抽次、全弃权、没有 L₁ 各分支在真实读取前跑过 | 解锁 `run_planted.py:72`；读数 `readout.py:97`、`:179`、`:206`、`:224`、`:281`、`:315`、`:386` | P11（12 种单字段改动全部拒绝）；P15（缺抽次 NA、全弃权、无 L₁、非单调、边界不一致、负对照两款、优先次序、触发、第二族“未判定”） |
+| `own` 与两个变体路径在合成表上的输出与 v1.2 逐字节相同 | 见下一节 | P03（202 个文件） |
+| （06 / 推导 v1.2 / 补充 01–02）阶段 0 的计数、整数式、重合分布与期望核对 | `stage0.py:33` 相邻对，`:97` 重合，`:133` 期望核对，`:214` 整数式，`:271` 真实编号的闸门 | P16、P17 r3 |
+
+## 种子表
+
+- 第一族：每个可替换窗口 widx = w、抽次 j ≥ 1：`numpy.random.Generator(PCG64(SeedSequence([739, 1, j, w])))`，先 `permutation(14)` 得 π，再 `permutation(L_w)` 得 ρ；抽次 0 为恒等。派生 D'(w, p, i) = D(w, π[p], ρ[i])，删除表 G'(w, p) = G(w, π[p])，三个系统、三个指标共用。
+- 第二族：抽次 j ≥ 1、录制序号 r（`Dev.rec_names`，按 UTF-8 字节排序）、角色（0 槽位、1 候选）：`Generator(PCG64(SeedSequence([739, 2, j, r, 角色])))`，`p = permutation(n)` 作用在该录制该角色出现过的对象编号（UTF-8 字节排序）上，σ(obj[k]) = obj[p[k]]；抽次 0 为恒等。窗口里对象 o 拿沿 σ 从 o 往后第一个同角色在场对象的收益。
+- 被取代的 05 原构造（只用于阶段 0 的披露）：`SeedSequence([739, 5, j, r])`，`random((n, 2))` 给录制内两角色并集上的 (k₁, k₂)。
+- 随机流不含策略、系统、档位、形式（P12）。
+- 逐抽次的置换摘要（第一族抽次 0–19，特征表绑定）在阶段 0 输出 `stage0.json` 的 `permutation_digests.family1`；第二族的摘要依赖对象编号表，真实对象编号的那一份随真实输入的阶段 0 一起产出（在第 63 次推送与起始时间字段的裁定之后）。
+
+## `own` 与两个变体路径与 v1.2 逐字节相同
+
+- 检查 P03（`test_own_and_variants_identical_to_v12`）：同一合成夹具、同一参数，v1.2（`deploy_v1_2_cl224.tar` 解包）与 v1.3 的 `cl162.run_pipeline` 分别在 `own`、`additive`、`loso_mean --policies G_direct` 下运行，`--out` 与 `--diag-out` 的文件列表与字节全同：75 + 75 + 11 + 30 + 11 = 202 个文件。v1.3 没有给 `run_pipeline.py`、`label_variants.py`、`labels.py`、`report.py` 改一个字节（逐文件 SHA 与 v1.2 相同），新存盘只在 `run_planted.py`。
+
+## 真实运行的前提与必须遵守的事项（在 v1.2 冻结记录同名一节之上）
+
+1. 补充说明 05、06、推导 v1.2 与本记录的冻结版都取得外部时间戳；阶段 0 在真实输入上已经运行（第 63 次推送完成记录核到之后），可行性按推导 v1.2 第 4 节分策略签字。
+2. 解锁文件格式 `cl739-planted-derivation-unlock-v1`，键：`accept_real_labels` = true、`label_header_sha256`、`slice_header_sha256`（三项，系统顺序）、`addendum05_sha256`（= dcd7b4bc…）、`freeze_record_v1_3_sha256`、`feasibility_record_sha256`；派生入口同时要求 `--addendum05`、`--freeze-record`、`--feasibility-record` 三个文件，逐个按 SHA 核对。v1 格式的解锁与 `CL162_REAL_LABEL_UNLOCK` 环境变量一律不认。
+3. **签字的可行性记录要含两行机器可读的字（请审查方确认这个格式）**：`CL739-FAMILY2 G_direct: 可行` 或 `…: 不可行`，`CL739-FAMILY2 P_del: …`，各恰好一行。驱动与派生入口按这两行排第二族的组，“不可行”的策略的第二族组被拒绝。
+4. 驱动以真实模式运行：配置里不得有 `budgets` 与 `rehearsal`（驱动拒绝）；Δ 只接受 3.1852250056378315；首轮的恒等参照目录（`actions/`、`selection/`）与 `report_P7.json`、`report_P8.json` 由运行派发点名。
+5. 驱动的选择记录（`driver/selection_record.json`）、标准输出、进度行与 `readout/` 在阶段 3 结束前不读（补充说明 05 第 3 节）。
+
+## 补充 05（r2 新增）
+
+1. **派生前的网格完整性检查**：`run_planted.py:128` `grid_check`，在 `pre_checks` 的第一句调用（`:162`），早于读任何标签数组、早于派生。直接从特征文件 `windows_index.csv` 与 `index_oi.npy` 核：窗口编号与 `row_offset` 连续、`n_rows = 14·L_w` 且 L_w ≥ 1、`index_oi` 的总行数、每窗的行按 (w, o = 1..14 各重复 L_w 次, i = 0..L_w−1 平铺 14 次) 排列（与 `core.variant_binding_check` 同一规则）。不合即 `Refused`，不建输出目录。证据：`test_cl739_supp05.P18GridCheck`（夹具通过；一窗内交换两行、删去一行都拒绝），本机与 241 #3119 都通过；真实特征表 `grid_check` 通过 2,455 个窗口（#3119，`tools/grid_check_real.py` cc8dff73…）。
+2. **可行性记录**：派生入口的 `--feasibility-record` 与解锁的 `feasibility_record_sha256` 用审查方的 `T5\cl749_gate_cl739_delivery\FEASIBILITY_RECORD_MACHINE.md`（5edaea1e…；两行 `CL739-FAMILY2 G_direct: 不可行`、`CL739-FAMILY2 P_del: 不可行`，绑定签字页 0b65f82e… 与签字记录）。包里有逐字节副本 `inputs/FEASIBILITY_RECORD_MACHINE.md`。解析：`run_planted.feasibility`（每项恰好一行，否则拒绝）。证据：`P19FeasibilityRecord`（两项都判不可行，两项策略的第二族组都拒绝，第一族组照跑；某行重复或缺失都拒绝）。上面“真实运行的前提”第 3 条的格式问题由此解决。
+3. **已知缺陷 P05.gate**：`test_cl739_r2.P05PlantGateSign.test_gate_strict_type7` 在 r2 夹具上失败（夹具分位数处无并列：q = 17.2、开 10 窗、并列 0）。审查方接受（把关记录 `GATE_CL739_DELIVERY.md` 2cb2388f… 第 2 节第 1 条）：并列上的“严格大于”已由 `test_gate_variants_fail` 检验；真实输入分位数处并列为 0。不改检查、不重跑。
+4. `own` 与两个变体路径与 v1.2 逐字节相同：P03 在 r2 树上本机与 241 都重跑通过（202 个文件）。
+
+## 补充 07（r3 新增）：补充说明 07 草稿 v0.14 第 3 节的实现
+
+行号指 r3 字节：`supp07.py` 95452607…、`run_planted.py` b330a086…（`tools/locate_lines.py`，`records/locate_lines_supp07.out`）。证据列是 `tests/test_cl739_supp07.py` 的检查（本机 `records/local_tests_supp07_run1.out`；241 `rehearsal_r3_fetch/logs/tests_supp07.log`，15/15 通过）与 241 演练（`REHEARSAL_SUMMARY_CL739_SUPP07.md`）。
+
+| 07 第 3 节 | 实现位置 | 合成证据 |
+|---|---|---|
+| 第 1 项：恒等运行里的派生表；P_del 删除表 Top-1 槽位级，G_direct 替换表 Top-1 动作对级与槽位边际、候选边际；窗内中心化；成对照第 2 节第 2 项；积；V 与 ρ（V = 0 时无定义）；四级嵌套只计有成对的单位、丢掉的个数照报 | 调用 `run_planted.py:405`（只在第一族、抽次 0、零档）；`supp07.py:97` `Level`（各表各级的条目、权重）、`:136` 中心化、`:181` 成对、`:62` `Structure`（相邻窗口对，用 `stage0.adjacent_pairs`）、`:206` 聚合、`:224` 单位计数 | P20（只有恒等组写文件）；P24 (a)（恒等替身的嵌套 T 与逐对手算相等，差 < 1e-12） |
+| 第 2 项：四级嵌套等权与成对等权两种口径；三系统先各算再平均 | `supp07.py:206` `aggregate`（返回两种口径）、`:351` `compute` 中 `mean3` | P24 (a)；演练文件两种口径都在 |
+| 第 3 项：M = 999 个第一族置换，独立随机流，协方差与对齐共用；登记抽次 1–19 另报 | `supp07.py:47` `perm_window`（`SeedSequence([739, 11, m, w])`；流 1 复现 `planted.family1_window`）；`compute` 里同一个循环里先算协方差、再用同一批置换算对齐 | P23（流 1 与登记置换相同、流 11 不同；登记抽次 2 的 T 与经 `planted.Permutations` 独立算出的相同） |
+| 第 4 项：g、h（全精度，并列两边都算）、(1 + g)/(M + 1)、参照均值与 2.5%、97.5% 分位（第 7 型）、成对数、ρ、成对的时间间隔 | `supp07.py:235` `position`；`compute` 里的 `gaps_s` 与 `units` | P24 (b)（持久成分的表 g = 0，纯噪声表 g = 83/199） |
+| 第 6 项：被覆盖条目（任意两窗版）与全部条目的中心化平方训练加权均值之比 | `supp07.py:298` `item6` | P24 第 6、7 项一例（尺度处处相同时为 1） |
+| 第 7 项：Σ w²s² ÷ Σ_k (Σ w s)²，s 为窗口尺度 | `supp07.py:310` `item7`（任意两窗版与相邻链版都报） | 同上（尺度相同时等于 n_corr/n_ind） |
+| 第 8 项：β_F、β̄_F、k̄_F、反向时 k_{−F}、参照的带符号 k、g′、h′、分位；β̄_F = 0 与 Σ w·F² = 0 的分支；三系统先平均带符号 β 再分支 | `supp07.py:333` `item8_beta`、`compute` 中 `:428` 起的分支 | P24 (c)（主形式 c = 2、稀疏 c = 3、删除 c = −1.5：k̄ 与 c·A(F)/Δ 相符，删除走反向分支、k_{−F} = |c|·A(−F)/Δ）；(d)（投影为零、无定义）；(e)（β = 2、−1、−0.5：按均值 1/6 走同向） |
+| 07 第 3 节的“三个级别”（第 6、7 项）与第 7 项的身份版本 | 按第 1 项每项策略所用的表与级别逐个算（P_del 槽位；G_direct 动作对、槽位边际、候选边际），第 7 项两种身份都报；都标明，不在读法之间选 | 见验收计划补充 07 “读法” |
+
+- **种子表新增一条流**：参照置换 `SeedSequence([739, 11, m, w])`，m = 1…999，每个可替换窗口 widx = w，先 `permutation(14)` 得 π、再 `permutation(L_w)` 得 ρ；与登记的第一族流（`[739, 1, j, w]`，j = 1…19）、第二族流（`[739, 2, …]`）、05 原构造（`[739, 5, …]`）不重叠。
+- **新文件进“阶段 3 结束前不读”清单**：恒等组输出目录里的 `supp07_readings.json`（07 第 5 节第 6 项把它加到 05 第 3 节阶段 3 一条）。它不写标准输出、不进进度行；`driver_planted.py` 与 `readout.py` 不引用它（P22）。真实运行时与驱动的选择记录、标准输出、读数文件同列。
+- **只新增一个文件、已有输出不变**：P21（本机）与 241 演练：同一合成表、真实对象编号表上，r2 与 r3 的两个恒等组 17 个文件逐字节相同，r3 只多 `supp07_readings.json`，`MANIFEST.json` 去掉这一行后与 r2 相同。
+- **第 1 节第 7 条的处置（交审查方）**：新量的计算放在恒等组已有输出（动作、选择、分数、`report_planted.json`、`report_P7_per_system.json`）写完之后、`DONE.json` 与 `MANIFEST.json` 之前；任何异常都被捕获，`supp07_readings.json` 写成 `status: failed`、错误类型与回溯末段，`DONE.json` 内容与正常运行相同（rc 不变），其余输出不变（P26）。真实运行里若出现这种情况：恒等组照 05 的规则完成，05 的读数（恒等核对、真实对零档）照常可用；07 第 3 节的次要读数记为“未算出”并附失败记录；若要补算，只能再读一次真实表，属于新的真实读取，须审查方与负责人裁定，执行方不自行重跑。驱动不因此改变任何组的结果判定。
+- `own` 与两个变体路径与 v1.2 逐字节相同：P03 在 r3 树上本机与 241 都通过（202 个文件）。

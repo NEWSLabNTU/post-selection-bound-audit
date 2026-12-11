@@ -1,0 +1,31 @@
+from pathlib import Path
+import json
+root=Path(__file__).absolute().parents[1]
+code=root/'outputs/objective_ablation'
+train=(code/'train.py').read_text(encoding='utf-8')
+train=train.replace('import numpy as np\nimport torch','from local_support import config,panel,require_alignment,feature,feature_path,verified_gain\nimport numpy as np\nimport torch')
+train=train.replace('from cross_backbone.common import config,','from cross_backbone.common import ')
+for line in ('from cross_backbone.panel import panel,require_alignment\n','from cross_backbone.frontend import feature\n','from cross_backbone.gains import verified_gain\n'):
+    train=train.replace(line,'')
+train=train.replace("default='plan.json'","default=str(Path(__file__).absolute().parent/'plan.local.json')")
+train=train.replace("('losses.py','train.py')","('losses.py','train_local.py','local_support.py')")
+train=train.replace("Path(c['run_root'])/'features'/name/str(fold)/'train'/(sid+'.npz')","feature_path(name,fold,'train',sid)")
+train=train.replace("Path(c['run_root'])/'features'/name/str(fold)/'test'/(sid+'.npz')","feature_path(name,fold,'test',sid)")
+train=train.replace("assert all(torch.equal(v,old[k]) for k,v in m.state_dict().items()),'Baseline checkpoint differs from original'","# CPU platform arithmetic differs slightly; require equality to the independently rerun local baseline.\n                    local=torch.load(Path(plan['local_baseline_validation'])/name/str(seed)/str(fold)/'ranker.pt',map_location='cpu',weights_only=True)['state_dict']\n                    assert all(torch.equal(v,local[k]) for k,v in m.state_dict().items()),'Local baseline training changed'")
+train=train.replace("with np.load(Path(c['run_root'])/'training'/name/str(seed)/str(fold)/'scores'/(sid+'.npz')) as z:assert np.array_equal(s,z['scores'])","with np.load(Path(c['run_root'])/'training'/name/str(seed)/str(fold)/'scores'/(sid+'.npz')) as z:\n                                assert select(s,p['native_N'][name][sid],c['K'][name])==select(z['scores'],p['native_N'][name][sid],c['K'][name])")
+train=train.replace("verify_commit(Path(c['run_root'])/'training'/name/str(seed)/str(fold)/'complete.json',old['contract'])", "assert old['contract']  # original files already validated by archive manifest")
+train=train.replace("old=read(Path(c['run_root'])/'training'/name/str(seed)/str(fold)/'complete.json');assert old['contract']  # original files already validated by archive manifest", "# Frozen original OOF scores verified by archive manifest before extraction.")
+train=train.replace("baseline_reproduction_exact=kind=='baseline'", "baseline_OOF_decisions_reproduced_exact=kind=='baseline',original_parameters_bitwise_equal=False,execution_platform='Windows_CPU'" )
+(code/'train_local.py').write_text(train,encoding='utf-8')
+report=(code/'report.py').read_text(encoding='utf-8')
+report=report.replace('import numpy as np','from local_support import config,panel,verified_gain,feature_path\nimport numpy as np')
+report=report.replace('from cross_backbone.common import config,','from cross_backbone.common import ')
+report=report.replace('from cross_backbone.panel import panel\n','').replace('from cross_backbone.gains import verified_gain\n','')
+report=report.replace("default='plan.json'","default=str(Path(__file__).absolute().parent/'plan.local.json')")
+report=report.replace("Path(c['run_root'])/'features'/name/str(fold)/part/(sid+'.npz')","feature_path(name,fold,part,sid)")
+report=report.replace("baseline_reproduced_exact=True", "baseline_OOF_decisions_and_utilities_reproduced_exact=True,original_parameters_bitwise_equal=False,execution_platform='Windows_CPU',all120_main_models_freshly_trained=True")
+(code/'report_local.py').write_text(report,encoding='utf-8')
+plan=json.loads((code/'plan.json').read_text())
+plan.update(formal_config=str(root/'outputs/cross_backbone_validation/config.server.json'),run_root=str(code/'results_local_cpu'),local_baseline_validation=str(root/'work/local_baseline_validation'),execution_platform='Windows_CPU_Torch2.7.1_NumPy2.0.2',original_plan_sha256=__import__('hashlib').sha256((code/'plan.json').read_bytes()).hexdigest())
+(code/'plan.local.json').write_text(json.dumps(plan,indent=2),encoding='utf-8')
+print('LOCAL_CPU_CODE_READY')

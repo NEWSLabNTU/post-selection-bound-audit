@@ -1,0 +1,164 @@
+"""R03 v4 loaders for the per-parent store; same authorization and validity rules as v3.
+
+Input readers receive only input manifests and never a target path; A has no
+target capability; B fails before any file is opened. Every stored file is
+SHA-checked against the authorized manifest before use, and every record is
+checked with the unchanged v3 validate_input_record. Two input readers:
+iter_input_parents streams one parent at a time (K), and InputSequence gives
+indexed access in the v3 canonical record-ID order through memory maps (training).
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+
+from formal_data_boundary_v4 import digest, read_verified, require, validate_frozen_roles, validate_tools
+from formal_data_load_v3 import AUTHORIZATION_KEYS, validate_input_record
+from formal_data_store_v4 import load_group, read_manifest, recheck_identities, unpack_input, unpack_target
+from formal_time_grid_v3 import validate_times
+
+FUTURE_VALIDITY = {"A": "UNCHECKED_A_INPUT_ONLY", "D0": "D0_V0_INPUT_AND_TARGET_VALIDITY_FILTERED",
+                   "V0": "D0_V0_INPUT_AND_TARGET_VALIDITY_FILTERED"}
+
+
+def authenticated_manifest(control_data, control_hashes, *, role, authorization_key, kind):
+    """v3 authenticated_artifact with the v4 tool gate; returns the verified manifest."""
+    require(role in {"D0", "V0", "A"}, "B file loading is unavailable")
+    require(kind in {"inputs", "targets"} and (kind == "inputs" or role in {"D0", "V0"}),
+            "A/B target loading is unavailable")
+    require(authorization_key in AUTHORIZATION_KEYS, "engineering permission cannot authorize formal loading")
+    require(not (authorization_key == "input_only_K" and kind == "targets"), "K has no target-file capability")
+    roles = validate_frozen_roles(control_data, control_hashes)
+    require(digest(control_data["request"]) == control_hashes["request"], "request bytes changed")
+    policy, request = (json.loads(control_data[name]) for name in ("policy", "request"))
+    auth = policy.get(authorization_key, {})
+    require(auth.get("authorized") is True and auth.get("request_sha256") == control_hashes["request"],
+            "exact file-loading request is not authorized")
+    require(auth.get("control_sha256") == {key: control_hashes[key] for key in ("freeze", "parents", "contract")},
+            "file-loading authorization has different role controls")
+    expiry = datetime.fromisoformat(auth.get("expires_at", ""))
+    require(expiry.tzinfo is not None and datetime.now(timezone.utc) < expiry, "file-loading authorization expired")
+    require(role in auth.get("roles", []), "role is not authorized for file loading")
+    validate_tools(request, auth)
+    artifact = request["data_artifacts"][role][kind]
+    parents = artifact.get("parent_logs", [])
+    require(parents and len(set(parents)) == len(parents) and parents == sorted(parents),
+            "artifact parents missing/duplicated")
+    require(all(roles.get(parent) == role for parent in parents), "artifact claims B/unlisted/out-of-role parent")
+    path = Path(artifact["path"])
+    require(path.is_absolute() and path.name == kind + "_manifest.json", "manifest path must be explicit and absolute")
+    manifest = read_manifest(read_verified(path, artifact["sha256"]), kind, role, control_hashes["freeze"], parents)
+    require(manifest.get("future_validity") == FUTURE_VALIDITY[role], "manifest validity provenance differs")
+    return path.parent, manifest
+
+
+def _input_group(root, entry, mmap):
+    arrays, identities = load_group(root / entry["directory"], entry["files"], "inputs", mmap=mmap)
+    require(len(arrays["record_id"]) == entry["records"], "stored records differ from the manifest")
+    exclusions = entry.get("exclusions", {})
+    require(exclusions.get("path") == "exclusions/" + entry["parent_log"] + ".json", "exclusion path differs")
+    read_verified(root / exclusions["path"], exclusions["sha256"])
+    return arrays, identities
+
+
+def _validated_rows(arrays, parent):
+    rows = [validate_input_record(unpack_input(arrays, index, parent), {parent})
+            for index in range(len(arrays["record_id"]))]
+    keys = [row["record_id"] for row in rows]
+    require(keys == sorted(keys) and len(set(keys)) == len(keys), "parent records must be unique and ID-ordered")
+    return rows
+
+
+def iter_input_parents(control_data, control_hashes, *, role, authorization_key):
+    """Yield (parent, validated rows) one parent at a time; nothing else stays in memory."""
+    root, manifest = authenticated_manifest(control_data, control_hashes, role=role,
+                                            authorization_key=authorization_key, kind="inputs")
+    for entry in manifest["parents"]:
+        arrays, _ = _input_group(root, entry, mmap=False)
+        yield entry["parent_log"], _validated_rows(arrays, entry["parent_log"])
+
+
+class InputSequence:
+    """All validated records of a role, indexed in the v3 canonical record-ID order."""
+
+    def __init__(self, control_data, control_hashes, *, role, authorization_key):
+        root, manifest = authenticated_manifest(control_data, control_hashes, role=role,
+                                                authorization_key=authorization_key, kind="inputs")
+        self.role, self.parents = role, [entry["parent_log"] for entry in manifest["parents"]]
+        self._groups, self._identities, index = [], [], []
+        for number, entry in enumerate(manifest["parents"]):
+            arrays, identities = _input_group(root, entry, mmap=True)
+            rows = _validated_rows(arrays, entry["parent_log"])  # One full validation pass, then discarded.
+            index.extend((row["record_id"], number, position) for position, row in enumerate(rows))
+            del rows
+            self._groups.append(arrays)
+            self._identities.append((root / entry["directory"], identities))
+        index.sort()
+        require(len({key for key, _, _ in index}) == len(index), "duplicate input record ID")
+        self.record_ids = [key for key, _, _ in index]
+        self._index = [(number, position) for _, number, position in index]
+
+    def __len__(self):
+        return len(self._index)
+
+    def __getitem__(self, item):
+        if isinstance(item, slice):
+            return [self[i] for i in range(*item.indices(len(self)))]
+        number, position = self._index[item]
+        return validate_input_record(unpack_input(self._groups[number], position, self.parents[number]),
+                                     {self.parents[number]})
+
+    def __iter__(self):
+        return (self[i] for i in range(len(self)))
+
+    def timing(self, item):
+        number, position = self._index[item]
+        arrays = self._groups[number]
+        return {"record_id": self.record_ids[item], "parent_log": self.parents[number],
+                "anchor_timestamp_us": int(arrays["anchor_timestamp_us"][position]),
+                "anchor_pose_timestamp_us": int(arrays["anchor_pose_timestamp_us"][position]),
+                "history_lidar_timestamps_us": [int(v) for v in arrays["history_lidar_timestamps_us"][position]],
+                "history_pose_timestamps_us": [int(v) for v in arrays["history_pose_timestamps_us"][position]]}
+
+    def recheck(self):
+        for directory, identities in self._identities:
+            recheck_identities(directory, identities)
+
+    def close(self):
+        """Release the memory maps; required before the files can be deleted on Windows."""
+        self._groups = []
+
+
+def load_targets(control_data, control_hashes, *, role, authorization_key, inputs):
+    """D0/V0 only; returns float32 targets aligned to inputs.record_ids, with the v3 timing checks."""
+    require(role in {"D0", "V0"}, "targets are available only to D0/V0")
+    require(isinstance(inputs, InputSequence) and inputs.role == role, "targets need this role's input sequence")
+    root, manifest = authenticated_manifest(control_data, control_hashes, role=role,
+                                            authorization_key=authorization_key, kind="targets")
+    require([entry["parent_log"] for entry in manifest["parents"]] == inputs.parents, "input/target parents differ")
+    rows = {}
+    for entry in manifest["parents"]:
+        arrays, _ = load_group(root / entry["directory"], entry["files"], "targets")
+        require(len(arrays["record_id"]) == entry["records"], "stored targets differ from the manifest")
+        for index in range(len(arrays["record_id"])):
+            row = unpack_target(arrays, index)
+            require(row["record_id"] not in rows, "target identity is duplicated")
+            require(row["xy"].shape == (30, 2) and np.isfinite(row["xy"]).all(), "target must be finite 30x2 meters")
+            rows[row["record_id"]] = row
+    require(set(rows) == set(inputs.record_ids), "target/input valid-record sets differ")
+    previous_end = {}
+    timings = [inputs.timing(i) for i in range(len(inputs))]
+    for timing in sorted(timings, key=lambda row: (row["parent_log"], row["anchor_timestamp_us"])):
+        target = rows[timing["record_id"]]
+        anchor = {"timestamp_us": timing["anchor_timestamp_us"], "pose_timestamp_us": timing["anchor_pose_timestamp_us"]}
+        history = [{"timestamp_us": lidar, "pose_timestamp_us": pose} for lidar, pose in
+                   zip(timing["history_lidar_timestamps_us"], timing["history_pose_timestamps_us"])]
+        future = [{"timestamp_us": lidar, "pose_timestamp_us": pose} for lidar, pose in
+                  zip(target["lidar_timestamps_us"], target["pose_timestamps_us"])]
+        reason = validate_times(anchor, history, future, previous_end.get(timing["parent_log"]))
+        require(reason is None, reason)
+        previous_end[timing["parent_log"]] = future[-1]["pose_timestamp_us"]
+    return np.stack([rows[key]["xy"] for key in inputs.record_ids]) if rows else np.zeros((0, 30, 2), np.float32)

@@ -1,0 +1,1 @@
+Local candidate v0_3. See REQUEST.md and the final local evidence. USER_EXECUTION_APPROVAL.json is intentionally absent. APPROVAL_PENDING.json is false. The comparison entry remains blocked. No server execution is part of this delivery.

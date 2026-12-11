@@ -1,0 +1,102 @@
+nvidia-smi --query-gpu=index,memory.free --format=csv,noheader
+# CL308 resume run w1r2 (dispatch PROMPT_CL308_WAVE1_RESUME2 0a09d25a...; rulings 2353 af256c88..., 0025 34d265b1...,
+# gate record efcc538a...).  Section 2: per-file code check (only the ruled admission.py change may differ), K test
+# inventory + delete (own files), archive YIELD and K run-w1r1 state into ctl/run1_archive, resume record, chain A3.
+set -u
+T=/home/thsxw/cl131/cl308_womd_noise_w1; C=$T/code; W=$T/work; S=$W/status; A=$T/ctl/run1_archive
+PATCH=1
+date -Ins
+ls "$S"/STOP* 2>/dev/null && { echo "STOP record present"; exit 3; }
+ps -o pid,args -u thsxw --no-headers | grep -E "cl308" | grep -v grep && { echo "STOP: a cl308 process is running"; exit 3; }
+echo "--- per-file code check against deploy_s03"
+cat > $T/ctl/expect_manifest_w1r2.sha256 <<'MAN'
+231c41120166a450b891c40ea94c49e3b8d05f40382841ee98dc74e9915e6bb1  admission.py
+27a3a34bb511d0800aafe5015bfcb00e522362cbcc9c85d4e7f7c818ee29d36b  chain.sh
+a082da3f9445812366ae616bfa1e88b104dc241da7cb6a17ddec21ac573ec6d1  cl308_common.py
+e713eff6c7cceb4bf08a84ecca01d1dd757ceab3513f3157a4b10de6c2a20cb7  cl308_config.json
+2a59b539503ee48a7c54b2dd6d8ab9218bb85adb8f2361ae955759a15f04a6dd  cl308_consumer.py
+52e8078bb71e3f9e11993eb7222c76fea3ca91cc15ae9e564914ad89952e98bc  cl308_cpu.py
+2b76c78a5139a6341bb8dddc896249a5cbb491ebdff2ab2950f2c49a83b45ba8  cl308_forward.py
+20b07f9b8fa053ad45750fb78c0a26340d5947f3ac8395f8c058e27c7ad6ba24  cl308_gpu.py
+87dd559ba07ecb93b6533744a09146693f0542566dea74564b9fda33a2f19987  cl308_kernel.py
+b4837097e0f49dea6db22b43f9a3343653502baef9c12e5771e1770613034184  cl308_trace.py
+4123757d523d2ef26787df0dba1d29ff586e5c2245c88960af6e0c50c24160a8  denial_test.py
+4e9adaebb139c81c882f8d76204b87144fc963152356259f7ef0c900b5d9d62c  inspect_roster.py
+857402055cc2948fcc9bca5c01d9d8cd89bf06feb9b50b0dbc3d1edc059857d5  sandbox.sh
+d7a06ea080792629ec9149d32c85926c175ba4680f3dba12bc5d275e9567bb2e  stage.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tests/__init__.py
+11dd01198c08fc01db344892b693609ae39438611f53ff7983438427e71379d0  tests/cl308_reference.py
+MAN
+( cd "$C" && sha256sum -c $T/ctl/expect_manifest_w1r2.sha256 ); RCC=$?
+awk '{print $2}' $T/ctl/expect_manifest_w1r2.sha256 > $T/ctl/expect_names_w1r2.txt
+echo "extra files:"; ( cd "$C" && find . -type f | sed 's|^\./||' | sort ) | grep -vxF -f $T/ctl/expect_names_w1r2.txt | grep -v __pycache__ || echo none
+[ "$RCC" = 0 ] || { echo "STOP: deployed code differs from deploy_s03"; exit 3; }
+if [ "$PATCH" = 1 ]; then
+  echo "--- ruled admission.py change (00:25 item 3)"
+  echo "IiIiQ0wzMDggaG9zdC1zaWRlIGFkbWlzc2lvbiBhbmQgdHJhaW5pbmctcHJvdGVjdGlvbiBtb25pdG9yIChydWxpbmdzIDIgYW5kIDM7IHNwZWMgc2VjdGlvbiA1KS4gIFN0YW5kYXJkIGxpYnJhcnkKb25seTsgcnVucyBvdXRzaWRlIHRoZSBzYW5kYm94IChpdCBuZWVkcyByZWFkLW9ubHkgc3RhdHVzIG9mIHRoZSB0cmFpbmluZyBqb2IgYW5kIG52aWRpYS1zbWkpLCBjaGFuZ2VzIG5vdGhpbmcuCgogIGFkbWlzc2lvbi5weSBlbnRyeSBOQU1FIE1PREUgW05FRURfQllURVNdICAgIHN0YWdlIGFkbWlzc2lvbjsgZXhpdCAwIGFkbWl0LCA4IGRlZmVyLCA5IHN0b3AKICBhZG1pc3Npb24ucHkgbW9uaXRvciBOQU1FICAgICAgICAgICAgICAgICAgICBvbmUgbW9uaXRvcmluZyB0aWNrIHdoaWxlIGEgd29ya2VyIHJ1bnM7IHdyaXRlcyB3b3JrL3N0YXR1cy9ZSUVMRApUcmFpbmluZyBydWxlOiBiYXNlbGluZSA9IG1lYW4gb2YgZXBvY2hzIDUwLTUyICgzNC45MyBtaW4sIHJlYWQgYmVmb3JlIENMMzA4IHN0YXJ0ZWQpLiAgVGhlIGZpcnN0IHR3byBjb21wbGV0ZQplcG9jaHMgdGhhdCBzdGFydCBhZnRlciB0aGUgQ0wzMDggc3RhcnQgVDAgbXVzdCBhdmVyYWdlIDw9IDEuMiB4IGJhc2VsaW5lOyBhdCBldmVyeSBsYXRlciBzdGFnZSBlbnRyeSB0aGUgdHdvIG1vc3QKcmVjZW50IGNvbXBsZXRlIGVwb2NocyAoc3RhcnRlZCBhZnRlciBUMCkgYXJlIHJlY2hlY2tlZCB3aXRoIHRoZSBzYW1lIGNyaXRlcmlvbi4KIiIiCmltcG9ydCBkYXRldGltZSBhcyBkdAppbXBvcnQgZ2xvYgppbXBvcnQganNvbgppbXBvcnQgb3MKaW1wb3J0IHNodXRpbAppbXBvcnQgc3VicHJvY2VzcwppbXBvcnQgc3lzCgpUID0gJy9ob21lL3Roc3h3L2NsMTMxL2NsMzA4X3dvbWRfbm9pc2VfdzEnClMgPSBUICsgJy93b3JrL3N0YXR1cycKQ0tQVCA9ICcvaG9tZS90aHN4dy93b21kX3RyYWluaW5nL2NsMjEzL3Jlc3RhcnRfdjIvd29tZC1zMjAyNjEwMDgtdjIvcnVudGltZS93b21kLXMyMDI2MTAwOC12Mi9jaGVja3BvaW50cycKVDAgPSBkdC5kYXRldGltZSgyMDI2LCAxMSwgMTksIDExLCA1MywgNDQsIHR6aW5mbz1kdC50aW1lem9uZShkdC50aW1lZGVsdGEoaG91cnM9OCkpKS50aW1lc3RhbXAoKQpCQVNFTElORV9NSU4gPSAoMzcuOTYgKyAzMi43MyArIDM0LjEwKSAvIDMuMApMSU1JVF9NSU4gPSAxLjIgKiBCQVNFTElORV9NSU4KRkxPT1IgPSAxMCAqKiAxMgpNSU5fRlJFRV9NSUIgPSA4MTkyCgoKZGVmIG5vdygpOgogICAgcmV0dXJuIGR0LmRhdGV0aW1lLm5vdygpLmFzdGltZXpvbmUoKS5pc29mb3JtYXQodGltZXNwZWM9J3NlY29uZHMnKQoKCmRlZiBlcG9jaHMoKToKICAgIGNrID0gc29ydGVkKChpbnQob3MucGF0aC5iYXNlbmFtZShwKVs2OjldKSwgb3MucGF0aC5nZXRtdGltZShwKSkgZm9yIHAgaW4gZ2xvYi5nbG9iKENLUFQgKyAnL2Vwb2NoPSouY2twdCcpKQogICAgb3V0ID0gW10KICAgIGZvciAoZTAsIHQwKSwgKGUxLCB0MSkgaW4gemlwKGNrLCBja1sxOl0pOgogICAgICAgIG91dC5hcHBlbmQoeydlcG9jaCc6IGUxLCAnc3RhcnQnOiB0MCwgJ2VuZCc6IHQxLCAnbWludXRlcyc6ICh0MSAtIHQwKSAvIDYwLjAsICdhZnRlcl90MCc6IHQwID49IFQwfSkKICAgIHJldHVybiBvdXQsIGxlbihjaykKCgpkZWYgdHJhaW5pbmdfY2hlY2sobW9kZSk6CiAgICBlcCwgbiA9IGVwb2NocygpCiAgICBhZnRlciA9IFtlIGZvciBlIGluIGVwIGlmIGVbJ2FmdGVyX3QwJ11dCiAgICByZWMgPSB7J2Jhc2VsaW5lX21pbic6IHJvdW5kKEJBU0VMSU5FX01JTiwgMyksICdsaW1pdF9taW4nOiByb3VuZChMSU1JVF9NSU4sIDMpLCAnY2hlY2twb2ludHMnOiBuLAogICAgICAgICAgICdlcG9jaHNfYWZ0ZXJfdDAnOiBbKGVbJ2Vwb2NoJ10sIHJvdW5kKGVbJ21pbnV0ZXMnXSwgMikpIGZvciBlIGluIGFmdGVyXSwKICAgICAgICAgICAndGVybWluYWwnOiBvcy5wYXRoLmV4aXN0cygnL2hvbWUvdGhzeHcvd29tZF90cmFpbmluZy9jbDIxMy9yZXN0YXJ0X3YyL3dvbWQtczIwMjYxMDA4LXYyL2pvYi90ZXJtaW5hbC5qc29uJyl9CiAgICBvayA9IFRydWUKICAgIGlmIGxlbihhZnRlcikgPj0gMjoKICAgICAgICBmaXJzdCA9IChhZnRlclswXVsnbWludXRlcyddICsgYWZ0ZXJbMV1bJ21pbnV0ZXMnXSkgLyAyCiAgICAgICAgcmVjWydmaXJzdF90d29fbWVhbl9taW4nXSA9IHJvdW5kKGZpcnN0LCAzKQogICAgICAgIG9rID0gZmlyc3QgPD0gTElNSVRfTUlOCiAgICAgICAgaWYgbW9kZSA9PSAnZW50cnknOgogICAgICAgICAgICBsYXN0ID0gKGFmdGVyWy0xXVsnbWludXRlcyddICsgYWZ0ZXJbLTJdWydtaW51dGVzJ10pIC8gMgogICAgICAgICAgICByZWNbJ2xhdGVzdF90d29fbWVhbl9taW4nXSA9IHJvdW5kKGxhc3QsIDMpCiAgICAgICAgICAgIG9rID0gb2sgYW5kIGxhc3QgPD0gTElNSVRfTUlOCiAgICBlbHNlOgogICAgICAgIHJlY1snbm90ZSddID0gJ2Zld2VyIHRoYW4gdHdvIGNvbXBsZXRlIGVwb2NocyBzaW5jZSBUMDsgY3JpdGVyaW9uIG5vdCB5ZXQgZGVjaWRhYmxlJwogICAgIyBydWxpbmcgMjAyNi0xMS0yMCAwMDoyNSBpdGVtIDM6IGEgbm9ybWFsIGVuZCBvZiB0cmFpbmluZyAodGVybWluYWwuanNvbiBwcmVzZW50IHdpdGggc3RhdGUgY29tcGxldGVkX2ZpbmlzaGVkCiAgICAjIGFuZCBQSUQgNTg4NzEwIGdvbmUpIHBhc3NlcyB0aGUgdHJhaW5pbmcgY3JpdGVyaW9uLgogICAgaWYgcmVjWyd0ZXJtaW5hbCddIGFuZCBub3Qgb3MucGF0aC5leGlzdHMoJy9wcm9jLzU4ODcxMCcpOgogICAgICAgIHRyeToKICAgICAgICAgICAgd2l0aCBvcGVuKCcvaG9tZS90aHN4dy93b21kX3RyYWluaW5nL2NsMjEzL3Jlc3RhcnRfdjIvd29tZC1zMjAyNjEwMDgtdjIvam9iL3Rlcm1pbmFsLmpzb24nLCBlbmNvZGluZz0ndXRmLTgnKSBhcyBmOgogICAgICAgICAgICAgICAgcmVjWyd0ZXJtaW5hbF9zdGF0ZSddID0ganNvbi5sb2FkKGYpLmdldCgnc3RhdGUnKQogICAgICAgIGV4Y2VwdCAoT1NFcnJvciwgVmFsdWVFcnJvcik6CiAgICAgICAgICAgIHJlY1sndGVybWluYWxfc3RhdGUnXSA9IE5vbmUKICAgICAgICBpZiByZWNbJ3Rlcm1pbmFsX3N0YXRlJ10gPT0gJ2NvbXBsZXRlZF9maW5pc2hlZCc6CiAgICAgICAgICAgIHJlY1sndHJhaW5pbmdfZW5kZWRfbm9ybWFsbHknXSA9IFRydWUKICAgICAgICAgICAgb2sgPSBUcnVlCiAgICByZWNbJ29rJ10gPSBvawogICAgcmV0dXJuIHJlYwoKCmRlZiBncHVfY2hlY2sodXVpZCk6CiAgICBxID0gc3VicHJvY2Vzcy5jaGVja19vdXRwdXQoWydudmlkaWEtc21pJywgJy0tcXVlcnktZ3B1PWluZGV4LHV1aWQsbWVtb3J5LmZyZWUsbWVtb3J5LnVzZWQsdXRpbGl6YXRpb24uZ3B1JywKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgJy0tZm9ybWF0PWNzdixub2hlYWRlcixub3VuaXRzJ10sIHRleHQ9VHJ1ZSkKICAgIGFwcHMgPSBzdWJwcm9jZXNzLmNoZWNrX291dHB1dChbJ252aWRpYS1zbWknLCAnLS1xdWVyeS1jb21wdXRlLWFwcHM9Z3B1X3V1aWQscGlkLHVzZWRfbWVtb3J5JywKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgJy0tZm9ybWF0PWNzdixub2hlYWRlcixub3VuaXRzJ10sIHRleHQ9VHJ1ZSkKICAgIGNhcmQgPSBOb25lCiAgICBmb3IgbGluZSBpbiBxLnNwbGl0bGluZXMoKToKICAgICAgICBpZHgsIHUsIGZyZWUsIHVzZWQsIHV0aWwgPSBbeC5zdHJpcCgpIGZvciB4IGluIGxpbmUuc3BsaXQoJywnKV0KICAgICAgICBpZiB1ID09IHV1aWQ6CiAgICAgICAgICAgIGNhcmQgPSB7J2luZGV4JzogaW50KGlkeCksICd1dWlkJzogdSwgJ2ZyZWVfbWliJzogaW50KGZyZWUpLCAndXNlZF9taWInOiBpbnQodXNlZCksICd1dGlsJzogdXRpbH0KICAgIGlmIGNhcmQgaXMgTm9uZToKICAgICAgICByZXR1cm4geydvayc6IEZhbHNlLCAncmVhc29uJzogJ2NhcmQgbm90IGZvdW5kJ30KICAgIGNvID0gW10KICAgIGZvciBsaW5lIGluIGFwcHMuc3BsaXRsaW5lcygpOgogICAgICAgIHUsIHBpZCwgbWliID0gW3guc3RyaXAoKSBmb3IgeCBpbiBsaW5lLnNwbGl0KCcsJyldCiAgICAgICAgaWYgdSAhPSB1dWlkOgogICAgICAgICAgICBjb250aW51ZQogICAgICAgIHRyeToKICAgICAgICAgICAgYXJncyA9IG9wZW4oJy9wcm9jLyVzL2NtZGxpbmUnICUgcGlkLCAncmInKS5yZWFkKCkucmVwbGFjZShiJ1wwJywgYicgJykuZGVjb2RlKGVycm9ycz0ncmVwbGFjZScpCiAgICAgICAgICAgIHVzZXIgPSBzdWJwcm9jZXNzLmNoZWNrX291dHB1dChbJ3BzJywgJy1vJywgJ3VzZXI9JywgJy1wJywgcGlkXSwgdGV4dD1UcnVlKS5zdHJpcCgpCiAgICAgICAgZXhjZXB0IChPU0Vycm9yLCBzdWJwcm9jZXNzLkNhbGxlZFByb2Nlc3NFcnJvcik6CiAgICAgICAgICAgIGFyZ3MsIHVzZXIgPSAnJywgJz8nCiAgICAgICAgY28uYXBwZW5kKHsncGlkJzogaW50KHBpZCksICdtaWInOiBpbnQobWliKSwgJ3VzZXInOiB1c2VyLCAndHJhaW5pbmcnOiAndHJhaW5fZW50cnkucHknIGluIGFyZ3MgYW5kICd3b21kJyBpbiBhcmdzLAogICAgICAgICAgICAgICAgICAgJ2NsMjg2JzogJ2NsMjg2JyBpbiBhcmdzLCAnY2wzMDgnOiAnY2wzMDgnIGluIGFyZ3MsICdjbWQnOiBhcmdzWzoxNjBdfSkKICAgIGNhcmRbJ2NvX3Jlc2lkZW50cyddID0gY28KICAgIHJlYXNvbnMgPSBbXQogICAgaWYgY2FyZFsnZnJlZV9taWInXSA8IE1JTl9GUkVFX01JQjoKICAgICAgICByZWFzb25zLmFwcGVuZCgnZnJlZSAlZCBNaUIgPCAlZCcgJSAoY2FyZFsnZnJlZV9taWInXSwgTUlOX0ZSRUVfTUlCKSkKICAgIGlmIGFueShjWyd0cmFpbmluZyddIGZvciBjIGluIGNvKToKICAgICAgICByZWFzb25zLmFwcGVuZCgnV09NRCB0cmFpbmluZyBvbiB0aGlzIGNhcmQnKQogICAgaWYgYW55KGNbJ2NsMjg2J10gZm9yIGMgaW4gY28pOgogICAgICAgIHJlYXNvbnMuYXBwZW5kKCdDTDI4NkIgb24gdGhpcyBjYXJkJykKICAgIGlmIGFueShjWydjbDMwOCddIGZvciBjIGluIGNvKToKICAgICAgICByZWFzb25zLmFwcGVuZCgnYW5vdGhlciBDTDMwOCBwcm9jZXNzIG9uIHRoaXMgY2FyZCcpCiAgICBjYXJkWydvayddID0gbm90IHJlYXNvbnMKICAgIGNhcmRbJ3JlYXNvbnMnXSA9IHJlYXNvbnMKICAgIHJldHVybiBjYXJkCgoKZGVmIG1haW4oKToKICAgIGtpbmQsIG5hbWUgPSBzeXMuYXJndlsxXSwgc3lzLmFyZ3ZbMl0KICAgIHJlYyA9IHsndGltZSc6IG5vdygpLCAna2luZCc6IGtpbmQsICdzdGFnZSc6IG5hbWV9CiAgICBpZiBraW5kID09ICdlbnRyeSc6CiAgICAgICAgbW9kZSA9IHN5cy5hcmd2WzNdCiAgICAgICAgbmVlZCA9IGludChzeXMuYXJndls0XSkgaWYgbGVuKHN5cy5hcmd2KSA+IDQgZWxzZSAwCiAgICAgICAgZnJlZSA9IHNodXRpbC5kaXNrX3VzYWdlKCcvaG9tZScpLmZyZWUKICAgICAgICByZWNbJ2hvbWVfZnJlZSddID0gZnJlZQogICAgICAgIHJlY1snbmVlZF9ieXRlcyddID0gbmVlZAogICAgICAgIHJlY1snZGlza19vayddID0gZnJlZSAtIG5lZWQgPj0gRkxPT1IKICAgICAgICByZWNbJ3RyYWluaW5nJ10gPSB0cmFpbmluZ19jaGVjaygnZW50cnknKQogICAgICAgIHJlY1snbG9hZCddID0gb3BlbignL3Byb2MvbG9hZGF2ZycpLnJlYWQoKS5zcGxpdCgpWzozXQogICAgICAgIGlmIG1vZGUuc3RhcnRzd2l0aCgnZ3B1OicpOgogICAgICAgICAgICByZWNbJ2dwdSddID0gZ3B1X2NoZWNrKG1vZGVbNDpdKQogICAgICAgIHZlcmRpY3QgPSAwCiAgICAgICAgaWYgbm90IHJlY1snZGlza19vayddIG9yIG5vdCByZWNbJ3RyYWluaW5nJ11bJ29rJ106CiAgICAgICAgICAgIHZlcmRpY3QgPSA5CiAgICAgICAgZWxpZiAnZ3B1JyBpbiByZWMgYW5kIG5vdCByZWNbJ2dwdSddWydvayddOgogICAgICAgICAgICB2ZXJkaWN0ID0gOAogICAgICAgIHJlY1sndmVyZGljdCddID0gezA6ICdhZG1pdCcsIDg6ICdkZWZlcicsIDk6ICdzdG9wJ31bdmVyZGljdF0KICAgICAgICBwcmludChqc29uLmR1bXBzKHJlYywgc29ydF9rZXlzPVRydWUpLCBmbHVzaD1UcnVlKQogICAgICAgIHJldHVybiB2ZXJkaWN0CiAgICBpZiBraW5kID09ICdtb25pdG9yJzoKICAgICAgICB0ciA9IHRyYWluaW5nX2NoZWNrKCdtb25pdG9yJykKICAgICAgICBmcmVlID0gc2h1dGlsLmRpc2tfdXNhZ2UoJy9ob21lJykuZnJlZQogICAgICAgIHJlYXNvbnMgPSBbXQogICAgICAgIGlmIG5vdCB0clsnb2snXToKICAgICAgICAgICAgcmVhc29ucy5hcHBlbmQoJ3RyYWluaW5nIGZpcnN0LXR3by1lcG9jaCBtZWFuICVzIG1pbiA+ICUuMmYnICUgKHRyLmdldCgnZmlyc3RfdHdvX21lYW5fbWluJyksIExJTUlUX01JTikpCiAgICAgICAgaWYgZnJlZSA8IEZMT09SOgogICAgICAgICAgICByZWFzb25zLmFwcGVuZCgnL2hvbWUgZnJlZSAlZCA8IDFlMTInICUgZnJlZSkKICAgICAgICBpZiByZWFzb25zIGFuZCBub3Qgb3MucGF0aC5leGlzdHMoUyArICcvWUlFTEQnKToKICAgICAgICAgICAgd2l0aCBvcGVuKFMgKyAnL1lJRUxEJywgJ3cnKSBhcyBmOgogICAgICAgICAgICAgICAgZi53cml0ZSgnJXMgJXNcbicgJSAobm93KCksICc7ICcuam9pbihyZWFzb25zKSkpCiAgICAgICAgcmVjLnVwZGF0ZSh0cmFpbmluZz10ciwgaG9tZV9mcmVlPWZyZWUsIHJlYXNvbnM9cmVhc29ucykKICAgICAgICBwcmludChqc29uLmR1bXBzKHJlYywgc29ydF9rZXlzPVRydWUpLCBmbHVzaD1UcnVlKQogICAgICAgIHJldHVybiAwCiAgICByZXR1cm4gMgoKCmlmIF9fbmFtZV9fID09ICdfX21haW5fXyc6CiAgICBzeXMuZXhpdChtYWluKCkpCg==" | base64 -d > $T/ctl/admission_w1r2.py
+  echo "d922ac9682f3c4853f936293b5a59ec233f92ad6beb2827eab0bf7feb0005e6b  $T/ctl/admission_w1r2.py" | sha256sum -c || exit 3
+  diff -u "$C/admission.py" $T/ctl/admission_w1r2.py > $T/ctl/admission_w1r2.diff; sha256sum $T/ctl/admission_w1r2.diff; cat $T/ctl/admission_w1r2.diff
+  cp -p "$C/admission.py" $T/ctl/admission_s03.py
+  chmod u+w "$C" "$C/admission.py" && cp $T/ctl/admission_w1r2.py "$C/admission.py" && chmod a-w "$C/admission.py" "$C"
+  cat > $T/ctl/manifest_w1r2.sha256 <<'MAN'
+d922ac9682f3c4853f936293b5a59ec233f92ad6beb2827eab0bf7feb0005e6b  admission.py
+27a3a34bb511d0800aafe5015bfcb00e522362cbcc9c85d4e7f7c818ee29d36b  chain.sh
+a082da3f9445812366ae616bfa1e88b104dc241da7cb6a17ddec21ac573ec6d1  cl308_common.py
+e713eff6c7cceb4bf08a84ecca01d1dd757ceab3513f3157a4b10de6c2a20cb7  cl308_config.json
+2a59b539503ee48a7c54b2dd6d8ab9218bb85adb8f2361ae955759a15f04a6dd  cl308_consumer.py
+52e8078bb71e3f9e11993eb7222c76fea3ca91cc15ae9e564914ad89952e98bc  cl308_cpu.py
+2b76c78a5139a6341bb8dddc896249a5cbb491ebdff2ab2950f2c49a83b45ba8  cl308_forward.py
+20b07f9b8fa053ad45750fb78c0a26340d5947f3ac8395f8c058e27c7ad6ba24  cl308_gpu.py
+87dd559ba07ecb93b6533744a09146693f0542566dea74564b9fda33a2f19987  cl308_kernel.py
+b4837097e0f49dea6db22b43f9a3343653502baef9c12e5771e1770613034184  cl308_trace.py
+4123757d523d2ef26787df0dba1d29ff586e5c2245c88960af6e0c50c24160a8  denial_test.py
+4e9adaebb139c81c882f8d76204b87144fc963152356259f7ef0c900b5d9d62c  inspect_roster.py
+857402055cc2948fcc9bca5c01d9d8cd89bf06feb9b50b0dbc3d1edc059857d5  sandbox.sh
+d7a06ea080792629ec9149d32c85926c175ba4680f3dba12bc5d275e9567bb2e  stage.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tests/__init__.py
+11dd01198c08fc01db344892b693609ae39438611f53ff7983438427e71379d0  tests/cl308_reference.py
+MAN
+  ( cd "$C" && sha256sum -c $T/ctl/manifest_w1r2.sha256 ) || { echo "STOP: patched code check failed"; exit 3; }
+  sha256sum $T/ctl/manifest_w1r2.sha256 $T/ctl/manifest_s03.sha256
+fi
+echo "--- receipts"
+sha256sum $W/gates/GATE_ROSTER.json $W/gates/GATE_P.json $W/gates/GATE_T.json $W/gates/GATE_U.json $W/gates/DENIAL_TEST.json
+mkdir "$A" || { echo "archive exists"; exit 3; }
+echo "--- K test inventory (run w1r1, voided)"
+( cd "$W/ktest" && find . -type f -printf '%s\t' -exec sha256sum {} \; | sed 's/  \./\t./' | sort -k3 ) > "$A/KTEST_INVENTORY.tsv"
+wc -l < "$A/KTEST_INVENTORY.tsv"; awk -F'\t' '{s+=$1} END {print "bytes", s}' "$A/KTEST_INVENTORY.tsv"
+cat "$A/KTEST_INVENTORY.tsv"
+sha256sum "$A/KTEST_INVENTORY.tsv"
+rm -rf /home/thsxw/cl131/cl308_womd_noise_w1/work/ktest && echo "ktest deleted at $(date -Ins)"
+echo "--- archive YIELD and w1r1 K state"
+mv "$S/YIELD" "$A/YIELD.w1r1"
+for f in k.start k.end k.rc k.pid chain_A2.out; do mv "$S/$f" "$A/$f.w1r1"; done
+mv "$W/logs/k.log" "$A/k.log.w1r1"
+sha256sum "$A"/*
+cat > "$S/RESUME_w1r2.json" <<REC
+{"run": "w1r2", "kind": "separately identified, label-free resume (spec section 5)", "time": "$(date -Ins)",
+ "reason": "training of seed 20261008 ended normally (PID 588710 gone, terminal.json completed_finished, epoch=100 checkpoint, 100 checkpoint_complete); training protection line no longer applies (14:49 item 2)",
+ "dispatch": "PROMPT_CL308_WAVE1_RESUME2.md 0a09d25a65081f5a1bd5bc5b39735c813708a6e88bd587024827373397aeb003",
+ "rulings": ["RULINGS_2026-11-19_2353_cl308_time_line.md af256c88b53b32bca27007e5742d3455bdc5aa1ea5c4acc78042f1b4e25e8d4c",
+             "RULINGS_2026-11-20_0025_cl308_supplements_confirmed.md 34d265b18520c4e70de38e4ba7184f9754b4f18847d5459ad00273e30a062c45",
+             "GATE_RECORD_CL308_WAVE1_RESUME.md efcc538a34cb3080afeabb12d20e21f4279a80186745d85a5c9b5871fa87c5d0"],
+ "code": "deploy_s03 per-file verified; admission.py ruled change applied: $PATCH", "reused_receipts": ["ROSTER", "P", "T", "U"],
+ "k": "from scratch; w1r1 test files inventoried in ctl/run1_archive/KTEST_INVENTORY.tsv and deleted",
+ "io": "nice 19, one worker, single thread; ionice -c3 at launch, may be changed by ionice -c2 -n7 -p on the worker (ruling 0025 item 4)"}
+REC
+python3 -c "import json;json.load(open('$S/RESUME_w1r2.json'));print('resume record ok')"
+sha256sum "$S/RESUME_w1r2.json"
+echo "$(date -Ins) RESUME w1r2: YIELD (w1r1) archived to ctl/run1_archive (dispatch 0a09d25a..., rulings af256c88..., 34d265b1...); K restarts from scratch" >> "$S/stages.log"
+cat > "$T/ctl/plan_A3.txt" <<PLAN
+k cpu 20000000000 -I -B $C/cl308_cpu.py k
+pseudo cpu 1000000000 -I -B $C/cl308_cpu.py pseudo
+PLAN
+sha256sum "$T/ctl/plan_A3.txt"
+python3 "$C/admission.py" entry precheck_A3 cpu 20000000000; echo "admission rc $?"
+nohup setsid bash "$C/chain.sh" "$T/ctl/plan_A3.txt" > "$S/chain_A3.out" 2>&1 < /dev/null &
+echo "chain A3 pid $!"
+sleep 30
+tail -n 4 "$S/stages.log"; tail -n 3 "$W/logs/k.log"
+ps -o pid,ni,stat,args -u thsxw --no-headers | grep -E "cl308" | grep -v grep | cut -c1-160
+date -Ins
+echo === end

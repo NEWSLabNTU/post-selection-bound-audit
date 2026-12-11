@@ -1,0 +1,13 @@
+# Round 26 drafting notes
+
+The four choices have separate prompts. W1 changes the residual and may change S, so the packet asks the respondent to reconcile any redefinition with W2, W4 and their exact identity. nuPlan held-out priorities have their own question because the earlier elicitation requested a held-out design and WOMD probabilities. The respondent can give the two datasets different hierarchies. The 1,200-word limit accommodates four choices and their change conditions.
+
+The source of the W1 reversal, the comparator designation rule and the post-development adoption of W4 are included to distinguish when the estimands were fixed. The lead's decisions and original elicitation scopes identify provenance without carrying forward another respondent’s endpoint recommendation or explanation. The historical forecasts are recorded only to identify the events and keep their scoring independent of the new votes. No author preference about the choices appears.
+
+The correction table reports contributions to the all-window mean. The +14.48 subtotal and the +13.95 reconstruction come from different cell selections within the same all-speed fit. The latter is an illustration without a corresponding direct gain or band for a table refitted above the speed boundary. The source tables do not predict the order of the alternative W1 estimates. The packet labels the main consequence as a change of estimand and fit.
+
+The earlier challenger/reference plan and exposure ordering were drafts. The original four Stage 2 parameters have frozen nominal-band rules. Calling the new comparisons “primary” does not transfer the old two-band authorization or authorize an unlock. Exact eligible days, effective held-out precision, physical identity of vehicle tokens, seed pass counts, final WOMD error scale, coverage for the two descriptive contrasts and relative performance of the unmeasured alternatives remain unknown. The packet does not infer these from split sizes, a pilot model or a simulation.
+
+The arm list is fixed. The new question concerns the descriptive reporting level, not retrospective changes to P13 or P14. Current status is distinguished from explicit lead approval: the reviewer treated silence on other descriptive levels as acceptance. Forecast-origin and scoring details appear because a new choice must not redefine an old event. No forecast was re-elicited.
+
+The audit, audit dispatch and round-24 handling example guided source selection. The consistency check identifies the originals behind the packet and flags arithmetic and editorial choices. Only aggregate nuPlan evidence appears. No study code or external consultation was run.

@@ -1,0 +1,350 @@
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\h5_native.py
+SHA256 c265e0f4159fee0ae8ace27d4269f455541d679b99a905d72aff82df3bdc3173
+64: def checker_rows(a_binding, scenes, runtime, guard, limits):
+65:     """Read frozen A once per recording, preserve exact CSV row values in bounded
+66:     per-anchor checker views. Hash provenance links each derived view to full A.
+67:     These views select no new targets and are NOT production approvals."""
+68:     keys = {(s['recording_id'],s['actual_anchor_timestamp_us']):s for s in scenes}
+69:     found = {}; result = {}
+70:     with gzip.open(bound(a_binding),'rt',encoding='utf-8-sig',newline='') as f:
+71:         reader = csv.DictReader(f); fields = reader.fieldnames
+72:         for row in reader:
+73:             key = (row['recording_id'],int(row['actual_anchor_timestamp_us']))
+74:             if key not in keys: continue
+75:             if key in found: raise Rejected('duplicate anchor in full frozen A')
+76:             ids = json.loads(row['eligible_vehicle_track_ids_json'])
+77:             if ids != keys[key]['target_ids'] or len(ids) != int(row['eligible_vehicle_target_count']):
+78:                 raise Rejected('registry/full A target mismatch')
+79:             found[key] = row
+80:     if set(found) != set(keys): raise Rejected('registry anchor absent from full A')
+81:     for i,s in enumerate(scenes):
+82:         row = found[(s['recording_id'],s['actual_anchor_timestamp_us'])]
+83:         text = io.StringIO(newline=''); writer = csv.DictWriter(text,fieldnames=fields)
+84:         writer.writeheader();writer.writerow(row)
+85:         path = runtime/('a-%06d.csv.gz'%i)
+86:         runtime_write(path,gzip.compress(text.getvalue().encode('utf-8'),mtime=0),guard,limits)
+87:         result[i] = {'binding':binding(path),'source_full_A':a_binding,
+88:                      'source_row_sha256':hashlib.sha256(encoded(row)).hexdigest()}
+89:     return result
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\h5_native.py
+SHA256 c265e0f4159fee0ae8ace27d4269f455541d679b99a905d72aff82df3bdc3173
+91: def build_recording(request, guard, quota):
+92:     from corrected_target_gate import evaluate
+93:     from h5_reader import native_readback
+94:     limits = request['plan']['limits']; runtime = guard.task_root
+95:     rec = request['recording']; pub = quota.root; config = load(request['plan']['read_config'])
+96:     if config['max_num_agents'] != 15 or config['remove_outliers'] is not False:
+97:         raise Rejected('fixed CPU AutoBot config required')
+98:     base, cls, omega, h5py, imports = selected_dataset_packages(request['native'])
+99:     cfg = omega.create(config)
+100:     views = checker_rows(request['plan']['a_targets'],rec['scenes'],runtime,guard,limits)
+101:     artifacts = []; total = 0; expected_ids = set(); actual_ids = set()
+102:     for i,scene in enumerate(rec['scenes']):
+103:         source = bound(scene['source']); ds = new_dataset(cls,cfg,pub)
+104:         # Baseline invocation uses the same approved source and unchanged methods;
+105:         # no observer, no load_data, no model. One scene's records at a time.
+106:         with source.open('rb') as f: original = pickle.load(f)
+107:         baseline = ds.postprocess(ds.process(ds.preprocess(original)))
+108:         if baseline is None: raise Rejected('native baseline skipped scene')
+109:         baseline_records = {str(r['center_objects_id']):fingerprint(r) for r in baseline}
+110:         baseline_collate = {str(r['center_objects_id']):fingerprint(ds.collate_fn([r])) for r in baseline}
+111:         if len(baseline_records)!=len(baseline) or set(baseline_records)!=set(scene['target_ids']):
+112:             raise Rejected('baseline target closure')
+113:         del baseline, original
+114:         # The native read_scenario receives only this registered basename under
+115:         # its exact parent; no directory scanning or default cache loader.
+116:         tuple_data = (str(source.parent),{source.name:''},[source.name],rec['recording_id'])
+117:         runtime_write(runtime/'tmp'/('%d.pkl'%i),pickle.dumps(tuple_data),guard,limits)
+118:         target = pub/('%d.h5'%i); opened = []; old_h5 = base.h5py
+119:         def fileobj(path, mode, *args, **kwargs):
+120:             if Path(path) != target or mode != 'w' or args or kwargs or opened:
+121:                 raise Rejected('unexpected native H5 write call')
+122:             bf = BoundedFile(quota,target); opened.append(bf)
+123:             return h5py.File(bf,'w',driver='fileobj')
+124:         observer = NativeIdentity(base.BaseDataset,base.__file__,scene,limits)
+125:         old_cwd = os.getcwd(); base.h5py = types.SimpleNamespace(File=fileobj)
+126:         try:
+127:             bound(scene['source'])
+128:             os.chdir(runtime)
+129:             with observer: index = ds.process_data_chunk(i)
+130:         finally:
+131:             os.chdir(old_cwd); base.h5py = old_h5
+132:             for f in opened:
+133:                 try: f.flush(); os.fsync(f.fileno())
+134:                 finally: f.close()
+135:         quota.check()
+136:         if len(opened)!=1 or observer.post_records != baseline_records:
+137:             raise Rejected('identity observation changed native numeric output')
+138:         groups = {}
+139:         with h5py.File(target,'r') as h:
+140:             if set(h) != set(index): raise Rejected('native returned H5 group inventory')
+141:             for group in h:
+142:                 tid = h[group]['center_objects_id'][()]
+143:                 tid = tid.decode('utf-8') if isinstance(tid,bytes) else str(tid)
+144:                 if tid in groups: raise Rejected('duplicate H5 target')
+145:                 groups[tid] = group
+146:         if set(groups) != set(scene['target_ids']): raise Rejected('native skipped/missing/extra targets')
+147:         sidecar = observer.sidecar(binding(target),groups,request['input_binding'])
+148:         side_name = '%d.identity.json'%i; quota.write_json(side_name,sidecar)
+149:         readback = native_readback(cls,cfg,binding(pub/side_name),baseline_collate)
+150:         batch_id = 'h5-recording-%s-shard-%d'%(rec['recording_id'],i)
+151:         docs = {'sample':{'batch_id':batch_id,'anchors':[scene['anchor']]},
+152:                 'identities':[[scene['recording_id'],scene['actual_anchor_timestamp_us']]],
+153:                 'scene_manifest':{'batch_id':batch_id,'scenes':[dict(scene['source'],
+154:                     recording_id=scene['recording_id'],actual_anchor_timestamp_us=scene['actual_anchor_timestamp_us'])]}}
+155:         batch = {'batch_id':batch_id,'a_targets':views[i]['binding'],'model_window_frames':81,
+156:                  'target_artifact':dict(binding(target),format='native_h5')}
+157:         for key,value in docs.items():
+158:             path = runtime/('%d.%s.json'%(i,key)); runtime_write(path,encoded(value),guard,limits)
+159:             batch[key] = binding(path)
+160:         result = evaluate(batch=batch,synthetic=False)
+161:         bound(scene['source'])
+162:         if (result['status']!='PASS' or result['targets_expected']!=len(scene['target_ids']) or
+163:             result['targets_actual']!=len(scene['target_ids']) or
+164:             any(result[k] for k in ('missing_count','unexpected_count','duplicate_identity_count','unmapped_count'))):
+165:             raise Rejected('native in-process checker rejected recording shard')
+166:         receipt = {'invoke_mode':'in_process','checker_source_sha':sha(Path(__file__).with_name('corrected_target_gate.py')),
+167:                    'input_binding':request['input_binding'],'checker_batch':batch,'frozen_A_projection':views[i],
+168:                    'result':result,'native_readback':readback,
+169:                    'ledger_committed':False,'legacy_outputs_committed_literal_not_authority':True}
+170:         check_name = '%d.checker.json'%i; quota.write_json(check_name,receipt)
+171:         artifacts.append({'h5':binding(target),'sidecar':binding(pub/side_name),'checker':binding(pub/check_name),
+172:                           'targets':len(groups),'scene_source':scene['source']})
+173:         for tid in scene['target_ids']:
+174:             key=(scene['recording_id'],scene['actual_anchor_timestamp_us'],tid)
+175:             if key in expected_ids: raise Rejected('duplicate recording target')
+176:             expected_ids.add(key)
+177:         for tid in groups: actual_ids.add((scene['recording_id'],scene['actual_anchor_timestamp_us'],tid))
+178:         total += len(groups); guard.authorize_remaining()
+179:         ds.close_files(); ds._get_file.cache_clear()
+180:     if expected_ids!=actual_ids or total!=len(expected_ids): raise Rejected('complete recording multiset mismatch')
+181:     manifest={'schema':'autobot-h5-recording-v1','status':'PREPARED_NOT_COMMITTED',
+182:               'recording_id':rec['recording_id'],'scenes':len(rec['scenes']),'targets':total,
+183:               'input_binding':request['input_binding'],'artifacts':artifacts,'native_imports':imports,
+184:               'identity_sha256':hashlib.sha256(encoded(sorted(expected_ids))).hexdigest(),
+185:               'reader':'h5_reader.accepted_dataset; native getitem/collate; no load_data',
+186:               's0_swap':'NOT_IMPLEMENTED; preserve frozen slot order on future consumers'}
+187:     quota.write_json('recording.json',manifest)
+188:     return {'manifest':binding(pub/'recording.json'),'scenes':manifest['scenes'],'targets':total,
+189:             'identity_sha256':manifest['identity_sha256'],'checker_status':'PASS',
+190:             'native_readback_status':'PASS','source_code_config':request['input_binding']}
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\h5_identity.py
+SHA256 ed3246d26fe1078696998ff41c101144dc13e00c3853dc709df141f7bc84aeea
+13: def fingerprint(value):
+14:     """Lossless bounded descriptors, not JSON dumping numeric input arrays."""
+15:     import numpy as np
+16:     if isinstance(value, (str, np.str_)): return {'text': str(value)}
+17:     if isinstance(value, (bytes, np.bytes_)): return {'text': bytes(value).decode('utf-8')}
+18:     if hasattr(value, 'device') and hasattr(value, 'detach'):
+19:         if value.device.type != 'cpu': raise Rejected('non-CPU native reader output')
+20:         value = value.detach().numpy()
+21:     if isinstance(value, (np.ndarray, np.generic)):
+22:         a = np.asarray(value)
+23:         if a.dtype.kind not in 'biufSU': raise Rejected('unsupported native value dtype')
+24:         if a.shape == () and a.dtype.kind in 'SU': return fingerprint(a.item())
+25:         return {'dtype': a.dtype.str, 'shape': list(a.shape),
+26:                 'sha256_C': hashlib.sha256(a.tobytes(order='C')).hexdigest()}
+27:     if type(value) in (int, bool, float): return fingerprint(np.asarray(value))
+28:     if value is None: raise Rejected('None is not a native H5 value')
+29:     if isinstance(value, dict): return {k:fingerprint(v) for k,v in sorted(value.items())}
+30:     if isinstance(value, (list, tuple)): return [fingerprint(v) for v in value]
+31:     raise Rejected('unsupported native descriptor type: ' + type(value).__name__)
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\h5_identity.py
+SHA256 ed3246d26fe1078696998ff41c101144dc13e00c3853dc709df141f7bc84aeea
+33: def verify_target(row):
+34:     slots = row['slots']; c = row['returned_center_index']
+35:     if len(slots) != 15 or [s['slot'] for s in slots] != list(range(15)):
+36:         raise Rejected('AutoBot 15-slot schema')
+37:     ids = []
+38:     for s in slots:
+39:         if s['padding']:
+40:             if any(s[k] is not None for k in ('agent_id','original_index','filtered_index')):
+41:                 raise Rejected('padding identity must be null')
+42:         else:
+43:             if type(s['agent_id']) is not str or not s['agent_id']: raise Rejected('real slot ID')
+44:             ids.append(s['agent_id'])
+45:     if len(ids) != len(set(ids)): raise Rejected('duplicate real slot identity')
+46:     if type(c) is not int or not 0 <= c < 15 or slots[c]['padding'] or slots[c]['agent_id'] != row['target_id']:
+47:         raise Rejected('native center identity mismatch; no slot correction allowed')
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\h5_identity.py
+SHA256 ed3246d26fe1078696998ff41c101144dc13e00c3853dc709df141f7bc84aeea
+49: class NativeIdentity:
+50:     def __init__(self, base_class, source, scene, limits):
+51:         self.source = Path(source); self.scene, self.limits = scene, limits
+52:         if sha(self.source) != BASE_SHA: raise Rejected('observer source is not frozen BaseDataset')
+53:         tree = ast.parse(self.source.read_bytes())
+54:         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'BaseDataset')
+55:         names = ('preprocess','trajectory_filter','process','get_agent_data','postprocess')
+56:         self.nodes = {n.name:n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names}
+57:         self.codes = {}
+58:         for name in names:
+59:             node = self.nodes[name]; code = getattr(base_class,name).__code__
+60:             if Path(code.co_filename) != self.source or code.co_firstlineno != node.lineno:
+61:                 raise Rejected('native observer code identity: '+name)
+62:             self.codes[code] = name
+63:         body = self.nodes['get_agent_data'].body
+64:         sort = [i for i,n in enumerate(body) if isinstance(n,ast.Assign) and
+65:             any(isinstance(t,ast.Name) and t.id == 'topk_idxs' for t in n.targets) and
+66:             any(isinstance(x,ast.Attribute) and x.attr == 'argsort' for x in ast.walk(n))]
+67:         if len(sort) != 1: raise Rejected('unique native sort call required')
+68:         self.after_sort = body[sort[0]+1].lineno
+69:         self.calls = {n:0 for n in names}; self.done = set(); self.error = None
+70:         self.copy_bytes = 0; self.rows = {}; self.post_records = {}; self.sorted = False
+71:         self.evidence = {'source_sha256':BASE_SHA,'sort_observation_line':self.after_sort,
+72:                          'algorithm_changed':False,'locals_written':False}
+73: 
+74:     def copy(self, value):
+75:         import numpy as np
+76:         if type(value) is not np.ndarray or value.dtype.kind not in 'biuf': raise Rejected('observer numeric type')
+77:         self.copy_bytes += value.nbytes
+78:         if self.copy_bytes > self.limits['observer_copy_bytes']: raise Rejected('observer copy cap')
+79:         v = value.copy(); v.flags.writeable = False; return v
+80: 
+81:     def ids(self, value):
+82:         rows = list(value)
+83:         if len(rows) > self.limits['max_objects'] or any(not isinstance(s,str) or len(s)>256 for s in rows):
+84:             raise Rejected('object identity bound')
+85:         rows = [str(s) for s in rows]
+86:         if len(rows) != len(set(rows)): raise Rejected('duplicate object ID')
+87:         return rows
+88: 
+89:     def __enter__(self):
+90:         self.prior = sys.gettrace()
+91:         if self.prior is not None: raise Rejected('preexisting trace')
+92:         sys.settrace(self.trace); return self
+93: 
+94:     def __exit__(self, typ, value, tb):
+95:         sys.settrace(self.prior)
+96:         if self.error is not None: raise Rejected('native identity observation failed') from self.error
+97:         required = {'preprocess','process','get_agent_data','postprocess'}
+98:         if typ is None and (not required <= self.done or not self.sorted or
+99:                             set(self.rows) != set(self.scene['target_ids'])):
+100:             raise Rejected('skipped native output or incomplete observer')
+101:         return False
+102: 
+103:     def trace(self, frame, event, arg):
+104:         name = self.codes.get(frame.f_code)
+105:         if name is None or self.error is not None: return None
+106:         try: self.observe(name, event, frame.f_locals, arg, frame.f_lineno)
+107:         except BaseException as exc: self.error = exc
+108:         return self.trace
+109: 
+110:     def observe(self, name, event, loc, value, line):
+111:         import numpy as np
+112:         if event == 'exception':
+113:             raise Rejected('native exception before skip: '+name+': '+str(value[0].__name__)+': '+str(value[1])[:2048])
+114:         if event == 'call':
+115:             self.calls[name] += 1
+116:             if self.calls[name] != 1: raise Rejected('unexpected repeated native stage '+name)
+117:             if name == 'preprocess':
+118:                 scene = loc['scenario']
+119:                 self.tracks = self.ids(scene['tracks'])
+120:                 self.summary = self.ids(scene['metadata']['object_summary'])
+121:                 self.evidence.update(tracks_order=self.tracks, object_summary_order=self.summary)
+122:             elif name == 'trajectory_filter':
+123:                 data = loc['data']; actual = self.ids(data['track_infos']['object_id'])
+124:                 if self.ids(data['object_summary']) != actual:
+125:                     raise Rejected('trajectory_filter enumeration ID/trajs row mismatch')
+126:                 self.evidence['trajectory_filter_position_ids_verified'] = True
+127:             elif name == 'process':
+128:                 self.object_ids = self.ids(loc['internal_format']['track_infos']['object_id'])
+129:                 if self.object_ids != self.tracks: raise Rejected('preprocess object identity changed')
+130:             elif name == 'get_agent_data':
+131:                 selected = [int(i) for i in loc['track_index_to_predict']]
+132:                 if any(i<0 or i>=len(self.object_ids) for i in selected): raise Rejected('target track index')
+133:                 self.target_ids = [self.object_ids[i] for i in selected]
+134:                 if (len(selected)>self.limits['max_targets_per_scene'] or len(selected)!=len(set(selected))
+135:                     or set(self.target_ids)!=set(self.scene['target_ids'])): raise Rejected('complete target identity closure')
+136:                 for c,i in enumerate(selected):
+137:                     if fingerprint(loc['center_objects'][c]) != fingerprint(loc['obj_trajs_past'][i,-1]):
+138:                         raise Rejected('center trajectory does not match target history')
+139:                 self.target_indices = selected
+140:         elif name == 'get_agent_data' and event == 'line' and line == self.after_sort:
+141:             if self.sorted: raise Rejected('duplicate sort observation')
+142:             self.sorted = True
+143:             valid = self.copy(loc['valid_past_mask']); self.topk = self.copy(loc['topk_idxs'])
+144:             if valid.dtype.kind != 'b' or valid.shape != (len(self.object_ids),): raise Rejected('valid-history ID mask')
+145:             self.filtered = [i for i,v in enumerate(valid) if v]
+146:             if self.topk.shape != (len(self.target_ids),min(15,len(self.filtered))) or self.topk.dtype.kind not in 'iu':
+147:                 raise Rejected('actual native topk shape')
+148:             self.before = [self.copy(loc[k]) for k in LOCALS]
+149:             self.evidence.update(valid_history_mask=valid.tolist(),filtered_to_original=self.filtered,
+150:                                  actual_topk=self.topk.tolist())
+151:         elif event == 'return':
+152:             if value is None: raise Rejected('native stage returned None: '+name)
+153:             self.done.add(name)
+154:             if name == 'get_agent_data':
+155:                 if len(value) != 10 or not self.sorted: raise Rejected('native agent return contract')
+156:                 for c,tid in enumerate(self.target_ids):
+157:                     indices = [int(i) for i in self.topk[c]]
+158:                     if len(set(indices)) != len(indices) or any(i<0 or i>=len(self.filtered) for i in indices):
+159:                         raise Rejected('native selection duplicate/outside filtered IDs')
+160:                     slots = [{'slot':s,'padding':False,'agent_id':self.object_ids[self.filtered[i]],
+161:                               'original_index':self.filtered[i],'filtered_index':i} for s,i in enumerate(indices)]
+162:                     slots += [{'slot':s,'padding':True,'agent_id':None,'original_index':None,'filtered_index':None}
+163:                               for s in range(len(slots),15)]
+164:                     for field,(before,after) in enumerate(zip(self.before,value[:6])):
+165:                         if after.shape[0:2] != (len(self.target_ids),15): raise Rejected('agent axis shape')
+166:                         selected = before[c,indices]
+167:                         if field in (1,5): selected = selected.astype(bool)
+168:                         if fingerprint(after[c,:len(indices)]) != fingerprint(selected):
+169:                             raise Rejected('six-field actual selection mapping mismatch '+AGENT_FIELDS[field])
+170:                         if np.any(after[c,len(indices):] != 0): raise Rejected('nonzero agent padding')
+171:                     row = {'target_id':tid,'target_original_index':self.target_indices[c],
+172:                            'slots':slots,'returned_center_index':int(value[9][c]),
+173:                            'verified_agent_axis_fields':list(AGENT_FIELDS)}
+174:                     verify_target(row); self.rows[tid] = row
+175:                 self.before = None  # release bounded validation copies at the native return
+176:             elif name == 'postprocess':
+177:                 self.post_records = {str(r['center_objects_id']):fingerprint(r) for r in value}
+178:                 if len(self.post_records)!=len(value) or set(self.post_records)!=set(self.rows):
+179:                     raise Rejected('postprocess target identity closure')
+180:                 for r in value:
+181:                     tid = str(r['center_objects_id'])
+182:                     if int(r['track_index_to_predict']) != self.rows[tid]['returned_center_index']:
+183:                         raise Rejected('postprocess center index changed')
+184: 
+185:     def sidecar(self, h5_binding, groups, input_binding):
+186:         if sys.gettrace() is not self.prior or self.error: raise Rejected('observer not restored/failed')
+187:         result = []
+188:         for tid in self.scene['target_ids']:
+189:             row = dict(self.rows[tid], recording_id=self.scene['recording_id'],
+190:                 actual_anchor_timestamp_us=self.scene['actual_anchor_timestamp_us'],
+191:                 scenario_id=self.scene['scenario_id'], source=self.scene['source'],
+192:                 h5=h5_binding, group=groups[tid], input_binding=input_binding,
+193:                 native_postprocess_fingerprint=self.post_records[tid])
+194:             verify_target(row); result.append(row)
+195:         return {'schema':'autobot-slot-identities-v1','targets':result,'observation':self.evidence,
+196:                 'trace_restored':True,'coverage':{'six_agent_axes':list(AGENT_FIELDS),
+197:                 'other_fields':'native postprocess/H5 readback fingerprints only, not independent semantic proof',
+198:                 's0_or_swap_implemented':False}}
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\h5_reader.py
+SHA256 48ba8d8365f143d6ba615d4f6b553554c3ac36811839512f65b83f3b069d4a3b
+7: def native_readback(cls, config, sidecar_binding, expected_collate):
+8:     side = load(sidecar_binding); ds = cls.__new__(cls)
+9:     ds.config=config;ds.file_cache={};ds.data_loaded={};ds.data_loaded_keys=[]
+10:     for row in side['targets']:
+11:         verify_target(row); h5=bound(row['h5']); group=row['group']
+12:         if group in ds.data_loaded: raise Rejected('duplicate reader group')
+13:         ds.data_loaded[group]={'h5_path':str(h5)}; ds.data_loaded_keys.append(group)
+14:     checked=[]
+15:     try:
+16:         for i,row in enumerate(side['targets']):
+17:             record=ds[i]
+18:             if str(record['center_objects_id'])!=row['target_id'] or str(record['scenario_id'])!=row['scenario_id']:
+19:                 raise Rejected('persistent native reader identity')
+20:             if int(record['track_index_to_predict'])!=row['returned_center_index']:
+21:                 raise Rejected('persistent native reader center')
+22:             if fingerprint(record)!=row['native_postprocess_fingerprint']:
+23:                 raise Rejected('persistent H5 differs from actual native output')
+24:             if fingerprint(ds.collate_fn([record]))!=expected_collate[row['target_id']]:
+25:                 raise Rejected('native B1 collate differs from same-source baseline')
+26:             checked.append(row['target_id'])
+27:     finally: ds.close_files(); ds._get_file.cache_clear()
+28:     return {'status':'PASS','invoke_mode':'native_getitem_collate_B1','targets_checked':checked,
+29:             'training_executed':False,'model_forward_executed':False}

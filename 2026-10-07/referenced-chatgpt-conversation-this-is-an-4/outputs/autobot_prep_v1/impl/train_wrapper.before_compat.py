@@ -1,0 +1,170 @@
+"""Item 8: thin training wrapper for AutoBot / gate simple model / no-agent reference (single GPU, wandb off).
+Launch with the cuBLAS setting already in the environment:
+  CUBLAS_WORKSPACE_CONFIG=:4096:8 PYTHONDONTWRITEBYTECODE=1 WANDB_MODE=disabled python -B train_wrapper.py --model autobot --spec SPEC.json --run-dir DIR --epochs 100
+Differences from UniTraj train.py are listed in the report (item 8). No UniTraj / ScenarioNet / devkit source is modified."""
+import os, sys
+sys.dont_write_bytecode = True
+assert os.environ.get('CUBLAS_WORKSPACE_CONFIG') == ':4096:8', 'CUBLAS_WORKSPACE_CONFIG must be set in the launch command'
+assert os.environ.get('PYTHONDONTWRITEBYTECODE') == '1' and os.environ.get('WANDB_MODE') == 'disabled'
+import argparse, hashlib, json, random, socket, struct, time, types
+from pathlib import Path
+import numpy as np
+import torch
+assert not torch.cuda.is_initialized(), 'CUDA initialised before the numeric settings'
+HERE = Path(__file__).resolve().parent; sys.path.insert(0, str(HERE))
+REPOS = Path('/root/autodl-tmp/autobot_cert_v1/repos'); ADAPTER_CFG = HERE.parent / 'item1/adapter/config_used.yaml'; SEED = 20261013
+
+def stub_package(name, path):       # same adapter as the certified cert_autobot.py::stub_package (bypasses the package __init__)
+    m = types.ModuleType(name); m.__path__ = [str(path)]; sys.modules[name] = m
+stub_package('unitraj.models', REPOS / 'UniTraj/unitraj/models'); stub_package('unitraj.datasets', REPOS / 'UniTraj/unitraj/datasets')
+import pytorch_lightning as pl
+from omegaconf import OmegaConf
+from unitraj.models.autobot.autobot import AutoBotEgo
+from unitraj.datasets.autobot_dataset import AutoBotDataset
+from torch.utils.data import DataLoader, Subset
+import simple_models as sm, metrics as mt
+
+def set_numeric_state():
+    """after the imports, before model / loaders are built (item 8(2)b)"""
+    torch.set_float32_matmul_precision('highest'); torch.use_deterministic_algorithms(True)
+    torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = False; torch.backends.cudnn.benchmark = False
+    # UniTraj utils.set_seed order: torch, cuda, numpy, random, pl.seed_everything
+    torch.manual_seed(SEED); torch.cuda.manual_seed(SEED); torch.cuda.manual_seed_all(SEED); np.random.seed(SEED); random.seed(SEED); pl.seed_everything(SEED, workers=True)
+
+def numeric_state():
+    s = dict(CUBLAS_WORKSPACE_CONFIG=os.environ.get('CUBLAS_WORKSPACE_CONFIG'), float32_matmul_precision=torch.get_float32_matmul_precision(), deterministic_algorithms=torch.are_deterministic_algorithms_enabled(),
+             deterministic_warn_only=torch.is_deterministic_algorithms_warn_only_enabled(), cuda_matmul_tf32=torch.backends.cuda.matmul.allow_tf32, cudnn_tf32=torch.backends.cudnn.allow_tf32, cudnn_benchmark=torch.backends.cudnn.benchmark, seed=SEED)
+    assert s['CUBLAS_WORKSPACE_CONFIG'] == ':4096:8' and s['float32_matmul_precision'] == 'highest' and s['deterministic_algorithms'] and not s['deterministic_warn_only'] and not s['cuda_matmul_tf32'] and not s['cudnn_tf32'] and not s['cudnn_benchmark']
+    return s
+
+def build_cfg(spec, model, lr):
+    cfg = OmegaConf.load(ADAPTER_CFG); n = max(len(spec['train_units']), len(spec['val_units'])); root = spec['production_root']
+    over = dict(seed=SEED, debug=False, use_cache=True, overwrite_cache=False, cache_path=root + '/cache', load_num_workers=0, eval_batch_size=1, only_train_on_ego=True, remove_outliers=False, past_len=21, future_len=30,
+                train_data_path=[f'{root}/sn/train/{u}' for u in spec['train_units']], val_data_path=[f'{root}/sn/validation/{u}' for u in spec['val_units']], max_data_num=[None] * n, starting_frame=[0] * n)
+    if model != 'autobot': over.update(learning_rate=lr, model_name=model)
+    base = OmegaConf.to_container(cfg); diff = {k: dict(cert=base.get(k, '<absent>'), used=v) for k, v in over.items() if base.get(k, '<absent>') != v}
+    for k, v in over.items(): cfg[k] = v
+    return cfg, diff
+
+def to_device(batch, dev):
+    batch['input_dict'] = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in batch['input_dict'].items()}; return batch
+
+def f32hex(x): return struct.pack('>f', float(x)).hex()
+def tensors_sha(ts):
+    h = hashlib.sha256()
+    for t in ts: h.update(t.detach().cpu().numpy().tobytes())
+    return h.hexdigest()
+def all_finite(obj):
+    if torch.is_tensor(obj): return bool(torch.isfinite(obj).all()) if obj.is_floating_point() else True
+    if isinstance(obj, dict): return all(all_finite(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)): return all(all_finite(v) for v in obj)
+    if isinstance(obj, float): return np.isfinite(obj)
+    return True
+def rng_state(): return dict(python=random.getstate(), numpy=np.random.get_state(), torch=torch.get_rng_state(), cuda=torch.cuda.get_rng_state_all())
+def set_rng_state(s): random.setstate(s['python']); np.random.set_state(s['numpy']); torch.set_rng_state(s['torch']); torch.cuda.set_rng_state_all(s['cuda'])
+
+def forward(model, kind, batch):
+    if kind == 'autobot':
+        out, loss = model(batch); return dict(predicted_trajectory=out['predicted_trajectory'][..., :2], predicted_probability=out['predicted_probability']), loss
+    out = model(batch['input_dict']); loss, _ = sm.simple_loss(out, batch['input_dict']); return out, loss
+
+def evaluate(model, kind, val_ds, val_idx, val_meta, dev, run, epoch, step):
+    """batch size 1, eval mode, own metrics (item 7). Returns the JSONL record; per-window arrays go to eval_epoch_XXX.npz."""
+    before = tensors_sha(model.parameters()); was_training = model.training; model.eval(); assert not model.training
+    rows = []; trajs = []; probs = []; ids = []
+    with torch.inference_mode():
+        for i in val_idx:
+            b = to_device(val_ds.collate_fn([val_ds[i]]), dev); assert b['batch_size'] == 1 and b['input_dict']['obj_trajs'].shape[0] == 1
+            out, loss = forward(model, kind, b)
+            t = out['predicted_trajectory'][0].float().cpu().numpy(); p = out['predicted_probability'][0].float().cpu().numpy()
+            if not (np.isfinite(t).all() and np.isfinite(p).all()): raise FloatingPointError(f'non-finite prediction at eval epoch {epoch}')
+            sid = b['input_dict']['scenario_id'][0]; gt = b['input_dict']['center_gt_trajs'][0, :, :2].float().cpu().numpy()
+            assert bool(b['input_dict']['center_gt_trajs_mask'][0].all())
+            top1, mina = mt.window_metrics(t, p, gt); m = val_meta[sid]
+            rows.append(dict(recording=m['recording'], vehicle_day=m['vehicle_day'], city=m['city'], top1=top1, minADE6=mina)); trajs.append(t); probs.append(p); ids.append(sid)
+    after = tensors_sha(model.parameters()); assert before == after, 'evaluation changed parameters'
+    if was_training: model.train()
+    a1, c1 = mt.aggregate(rows, 'top1'); a6, c6 = mt.aggregate(rows, 'minADE6')
+    np.savez(run / f'eval_epoch_{epoch:03d}.npz', ids=np.array(ids), traj=np.stack(trajs), prob=np.stack(probs), top1=np.array([r['top1'] for r in rows]), minADE6=np.array([r['minADE6'] for r in rows]))
+    return dict(epoch=epoch, global_step=step, windows=len(rows), top1_ADE=a1, minADE6=a6, top1_ADE_hex=mt.f64hex(a1), minADE6_hex=mt.f64hex(a6), per_city_minADE6_hex={c: mt.f64hex(v) for c, v in c6.items()},
+                prediction_sha256=hashlib.sha256(np.stack(trajs).tobytes() + np.stack(probs).tobytes()).hexdigest(), eval_mode_during=True, batch_size=1, train_mode_restored=bool(model.training) == bool(was_training), params_unchanged=True)
+
+def main():
+    ap = argparse.ArgumentParser(); ap.add_argument('--model', required=True, choices=['autobot', 'gate', 'noagent']); ap.add_argument('--spec', required=True); ap.add_argument('--run-dir', required=True)
+    ap.add_argument('--epochs', type=int, required=True); ap.add_argument('--stop-after', type=int, default=None); ap.add_argument('--resume', action='store_true'); ap.add_argument('--lr', type=float, default=None); a = ap.parse_args()
+    run = Path(a.run_dir); spec = json.loads(Path(a.spec).read_text()); t_start = time.time()
+    if a.resume: assert (run / 'last.pt').exists()
+    else: run.mkdir(parents=True, exist_ok=False)
+    assert (a.model == 'autobot') == (a.lr is None), 'AutoBot keeps its default learning rate; simple models need --lr'
+    assert not torch.cuda.is_initialized(); set_numeric_state(); state0 = numeric_state()
+    cfg, diff = build_cfg(spec, a.model, a.lr)
+    # construction order of UniTraj train.py: set_seed -> build_model -> train set -> val set
+    if a.model == 'autobot':
+        model = AutoBotEgo(cfg); opt = torch.optim.Adam(model.parameters(), lr=cfg['learning_rate'], eps=0.0001)       # autobot.py:387, rebuilt (configure_optimizers passes verbose=True, absent in torch 2.7.1)
+    else:
+        model = sm.GateSimple(with_agents=(a.model == 'gate')); assert sum(p.numel() for p in model.parameters()) == sm.expected_param_count(a.model == 'gate')
+        opt = torch.optim.Adam(model.parameters(), lr=a.lr)
+    sched = torch.optim.lr_scheduler.MultiStepLR(opt, milestones=list(cfg['learning_rate_sched']), gamma=0.5)
+    cwd = os.getcwd(); os.chdir(run)
+    train_ds = AutoBotDataset(config=cfg, is_validation=False); val_ds = AutoBotDataset(config=cfg, is_validation=True); os.chdir(cwd)
+    chain = dict(train_keys=len(train_ds), val_keys=len(val_ds), h5_paths_absolute=all(os.path.isabs(v['h5_path']) for v in train_ds.data_loaded.values()), h5_files=sorted({v['h5_path'] for v in list(train_ds.data_loaded.values()) + list(val_ds.data_loaded.values())}),
+                 expected_train=spec.get('expected_train_samples'), expected_val=spec.get('expected_val_samples'))
+    assert chain['expected_train'] in (None, chain['train_keys']) and chain['expected_val'] in (None, chain['val_keys']), 'sample count differs: truncation or missing cache'
+    def ids_of(ds): return [ds[i]['scenario_id'] for i in range(len(ds))]
+    tr_ids = ids_of(train_ds); va_ids = ids_of(val_ds); assert len(set(tr_ids)) == len(tr_ids) and len(set(va_ids)) == len(va_ids)
+    tr_keep = set(spec['train_subset_ids']) if spec.get('train_subset_ids') else None; va_keep = set(spec['val_subset_ids']) if spec.get('val_subset_ids') else None
+    tr_idx = [i for i, s in enumerate(tr_ids) if tr_keep is None or s in tr_keep]                     # dataset order kept (one-time shuffle done by the UniTraj loader)
+    va_idx = sorted([i for i, s in enumerate(va_ids) if va_keep is None or s in va_keep], key=lambda i: va_ids[i])     # evaluation order: sorted by scenario id
+    assert tr_keep is None or len(tr_idx) == len(tr_keep); assert va_keep is None or len(va_idx) == len(va_keep)
+    order_sha = hashlib.sha256('|'.join(tr_ids[i] for i in tr_idx).encode()).hexdigest(); val_meta = spec['val_meta']
+    bs = max(int(cfg['train_batch_size']) // 1, 1)                                                     # train.py: train_batch_size // len(devices)
+    loader = DataLoader(Subset(train_ds, tr_idx), batch_size=bs, num_workers=cfg.load_num_workers, drop_last=False, collate_fn=train_ds.collate_fn)   # no shuffle argument, as in train.py
+    dev = torch.device('cuda:0'); model.to(dev); model.train()
+    nparam = sum(p.numel() for p in model.parameters()); params = [p for p in model.parameters() if p.requires_grad]
+    epoch = 0; step = 0; history = []
+    if a.resume:
+        ck = torch.load(run / 'last.pt', map_location=dev, weights_only=False); assert ck['order_sha'] == order_sha and ck['model_kind'] == a.model
+        model.load_state_dict(ck['model']); opt.load_state_dict(ck['optimizer']); sched.load_state_dict(ck['scheduler']); epoch = ck['epoch']; step = ck['global_step']; history = ck['eval_history']
+        jl = [json.loads(l) for l in (run / 'eval_history.jsonl').read_text().splitlines() if l.strip()]; assert [r['epoch'] for r in jl] == [r['epoch'] for r in history]
+        set_rng_state(ck['rng'])                                                                    # last: exact generator states of the epoch boundary
+    state1 = numeric_state()                                                                        # "callback" at training start: assert again (item 8(2)c)
+    meta = dict(model=a.model, lr=(cfg['learning_rate'] if a.model == 'autobot' else a.lr), parameters=nparam, batch_size=bs, steps_per_epoch=len(loader), train_samples=len(tr_idx), val_windows=len(va_idx), numeric_state_before_build=state0,
+                numeric_state_at_train_start=state1, read_chain=chain, order_sha=order_sha, config_diff_vs_cert=diff, resumed_from_epoch=(epoch if a.resume else None),
+                loader=dict(sampler=type(loader.sampler).__name__, shuffle=False, drop_last=loader.drop_last, num_workers=loader.num_workers, collate='AutoBotDataset.collate_fn'),
+                torch=torch.__version__, lightning=pl.__version__, device=torch.cuda.get_device_name(0),
+                machine_fields=dict(hostname=socket.gethostname(), pid=os.getpid(), run_dir=str(run), started_utc=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), argv=sys.argv))
+    (run / (f'run_meta_resume_e{epoch}.json' if a.resume else 'run_meta.json')).write_text(json.dumps(meta, indent=1, default=str))
+    if not a.resume: (run / 'config_final.yaml').write_text(OmegaConf.to_yaml(cfg))
+    timing = []; torch.cuda.reset_peak_memory_stats()
+    while epoch < a.epochs:
+        t0 = time.time(); model.train(); lr_now = [g['lr'] for g in opt.param_groups]; recs = []
+        for batch in loader:
+            batch = to_device(batch, dev); out, loss = forward(model, a.model, batch)
+            if not torch.isfinite(loss): raise FloatingPointError(f'non-finite loss at epoch {epoch + 1} step {step + 1}')
+            opt.zero_grad(set_to_none=True); loss.backward()
+            if not all(torch.isfinite(p.grad).all() for p in params if p.grad is not None): raise FloatingPointError(f'non-finite gradient at epoch {epoch + 1} step {step + 1}')
+            pre = torch.nn.utils.clip_grad_norm_(params, float(cfg['grad_clip_norm']))               # Lightning default gradient_clip_algorithm = "norm"
+            post = torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(p.grad) for p in params if p.grad is not None]))
+            before = [p.detach().clone() for p in params]; opt.step()
+            delta = float(sum((p.detach() - b).abs().sum() for p, b in zip(params, before))); step += 1
+            recs.append(dict(epoch=epoch + 1, global_step=step, batch=int(batch['batch_size']), loss_hex=f32hex(loss.item()), grad_norm_pre_hex=f32hex(pre.item()), grad_norm_post_hex=f32hex(post.item()),
+                             clipped=bool(pre.item() > float(cfg['grad_clip_norm'])), post_le_threshold=bool(post.item() <= float(cfg['grad_clip_norm']) * (1 + 1e-5)), params_updated=delta > 0, lr=lr_now))
+        sched.step(); epoch += 1
+        with (run / 'steps.jsonl').open('a') as f: [f.write(json.dumps(r) + '\n') for r in recs]
+        if not all_finite(model.state_dict()) or not all_finite(opt.state_dict()): raise FloatingPointError(f'non-finite parameter or optimizer state after epoch {epoch}')
+        is_eval = (epoch % 5 == 0)
+        if is_eval:
+            rec = evaluate(model, a.model, val_ds, va_idx, val_meta, dev, run, epoch, step); history.append(rec)
+            with (run / 'eval_history.jsonl').open('a') as f: f.write(json.dumps(rec) + '\n')                # append-only
+        ck = dict(model=model.state_dict(), optimizer=opt.state_dict(), scheduler=sched.state_dict(), rng=rng_state(), epoch=epoch, global_step=step, eval_history=history, order_sha=order_sha, model_kind=a.model,
+                  lr_after_epoch=[g['lr'] for g in opt.param_groups])
+        tmp = run / 'last.pt.tmp'; torch.save(ck, tmp); tmp.replace(run / 'last.pt')                         # per-epoch resume checkpoint (overwritten)
+        if is_eval: torch.save(ck, run / f'ckpt_epoch_{epoch:03d}.pt')                                        # kept for every evaluation epoch
+        timing.append(dict(epoch=epoch, seconds=time.time() - t0, evaluated=is_eval))
+        if a.stop_after is not None and epoch == a.stop_after: break
+    close = getattr(train_ds, 'close_files', None); close and close(); val_ds.close_files()
+    tfile = run / ('timing_resume.json' if a.resume else 'timing.json')
+    tfile.write_text(json.dumps(dict(epochs=timing, peak_gpu_MiB=torch.cuda.max_memory_allocated() / 2 ** 20, total_seconds=time.time() - t_start, finished_epoch=epoch), indent=1))
+    print('DONE', a.model, 'epoch', epoch, 'steps', step, flush=True)
+
+if __name__ == '__main__': main()

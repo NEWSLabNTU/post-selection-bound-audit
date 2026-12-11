@@ -1,0 +1,193 @@
+--- entry/train_entry.py	2026-11-21 20:52:53.120413600 +0800
++++ entry_v2/train_entry.py	2026-11-22 11:32:24.875887200 +0800
+@@ -338,7 +338,8 @@
+ 
+ def per_device_batch(values):
+     devices = values['devices']
+-    return max(values['train_batch_size'] // (devices if type(devices) is int else len(devices)), 1)  # upstream train.py line 27; on cpu devices is the count
++    per_node = devices if type(devices) is int else len(devices)
++    return max(values['train_batch_size'] // (per_node * values.get('num_nodes', 1)), 1)  # upstream train.py line 27; CL471 supp03: x num_nodes
+ 
+ 
+ def build_loader(rt, values, tracking, sample_indices, generator):
+@@ -355,7 +356,8 @@
+             'strategy': values['strategy'], 'precision': values['precision'], 'deterministic': values['deterministic'], 'benchmark': values['benchmark'],
+             'num_sanity_val_steps': values['num_sanity_val_steps'], 'enable_checkpointing': True, 'callbacks': callbacks,
+             'plugins': [plugin], 'profiler': None if values['profiler'] == 'none' else values['profiler'],
+-            'gradient_clip_val': None, 'accumulate_grad_batches': values['accumulate_grad_batches'], 'default_root_dir': run_dir}
++            'gradient_clip_val': None, 'accumulate_grad_batches': values['accumulate_grad_batches'], 'default_root_dir': run_dir,
++            'num_nodes': values.get('num_nodes', 1)}  # CL471 supp03
+ 
+ 
+ def check_built_trainer(trainer, values, publisher):
+@@ -543,7 +545,8 @@
+             coverage = {'input_shapes': sorted(self.shapes), 'optimizer_state_first_created': self.optimizer_first,
+                         'checkpoint_save_restore': {'saved_epochs': ctx.saved_epochs, 'resumed_from_epoch': ctx.origin['epoch'] if ctx.origin else None},
+                         'tail_batch': {'sizes': sorted(self.tail_sizes)} if self.tail_sizes else None}
+-            files.write_new(os.path.join(run_dir, 'coverage.json'), json.dumps(coverage, sort_keys=True).encode('utf-8'))
++            rank = getattr(trainer, 'global_rank', 0)  # CL471 supp03: a follower writes coverage_rank<r>.json
++            files.write_new(os.path.join(run_dir, 'coverage.json' if rank == 0 else 'coverage_rank%d.json' % rank), json.dumps(coverage, sort_keys=True).encode('utf-8'))
+ 
+         def on_exception(self, trainer, pl_module, exception):
+             ctx.events({'kind': 'exception', 'type': type(exception).__name__, 'message': str(exception)[:500]}, budget='failure')
+@@ -626,6 +629,49 @@
+         self.pending = []
+ 
+ 
++def ddp_rank(values):
++    """CL471 supp03: global rank of this process under the external launch (one device per process); 0 when num_nodes is 1."""
++    if values.get('num_nodes', 1) == 1:
++        return 0
++    world, local = os.environ.get('WORLD_SIZE'), os.environ.get('LOCAL_RANK')
++    if world != str(values['num_nodes']) or local != '0' or 'NODE_RANK' not in os.environ:
++        raise Refused(EXIT_CONFIG, 'num_nodes %d needs WORLD_SIZE=%d, LOCAL_RANK=0 and NODE_RANK set, found %r %r %r'
++                      % (values['num_nodes'], values['num_nodes'], world, local, os.environ.get('NODE_RANK')))
++    return int(os.environ['NODE_RANK'])
++
++
++class FollowerFiles:
++    """CL471 supp03: what a non-zero rank writes: only its own rank-suffixed files, inside rank 0's run directory; never the budget,
++    never a file rank 0 owns.  Same JSON row format as ControlledFiles."""
++
++    def __init__(self, root, rank):
++        self.root, self.rank = os.path.abspath(root), rank
++
++    def _check(self, path):
++        base = os.path.basename(path)
++        if ('rank%d' % self.rank) not in base or not os.path.abspath(path).startswith(self.root + os.sep):
++            raise RuntimeError('follower rank %d refuses to write %s' % (self.rank, path))
++
++    def append_row(self, path, row, budget='log'):
++        self._check(path)
++        with open(path, 'a', encoding='utf-8', newline='\n') as handle:
++            handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n')
++
++    def write_new(self, path, data):
++        self._check(path)
++        with open(path, 'xb') as handle:
++            handle.write(data)
++
++
++class FollowerGuard:
++    """CL471 supp03: stands in for the budget guard on a non-zero rank; it never saves (Lightning writes checkpoints on global rank 0 only)."""
++    follower = True
++    backend = None
++
++    def recheck_during_write(self, *args, **kwargs):
++        return None
++
++
+ def check_fresh_root(values, flow):
+     """Never reopen: the output root must not exist, and must stay clear of every parent root (23:14, 23:20)."""
+     output = os.path.abspath(values['output_dir'])
+@@ -673,7 +719,9 @@
+                 'startup': {k: v for k, v in startup.items() if k != 'launch_record_raw'}, 'notice': 'the entry wrote and reserved nothing; site, the four .pth files and third-party imports may have side effects of their own'}
+     if args.stop_after != 'trainer':
+         check_read_layout(values)
+-    check_fresh_root(values, flow)
++    rank = ddp_rank(values)
++    if rank == 0:  # CL471 supp03: followers write into rank 0's root
++        check_fresh_root(values, flow)
+     formal = entry_config.is_formal_branch(values)
+     stop_start = None
+     if formal:  # rev10: both read-only and before the reservation, so a refusal leaves no root; an application mismatch stops as a test application's does
+@@ -684,6 +732,10 @@
+         except entry_stop.StopRefused as exc:
+             raise Refused(EXIT_CONFIG, str(exc))
+     run_id = uuid.uuid4().hex
++    if values.get('num_nodes', 1) > 1:  # CL471 supp03: one run identity shared by the ranks, given by the job
++        run_id = os.environ.get('CL471_RUN_ID') or ''
++        if len(run_id) != 32 or any(c not in '0123456789abcdef' for c in run_id):
++            raise Refused(EXIT_CONFIG, 'num_nodes > 1 needs CL471_RUN_ID, 32 lowercase hex characters')
+     branch_id = 'b' + run_id[:16]
+     root_id = values['run_identity']
+     output = values['output_dir']
+@@ -732,6 +784,11 @@
+ 
+     # Every refusal so far left the disk untouched.  From here on a failure leaves a root that must be settled.
+     limits = entry_budget.BudgetLimits.from_values(values)
++    if rank != 0:  # CL471 supp03: a follower reserves nothing and settles nothing; rank 0 owns the root and its budget
++        state = {'guard': None, 'reservation': None, 'settled': True, 'ctx': None, 'stop_start': stop_start, 'follower': rank}
++        return _reserved_run(args, values, config_sha, flow, rt, cfg, model, loader, generator, FollowerFiles(run_dir, rank), FollowerGuard(), events,
++                             state, startup, launch, imports, source_shas, binding, binding_sha, manifest, sample_indices, view, origin, records,
++                             run_id, branch_id, root_id, output, run_dir, checkpoint_dir, lineage_path, limits)
+     guard = entry_budget.BudgetGuard(limits, backend, os.path.join(output, 'runs', run_id, 'budget_log.jsonl'))
+     files = entry_budget.ControlledFiles(output, guard)
+     reservation = guard.open(files)
+@@ -796,13 +853,28 @@
+ def _reserved_run(args, values, config_sha, flow, rt, cfg, model, loader, generator, files, guard, events, state, startup, launch, imports,
+                   source_shas, binding, binding_sha, manifest, sample_indices, view, origin, records,
+                   run_id, branch_id, root_id, output, run_dir, checkpoint_dir, lineage_path, limits):
+-    save_binding_record(files, output, state, root_id, run_id)
+-    files.makedirs(os.path.join(output, 'runs'))
+-    files.makedirs(run_dir)
+-    files.makedirs(checkpoint_dir)
+-    events.attach(files, os.path.join(run_dir, 'run_events.jsonl'))
+-    write_run_record(files, run_dir, args, config_sha, binding_sha, values, source_shas, launch, startup, imports, state['reservation'])
+-    files.write_new(os.path.join(run_dir, 'sample_manifest.jsonl'), manifest)
++    follower = state.get('follower')
++    if follower:  # CL471 supp03
++        waited = 0
++        while not os.path.isdir(run_dir):
++            if waited >= 3600:
++                raise Refused(EXIT_CONFIG, 'follower rank %d: rank 0 run directory %s did not appear within an hour' % (follower, run_dir))
++            time.sleep(5)
++            waited += 5
++        events.attach(files, os.path.join(run_dir, 'run_events_rank%d.jsonl' % follower))
++        events({'kind': 'follower_start', 'rank': follower, 'waited_s': waited, 'manifest_sha256': binding['manifest_sha256'], 'binding_config_sha256': binding_sha})
++        record = {'schema': 'cl471-follower-run-record-v1', 'rank': follower, 'argv': list(sys.argv), 'config_file_sha256': config_sha,
++                  'binding_config_sha256': binding_sha, 'source_sha256': source_shas, 'packages': package_versions(), 'seed': values['seed'],
++                  'env_whitelist': entry_determinism.snapshot_env(), 'values': {k: v for k, v in values.items()}}
++        files.write_new(os.path.join(run_dir, 'run_record_rank%d.json' % follower), json.dumps(record, ensure_ascii=False, indent=1, sort_keys=True).encode('utf-8'))
++    else:
++        save_binding_record(files, output, state, root_id, run_id)
++        files.makedirs(os.path.join(output, 'runs'))
++        files.makedirs(run_dir)
++        files.makedirs(checkpoint_dir)
++        events.attach(files, os.path.join(run_dir, 'run_events.jsonl'))
++        write_run_record(files, run_dir, args, config_sha, binding_sha, values, source_shas, launch, startup, imports, state['reservation'])
++        files.write_new(os.path.join(run_dir, 'sample_manifest.jsonl'), manifest)
+ 
+     parent_rows = []
+     if flow == 'resume':
+@@ -822,7 +894,8 @@
+         first_reasons = lineage_check.registered_reasons(parent_rows)
+         if first_reasons != values['preregistered_recovery_reasons']:
+             raise Refused(EXIT_CONFIG, 'preregistered recovery reasons differ from the first run_start line')
+-    files.append_row(lineage_path, {
++    if not follower:  # CL471 supp03: the lineage is rank 0's
++      files.append_row(lineage_path, {
+         'kind': 'run_start', 'schema': 'cl94-run-lineage-v2', 'run_id': run_id, 'root_id': root_id, 'branch_id': branch_id, 'mode': args.mode,
+         'resume_origin': entry_checkpoint._origin_ref(origin), 'recovery_reasons': values['preregistered_recovery_reasons'],
+         'binding_config_sha256': binding_sha, 'manifest_sha256': binding['manifest_sha256']})
+@@ -856,7 +929,7 @@
+     entry_determinism.assert_mode(rt.torch, values['deterministic'], values['benchmark'])
+     if args.stop_after == 'trainer':
+         return _settle_stopped(guard, state, events, lineage_path, run_id, root_id, run_dir, 'trainer')
+-    if flow == 'segment':
++    if flow == 'segment' and not follower:  # CL471 supp03: rank 0 only
+         initial = os.path.join(run_dir, 'initial_model_state.pt')
+         guard.before_save('initial_state', needed=limits.save_hard_limit_bytes)
+         entry_budget.save_state_bounded(rt.torch, model.state_dict(), initial, limits.save_hard_limit_bytes,
+@@ -870,11 +943,17 @@
+     final_name = values['segment'].get('final_checkpoint_name') if short_flow and isinstance(values.get('segment'), dict) else None
+     if final_name:  # CL471 gate runs only: the state at the step cap, saved by the trainer like the CL465 pilot's trainer.save_checkpoint
+         final = os.path.join(run_dir, final_name)
+-        guard.before_save('final_state', needed=limits.save_hard_limit_bytes)
+-        trainer.save_checkpoint(final)
+-        guard.after_save(final, 'final_state', lineage_check.sha256_file(final))
+-        events({'kind': 'final_checkpoint', 'path': final, 'sha256': lineage_check.sha256_file(final), 'global_step': trainer.global_step})
++        if follower:  # CL471 supp03: every rank enters save_checkpoint (a collective); Lightning writes on global rank 0 only
++            trainer.save_checkpoint(final)
++        else:
++            guard.before_save('final_state', needed=limits.save_hard_limit_bytes)
++            trainer.save_checkpoint(final)
++            guard.after_save(final, 'final_state', lineage_check.sha256_file(final))
++            events({'kind': 'final_checkpoint', 'path': final, 'sha256': lineage_check.sha256_file(final), 'global_step': trainer.global_step})
+     entry_determinism.assert_mode(rt.torch, values['deterministic'], values['benchmark'])
++    if follower:  # CL471 supp03: rank 0 decides the terminal state and settles
++        events({'kind': 'follower_end', 'rank': follower, 'completed_epochs': ctx.completed, 'global_step': trainer.global_step})
++        return {'status': 'follower_finished', 'rank': follower, 'run_id': run_id, 'root_id': root_id, 'run_dir': run_dir, 'completed_epochs': ctx.completed}
+     if formal:
+         return _formal_end(values, files, guard, state, events, ctx, lineage_path, run_id, branch_id, root_id, run_dir, max_epochs)
+     events({'kind': 'run_end', 'completed_epochs': ctx.completed, 'saved_epochs': ctx.saved_epochs})

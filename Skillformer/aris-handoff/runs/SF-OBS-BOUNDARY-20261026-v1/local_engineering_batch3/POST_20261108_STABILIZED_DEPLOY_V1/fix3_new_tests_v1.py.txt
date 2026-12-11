@@ -1,0 +1,112 @@
+class CodexFix2Review(unittest.TestCase):
+    """Codex review of fix2: B3 in-flight rescale event, B2 provenance depth and cross-checks."""
+
+    def check(self, request, curve=None, record=None, log=None, provenance=None):
+        return art.validate_prefix_failure(curve, record, log, request["training"], "fixture-prereg",
+                                           request["attempt_id"], request["codec"], provenance_raw=provenance)
+
+    def test_unlogged_event_keeps_committed_curve(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "out"
+            # update 2 is validated and committed; update 3 overflows and the deadline fires in the
+            # log callback before the event is written (Codex's B3 path, on the real worker)
+            error, request = run_worker(output, overflow_call=4, deadline_at_log=True)
+            self.assertIn("synthetic deadline before the log write", str(error))
+            self.assertFalse((output / art.LOG).exists())
+            curve, record = (output / art.CURVE).read_bytes(), json.loads((output / art.FAILURE).read_bytes())
+            self.assertEqual((record["last_completed_update"], record["rescaled_count"],
+                              record["rescaled_log"]["count"], record["unlogged_event"]["update"]), (2, 1, 0, 3))
+            summary = self.check(request, curve, art.canonical(record), None)
+            self.assertEqual(summary["failure_record"]["unlogged_event_update"], 3)
+            refused = []
+            for label, edit in (("unlogged_beyond_in_progress", lambda r: r["unlogged_event"].__setitem__("update", 4)),
+                                ("unlogged_without_count", lambda r: r.__setitem__("rescaled_count", 0)),
+                                ("unlogged_after_training", lambda r: r.__setitem__("phase", "finalization")),
+                                ("log_claims_unlogged_event", lambda r: r["rescaled_log"].__setitem__("count", 1))):
+                changed = copy.deepcopy(record)
+                edit(changed)
+                with self.assertRaises((ValueError, KeyError, TypeError), msg=label):
+                    self.check(request, curve, art.canonical(changed), None)
+                refused.append(label)
+            REPORT["codex_b3_unlogged"] = {"summary": summary["failure_record"], "refused": refused}
+
+    def test_partly_written_event_keeps_committed_curve(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "out"
+            error, request = run_worker(output, overflow_call=4, partial_log=True)
+            self.assertIn("synthetic partial log write", str(error))
+            curve, record = (output / art.CURVE).read_bytes(), json.loads((output / art.FAILURE).read_bytes())
+            log = (output / art.LOG).read_bytes()
+            reference = record["rescaled_log"]
+            self.assertEqual((reference["count"], reference["complete_bytes"], reference["bytes"]), (0, 0, len(log)))
+            self.assertTrue(0 < len(log) < len(art.canonical(record["unlogged_event"])))
+            summary = self.check(request, curve, art.canonical(record), log)
+            self.assertEqual(summary["rescale_log"]["partial_tail_bytes"], len(log))
+            other = bytes([log[0] ^ 1]) + log[1:]  # same length, not a prefix of the unlogged event
+            changed = copy.deepcopy(record)
+            changed["rescaled_log"]["sha256"] = hashlib.sha256(other).hexdigest()
+            with self.assertRaises(ValueError):
+                self.check(request, curve, art.canonical(changed), other)
+            REPORT["codex_b3_partial"] = {"tail_bytes": len(log), "foreign_tail_refused": True}
+
+    def test_provenance_deep_and_cross_checked(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output, result, request, scope = ParentAcceptance.candidate(self, folder)
+            prov, curve, log = ((output / name).read_bytes() for name in ("provenance.json", art.CURVE, art.LOG))
+            ok = self.check(request, curve, None, log, prov)
+            self.assertEqual(ok["provenance"]["actual_updates"], 40)
+            value = json.loads(prov)
+
+            def edited(edit, *, repin=False):
+                changed = copy.deepcopy(value)
+                edit(changed)
+                if repin:  # keep the provenance's own log pin consistent with its edited events
+                    raw = b"".join(art.canonical(e) for e in changed["result"]["gradient_norm_rescaled_steps"])
+                    changed["result"]["gradient_norm_rescaled_log"] = {"name": art.LOG, "bytes": len(raw),
+                                                                       "sha256": hashlib.sha256(raw).hexdigest()}
+                return art.canonical(changed)
+
+            probes = {  # Codex's four probes, each injected alone
+                "loss_field_deleted": edited(lambda v: v["result"]["losses"][0].pop("loss")),
+                "v0_ade_nan_string": edited(lambda v: v["result"]["validations"][0].__setitem__("V0_ADE", "NaN")),
+                "best_update_999": edited(lambda v: v["result"].__setitem__("best_update", 999)),
+                "event_update_999": edited(lambda v: v["result"]["gradient_norm_rescaled_steps"][0].__setitem__(
+                    "update", 999), repin=True),
+                "event_update_999_unpinned": edited(lambda v: v["result"]["gradient_norm_rescaled_steps"][0]
+                                                    .__setitem__("update", 999)),
+                "best_v0_differs": edited(lambda v: v["result"].__setitem__("best_V0_ADE", 0.0)),
+                "codec_asset_differs": edited(lambda v: v.__setitem__("codec_asset", None)),
+                "training_time_absent": edited(lambda v: v["result"].__setitem__("training_seconds", None)),
+            }
+            for label, raw in probes.items():
+                with self.assertRaises((ValueError, KeyError, TypeError, AttributeError), msg=label):
+                    self.check(request, None, None, None, raw)
+            cross = {"curve_differs": (curve.replace(b'"rescaled_count":1', b'"rescaled_count":0'), log),
+                     "log_differs": (curve, log + log)}
+            for label, (curve_raw, log_raw) in cross.items():
+                with self.assertRaises((ValueError, KeyError, TypeError), msg=label):
+                    self.check(request, curve_raw, None, log_raw, prov)
+        with tempfile.TemporaryDirectory() as folder:  # a trainer-phase record cannot coexist with provenance
+            failed = Path(folder) / "failed"
+            run_worker(failed, fail_call=12)
+            with self.assertRaises(ValueError):
+                self.check(request, None, (failed / art.FAILURE).read_bytes(), None, prov)
+        REPORT["codex_b2_provenance"] = {"accepted": ok["provenance"], "probes_refused": sorted(probes),
+                                         "cross_refused": sorted(cross) + ["trainer_record_with_provenance"]}
+
+    def test_record_after_provenance_coexists(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "out"
+            error, request = run_worker(output, after_provenance=True)
+            self.assertIn("synthetic deadline after provenance", str(error))
+            files = {name: (output / name).read_bytes() for name in (art.CURVE, art.FAILURE, art.LOG, "provenance.json")}
+            summary = self.check(request, files[art.CURVE], files[art.FAILURE], files[art.LOG], files["provenance.json"])
+            self.assertEqual(summary["failure_record"]["phase"], "worker_finalization")
+            changed = json.loads(files[art.FAILURE])
+            changed["losses"][5]["loss"] += 1.0
+            with self.assertRaises(ValueError):
+                self.check(request, files[art.CURVE], art.canonical(changed), files[art.LOG], files["provenance.json"])
+            REPORT["record_with_provenance"] = {"phase": summary["failure_record"]["phase"],
+                                                "history_mismatch_refused": True}
+
+

@@ -1,0 +1,220 @@
+script show_accept_code.py sha256 before 300730851aba9c271954ccb4f4b7fc4fab12701798751a395e6ad1c42bad929b
+runner sha256 5ce01e6c6811fce6c611dfc841c47e14871324622748af76e780fe31f86669b6
+start 2026-11-22 16:47:55 +0800
+===== output
+## writer of the receipt cl308_womd_noise_controls_presealing/wave1/code/cl308_gpu.py 20b07f9b8fa053ad45750fb78c0a26340d5947f3ac8395f8c058e27c7ad6ba24
+   ...
+  52         raise Stop('existing STOP record(s): %s' % stops)
+  53 
+  54 
+  55 def wjson(name, rec):
+  56     p = os.path.join(gates_dir(), name)
+  57     C.write_json_new(p, dict(rec, written=C.now(), truth_read=False, stub=CTX['stub']))
+  58     return p
+  59 
+  60 
+   ...
+ 608     return 0 if rec['passed'] else 2
+ 609 
+ 610 
+ 611 def cmd_accept(a):
+ 612     import cl308_consumer as CN
+ 613     seed = a.seed
+ 614     rec = CN.accept(seed, gates_dir(), data_dir())
+ 615     rec['stub'] = CTX['stub']
+ 616     wjson('ACCEPT_%s.json' % seed, rec)
+ 617     C.log(json.dumps({'accept': seed, 'passed': rec['passed']}))
+ 618     return 0 if rec['passed'] else 2
+ 619 
+ 620 
+ 621 def main(argv=None):
+## wjson cl308_womd_noise_controls_presealing/wave1/code/cl308_common.py 7704c4ad89f2a63edbba22792ef21d18c709abfce561bd731e9f6d8583947faa
+## reader receipts cl436_womd_reader_implementation/code/womdr/receipts.py 458b06fa1ab63321b2df452a2af9a51f667c79f14226aa6df0fae993b9fa36d0
+   1 """Real-format receipt binders (CL436 supplement 01 item 4 and the receipt wiring), called by seed_main before access.
+   2 
+   3 Rows 001-004: CL250 VERIFICATION_PHASE_B*.json, `seeds.<seed>.gate`. Noise gates: CL308 GATE_*.json and SEED_SEAL (`passed`).
+   4 Row 269: CONVERSION_SUMMARY.json, INPUT_SUMMARY.json (evaluation) and CL211 final_summary.json / final_aggregate.json
+   5 (training), reconciled with the read's label-free census before any source access.
+   6 """
+   7 import json
+   8 import os
+   9 import re
+  10 import shlex
+  11 
+  12 from .common import Stop, sha256_file
+  13 
+  14 CONTROL_RECEIPTS = ('native_input', 'repeat_forward', 'write_back', 'slot_identity')
+  15 NOISE_GATES = ('ROSTER', 'P', 'T', 'U', 'K', 'R', 'V', 'pseudo_reference_array', 'positive_seal', 'code_pin',
+  16                'guard_change')
+  17 PER_SEED_GATES = ('R', 'V', 'positive_seal')
+  18 REPEAT_MAX_TRAJ_M, REPEAT_MAX_SCORE = 1e-5, 1e-6          # spec row 002
+  19 CL308_PARTITIONS = [(m, a) for m in ('N1', 'N1b', 'N2') for a in range(4 if m != 'N2' else 2)]
+  20 PSEUDO_STATUS = 'array arithmetic PASS / production equivalence pending'     # cl308_cpu.py:623
+  21 SEAL_GATE_KEYS = ('ROSTER', 'P', 'T', 'U', 'K', 'PSEUDOTRUTH')               # cl308_gpu.py:589-592 (+ R_/V_<seed>)
+  22 # CL308 wave 1 receipt reuse (PROMPT_CL308_WAVE1_RESUME3.md section 3, RESUME4 section 4; work/gates/GUARD_CHANGE_RECORD.json)
+  23 GUARD_DISPATCHES = {'RESUME3': '13ae51e77e9b9ce30729a52fd89bc2092631e563d5e91cec48497d26087873cf',
+  24                     'RESUME4': 'babba77190a4f6b4b830e6526cff63a97dd59129769415db123bd189a140a9c5'}
+  25 GUARD_OLD, GUARD_NEW = 'deploy_s03', 'w1r4_now'
+  26 RECEIPT_GUARD_NAME = {'ROSTER': 'ROSTER', 'P': 'P', 'T': 'T', 'U': 'U', 'K': 'K', 'pseudo_reference_array': 'PSEUDOTRUTH'}
+  27 # CL308 wave 2, plan A (RULINGS_2026-11-21_1612, fef85b26): only these tables of cl308_common.py gain 20261008, at the end
+  28 COMMON_TABLES = ('SEEDS', 'LEDGER_SHA', 'CHECKPOINT', 'TRAIN_CONFIG')
+  29 # supplement 06 (ruling 2026-11-22 01:00 item 1): 'config' is not compared between waves; each wave's pin 'config' must
+  30 # equal that wave's bound cl308_config.json (the pin stores the whole parsed file, cl308_gpu.py:424)
+  31 WAVE_PIN_FIELDS = ('producer_version', 'tools_sha256', 'schema', 'stream_map', 'batch_size', 'python', 'numpy', 'torch',
+  32                    'cuda')
+  33 # supplement 06 (ruling item 2): stage.sh is not a producer file (cl308_gpu.py:413-414); between waves its all-code digest
+  34 # may be either known version -- as pinned in wave 1, or the RESUME7 version (priority line and comments only)
+  35 STAGE_SH_VERSIONS = ('d7a06ea080792629ec9149d32c85926c175ba4680f3dba12bc5d275e9567bb2e',
+  36                      '0e88a38bc94aaeb1f1c4d666b658d97cadd32538c124d0ebc803b6fbcc1e97e4')
+  37 # supplement 05 (owner-confirmed widening of plan A): the three pinned files that carry per-seed bindings; each may only
+  38 # gain the new seed between waves, every other pinned file is byte-identical
+  39 SEED_FILES = {'cl308_common.py': 'common_py', 'cl308_config.json': 'config_json', 'sandbox.sh': 'sandbox_sh'}
+  40 _SH_ASSIGN = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)=("?)([^"\s;`\\]*)\2')
+  41 _SH_VAR = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)')
+  42 
+  43 
+  44 def _bound_json(ent, label):
+  45     if not ent:
+  46         raise Stop('receipt_binding', '%s absent' % label)
+  47     path, sha = ent
+  48     if not os.path.isfile(path) or sha256_file(path) != sha:
+  49         raise Stop('receipt_binding', '%s digest' % label)
+  50     with open(path, encoding='utf-8') as f:
+  51         return json.load(f), sha
+  52 
+  53 
+  54 def bind_controls(spec, seed, n_cache, n_deletions):
+  55     v, sha = _bound_json((spec or {}).get('verification'), 'control verification receipt')
+  56     g = ((v.get('seeds') or {}).get(str(seed)) or {}).get('gate')
+  57     if not isinstance(g, dict) or int(g.get('seed', -1)) != int(seed):
+  58         raise Stop('receipt_binding', 'control receipt has no gate record for this seed')
+  59     try:
+  60         W = int(g['windows'])
+  61         res = {'native_input': W == n_cache and int(g['native_bitwise_pass']) == W,
+  62                # row 002 registered criterion (spec 364): tolerances and identical Top-1 on every cached window
+  63                'repeat_forward': W == n_cache and float(g['max_trajectory_difference_m']) <= REPEAT_MAX_TRAJ_M and
+  64                float(g['max_score_difference']) <= REPEAT_MAX_SCORE and int(g['top1_mismatches']) == 0,
+  65                'write_back': int(g['writebacks']) == n_deletions,
+  66                'slot_identity': W == n_cache and int(g['slot_identity_pass']) == W}
+  67         counts = {'native_input': [int(g['native_bitwise_pass']), W],
+  68                   # registered criterion (tolerances + identical Top-1) holds on every window -> W pass; otherwise the
+  69                   # receipt does not say how many windows pass, so no count is claimed
+  70                   'repeat_forward': [W if res['repeat_forward'] else None, W],
+  71                   'write_back': [int(g['writebacks']), n_deletions], 'slot_identity': [int(g['slot_identity_pass']), W]}
+  72     except (KeyError, TypeError, ValueError):
+  73         raise Stop('receipt_binding', 'control receipt fields')
+  74     out = {k: {'status': 'pass' if res[k] else 'fail', 'sha256': sha, 'counts': counts[k]} for k in CONTROL_RECEIPTS}
+  75     out['repeat_forward']['criterion'] = 'registered: max trajectory difference <= 1e-5 m, max score difference <= 1e-6, ' \
+  76                                          'identical Top-1 (row 002)'
+  77     out['repeat_forward']['producer_bitwise_check'] = {
+  78         'windows_bitwise_equal': counts['repeat_forward'][0], 'windows': W,
+  79         'note': 'upstream producer extra bitwise check (forward_cl250_r3.py:106-107); not the registered criterion'}
+  80     return out
+  81 
+  82 
+  83 def roster_totals(cache_ids, metas):
+  84     """Label-free CL308 coverage expectations from the authenticated cache (cl308_cpu.py:346-353, 565-573)."""
+  85     k = [int(metas[w]['n_occ']) for w in cache_ids]
+  86     L = [int(metas[w]['L_w']) for w in cache_ids]
+  87     t = {'windows': len(cache_ids), 'sum_k': sum(k), 'sum_L': sum(L), 'sum_kL': sum(a * b for a, b in zip(k, L)),
+  88          'replaceable': sum(1 for x in L if x >= 1)}
+  89     t['n2_actions'] = t['windows'] + t['sum_k'] + t['sum_kL']
+  90     return t
+  91 
+  92 
+  93 def _need(cond, what):
+  94     if not cond:
+  95         raise Stop('receipt_binding', what)
+  96 
+  97 
+  98 def _bound_text(ent, label):
+  99     if not ent:
+ 100         raise Stop('receipt_binding', '%s absent' % label)
+ 101     path, sha = ent
+ 102     if not os.path.isfile(path) or sha256_file(path) != sha:
+ 103         raise Stop('receipt_binding', '%s digest' % label)
+ 104     with open(path, encoding='utf-8') as f:
+ 105         return f.read(), sha
+ 106 
+ 107 
+ 108 def _imap_rows(ent, label):
+ 109     text, sha = _bound_text(ent, label)
+ 110     rows = [json.loads(x) for x in text.splitlines() if x.strip()]
+ 111     return rows, sha
+ 112 
+ 113 
+ 114 def common_tables(text):
+ 115     """(lines outside the four seed tables, {table: literal value}) of a cl308_common.py source."""
+ 116     import ast
+ 117     tree = ast.parse(text)
+ 118     spans, values = [], {}
+ 119     for node in tree.body:
+ 120         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and \
+ 121                 node.targets[0].id in COMMON_TABLES:
+ 122             if node.targets[0].id in values:
+ 123                 raise Stop('receipt_binding', 'a seed table is assigned twice in cl308_common.py')
+ 124             values[node.targets[0].id] = ast.literal_eval(node.value)
+ 125             spans.append((node.lineno, node.end_lineno))
+ 126     if sorted(values) != sorted(COMMON_TABLES):
+ 127         raise Stop('receipt_binding', 'cl308_common.py seed tables not found')
+ 128     lines = text.split('\n')
+ 129     keep = [l for i, l in enumerate(lines, 1) if not any(a <= i <= b for a, b in spans)]
+ 130     return keep, values
+ 131 
+ 132 
+ 133 def compare_common(old_text, new_text):
+ 134     """Plan A check by the reader itself: line-by-line identity outside the four seed tables; inside them the newer file
+ 135     equals the older one with one seed appended at the end of each table (the same seed everywhere)."""
+ 136     k0, v0 = common_tables(old_text)
+ 137     k1, v1 = common_tables(new_text)
+ 138     if k0 != k1:
+ 139         raise Stop('receipt_binding', 'cl308_common.py changed outside the four seed tables')
+ 140     s0, s1 = tuple(v0['SEEDS']), tuple(v1['SEEDS'])
+ 141     if len(s1) != len(s0) + 1 or s1[:len(s0)] != s0:
+ 142         raise Stop('receipt_binding', 'SEEDS is not the earlier tuple with one seed appended')
+ 143     new = s1[-1]
+ 144     for t in ('LEDGER_SHA', 'CHECKPOINT', 'TRAIN_CONFIG'):
+ 145         a, b = v0[t], v1[t]
+ 146         if not isinstance(a, dict) or not isinstance(b, dict) or list(b)[:len(a)] != list(a) or \
+ 147                 list(b)[len(a):] != [new] or any(b[x] != a[x] for x in a):
+ 148             raise Stop('receipt_binding', '%s is not the earlier table with the new seed appended' % t)
+ 149     return new
+ 150 
+ 151 
+ 152 def compare_config(old_text, new_text, new_seed, prev_seed, train_config):
+ 153     """Supplement 05: cl308_config.json parsed as JSON. The newer file equals the older one plus one seed block under
+ 154     'binds' keyed by the new seed; every other key and value is equal. The new block has exactly the field set of the
+ 155     block of the last earlier seed, and -- as the earlier blocks do (cl308_config.json:43-44, 85-86) -- names the new
+ 156     seed's training configuration exactly as the newer cl308_common.py TRAIN_CONFIG does."""
+ 157     try:
+ 158         a, b = json.loads(old_text), json.loads(new_text)
+ 159     except ValueError:
+ 160         raise Stop('receipt_binding', 'cl308_config.json is not valid JSON')
+ 161     _need(isinstance(a, dict) and isinstance(b, dict) and isinstance(a.get('binds'), dict) and
+ 162           isinstance(b.get('binds'), dict) and isinstance(a['binds'].get(prev_seed), dict),
+ 163           'cl308_config.json has no seed blocks')
+ 164     ab, bb = a['binds'], b['binds']
+ 165     _need(sorted(a) == sorted(b) and all(a[k] == b[k] for k in a if k != 'binds') and new_seed not in ab and
+ 166           sorted(bb) == sorted(list(ab) + [new_seed]) and all(bb[k] == ab[k] for k in ab),
+ 167           'cl308_config.json is not the earlier file with one seed block added')
+ 168     blk = bb[new_seed]
+ 169     _need(isinstance(blk, dict) and sorted(blk) == sorted(ab[prev_seed]),
+ 170           'cl308_config.json new seed block fields differ from the last earlier seed block')
+## reader file naming accept cl436_womd_reader_implementation/code/womdr/provider.py b1c319ddbdc24577a5a835c80f3d5272203bb624240e8d8cc653b9eaaba734ef
+   ...
+   3 
+   4 The provider kind is fixed by the entry's --mode before anything resolves a real source, label or annotation path.
+   5 `RealProvider` accepts only a `release.VerifiedRelease` for the bound run root; without it the construction counter
+   6 stays at zero. Both providers expose the same single-use interface:
+   7 
+   8   scan(seed, prenative, eligible_hook)  the one pass over the pre-native census in registered order. Yields
+## reader file naming accept cl436_womd_reader_implementation/code/womdr/release.py f3de8ad3142fe4b6be520d7fc45d9ecfe9383bb5251b2b4abd3e3291cfedba4e
+   ...
+  52 
+  53 class VerifiedRelease:
+  54     """Only verify_release constructs this; RealProvider accepts nothing else."""
+  55 
+  56     def __init__(self, token, summary, run_root, locators, annotations, root30, code_manifest):
+  57         if token is not _TOKEN:
+===== end rc 0 2026-11-22 16:47:56 +0800
+script sha256 after 300730851aba9c271954ccb4f4b7fc4fab12701798751a395e6ad1c42bad929b

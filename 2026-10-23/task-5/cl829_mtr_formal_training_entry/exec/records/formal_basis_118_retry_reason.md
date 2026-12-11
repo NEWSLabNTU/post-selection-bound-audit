@@ -1,0 +1,5 @@
+# Formal-draft metadata exporter repair
+
+The first metadata-only exporter assumed both native anchor files were deployed in the CL823 smoke source. The read-only diagnostic reports the 6s file present, the 8s file absent with errno 2, and the already-bound smoke config contains only the 6s anchor. The first failure occurred after reading the existing code/config metadata; it did not read training H5 or run a model.
+
+Save exporter r2. Preserve every existing code/config/hash item and the exact reference-config digest. Explicitly disclose the unbound 8s file as absent when it is not deployed, rather than requiring or creating it in the smoke source. All other missing files still fail. Both native 6s/8s originals remain bound on the actual clustering hosts (241 and 243). When the source root matches the earlier config, compare every previously bound source digest before returning the metadata. Retry the 118 export once, in a new local record directory; keep the successful 142 readback unchanged.

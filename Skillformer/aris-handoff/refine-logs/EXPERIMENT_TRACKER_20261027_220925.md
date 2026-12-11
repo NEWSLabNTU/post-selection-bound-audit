@@ -1,0 +1,73 @@
+# EXPERIMENT_TRACKER
+
+合同：SF-OBS-BOUNDARY-20261026-v1。更新时间：2026-10-27。
+
+状态含义：`DOCUMENTED` 仅文档已完成；`NOT_STARTED` 尚未实施；`PRECONDITION_BLOCKED` 前提缺失；`RUNNING` 有真实任务；`FAILED` 有真实失败；`VERIFIED` 产物通过检查。claim verdict 另列，不能用正结果替代完成条件。
+
+| 项目 | 依赖 | 状态 | 现有证据 / 下一项 |
+|---|---|---|---|
+| 合同转换 | 原 ResearchStudio 提案 | DOCUMENTED | core 冻结；数值参数待测试前登记 |
+| ARIS 静态审计 | 固定提交 | DOCUMENTED | 原始上游 F01/F02 与其余风险保留在审计报告 |
+| ARIS queue 项目本地加固 | 用户允许安装并开始下一步 | VERIFIED | F01/F02 本地修复；22 项聚焦测试、49 项相关回归及 selftest02 通过；生产仍关闭 |
+| 本地工程只读盘点 | 用户提供路径 | DOCUMENTED | 内层工程、dirty 状态、数据和权重已识别 |
+| mini 初始运行检查 | 用户补充本机 pilot 授权 | VERIFIED | 32 条记录、17 个父日志、冻结 VAE 推理/latent 梯度检查通过；非 S1–S9 结果 |
+| ARIS 安装后 mini 预检 | queue 自检通过 | VERIFIED | 同一固定前 32 条，8.27 秒；`confirmation_eligible=false`，未增加正式证据 |
+| P0 本机证据冻结 | 用户继续授权 P0 | VERIFIED | 2089 项 source snapshot、19 项资产、环境、历史接触和预算账本通过检查 |
+| P0 实验室入口与登记数据边界 | 本机冻结、用户提供服务器事实 | VERIFIED_WITH_LIMITS | SSH 入口、1×RTX 5090、6,887 DB/710 recording allowlist 与 split 登记哈希/路径/大小通过核验；无显式写或解压命令，偶发文件系统效应未测量 |
+| P0 候选角色容量提案 | 数据边界、历史排除交叉 | DOCUMENTED | 推荐 train-side 356 recording/94 vehicle-day，V0 候选 133/36；只是提案，未冻结角色 |
+| P0 schema-only DB 预检 | 候选路径、登记哈希、跨项目门禁 | VERIFIED_WITH_LIMITS | 用户明确批准后只执行一次，4.4 秒、退出码 0；12 个普通表，registration/role 校验通过。DB inode/size/mtime/ctime 未变、无 sidecar；DB atime 因 relatime 更新一次，CSV atime 未变；后续服务器动作重新上锁 |
+| P0 来源/环境/预算 | 本机及登记子集冻结、四角色/资产/预算核验 | PRECONDITION_BLOCKED | 100 条全角色排除和 17 条额外 B 排除均位于 train pool；四角色、旧资产 provenance、正式预算仍缺失；GPU 探测时忙 |
+| S1 四角色与记录 | P0 | PRECONDITION_BLOCKED | 本地身份/窗口/排除接口与 mini 只读适配层已实现，Windows+WSL 28/28 测试通过，fresh reviewer 通过本地工程 patch gate；正式 D0/V0/A/B 清单、证据来源认证及 2 秒 history 参数登记仍缺失，`formal_ready=false` |
+| S2 观测/嵌套 cell | S1 | PRECONDITION_BLOCKED | 本地三 q 擦除、attention 关闭、E→M→N 拟合及冻结 assignment 已实现；Windows/WSL 21/21 测试、真实 EarlyFusion CPU 7/7 smoke、fresh reviewer patch gate PASS。正式 S1/D0 与 K_E/K_M/K_N/n_min 未冻结，故不记正式完成 |
+| S3 a/b/s/u | S2、合格 codec | PRECONDITION_BLOCKED | A-only 的 a/b/s/u、V/R、b-a、posterior/identity cache 与严格 JSON export 已实现；Windows/WSL 14/14 测试和 fresh reviewer patch gate PASS。正式 A、codec provenance 与数值配置尚未认证 |
+| S4 p/v/native solver | S2、合格 codec | PRECONDITION_BLOCKED | p/v/native 多起点、Adam/L-BFGS、全轨迹/失败账本与 decoder 冻结已实现；Windows/WSL 15/15 测试、现有冻结 VAE CPU smoke 和 fresh reviewer patch gate PASS。正式 A/codec、V0 solver 选择和预算未冻结 |
+| S6 q×head 训练 | S2、预算、D0/V0 | PRECONDITION_BLOCKED | 三 q×三 head 隔离训练接口、统一 mean SmoothL1、V0 记录加权 ADE 选模、显式 seed/预算/失败账本已实现；Windows/WSL 11/11 测试、真实 Wayformer 组件的 CPU 合成 9/9 一步 sanity、fresh reviewer patch gate PASS。正式 D0/V0、codec provenance、网格与预算未冻结，故不记正式完成 |
+| G1 B 开启前冻结 | S1–S4、S6 选择、统计方案 | PRECONDITION_BLOCKED | 2026-10-27 readiness audit：14 项条件 1 满足/3 部分/10 未满足，preregistration 25 项中 21 项为 null；未写 freeze_record，未开 B。见 `../runs/SF-OBS-BOUNDARY-20261026-v1/g1/G1_READINESS_GAP_REPORT.md` |
+| S5 B cell 评分 | G1 | PRECONDITION_BLOCKED | 本地工程实现 `s5_cell_scoring` 完成：Windows/WSL 18/18；formal 与角色 B 在代码中锁定。没有本线 B 评分 |
+| S7 native 配对投影 | G1、S4、S6 | PRECONDITION_BLOCKED | 本地工程 runner 与“先冻结、后读目标”的评分 `s7_native_projection` 完成：12/12；formal 锁定。没有本线配对结果 |
+| S8 统计汇总 | S5、S7、S6 | PRECONDITION_BLOCKED | 本地工程报告 `s8_report`（记录加权、父日志 bootstrap、完整性门禁）完成：16/16；formal 锁定，不做主张判定。无主结果 |
+| S9 C1/C2 判定 | S8 | NOT_STARTED | 两主张目前均未经检验 |
+
+生产 job 表在 P0 后按实际网格展开，每行至少含：run_id、protocol_version、q、head、seed、codec_id、trial、依赖、数据清单、有效配置、命令、环境、资源上限、起止时间、退出码、产物、完整性检查、失败原因。不得填入虚构 job、耗时或结果。
+
+实际 smoke run：`run_20261026_smoke01`，退出码 0，9.02 秒，见 `../pilot/run_20261026_smoke01/report.json` 与 exposure_ledger.json。它未训练 native head，未构造六动作/四角色、未运行 S4 多起点投影，也未验证三种观测擦除；因此这些条目保持 NOT_STARTED。
+
+ARIS queue 工程自检：`run_20261026_queue_selftest01` 因 WSL `/run/screen` 权限失败且安全退出；修复为私有 socket 后，`run_20261026_queue_selftest02` 命令/validator 均退出 0、状态 completed、无残留进程。安装后 mini 预检 `run_20261026_aris_preflight01` 对同一固定前 32 条再次通过，8.27 秒；该重复预检不把这些数据恢复成未观察数据，也不改变任何 S1–S9 状态。详见 `../audit/ARIS_QUEUE_HARDENING_20261026.md`。
+
+P0 本机冻结见 `../runs/SF-OBS-BOUNDARY-20261026-v1/preflight/`：HEAD 与实际 dirty 内容分别绑定，mini 文件名身份仅标为未验证候选；历史 100 父日志禁用于全部四角色，pilot 17 父日志禁作未观察 B，已反序列化 cache 整体不得包装成未观察 B。P0 overall 保持 PRECONDITION_BLOCKED，原因见 `P0_GAP_REPORT.md`。
+
+实验室只读核验同见该 `preflight/`：既有提取集与登记 allowlist 精确一致，confirmation/sealed20 零交叉；100+17 个已知历史暴露都落在原 train pool，不能直接沿用该 pool 开跑。RTX 5090 探测时被其它进程占用，且正式预算未登记。ARIS 下一动作锁定为本地候选容量与四角色分配提案，不允许新增解压、服务器写入、部署或 GPU 作业。
+
+用户再次明确跨项目零干扰：任何服务器 DB/schema 打开、cache-capable nuPlan/map 初始化、环境安装、数据复制/移动/解压、部署、后台进程、重 I/O 或 GPU 作业都必须事前单独说明并取得同意，不能先斩后奏。当前仅允许本地审查与规划。
+
+fresh same-family reviewer 对远端探针给出 `NO-GO for reuse / GO-WITH-NITS for local-only planning`。六份已执行源码已按字节与 SHA256 归档到 `../audit/executed-probes/20261026/`，原工具入口立即失败；未来替代探针必须另写、限界、复审并事前获批。
+
+替代的 `lab_schema_only_probe_v2.py` 在 11 项本地测试和 fresh same-family provisional `GO-WITH-NITS` 后，由用户明确批准执行一次。结果为 12 个普通表、schema hash `592a7ce21897a837d3c3b70bd61e37c4c80278f260a1c3ccd53d30d1c3613832`，精确成员属于 `development_v2_full` 且不属于 confirmation/sealed20。立即复查确认 DB inode/size/mtime/ctime 不变、CSV atime 不变、无 journal/WAL/SHM；DB atime 在 `relatime` 下更新一次，page-cache 接触无事前基线不能精确归因。没有执行 cache drop，以免反向干扰另一主线。后续服务器动作重新需要单独批准，本线回到本地实现。
+
+本地 S1 工程 patch gate：新增 `implementation/s1_interface_protocol/` 与 project overlay，不读取服务器、不启动 GPU。接口拒绝 outcome/future/label、未知字段、嵌套 identifier、冲突时间戳、非冻结 formal horizon、非法路径和未绑定排除输入；mini 暴露账本仅输出 identity metadata，明确 `confirmation_eligible=false`、`unseen_b_eligible=false`、`METADATA_EXTRACTED_UNVERIFIED`。32 条/17 父 recording 中完整枚举出 7 对重叠窗口，不做静默删除。最终 28 项测试在 Windows 与 WSL wayformer 环境均通过；fresh same-family reviewer 给出本地工程 patch gate `PASS`。正式 S1 仍因外部证据认证、四角色冻结和 history 参数登记而保持 `PRECONDITION_BLOCKED`。
+
+本地 S2 工程 patch gate：新增 `implementation/s2_observations/`。三种 q 将不可见组件从 attention token 轴移除；邻车数值 track identity 列在分组和编码前中和，ego 同列加速度保留；显式 mask 仅接受原生可安全表达的整行/整元素有效性，部分有效输入 fail closed。E→M→N 仅在输入特征上拟合，冻结 assignment 复用 D0 normalizer/centers，不在后续角色重拟合。Windows 与 WSL 各 21 项测试通过；真实 `Wayformer.utils.EarlyFusion` 的 CPU smoke 7/7 通过，未使用 GPU。fresh same-family reviewer 对稳定哈希给出本地工程 patch gate `PASS`。正式 S2 仍依赖正式 S1/D0 和测试前登记的 K/n_min。
+
+本地 S3 工程 patch gate：新增 `implementation/s3_actions/`。仅接受角色 A；按记录等权拟合 a/b/s/u，V/R 使用 `||·||²_F/H` 平方米定义，并保留 b-a、逐记录 posterior means 与完整身份账本。几何中位数使用重合点修正 Weiszfeld 与 subgradient 检查，偶数共线非唯一、重复点、不收敛均显式记录；低占用记录保留在结构化排除账本。Windows 与 WSL 各 14 项测试通过，fresh same-family reviewer 给出本地工程 patch gate `PASS`。正式 S3 仍依赖认证 A、冻结 codec 与登记的 solver controls。
+
+本地 S4 工程 patch gate：新增 `implementation/s4_projection/`。cell 起点严格为 `n_c+R+2`，native 起点严格由 `mu(raw)`、A 全局 posterior mean 与 R 个登记 Gaussian 构成；去重保留请求到唯一 start 的完整映射。p 使用平方 Frobenius/H，v 直接使用 A 样本平均 ADE，native 强制平方目标。每个 Adam/L-BFGS 外层与 closure 访问点均记录 latent/objective/gradient，选择全过程最好已达点而非仅最终点；单点/全点失败均返回可序列化 blocked 账本。Windows 与 WSL 各 15 项测试通过，现有冻结 VAE 的 CPU smoke 通过且参数未改变；fresh same-family reviewer 给出本地工程 patch gate `PASS`。正式 S4 仍依赖认证 A/codec 与 V0 上冻结 solver 配置。
+
+G1 readiness audit（2026-10-27，本地只读，`[local-only]`，未调用 reviewer）：核心合同哈希与封存一致，S1–S4/S6 工程源码 Windows/WSL 逐文件一致，不重复已完成工作。G1 判定为 `G1_NOT_READY / PRECONDITION_BLOCKED`。只有 core v1 满足；历史接触、必需模块和“预测不依赖 B 未来”三项仅部分满足；四角色、common population、q 对比/多重比较、seed/codec/网格、solver、统计、预算、来源和 freeze record 均未满足。新发现的问题：P0 源码快照早于 S1–S6，已过期；封存未覆盖 `implementation/` 与 `runs/*/s2,s4,s6`；S1/S3 review 未绑定哈希；S6 `mode="formal"` 缺少授权门禁；S5/S7/S8 代码不存在；preregistration schema 缺少 history 长度、cross-fitting、S5 符号约定、FLOPs 记账和 B 开放方式等字段。G1 位于正式 S2–S4/S6 之后，需要单独服务器批准、用户决定、正式训练授权和预算，不能靠本地工作通过。报告与 JSON 见 `../runs/SF-OBS-BOUNDARY-20261026-v1/g1/`。
+
+
+S5/S7/S8 本地工程实现与 S6 formal 门禁（2026-10-27，ARIS Phase 2 → 2.5 → 3）：新增 `implementation/s5_cell_scoring/`、`s7_native_projection/`、`s8_report/`，overlay 增加 `analysis/report_interface_boundary.py` 与 `analysis/native_projection.py`，`analysis/interface_protocol.py` 增加 `evaluate_cell_arms` 导出。S6 `mode="formal"` 现在要求执行政策授权、正式预算、preregistration 中 S6 相关项非空、角色 manifest SHA-256 和 latent head 的 codec 来源，否则 fail closed；在当前 policy/preregistration 下已实测被阻断。Windows 与 WSL 各 140/140 测试通过（S1 28、S2 21、S3 14、S4 15、S5 18、S6 16、S7 12、S8 16）。
+
+Phase 2.5 由 Claude Code fresh subagent 执行（Codex reviewer 在本宿主不可用，按 ARIS 清单手工执行；same-family provisional）：016 `BLOCK`（S8 会把空配对、空单元和被阻断的 S5 标为完整）→ 修复后 017 `PASS` → 018 post-PASS 小修 `PASS` → 019 sanity 控制参数 `PASS`。trace 见 `../../.aris/traces/experiment-bridge/2026-10-27_run02/`。
+
+Phase 3 合成 sanity（CPU，现有未认证 VAE，随机 latent 解码的合成轨迹，不读 nuPlan/cache/B）：
+- `run_20261027_s5s7s8_chain_sanity01` 为 `ENGINEERING_CHECK_FAILED`（退出码 2，31 s）。25 步 L-BFGS、容差 1e-9/1e-6 时，所有 p/v 和 native 投影都停在迭代上限，几何中位数部分未收敛。S5 记 0 条、S8 判证据不完整，fail closed 按设计生效；该失败记录保留。
+- `run_20261027_s5s7s8_chain_sanity02` 改用显式、未登记的工程控制参数（150 步，1e-7/1e-4，中位数 1e-7/20000），为 `ENGINEERING_COMPLETE`（退出码 0，102 s），13/13 检查通过。S5 记 30 条，cell2 的 p 未收敛，其 10 条记录被计数排除；native 有 3 条未收敛；实际导入的模块哈希等于复审版本。
+- 合成数值不是研究证据。这些容差不是 V0 上冻结的 solver 设置。
+
+验证记录：`../runs/SF-OBS-BOUNDARY-20261026-v1/s5_s7_s8/s5_s7_s8_local_engineering_verification.json`。G1 待办新增：
+- 登记 G 分位规则；
+- 冻结共同记录清单；
+- S6 预注册检查从“非空”收紧为“冻结且相等”；
+- S4 拒绝角色 B，正式 S7 需要单独的角色设计；
+- solver 容差须在 V0 上冻结；
+- trace 存储量须计入预算（run02 为 83 MB）。

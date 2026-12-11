@@ -1,0 +1,3 @@
+# CL829 admission fixture cases
+
+Check `check_smoke_admission_cases.py` at SHA-256 `6b8cee020e374f2fa118e1894170198f3778c24e5fde26f39d9f80a143345d83` before any additional GPU run. Use the saved owner-approved smoke config as the positive case, with `mtr_runtime.check_options` accepting it. For P2 change one field at a time to accumulation 1, epoch count 39, strict determinism false, or benchmark true. Each must raise ValueError. For P6 change the registered identity while preserving the bound registration file. It must raise ValueError. The governing expectations are CL829 r2 sections 2.1–2.4 and 2.6. These fixtures run in memory and perform no training.

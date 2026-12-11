@@ -1,0 +1,11 @@
+VERDICT: REVISE
+
+**(a) The marginal theorem holds; the claimed joint match fails.** Every permutation on n−1 objects has n preimages: insert the deleted object after any survivor, or add it as a singleton cycle. Iterating gives a uniform bijection on each fixed role set, including self-matches. The discarded single-cycle construction forces a swap on two objects. However, 06 §1 and derivation v1.1 §3(a) extend marginal uniformity to the whole window. Take two slots and two candidates. Both induced maps swap precisely for the six four-cycles and the one permutation consisting of the slot transposition and the candidate transposition. The probability is 7/24; independent family-one maps give 1/4. Independent recording-level permutations for the two roles would preserve both the joint law and within-role persistence. Alternatively, disclose the changed joint law for G_direct.
+
+**(b) Holds for survivors.** Deleting x from the induced role permutation redirects only its predecessor to its successor. If x is an induced fixed point, no survivor changes donor. Insertion reverses this operation. The predecessor is taken in the restricted cycle; intervening absent objects in the recording-wide cycle are skipped.
+
+**(c) Holds for one deletion.** Let a and b be the deleted object’s original recipient and donor ranks. For a<b the changed surviving recipient ranks are a<r≤b; for b<a they are b≤r<a. Thus exactly |a−b| change. Independent uniform ranks give mean 2Σ(d(n−d))/n² = (n²−1)/(3n), summing d from 1 to n−1. The simulation’s one replacement includes both an exit and an entry. Its family-one retention baseline for e replacements is (n−e)/n², since donors must coincide in the intersection; the printed κ uses 1/n.
+
+**(d) The policy gates hold; the construction edits are incomplete.** P_del requires slots, G_direct both roles. Under 06 §2 either policy’s extreme result still triggers follow-up, with only feasible policies running. The stage-0 signature, ladder, conditional readings and unlock accommodate that split. Explicitly supersede 05 §2 item 8’s object-key stream and §7’s second-family key validation to bind the selected permutation construction.
+
+**Verification.** The dispatch digest matched the supplied value and its passing receipt. All six C03–C08 digests matched.

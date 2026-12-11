@@ -1,0 +1,9 @@
+# 第3项：当前WK状态补齐后的本地交付V2
+
+用户原文“WK 仍在运行，使用 WK V2”已保存USER_CURRENT_WK_CONFIRMATION_V1.md；据此新建CURRENT_BRANCH_SELECTED_V2.json，选定running=true和原WK V2未授权模板。旧未决状态、false备选及所有V1文件保留原字节，不改旧工具或原门禁绑定请求。
+
+已核WK V2完整SHA、模板SHA、五项共存字段逐字一致，并实际调用固定SHA generic_coexistence_evidence_v1.validate_approval_fields通过。WK_SELECTION_VERIFICATION_V2.json记录此次检查。模板仍NOT_REVIEWED、review SHA与执行批准原文为空、hold/VPN/awake=false，不能执行。没有重跑未改的工具测试；原两分支真实gate审批读取正负例证据继续有效。
+
+FIRST_D0_IMPORT_EXECUTION_REQUEST_V2_DRAFT.md和CLAUDE_REVIEW_REQUEST_V2.md是原第3项待交付复审材料的状态补全，不新增复审轮次，也不宣称Claude已审。首次交付复审身份/家族/fresh待实际回复登记。
+
+没有连接服务器、查询WK状态、读真实数据或用GPU；没有修改真实policy、init/open真实条目。v0b04收尾前禁令及所有未满足的逐动作批准、窗口和门禁保持。真实首D0回执仍未生成/导入，catalog缺口不变。

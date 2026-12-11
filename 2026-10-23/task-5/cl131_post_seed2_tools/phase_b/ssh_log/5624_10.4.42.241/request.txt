@@ -1,0 +1,90 @@
+set -eu
+T=/mnt/evo/thsxw/cl436_a_dev35_02
+PY=/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python
+"$PY" -I -B - <<'PYEOF'
+import hashlib
+import json
+from pathlib import Path
+import re
+T = Path('/mnt/evo/thsxw/cl436_a_dev35_02')
+A = T/'audit'
+phases = ('20261006','20261007','20261008','joint')
+
+def content(p):
+    if p.is_file() and p.resolve() == p:
+        return p.read_bytes()
+    return b''
+
+def obj(p):
+    raw = content(p)
+    return json.loads(raw) if raw else {}
+
+def rows(p):
+    # Every complete line was fsynced. The writer may be writing the last line.
+    return [json.loads(line) for line in content(p).splitlines(keepends=True) if line.endswith(b'\n')]
+
+def record_ref(p):
+    raw = content(p)
+    if raw:
+        return {'name': p.name, 'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw)}
+
+def key(v):
+    return v if isinstance(v,str) and re.fullmatch(r'[A-Za-z0-9_:-]+',v) else None
+
+def report(data):
+    print(json.dumps(data, sort_keys=True, allow_nan=False))
+
+registry = rows(T/'ADMISSION.jsonl')
+terminal = content(T/'CL893_A.exit')
+report({'exit': int(terminal) if terminal else None, 'registry_entries': len(registry),
+        'supervisor': int(content(T/'CL893_A.pid')) if content(T/'CL893_A.pid') else None})
+for row in registry:
+    event = row.get('event')
+    fields = {k:row[k] for k in ('at','event','phase','pid','stage','status') if k in row}
+    if event in ('held','refusal'):
+        fields['category'] = key(row.get('category'))
+        fields['disposition'] = key(row.get('disposition'))
+    if event in ('invoked','admitted','complete','capacity'):
+        fields.update({k:row[k] for k in ('receipt','identity','mode','approval') if k in row})
+    if event == 'child_exit':
+        fields['observed'] = {k:row['observed'][k] for k in
+                             ('pid','exit_code','wait4_maxrss_kib','samples_sha256','sampling_errors')}
+        fields['capture'] = row['capture']
+    report(fields)
+for phase in phases:
+    history = rows(A/(phase+'.jsonl'))
+    if history:
+        last = history[-1]
+        report({'phase':phase,'history_events':len(history),
+                'last_event':key(last.get('event')),'stage':key(last.get('stage')),'state':key(last.get('state'))})
+    if not terminal:
+        continue
+    for line in content(A/(phase+'.out')).splitlines():
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(row,dict):
+            continue
+        if 'arm_core_end_rss_gib' in row:
+            report({k:row[k] for k in ('seed','arm_core_end_rss_gib','endpoint_observer')})
+        if 'cl888_phase_capacity' in row:
+            report({'phase':phase,'phase_capacity':row['cl888_phase_capacity']})
+if terminal:
+    for p in (T/'ADMISSION.jsonl', A/'RESULT.json', A/'CONTROL_RECEIPT.json',
+              A/'output_review.out', A/'endpoints_review.out', T/'CL893_A.out', T/'run/run/STOP.json'):
+        rec = record_ref(p)
+        if rec:
+            report(rec)
+    stop = obj(T/'run/run/STOP.json')
+    if stop:
+        report({'stop_stage':key(stop.get('stage')), 'stop_category':key(stop.get('category'))})
+    output = obj(A/'output_review.out')
+    if output:
+        report({k:output[k] for k in ('status','census','passers','manifest_mismatches','branch_coverage','rss_by_phase')
+                if k in output})
+    endpoint = obj(A/'endpoints_review.out')
+    if endpoint:
+        report({k:endpoint[k] for k in ('status','category','final_scenes','passing_seeds','pooled_rows','arm_core_end')
+                if k in endpoint})
+PYEOF

@@ -1,0 +1,53 @@
+nvidia-smi --query-gpu=index,uuid,pci.bus_id,memory.free,utilization.gpu --format=csv,noheader,nounits || exit
+set -eu
+export CUDA_VISIBLE_DEVICES=''
+timeout 300s nice -n 19 /usr/bin/python3.10 -I -B - <<'PY'
+import hashlib, json, pathlib, sys
+base = pathlib.Path("/home/thsxw/cl417_exposure/my_r3")
+runtime = base / "runtime/cl417-my-s20261007-v3/runs/7c6db4d36cb24edea677b09ab14d1b18"
+code = base / "code"
+sha = lambda raw: hashlib.sha256(raw).hexdigest()
+record_bytes = (runtime / "run_record.json").read_bytes()
+assert sha(record_bytes) == "13ebe8d65664a25d30fea01a75c70d24b6175bdafa90ab8820d4852e31cfd03b"
+record = json.loads(record_bytes)
+values = record["values"]
+assert sha((code / "entry_samples.py").read_bytes()) == values["entry_code_sha256"]["entry_samples.py"]
+sys.path.insert(0, str(code))
+import entry_samples
+assert values["train_shuffle"] is False and values["drop_last"] is False and values["train_batch_size"] == 128 and values["max_epochs"] == 100
+frozen = pathlib.Path(values["frozen_h_manifest"]["path"]).read_bytes()
+manifest = (runtime / "sample_manifest.jsonl").read_bytes()
+assert sha(frozen) == values["frozen_h_manifest"]["sha256"] and sha(manifest) == "d2c174a5fe0f18b2c9d3cb1378ccb72a83fbf2e48a429c8a03577930d6c018de"
+actual = entry_samples.parse_manifest(manifest)
+declared = entry_samples.parse_manifest(frozen)
+problems = entry_samples.check_membership(actual, declared, values["train_roots"])
+print("MEMBERSHIP", json.dumps(dict(observed=len(actual), expected=526206, problems=problems,
+    native_manifest_sha=sha(manifest), frozen_manifest_sha=sha(frozen), code_sha=values["entry_code_sha256"]["entry_samples.py"])), flush=True)
+assert not problems and len(actual) == 526206
+n = len(actual)
+del actual, declared, manifest, frozen
+exposure_digest = hashlib.sha256()
+steps_digest = hashlib.sha256()
+rule = {"sampler":"sequential","batch_size":128,"loader_drop_last":False,"num_replicas":1}
+total_steps = 0
+with (runtime / "exposure_rank0.jsonl").open("rb") as stream, (runtime / "step_log_rank0.jsonl").open("rb") as steps:
+    for epoch in range(1, 101):
+        seq = []
+        for batch in range(4111):
+            raw, step_raw = next(stream), next(steps)
+            exposure_digest.update(raw)
+            steps_digest.update(step_raw)
+            row, step = json.loads(raw), json.loads(step_raw)
+            assert (row["epoch"], row["batch_idx"], row["global_step"], row["rank"]) == (epoch, batch, total_steps, 0), (epoch,batch,row)
+            assert (step["epoch"], step["batch_idx"]) == (epoch,batch)
+            assert len(row["indices"]) == min(128,n-batch*128), (epoch,batch)
+            seq.extend(row["indices"])
+            total_steps += 1
+        verdict = entry_samples.reconcile_exposure({0:seq},rule,n)
+        print("EPOCH", json.dumps(dict(epoch=epoch, steps=4111,samples=len(seq),level=verdict["level"],problems=verdict["problems"])),flush=True)
+        assert verdict == {"level":"sequence","problems":[]}
+    assert not stream.read(1) and not steps.read(1)
+assert exposure_digest.hexdigest()=="2fffc33e65043acec7ce401ac33ec2a49d6a690cb99bb209299933ba9655ff44"
+assert steps_digest.hexdigest()=="322d8f44a632a8325862ad103ffe7cfcdba04ef94da4be8dd1cf70ef8aef4fef"
+print("MY_FULL_EXPOSURE",dict(epochs=100, steps=total_steps,samples_per_epoch=n,total_indices=100*n,exposure_sha256=exposure_digest.hexdigest(),step_log_sha256=steps_digest.hexdigest()),flush=True)
+PY

@@ -1,0 +1,10 @@
+# MTR WOMD seed 07: 139 staging evidence
+Tier 0 - these are disposable local copies; regenerate from the verified lab archive if needed.
+Action: none. Evidence note only; not a release, dispatch or launch instruction.
+Recorded: 2026-12-10T07:55:49Z.
+
+- 241 terminal evidence: SSH #6681, f708/a0008 exit 0, epoch 40, step 76040; #6697 rehashed the native final checkpoint. Its SHA-256 is 3886714c215205d82df8a4b611b4bb0212388291361c0106c95ad605ecb0513f. The read-only NAS replica and the copied 139 checkpoint matched. The tensor publication receipt identifies cl829-mtr-womd-s20261007 and the same native checkpoint.
+- Approved environment archive SHA-256 e63bd4ba92e0b23c90daaa5c751e8388c2d4b5e827efbf39c4db0cf23d254b6d matched after copy to 139; extracted to runtime in /var/tmp/thsxw_mtr_womd07_139_20261210. CPU-only import returned Torch 2.11.0+cu128, CUDA build 12.8, NumPy 2.2.6. NVMe 234 GiB available after staging; mechanical /mnt/wd 2252 GiB. CUDA forward and route import are not yet established.
+- Seed-07 actual a0008 training configuration identified at /home/thsxw/mtr_formal_241/evo_nas_s07_a0008/MTR_WOMD_S20261007_NAS.json, SHA-256 d9edd545fd9221aefc9dddcf1c26357ffecdb98706e9e92a9f910c15d998a56a. Do not substitute a recovery configuration from another attempt.
+- #6697 read the existing full label-free build receipt: 5858 windows, 0 unmatched, 3150786 actions. INPUT.json = a49f206229739486bee1567cd0300d64d11fe94b0aac3d77d8259a358b1b4390; SELECTION.json = 630de8a26781af773940f4c108bb6bab512b44056e968cdc1b889b0d5084b34e. Check that these materialized history/map inputs are valid for the seed-07 invocation before staging; don't copy raw evaluation shards, labels, or future truth.
+- Next: bind the actual 07 configuration and model dependencies, then compare identical seed-07 window outputs independently at formal batch 128 (including the registered tail) and certificate batch 1. Do not use 06 outputs as 07 truth or compare across different packings. No GPU job was started. Neither 06 writer was changed.

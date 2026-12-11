@@ -1,0 +1,4 @@
+S13 SYNTHETIC TARGET AUTHENTICATION ONLY
+```json
+{"manifest_sha256": "821ac0a71ea9c000e253edb6750f7478b1786771a1a46df6cb7d717c050ff526", "package_sha256": "a604bfe311e8b76aa041f409b6ede2d255aba5e46afd3b5a6c53f737087eabd5"}
+```

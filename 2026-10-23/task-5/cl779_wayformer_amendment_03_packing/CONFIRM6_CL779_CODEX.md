@@ -1,0 +1,46 @@
+REVISE
+
+# CL779 confirmation of Wayformer r7, design r7 and MTR insert r3
+
+Tier 3 review before signature. Removing the fixed tolerance resolves the objection to its derivation. The three interval-sign dispositions are mathematically sound **if the interval contains the excess for the exact claim being reported**. Section 5A.7 does not establish that condition on every path to a success sentence.
+
+## CONFIRM5 dispositions
+
+| Earlier item | Disposition | Evidence |
+|---|---|---|
+| MUST, numerical tolerance and reporting an unadjusted bound | **PARTLY** | The tolerance is gone. An apparent excess of any size triggers review, and an unresolved sign withholds the claim. The ordinary-precision acceptance path and the distinction between the recomputed bound and the printed bound remain open (C04:46–52,63,73–75). |
+| MUST, strongest claim limited to bounded readings and applicable comparisons | **RESOLVED as to scope** | The design restricts the bound assertion to section 5.1, the position assertion to applicable comparisons, and the maximum to named mm readings. Exact-only readings without a predicate have a numerical pair. The truth of a bound assertion still depends on the numerical issue above (C04:28,62,79; C05:7). |
+| SHOULD, changed-position sentence and no-predicate case | **RESOLVED** | Both position sentences specify formal support, fixed choices, memberships and Delta. A defined pair without an applicable predicate is explicitly reported without a position statement (C04:61–62,79). |
+| SHOULD, downstream artifacts and timing of numerical certificates | **PARTLY** | The design separates pre-label registration of the rule from later calculation of its numbers. Section 5A.2 now names the artifacts, but assigns downstream policy and multi-seed products to a per-seed scoring access before their inputs exist (C04:41–44,57–61; C05:7). |
+| NIT, design revision label | **RESOLVED** | The design names r7 and binds its digest (C05:5,21). |
+
+## MUST 1 — A rounded comparison can conceal an excess over the reported number
+
+C04:63 sends only an *apparent* excess to rigorous recomputation. Equality in ordinary precision is not a one-sided certificate. Consider the fixed-action U row (C04:29,34). In mm take d = 1000 × 2^-10 and s = d × 2^-55. Use one-dimensional trajectories constant across all 30 frames, with target zero. In the formal pass let S0 be at zero and the chosen action at s; in the alternate pass let S0 be at d and the action at zero. The formal and alternate gains are −s and d, respectively. The two displacement terms are d and s. The exact point difference and the mathematical bound both equal d+s. The coordinates can be encoded as powers of two in metres, and the largest coordinate displacement is below 1 mm. Identical window contributions give the same arithmetic example at the aggregate level.
+
+Even granting exact inputs to the final operations, round-to-nearest binary64 gives fl(d+s)=d for **both** the observed subtraction and computed b. Branch (a) accepts. Yet the two represented point values −s and d differ by strictly more than the reported number d. This does not refute the triangle inequality; it refutes treating an inward-rounded representation of its right-hand side as a rigorous published upper bound. The same issue can arise on an endpoint enclosure rounded inward. Conversely, proving a non-positive excess against a high-precision recomputation of b in branch (b) does not prove the claim against an earlier, smaller printed b. C03:24; C04:46–52,63,73–75.
+
+Define which object is being certified: the difference of the stored registered point values, or the real-arithmetic estimand enclosed from scoring inputs. Use a conservative sign test for that object, including ordinary-precision “passes” near the boundary. A fast pass is sufficient when a directed error enclosure already separates the sign. For a point, test both directions or explicitly use |theta_C−theta_F|−b; r7 drops the word “absolute” present at C07:63. For an endpoint x in [L,U], check both L−x and x−U. Use an outward upper representation of the justified b and outward lower/upper endpoints in the scientific statement. Keep the registered numerical pair and its actual predicate values separately. An enclosing representation is justified rounding, with no empirical tolerance.
+
+## MUST 2 — Define the initial enclosures and the discrete decisions
+
+For a valid interval [l,u] enclosing the **signed excess**, l>0 proves a violation, u≤0 proves consistency, and l≤0<u leaves the sign unresolved. Fifty digits affect the width; correctness comes from including the true inputs, operations and branches. Stored trajectories suffice for label-free e. The registered resampling indices, city mapping, weights, keys, and fixed choices can support downstream recomputation. A rounded per-action ADE or gain by itself does not give the exact error incurred while scoring against the future. C03:20,24; C04:14–15,24,41–52,58,63.
+
+For example, even with identical stored predictions, two different realized targets can have the same rounded scalar ADE and distinct exact ADEs. A post-access routine given only that scalar cannot distinguish them. Nor does half an ulp of a stored **gain** cover prior errors in the two losses that were subtracted. A code-derived worst-case enclosure can cover both cases without distinguishing them. R7 neither binds such a derivation to the actual stored inputs/dtypes and reductions nor requires a conservative error radius to be generated while the permitted operands are in memory. The claim in C03:20 is therefore conditional. No label reopening is intrinsically necessary: bind a proved output-only enclosure, or generate and retain permitted per-score outward bounds during the authorized scoring pass. If neither is available, classify the affected numerical claim as undetermined. An exact reconstruction of label-dependent intermediate values from the listed rounded summaries is generally unavailable.
+
+The enclosure must also follow the registered choices. If a source winner's gain gap overlaps zero after widening, replaying just one possible source winner can miss a different target gain in the transfer reading (C04:24,42). Enclose the feasible branches, or fix a stored discrete decision where the estimand expressly calls for it. Likewise use lower and upper order statistics, prove positivity before division for **every** required resample, and return undetermined if a denominator interval includes zero. A certified-existence claim followed by an unusable registered alternate band is a discrete contradiction for the registered result: there is no missing numeric endpoint to subtract. State this disposition separately, and withhold an axis-1 unchanged-position sentence whenever an actual registered predicate differs. C04:44,48–52,63,74,79.
+
+## MUST 3 — Stage artifacts according to when they can exist
+
+C04:57–58 specifies one formal scoring access per seed, with its formal scores durably written before certificate scoring. Line 58 now also requires that access to write the fixed policies, memberships and day values of **every** covered reading. At the first seed's access a three-system daily mean cannot exist if another seed has not yet been scored. Nor can that seed publish certificate-policy day contributions before Delta is locked and selections are frozen, as C04:59 requires. Delaying formal completion until all those outputs exist would defeat the stated independence. C03:27; C04:41–44,57–61.
+
+Bind what the authorized scoring pass can produce at that time: its score primitives, any permitted error enclosures, identities, and separate formal and certificate receipts or failure states. Later, after the registered locks and selections, bind actions, thresholds, supports, memberships, day series and their digests to those scores and the index bundle. Those derived products need no further label access. Keep a certificate-side failure from blocking the formal receipt.
+
+## Other consistency findings
+
+- **SHOULD.** C04:63 says the observed pair and formal result are reported “in every case”; C04:68 suppresses scientific reading after a discrepancy. Distinguish preservation and diagnostic reporting from publication after investigation. C05:8,11 should also name the undetermined-enclosure and integrity-hold outcomes; an unavailable exact comparison need not leave a usable axis-1 certificate.
+- **MTR.** C06:3,7 correctly binds r7 and carries the enclosure procedure into MTR. Its model-specific definitions and post-F3 access remain intact (C06:11–22). The same numerical and artifact-timing issues therefore apply to MTR; no separate MTR-specific contradiction was found in this diff.
+
+## Reading record
+
+The dispatch SHA-256 matched the supplied value. Its receipt records that digest and ends in RESULT: PASS. C01 and C03–C08 were read in full at the listed digests; citations are dispatch file IDs with one-based line numbers. The only additional file opened was cl779_wayformer_amendment_03_packing/CLAIMS_DISPATCH_CL779_CODEX_CONFIRM6_AMENDMENT03_r7.txt. The examples are algebraic. No protected input or experimental run was used. Only this confirmation was written.

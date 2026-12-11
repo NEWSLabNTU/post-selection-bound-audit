@@ -1,0 +1,302 @@
+cl286_noise_controls_execution\amendment03\cl286_truth.py
+   1  """Authenticated CPU truth-stage entry. A subsequent, separately dispatched run supplies the two pinned digests."""
+   2  import argparse
+   3  import contextlib
+   4  import hashlib
+   5  import json
+   6  import multiprocessing
+   7  import os
+   8  import shutil
+   9  import sys
+  10  from pathlib import Path
+  11  
+  12  import cl286_analysis as AN
+  13  from cl286_roles import Roles
+  14  from cl286_runtime import (Access, authenticated, checked, csv_rows, digest, load, now, resolved, save_new, write_json)
+  15  
+  16  
+  17  def mean_band(roles, rows, field):
+  18      agg = AN.M(roles.D, roles.ES, rows, field)
+  19      if agg is None:
+  20          return {'point': None, 'band': None, 'reason': 'no eligible windows'}
+  21      band = roles.D.band(roles.SI, agg, roles.city)
+  22      return {'point': agg['total'], 'band': [band['ci_low'], band['ci_high']] if band['usable'] else None,
+  23              'reasons': band['reasons'], 'n_windows': agg['n_windows'], 'n_days': agg['n_days']}
+  24  
+  25  
+  26  def search_summary(roles, seed, data, db):
+  27      src = roles.seed(seed)
+  28      want, selected = roles.u32_support(seed)
+  29      out = {m: {} for m in AN.METHODS}
+  30      for (m, ai), rows in data.items():
+  31          aligned = [r for r in rows if r['L_w'] >= 32]
+  32          if {r['window_id'] for r in aligned} != want:
+  33              raise ValueError(f'{seed}: U32 window identities differ')
+  34          rep = [r for r in rows if r['L_w']]
+  35          ratio = AN.paired_ratios(AN.M(roles.D, roles.ES, rows, 'P'), AN.M(roles.D, roles.ES, rows, 'H'), db)
+  36          s = {field: mean_band(roles, rows, field) for field in ('P', 'mean', 'worst')}
+  37          s.update(rho=AN.estimate(ratio['point'], ratio['band']), P32=mean_band(roles, aligned, 'P32'),
+  38                   U32=AN.number(selected['value']), H=ratio['den_point'], n_replaceable=len(rep),
+  39                   spearman=roles.X.spearman([r['P'] for r in rep], [r['H'] for r in rep]))
+  40          out[m][str(roles.F.AMPS[m][ai])] = s
+  41      return out
+  42  
+  43  
+  44  def run_role(send, auth_args, create_roles, role, seed, epsilon, run_dir):
+  45      """One independent child per authorized role, one completion receipt even after an exception."""
+  46      receipt = {'role': role, 'seed': seed, 'epsilon': epsilon, 'start': now(), 'opens': 0, 'closes': 0,
+  47                 'gets': 0, 'unique_windows': 0, 'status': 'stopped', 'purpose': 'scoring'}
+  48      access, result = None, None
+  49      try:
+  50          cfg, binding, _ = authenticated(*auth_args)
+  51          roles = create_roles(cfg, binding)
+  52          if getattr(roles, 'synthetic', False):
+  53              receipt.update(kind='合成，不是结果', development_h5_opens=0, development_gets=0,
+  54                             identity_scope='synthetic stand-in; no measured development H5 identity')
+  55          windows = roles.roster(seed)
+  56          wanted = [k for k, w in windows.items() if role[0] != 'A' or int(w['L_w']) > 0]
+  57          receipt.update(planned_windows=len(wanted), h5_path=roles.paths['h5'], cache=roles.cache,
+  58                         unlock=roles.seed(seed)['unlock'], unlock_sha256=digest(roles.seed(seed)['unlock']),
+  59                         source_sha256=auth_args[3], freeze_sha256=auth_args[1], driver_sha256=digest(__file__))
+  60          receipt.update(driver_path=str(Path(__file__).resolve()), split=cfg['split'],
+  61                         expected_h5_sha256=cfg['h5_sha256'], inputs=roles.input_identities(seed, epsilon),
+  62                         authorities=cfg.get('access_authorities', []),
+  63                         freeze_path=auth_args[0], freeze_signed_at=freeze_time(auth_args[0]),
+  64                         epsilon_index=None if epsilon is None else AN.EPS.index(epsilon),
+  65                         clock='241 server local clock, explicit UTC offset', products={},
+  66                         product_disposition='A: no files; aggregates only in final report' if epsilon is None else 'pending')
+  67          write_json(Path(run_dir) / (role + '.draft.json'), receipt)
+  68          access = Access(roles.factory, receipt, wanted, cfg['h5_sha256'] if role == 'A1' else None,
+  69                          Path(run_dir) / (role + '.opened.json'))
+  70          if role.startswith('A'):
+  71              result = roles.search(seed, access, windows)
+  72          elif role.startswith('B'):
+  73              roles.score(seed, epsilon, access)
+  74          else:
+  75              roles.describe(seed, epsilon, access)
+  76          access.finish()
+  77          if epsilon is not None:
+  78              folder = roles.share(seed, epsilon) / ('scoring' if role.startswith('B') else 'desc')
+  79              receipt['products'] = {str(p): digest(p) for p in sorted(folder.iterdir()) if p.is_file()}
+  80          receipt['status'] = 'completed'
+  81      except BaseException as exc:
+  82          receipt['error'] = f'{type(exc).__name__}: {exc}'
+  83      finally:
+  84          if access:
+  85              try:
+  86                  access.close()
+  87              except Exception as exc:
+  88                  receipt.update(status='stopped', error=f'close failed: {exc}')
+  89          if epsilon is not None and 'roles' in locals():
+  90              folder = roles.share(seed, epsilon) / ('scoring' if role.startswith('B') else 'desc')
+  91              try:
+  92                  receipt['products'] = {str(p): digest(p) for p in sorted(folder.iterdir()) if p.is_file()} if folder.exists() else {}
+  93              except Exception as exc:
+  94                  receipt['product_inventory_error'] = str(exc)
+  95                  receipt['status'] = 'stopped'
+  96              receipt['product_disposition'] = 'complete, subject to later reconciliation' if receipt['status'] == 'completed' else 'partial, retained unofficial; do not use'
+  97          receipt['end'] = now()
+  98          write_json(Path(run_dir) / (role + '.actual.json'), receipt)
+  99          send.send((receipt, result))
+ 100          send.close()
+ 101  
+ 102  
+ 103  def child_role(auth_args, create_roles, role, seed, epsilon, run_dir):
+ 104      ctx = multiprocessing.get_context('spawn')
+ 105      receive, send = ctx.Pipe(duplex=False)
+ 106      child = ctx.Process(target=run_role, args=(send, auth_args, create_roles, role, seed, epsilon, run_dir))
+ 107      child.start()
+ 108      send.close()
+ 109      try:
+ 110          try:
+ 111              receipt, result = receive.recv()
+ 112          except EOFError:
+ 113              receipt, result = interrupted_receipt(run_dir, role, seed, epsilon), None
+ 114      finally:
+ 115          receive.close()
+ 116          child.join()
+ 117      if child.exitcode:
+ 118          receipt.update(status='stopped', child_exitcode=child.exitcode,
+ 119                         error=receipt.get('error', '') + f'; child exit {child.exitcode}')
+ 120      return receipt, result
+ 121  
+ 122  
+ 123  def freeze_time(path):
+ 124      text = Path(path).read_text(encoding='utf-8')
+ 125      marker = '\n\u0060\u0060\u0060json\n'
+ 126      return json.loads(text.split(marker)[1].split('\n\u0060\u0060\u0060')[0]).get('signed_at', 'synthetic / see signed record')
+ 127  
+ 128  
+ 129  def interrupted_receipt(run_dir, role, seed, epsilon):
+ 130      base = Path(run_dir)
+ 131      actual = base / (role + '.actual.json')
+ 132      if actual.exists():
+ 133          return load(actual)
+ 134      draft = base / (role + '.draft.json')
+ 135      r = load(draft) if draft.exists() else dict(role=role, seed=seed, epsilon=epsilon, opens=0, gets=0, unique_windows=0, closes=0)
+ 136      marker = base / (role + '.opened.json')
+ 137      if marker.exists():
+ 138          r.update(load(marker))
+ 139          r.update(gets=None, unique_windows=None, closes=None,
+ 140                   error='已打开，读取数未知；读取数 ≤ 计划数', read_state='已打开，读取数未知')
+ 141      else:
+ 142          r.update(opens=0, error='未打开：只有草稿或无已打开标记', read_state='未打开')
+ 143      r.update(status='stopped', end=now(), recovery='preserve evidence; no automatic reopen')
+ 144      write_json(base / (role + '.interrupted.json'), r)
+ 145      return r
+ 146  
+ 147  
+ 148  def verify_products(products):
+ 149      for name, sha in products.items():
+ 150          checked(name, sha)
+ 151  
+ 152  
+ 153  def extra_retest(roles, rows):
+ 154      valid = [r for r in rows if int(r['L_w']) > 0]
+ 155      rho = [dict(r, rho_D=float(r['rho_D'])) for r in valid if r['rho_D'] != '']
+ 156      same = sum(int(r['same_a']) for r in valid)
+ 157      err = [dict(r, absdJ0=float(r['absdJ0'])) for r in rows]
+ 158      return {'headroom_spearman': roles.X.spearman([float(r['H_s']) for r in valid], [float(r['H_t']) for r in valid]),
+ 159              'rho_D': mean_band(roles, rho, 'rho_D'), 'rho_excluded': len(valid) - len(rho),
+ 160              'same_action': [same, len(valid), same / len(valid) if valid else None],
+ 161              'native_abs_change': mean_band(roles, err, 'absdJ0')}
+ 162  
+ 163  
+ 164  def point_average(values):
+ 165      return sum(values) / len(values) if all(AN.finite(x) for x in values) else None
+ 166  
+ 167  
+ 168  def render(report):
+ 169      lines = ['# CL286 noise controls', '', '## Search', ''] + report['search_sentences']
+ 170      lines += ['', '## Retest', ''] + report['retest_sentences']
+ 171      if report['retest_rule'][0] == 'N2-0':
+ 172          lines.append('Retest prerequisite failed or unavailable. Investigate the recorded gate and checkpoint status.')
+ 173      numbers = {k: v for k, v in report.items() if k not in ('search_sentences', 'retest_sentences')}
+ 174      lines += ['', '## Registered aggregate results', '', '\u0060\u0060\u0060json',
+ 175                json.dumps(numbers, ensure_ascii=False, indent=2, allow_nan=False), '\u0060\u0060\u0060', '']
+ 176      return '\n'.join(lines)
+ 177  
+ 178  
+ 179  def run_truth_stage(auth_args, run_dir, journal, create_roles=Roles, worker=child_role):
+ 180      """Single path for production and constructed runs. The remote run directory is exclusive and never reused."""
+ 181      run_dir = Path(run_dir)
+ 182      run_dir.mkdir(exist_ok=False, parents=False)
+ 183      receipts, provenance, stage = [], {}, 'authenticate'
+ 184      try:
+ 185          cfg, binding, manifest = authenticated(*auth_args)
+ 186          if create_roles is Roles:
+ 187              if run_dir.resolve() != Path(cfg['paths']['run']).resolve() or cfg['split'] != 'dev':
+ 188                  raise ValueError('unexpected production run path or split')
+ 189              if Path(sys.executable).resolve() != Path(cfg['launch']['python']).resolve():
+ 190                  raise ValueError('unexpected production interpreter')
+ 191              resolved(AN, Path(__file__).with_name('cl286_analysis.py'))
+ 192          roles = create_roles(cfg, binding)
+ 193          roles.prepare()
+ 194          roles.late_checks()
+ 195          if shutil.disk_usage(run_dir).free < cfg['free_bytes']:
+ 196              raise ValueError('insufficient free space before truth access')
+ 197          roster = roles.roster(AN.SEEDS[0])
+ 198          db = AN.DayBundle(roles.SI, roles.city, [r['vehicle_day'] for r in roster.values()])
+ 199          gate = load(checked(cfg['gate_v']['path'], cfg['gate_v']['sha256']))
+ 200          V_ok = gate['passed'] is True and gate['unequal_shards'] == 0
+ 201          provenance = dict(binding['files'])
+ 202          by_role = {}
+ 203          def run(role, seed, eps=None):
+ 204              nonlocal stage
+ 205              stage = f'{role} {seed} {eps}'
+ 206              if shutil.disk_usage(run_dir).free < cfg['free_bytes']:
+ 207                  raise ValueError('insufficient free space')
+ 208              receipt, result = worker(auth_args, create_roles, role, seed, eps, run_dir)
+ 209              receipts.append(receipt)
+ 210              if receipt['opens']:
+ 211                  receipt['log'] = journal(receipt)
+ 212              if receipt['status'] != 'completed':
+ 213                  raise ValueError(receipt.get('error', 'child failed'))
+ 214              by_role[role] = receipt
+ 215              return result
+ 216          search, shares, extras = {}, {}, {}
+ 217          for index, seed in enumerate(AN.SEEDS, 1):
+ 218              rows = run('A' + str(index), seed)
+ 219              search[seed] = search_summary(roles, seed, rows, db)
+ 220          for index, (seed, eps) in enumerate(((s, e) for s in AN.SEEDS for e in AN.EPS), 1):
+ 221              run('B' + str(index), seed, eps)
+ 222              verify_products(by_role['B' + str(index)]['products'])
+ 223              run('C' + str(index), seed, eps)
+ 224              verify_products(by_role['C' + str(index)]['products'])
+ 225              stage = f'CL168 {seed} {eps}'
+ 226              roles.cross(seed, eps)
+ 227              base = roles.share(seed, eps)
+ 228              products = {str(p): digest(p) for p in (base / 'out').iterdir() if p.is_file()}
+ 229              provenance[stage] = products
+ 230              for r in ('B', 'C'):
+ 231                  provenance[r + str(index)] = by_role[r + str(index)]['products']
+ 232          stage = 'authenticated scalar reporting'
+ 233          for item in binding['files'].values():
+ 234              checked(item['path'], item['sha256'])
+ 235          for index, (seed, eps) in enumerate(((s, e) for s in AN.SEEDS for e in AN.EPS), 1):
+ 236              base = roles.share(seed, eps)
+ 237              verify_products(provenance[f'CL168 {seed} {eps}'])
+ 238              verify_products(provenance['B' + str(index)])
+ 239              rt = list(csv_rows(base / 'out/window_cross.csv'))
+ 240              shares[seed, eps] = {'retest': rt, 'windows': csv_rows(base / 'scoring/windows.csv'),
+ 241                                   'actions': csv_rows(base / 'scoring/actions.csv')}
+ 242              extras[seed, eps] = extra_retest(roles, rt)
+ 243          pairs = {pair: list(csv_rows(binding[key])) for key, pair in zip(('p12', 'p13', 'p23'),
+ 244                   ((AN.SEEDS[0], AN.SEEDS[1]), (AN.SEEDS[0], AN.SEEDS[2]), (AN.SEEDS[1], AN.SEEDS[2])))}
+ 245          report = AN.report_noise_controls(roles.D, roles.ES, db, pairs, shares, search, V_ok, provenance)
+ 246          for (s, e), extra in extras.items():
+ 247              entry = report['retest'][s][str(e)]
+ 248              entry.update(extra)
+ 249              t = report['retest'][s]['0.1']['T']['point']
+ 250              r = entry['R']['point']
+ 251              entry.update({'1−R': None if r is None else 1 - r, 'R−T': None if r is None or t is None else r - t})
+ 252          avg = {}
+ 253          for m in AN.METHODS:
+ 254              avg[m] = {}
+ 255              for amp in roles.F.AMPS[m]:
+ 256                  group = [search[s][m][str(amp)] for s in AN.SEEDS]
+ 257                  avg[m][str(amp)] = {k: point_average([g[k]['point'] for g in group]) for k in ('rho','P','mean','worst','P32')}
+ 258                  avg[m][str(amp)]['spearman'] = point_average([g['spearman'] for g in group])
+ 259          for e in AN.EPS:
+ 260              group = [report['retest'][s][str(e)] for s in AN.SEEDS]
+ 261              avg['N2 at ' + str(e)] = {k: point_average([g[k]['point'] for g in group]) for k in ('R','rho_D','native_abs_change')}
+ 262              avg['N2 at ' + str(e)].update(headroom_spearman=point_average([g['headroom_spearman'] for g in group]),
+ 263                                            same_action=point_average([g['same_action'][2] for g in group]))
+ 264          report['three_seed_point_means'] = avg
+ 265          report['accesses'] = [{k: v for k, v in r.items() if k != 'last_window'} for r in receipts]
+ 266          save_new(run_dir / 'REPORT_CL286.md', render(report))
+ 267          return report
+ 268      except BaseException as exc:
+ 269          save_new(run_dir / 'STOP_REPORT_CL286.md', f'# CL286 stop\n\nStage {stage}\n\n{type(exc).__name__}: {exc}\n\n' +
+ 270                   json.dumps([{k: r.get(k) for k in ('role','seed','epsilon','opens','gets','closes','status','read_state','error')} for r in receipts], ensure_ascii=False))
+ 271          raise
+ 272  
+ 273  
+ 274  def remote_journal(receipt):
+ 275      print('CL286_ACCESS ' + json.dumps(receipt, ensure_ascii=True, allow_nan=False), flush=True)
+ 276      reply = json.loads(sys.stdin.readline())
+ 277      if reply.get('role') != receipt['role'] or not reply.get('after_sha256'):
+ 278          raise ValueError('authoritative log acknowledgement failed')
+ 279      return reply
+ 280  
+ 281  
+ 282  def main():
+ 283      ap = argparse.ArgumentParser(description=__doc__)
+ 284      for n in ('freeze','freeze-sha','bindings','bindings-sha'):
+ 285          ap.add_argument('--' + n, required=True)
+ 286      ap.add_argument('--preflight', action='store_true')
+ 287      ap.add_argument('--preflight-id')
+ 288      args = ap.parse_args()
+ 289      auth = (args.freeze, args.freeze_sha, args.bindings, args.bindings_sha)
+ 290      from cl286_preflight import assert_clean_environment, run_preflight
+ 291      assert_clean_environment()
+ 292      if args.preflight:
+ 293          run_preflight(auth, args.preflight_id)
+ 294          return 0
+ 295      fixed = Path(__file__).resolve().parent.parent / 'truth_run_01'
+ 296      run_truth_stage(auth, fixed, remote_journal)
+ 297      return 0
+ 298  
+ 299  
+ 300  if __name__ == '__main__':
+ 301      sys.exit(main())

@@ -1,0 +1,2 @@
+- 补记三（第 39 条，2026-11-18 约 12:00，本机时钟）：用户答复"去掉"。用 `T5\cl254_training_split_bias\strip_small_cells.py` 就地删去 `SUMMARY_DEV.json` 中上述四格在 t = 10、20、30 的 `q10`、`q25`、`q75`、`q90`、`hsm`（脚本先核对输入 SHA `bc9d6301…`，并确认读入再写出与原文件逐字节相同；其余内容未变）。241 `cl254_trainbias/real/out/`（ssh_log #449，241 时钟 11:23:25）与本机 `results\dev\` 各执行一次，结果同为 `ee94bc83…`。本机 `remote\waitdev.out` 里未删版本的 base64 一行已替换为说明。没有读真值，没有构造 `H5Truth`。
+  - 尚存一份未删的副本：`T5\cl131_post_seed2_tools\phase_b\ssh_log\0447_10.4.42.241\stdout.txt`（`ssh_log.py` 自动保存，带哈希的审计日志，在任务目录之外），没有改动，待裁定。

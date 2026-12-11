@@ -1,0 +1,30 @@
+VERDICT: BLOCK
+REVIEWED_INPUT_SHA256: c1901a6fda085129b26d3cf3d328f36875b083c2169a101edaaed130a98a7930
+
+## BLOCKING
+
+1. B1 — The promised recovery of a partially completed gate withdrawal has no callable path.
+
+   Evidence: D:\Codex\Skillformer\aris-handoff\runs\SF-OBS-BOUNDARY-20261026-v1\local_engineering_batch3\POST_20261113_STEP2_V1\PACKAGE2F_LAUNCH_FIX_DESIGN_V2.md:111-118 specifies the new gate branch, commits policy before withdrawing ledger rows, and says the recovery tool can finish a failure. However, the recovery checks at lines 135-147 require LAUNCH_UNKNOWN status and occupancy, the frozen remote v18, one of its three old error strings, and at least one task_root_absent readback. A new remote-v18f refusal instead leaves status LAUNCH_REFUSED and occupancy RELEASED_NEVER_STARTED, carries the direct never_started proof, and need not have any readback or nonstart_recovery record. The resume exceptions at lines 174-180 do not admit this state.
+
+   The inherited gate also cannot simply be rerun: D:\Codex\Skillformer\aris-handoff\runs\SF-OBS-BOUNDARY-20261026-v1\local_engineering_batch3\POST_20261113_STEP2_V1\CHAIN_S2EC\a4_action_gate_v26c.py:196-197 refuses record-result once completed_action exists; lines 235-239 commit policy before invoking ledger_step. Skipping already-withdrawn rows inside ledger_step does not make that step reachable again. Consequently, failure before or between row withdrawals leaves pending rows that block the replacement launch, reproducing D3 for the very new branch intended to fix it.
+
+   Required correction: specify an explicit local entry point for finishing the already-recorded, proof-bearing v18f gate result. Reverify that result with its matching chain, require the recorded released/locked policy state and the same launch identity, finish only that launch's still-pending rows, and accept already-completed withdrawals only for the same recorded result. Keep this separate from the legacy-v18 error-string recovery criteria. Extend T4/T4b to interrupt after the policy commit and between row withdrawals, then resume through the actual public entry point and demonstrate that a fresh batch passes init/open/register_launch. No second launch call or fabricated readback is needed.
+
+## NON-BLOCKING
+
+1. Round-1 B1 is otherwise resolved. Retaining the existing owner value, transition keys and launch_withdrawn event is compatible with frozen v2 readers: the zero-SSH restriction is in the old writer method, not transition parsing. Keeping that old method unchanged while adding the narrowly authorized proof writer is sound. The reviewed importer paths need no format migration. Keep the historical documentation clearly distinguished from the new writer's semantics.
+
+2. Round-1 B2's normal legacy-recovery path is substantially resolved. Writer v8 accepts a non-init mode through its generic entry-replacement path; configure its target entry, audit schema and authorization-switch set as the gate does. The proposed LAUNCH_UNKNOWN status with RELEASED_NEVER_STARTED occupancy preserves the launch outcome while releasing occupancy. Common's readback and evidence admission checks reject further b1 readbacks, and a new launch checks its own dependencies and ledger. Reusing s2_k1 after a genuine withdrawal agrees with prepare and admission; the old launch entry, transitions and distinct task roots preserve the distinction.
+
+3. Specify the limits of the legacy tool's resume promise before implementation. D:\Codex\Skillformer\aris-handoff\tools\update_execution_policy_gate_v8.py:315 and :341 refuse existing audit/pending paths, while lines 351-353 write the audit and pending policy before replacing the live policy. Thus a stop in that interval is not covered by merely skipping an already-updated policy. Also, design lines 149, 157 and 175 combine a fresh probe requirement with an immutable recovery record containing that probe: after 30 minutes, the old probe is stale and a replacement changes the record. State how these cases stop for operator recovery or resume without overwriting evidence; do not claim unconditional resume from every partial state. Include the intended cases in T5.
+
+4. T4's negative expectation conflicts with the proposed unchanged occupancy branch. Design lines 117 and 209 respectively retain release on a validated non-start proof and say ledger_launch_registered=false causes neither release nor withdrawal. The frozen gate releases occupancy on the proof independently of that flag. Distinguish occupancy release from ledger withdrawal in the design and test. A valid non-start proof can establish absence even when no ledger launch was registered; the flag should control the ledger operation.
+
+5. The pre-write split, four EXTRA control exemptions and transport-window move are correct in principle. Preserve all existing pairing/size checks, catch only failures before entering write_files as proven pre-write refusals, and retain LAUNCH_UNKNOWN for write-phase failures. If the absence check fails or times out, return no proof and do not withdraw. Keeping PIDFD_PREFLIGHT is acceptable with the explicit explanation and unchanged proof validation.
+
+6. T1/T1b address round-1 B3 at the design level: the real remote, watchdog and supervisor must reach RUNNING only after the shim has successfully executed real stage-v20 check_batch on the written controls. The shim and genuine-stage copy are disclosed test substitutions. Their test bundle must use the actual test bytes consistently; they are not evidence that production bundle bytes changed. The shim need not manufacture a successful training result when it exits: assert the expected terminal cleanup and absence of its descendants. Retain the frozen-v18 sensitivity control and all-four-EXTRA case.
+
+7. The input digest and all nine files in REQUEST_RECORD.json match the local bytes. The recorded user decision confirms proceeding with 2f and moving reviews to Codex. This is a design review only, not approval of code bytes, a recovery execution or a server action. No SSH, server, network or training command was run.
+
+REVIEWER_MODEL: GPT-6

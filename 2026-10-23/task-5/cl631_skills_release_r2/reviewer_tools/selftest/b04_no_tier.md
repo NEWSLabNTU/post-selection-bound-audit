@@ -1,0 +1,10 @@
+# Good
+Written {{NOW}} by the reviewer.
+Sending this file approves running run.sh once [C04].
+f.txt:2 says hello [C01]; its digest is 55e3de25aa035be47dd32b3488eb3fe31bf9ff84d855095205b296a766e3792e [C02]. The run prints exactly one OK line [C03].
+```claims
+C01 | line | T5\cl1\f.txt | 2 | contains "hello"
+C02 | sha | T5\cl1\f.txt | 55e3de25aa035be47dd32b3488eb3fe31bf9ff84d855095205b296a766e3792e
+C03 | output | T5\cl1\f.txt | regex ^OK | exactly 1
+C04 | exec | T5\cl1\run.sh | 73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac
+```

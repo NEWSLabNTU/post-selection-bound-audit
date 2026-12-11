@@ -1,0 +1,61 @@
+{
+ "model": "claude-fable-5-1",
+ "id": "msg_011Cgr3xGP1kVASxdBBbydmS",
+ "type": "message",
+ "role": "assistant",
+ "content": [
+  {
+   "type": "thinking",
+   "thinking": "",
+   "signature": ""
+  },
+  {
+   "type": "text",
+   "text": "VERDICT: PASS\n\nThis is a static review of the supplied sources, diffs, bindings and server test outputs; I did not execute the code. The five round-1 blocking items are closed by the code as supplied, the bindings are internally consistent with the user's decisions (18-run grid, max 3 parallel, cap + 2,048 MiB admission, 6 h / 72 h, pre-registered seed-1001 reuse), and I found no defect in server-side writes, authorization scope, success acceptance or terminal outcome that I can demonstrate. The items below are non-blocking; one of them (item 1) is cheap and should be done before launch because the acceptance code's SHA is frozen into the launch plan.\n\n## What is correct (verified against the code)\n\n- **B1 (import order).** `schedule()` now calls `check_batch(spec)` (→ `load_closure` → `sys.path.insert`) before `from formal_training_run_v15 import GPU_MARGIN_MIB`; `admission_check` imports lazily; `run_one` calls `load_closure` first. The walk ran the production command `python -I -B a4_remote_stage_v17.py batch …` through the real supervisor and reached RUNNING.\n- **B2 (orphaned workers / shared grace).** `leader_exited` uses `waitid(WEXITED|WNOHANG|WNOWAIT)` (observe, no reap). Every finished-or-overdue child is passed in one `end_groups` call: SIGTERM to each group, one shared grace (10 s if any overdue, else 0), SIGKILL to each group, then `wait()`. Slots are released only after that. Signals go only to groups created by `child_setup` (`setpgid(0,0)`), so nothing of the other mainline can be reached. Timing: overdue grace 10 s + deadline grace 5 s stays inside the supervisor's 20 s. Tests 9/9 cover orphan, three stubborn leaders (8.7 s with 2 s grace), and the batch-deadline path.\n- **B3.** `admission_decision` picks `post_load` when present (and requires startup PASS), else `startup`; the canonical-JSON round-trip test reproduces the old failure mode and passes.\n- **B4.** `diagnostics_check(complete=True)` requires no `TRUNCATED.json`, exactly `actual_updates` rows with 32-index batches, step-0 row matching the result (update 0, ADE, variant, attention), validations equal to the result's, and the D0 record-ID count/SHA equal to the provenance summary's (the remote hashes `json.dumps(list, separators=(\",\",\":\"))`, identical to the trainer's step-0 bytes). Failures become `evidence_failure` (no gate → cannot pass → cannot be selected) without failing other runs. `check_returned` compares the returned set with the supervisor's `files`/`gpu_evidence`/`child_logs` pins using the same exclusions as the remote. `selection()` implements §3.4 exactly (all six runs pass, L over Q, B never selected, seed-1001 pair named).\n- **B5.** `BoundedLogs` reads the pipes in threads, keeps ≤ 1 MiB − 256 B per stream and admission, drains the rest (child never blocks), appends a note; test shows 1,048,360 B. `run_storage_bytes()` = 46,137,344 + 110,100,480 + 335,544,320 + 5 × (2 × 1,048,576 + 2 × 16 KiB + 64 KiB) = 502,759,424; × 18 + 4 × 8 MiB = 9,083,224,064, which equals `LAUNCH_FINAL.json` `output_bytes` and the storage sentence in `APPROVAL_TEXTS.json`, and is enforced by `validate_plan` (`output_bytes == batch_output_bytes()`). The prefix allowance (two best checkpoints + curve + record) and recorder peak (pending + old snapshot) are each the writer's own bound.\n- **Run v15 rev 2.** The flock is held through wait → `post_load.json` (written once, `xb`) → CUDA init → fraction cap → 6,144 MiB `torch.empty`/`del` reservation → `reset_peak_memory_stats`, then released, so the next run's `nvidia-smi` sees the reservation as used. UNKNOWN refuses at once; INSUFFICIENT waits ≤ 30 min bounded by the run deadline, logging to `post_load_waits.jsonl` (≤ 31 rows, covered by the 64 KiB allowance). A worker killed while holding the lock releases it with its fd. The caching allocator will split the 6 GiB block for later ≥ 1 MiB allocations, so the reservation is usable by training, not dead weight.\n- **Grid / hyperparameters.** `task_config` and `diagnostic_gate` pin B/L/Q × both heads × 1001–1003, q=full, updates 19,200, lr 3e-4/1e-4/3e-4, codec-1, `diagnostic_observation` in request and training block, recorder block {100, 100.0, 10, 960, 320 MiB}, `a4_designated` iff seed 1001, limits {21,600 s, 44 MiB, 8,192 MiB}; the shown `request_qout1001.json`/`policy_qout1001.json`/`task_spec.json` match, and the closure SHAs in `REVIEWED`, the policies' `training_tool_sha256`, and the bundle pins agree with the supplied file hashes (run v15 `bba548…`, diag gate `69aa6b…`).\n- **Data/metric.** No supplied diff touches the loss, the V0 target source or the best-checkpoint rule; step-0 V0 is eval/no-grad under a forked RNG and never a validation; test `test_v6_bitwise_v5_without_and_with_recorder` still shows the recorder changes nothing. The sampler test asserts 32-index batches across epoch boundaries, so the `len(batch) == 32` acceptance check is safe at 19,200 updates (≈ 10 epochs of D0).\n- **Bindings/time.** `validate_approval` requires auth expiry (2026-11-12T06:00Z) > now + 72 h and the quiet window (ends 11-12T10:15Z) ≥ 72 h + margin, so a late launch is refused locally rather than running past authorization. Executor v13: other-mainline processes (`/mnt/disk1/thsxw/unitraj_av2_v1` in cmdline) never stop an action and may hold the GPU; any other unlisted same-account process stops the action before it starts; nothing is signalled. Consistent with the user's rule.\n\n## NON-BLOCKING\n\n1. **The COMPLETE-run acceptance path has not been exercised on real trainer-v6 output.** The walk produced 18 × UNKNOWN; the accept suite uses synthetic `RESULT`/pins; sanity round 3 went through parent acceptance and supervisor classification, not through `accept_runs`. Everything in `complete_run`/`diagnostics_check(complete=True)` depends on assumptions I cannot confirm from the supplied files: that `result` carries `step0_V0_ADE`, `diagnostic_variant`, `attention` (a `KeyError` → `evidence_failure` on *every* COMPLETE run → selection `None`); that `diagnostics.jsonl` has `kind: \"validation\"` rows with `update`/`V0_ADE` equal to `result[\"validations\"]`; that `provenance[\"input_control_sha256\"]` has exactly the keys `freeze, parents, contract, preregistration, old_assets, policy, request`; that `diagnostic_gates` returns a dict with key `pass` and that its 5th/6th/7th arguments are (rescaled count, zeroed count, complete), so passing `(result[\"gradient_norm_rescaled_count\"], 0, True)` is the intended call. Because `chain_sha256` pins accept v14 into the launch plan, a fix after launch would invalidate the registered plans. **Check before launch:** feed sanity round 3's `lraw1001` files (completion, provenance → `a4_detached_remote_v15.provenance_summary`, steps/diagnostics, curve, log, gpu_checks) through `complete_run` + `diagnostics_check(complete=True)` + `diagnostic_gates` as `accept_runs` calls them, and confirm `gate[\"pass\"] is True` and no `evidence_failure`. The raw bytes are kept and re-judgeable offline, so this is not a terminal-outcome corruption, but a silent \"none selected\" would waste the batch.\n\n2. **The worker's post-load check does not subtract siblings' remaining headroom.** `gpu_capacity_check` needs `free ≥ cap + 2,048` from `nvidia-smi` alone; two siblings that already reserved 6,144 MiB may each still grow to the 8,192 MiB cap (+2,048 each), so by caps the last run to pass post-load can be short by up to 2,048 MiB, which the card (possibly CL107) would feel. Measured peaks (7,186 MiB reserved for Q) make the realistic combined growth ≈ 1,000 MiB per run, inside the margin, and the scheduler's admission check does subtract `cap − allocated` for running siblings. This does not touch the user's 2,048 MiB margin; if you want slack without changing it, raise `GPU_RESERVE_MIB` toward the measured peak (e.g. 7,424 MiB) so the post-reservation growth per run is small.\n\n3. **One malformed COMPLETE run fails the whole batch terminal.** `finish_batch` → `classify_run` lets `validate_log/validate_curve/validate_prefix_success` raise for a single run; the exception turns the task into `FAILURE`, so the readback has no per-run pins and `accept_runs` classifies nothing (evidence is still returned). This needs on-disk corruption to happen (the parent already verified these bytes), so it is unlikely, but the blast radius is 18 runs. Patch: in `classify_run`, catch `(ValueError, KeyError, TypeError, OSError)` around the COMPLETE validation and return `{\"status\": \"UNKNOWN\", \"error\": …, files…}` for that run only.\n\n4. **Recorder cap vs. a stable full run.** The 320 MiB cap covers steps (~8 MB), scheduled diagnostics (192 × 79 KB ≈ 15 MB), anomaly rows (up to 79 KB per 10 updates) *and* the rolling snapshot's replacement peak (two copies of model + AdamW state + RNG). If a snapshot is ~100 MB, a run with many finite-but-large-norm anomaly rows can hit the cap, get `TRUNCATED.json`, and then be refused as `evidence_failure` even though its gates would pass. Measure one snapshot's size (one 960-update run or the sanity harness with `snapshot_every` lowered) and state the headroom; if it is thin, that is worth knowing before launch.\n\n5. **One-shot readback vs. worst-case volume.** The wire cap is 512 MiB base64; measured stable runs return 7–8 MB gzipped each (~180 MB for 18), but an unstable-yet-long run can log ~150 MB of anomaly rows raw (~40 MB gzipped). Several such runs would exceed the cap and the readback would fail as transport (`READBACK_FAILED`, nothing deleted). Realistic volumes fit; just be aware that a repeat readback would need a new entry, since `READBACKS` names one.\n\n6. **Non-training failures that are not re-admitted.** A worker whose run deadline expires while waiting for the lock (no `post_load.json`), or that gets a CUDA OOM at the 6,144 MiB reservation after a passing post-load (other users allocating meanwhile), exits 2 → `CHILD_FAILED` → `UNKNOWN`, with no training done and no re-admission. Both are rare; if you want them retried, treat them like a post-load refusal (write an observation and exit 3).\n\n7. **Per-run 6 h under three-way sharing.** Sanity measured 2.5–4 h with CL107 + up to two of ours; with three of ours a slow run can approach 6 h, and a time-out is a FAILED run that counts as a gate failure for its candidate. This is the user's chosen ceiling; it is reported as such and re-judgeable, I only note it so a \"neither L nor Q passes\" outcome is read with the failure phases in hand.\n\nMinor: `preexec_fn` with live copy threads is fine here (`setpgid`/`nice` are plain syscalls); the readback probe will refuse while any of our scheduler/run processes is still visible, so the readback can only be attempted after the batch is terminal — consistent with the design."
+  }
+ ],
+ "container": null,
+ "stop_reason": "end_turn",
+ "stop_sequence": null,
+ "stop_details": null,
+ "usage": {
+  "input_tokens": 240384,
+  "cache_creation_input_tokens": 0,
+  "cache_read_input_tokens": 0,
+  "cache_creation": {
+   "ephemeral_5m_input_tokens": 0,
+   "ephemeral_1h_input_tokens": 0
+  },
+  "output_tokens": 47241,
+  "service_tier": "standard",
+  "inference_geo": "global",
+  "speed": "standard",
+  "output_tokens_details": {
+   "thinking_tokens": 42920
+  },
+  "iterations": [
+   {
+    "input_tokens": 240384,
+    "output_tokens": 47241,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 0
+    },
+    "type": "message",
+    "model": null
+   }
+  ]
+ },
+ "diagnostics": null,
+ "event_kinds": [
+  "content_block_delta",
+  "content_block_start",
+  "content_block_stop",
+  "message_delta",
+  "message_start",
+  "message_stop",
+  "ping"
+ ]
+}

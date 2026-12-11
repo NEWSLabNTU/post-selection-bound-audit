@@ -1,0 +1,5 @@
+VERDICT: PASS
+
+REVIEWED_REQUEST_SHA256: 9c7a8c4aec842e894fee87d572a14555d0c34fd909b1090fe59fb2feef2b1542
+
+TEST WALK synthetic review (not a real review).

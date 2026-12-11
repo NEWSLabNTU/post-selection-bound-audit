@@ -1,0 +1,40 @@
+# Wayformer 20261006 | Development access WALK r3
+Tier 3 - Opening the development target spends a registered access. Recovery after an opening uses retained outputs and the owner's disposition.
+Action: none
+
+CL635 research-core, reviewer tools v5. Review candidate for two distinct purposes on 241. The formal ledger supplies the scientific result. The paired certificate estimates sensitivity to packing for the same actions and support. Noise ledgers, other seeds and policy fitting are outside these accesses. [C01][C02][C03]
+
+## Before either opening
+1. Reuse r2 P1/P2/P9/P10 (formal identity, repeated forward, registrations, fixed cuts). Replace P3/P4/P7/P8/P11 with the actual seed-specific gate, certificate, disposition and 241 records in EVIDENCE r3. The two production gates share the checkpoint, cache, formal INDEX and window-order binding. Check the actual gate bytes against the release references; their names alone do not establish scope. Carry P5 (T3 padding) and P6 (changed-batch) separately under plan lines 71–72: retain their receipt or outstanding interpretation obligation. Synchronous B10 does not close changed-batch. [C01][C04][C08][C11][C12][C18]
+2. Bind the accepted CLI and module set to the exact 241 invocation. Use the formal ledger, certificate, cache, groups, F3 source manifest, matched identities and production A1 referenced in EVIDENCE. The owner releases each purpose under the real plan. Pin the real request bytes and paths, seed, distinct fresh primary/backup outputs and the 241 H5 literal and expected digest from access_io [C07]. Do not copy the synthetic request: its target, split, unlocks, log and result locations are private. The score request's F3 reference can be finalized only after real F3 [C08]. No live request digest, signed unlock or current log number is asserted here. [C06][C07][C08][C11][C12][C16]
+3. Serialize with the PC shared log owner before each opening. Take the current byte snapshot and digest, give the purpose its own 241 working copy, and reserve exclusive use across the access and writeback. Number from the current maximum. Confirm the reservation is durable before opening. On close compare the original prefix and append the verified suffix under exclusion against the unchanged PC digest. On conflict preserve both records and stop; an opened purpose cannot be silently retried. S08 established numbering on copies, not live cross-host exclusion. [C07][C16]
+4. In dev mode the CLI verifies the seed-specific formal/checkpoint and rejects synthetic-only options. It validates the purpose unlock and plan, real target locator and expected digest, gate receipts, A1 identities and group coverage, and reads the formal predictions before opening [C06][C08]. For scoring it additionally checks the certificate INDEX, actual dev F3 pass, and recalculated settled/include disposition. A pre-open refusal returns to its specific missing binding. Do not probe the real H5 to prepare the request. [C06][C07][C08]
+
+## Access one | Minimum usability
+Run the accepted CLI in f3 mode only after release [C17]. Reserve the log entry, open read-only, hash the same opened descriptor before reading any target window, and retain ACCESS.json. A digest mismatch after opening spends the purpose and makes its result unusable. Count the opening conservatively even when the handle, hash or close evidence is incomplete; preserve the reservation and obtain disposition. [C06][C07]
+Use the production A1 support (795 matched windows across 40 vehicle-days). In minADE6 versus K6 and Top-1 versus CV, each mean and paired vehicle-day bootstrap two-sided 95% upper endpoint must be strictly below zero. Retain F3.json, identities, read counts and log suffix. A failed or uncomputable gate stops scientific headroom interpretation for this checkpoint and does not open scoring. The certificate never determines this pass. [C01][C02][C06][C10][C11][C12]
+## Access two | Registered scoring
+After a real formal F3 pass and owner authorization, bind its file and digest. Repeat the separate log transaction for scoring, naming both ledger identities. Read the formal window support once in this access. Registered validity masks determine scorable windows; malformed targets require documented owner disposition. Residual flags are retained with scored rows. The fixture's action count is not a required real score count. [C06][C07][C08][C09][C12]
+Commit formal ACTIONS, WINDOWS and RECEIPT before radii and certificate work. Record target-directory write failures. Compute formal radii, then score the certificate ledger against the cached labels on the same window support, commit its files, derive descriptive certificate F3 on matched raw targets in memory and compute certificate radii. Read ORDER, receipts, failures and read counts together, including the certificate-radius receipt after the last ORDER event. A clean process exit alone does not establish certificate success. [C02][C06][C09][C12]
+A certificate failure preserves committed formal output. A missing radius leaves the affected enclosure undetermined. Preserve partial results and the log after an opened access; no automatic reopen for either branch. If both output writes fail, distinguish a recoverable live result from process loss; an uncaught CLI exception does not persist its in-memory payload. After scoring, apply T6 before interpretation. Keep policy gains unseen until the registered locks, including Delta_WF from the three formal S0 baselines. No noise scoring is authorized here. [C01][C02][C04][C06][C09]
+
+## Release boundary
+The independent reviewer returns separate findings for F3 and conditional scoring. The owner subsequently binds authorized requests, purpose unlocks, actual code identities, output locations and the current serialized log transaction. This document spends neither purpose. [C16][C17][N01]
+
+```claims
+C01 | sha | cl443_wayformer_plan_v0_3/out/WAYFORMER_REPLICATION_PLAN_NUPLAN_v1_0_CANDIDATE_2.md | 405f50ad76e8516c7698a1e8c42f4221807cf4481e0422e272f9b4ee0f99a69e
+C02 | sha | cl779_wayformer_amendment_03_packing/AMENDMENT_03_WAYFORMER_NUPLAN_v1_0_DRAFT_r10.md | 6dd9cd9f6bf709eb7411301db7fde4d92d42d2dcf8dc5e0c465da15dfd3cf301
+C03 | sha | cl805_wayformer_amendment_04/AMENDMENT_04_WAYFORMER_NUPLAN_v1_0_DRAFT_r5.md | b3c1b3b3abc43912f37a3bf4b87448433035652edc1f6d70a8f6e063f4e73ffa
+C04 | sha | cl812_wayformer_s06_dev_scoring_prelaunch/WALK_CL812_WAYFORMER_S06_DEV_SCORING_20261130_r2.md | 6e9507b8f66e4649d205575581ff7875839f30e441473c626dfca36c0de3deae
+C06 | sha | cl812_wayformer_s06_dev_scoring_prelaunch/exec/scoring_entries.py | 595839d1b46373b0f402af439befdbb0f1d8bb227ab4276b57304784fd8fbe5d
+C07 | sha | cl812_wayformer_s06_dev_scoring_prelaunch/exec/access_io.py | b45668f89b03f05247ace38ce629f76d5f9a8e81f8a9a95f6195eba82d814df0
+C08 | sha | cl812_wayformer_s06_dev_scoring_prelaunch/exec/preconditions.py | 8cd50b48c1cc56504064a7c61a89d91299b08ce9d1f5da9822a48f4fb8501f61
+C09 | sha | cl812_wayformer_s06_dev_scoring_prelaunch/exec/registered_scores.py | ed0331919dc0915201a8344eaa9bf7d3e566049fb0575e8a05a85d48ae4eef4d
+C10 | sha | cl812_wayformer_s06_dev_scoring_prelaunch/exec/f3_inputs.py | 7069c303dd60ce63e160236f1da569454d6620852450280fdbc9388a973cc0ae
+C11 | sha | cl812_wayformer_s06_dev_scoring_prelaunch/records/S08_PRODUCTION_PREPARATION.json | 887a92563f0bafdf4178259fd429822b5daf2680a230ac844d272a62c4f0a86c
+C12 | sha | cl812_wayformer_s06_dev_scoring_prelaunch/records/DEC05_AUDIT_RESULT.txt | 98a822e9c3edfe8688a8f7532b2a001aa29227d0ff6e05088ecd209f64373332
+C16 | sha | cl812_wayformer_s06_dev_scoring_prelaunch/DELIVERY_CL812_S08_PRODUCTION_PREPARATION.md | dab447e1a71ab1e12f693bfdd1830fa3a7739486b4a3f5f9375910f91cd05e33
+C17 | sha | cl812_wayformer_s06_dev_scoring_prelaunch/GATE_CL812_DELIVERY_S06.md | 87adfb5248a3fbcb3d2121db9c08cb1c2ddfac1aa2586c2f7679f183afd568fd
+C18 | sha | cl807_wayformer_noise_production/final_delivery_20261203/FINAL_EVIDENCE.json | 1895ae799d500c75665d586f5293ec09aa5ae27a381d367c9f13f95977e210c1
+N01 | nocode | Review scope and future owner decision.
+```

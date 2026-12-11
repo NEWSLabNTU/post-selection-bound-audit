@@ -1,0 +1,120 @@
+set -eu
+umask 077
+r=/home/thsxw/cl131/cl770_first_pair_20261007/results/native_p4_second
+test ! -e "$r/consolidated_signoff.log"
+nohup setsid bash -s -- "$r" > "$r/consolidated_signoff.log" 2>&1 <<'MERGE_SIGNOFF' &
+set -eu
+r=$1
+trap 'rc=$?; printf "%s\n" "$rc" > "$r/consolidated_signoff.exit.rc"' EXIT
+for _ in $(seq 1 720); do
+ [ ! -f "$r/formal_identity.exit.rc" ] || break
+ sleep 15
+done
+test "$(cat "$r/formal_identity.exit.rc")" = 0
+/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python3.10 -I -B - <<'SECOND_PURPOSES'
+from pathlib import Path
+import hashlib,json,sys
+w=Path('/home/thsxw/cl131/cl770_first_pair_20261007')
+c=w/'compute_input'; root=w/'formal_output'; r=w/'results/native_p4_second'; p=w/'package'
+sys.path.insert(0,str(p))
+from formal_contract import check_package,p6
+from amendment01.release import verify_implementation
+from amendment01.coordinator import approve_identity
+from amendment01.same_arm import AccessLedger
+from amendment01.native_provider import native_identity
+from amendment01.workflow import pin as internal_pin
+def load(path):return json.loads(path.read_bytes())
+def raw(obj):return (json.dumps(obj,indent=2,sort_keys=True,ensure_ascii=False)+'\n').encode()
+def sh(b):return hashlib.sha256(b).hexdigest()
+def pin(p):return {'path':str(p),'sha256':sh(p.read_bytes())}
+def expect(ref):
+    p=Path(ref['path']); b=p.read_bytes(); assert sh(b)==ref['sha256'],p
+    return json.loads(b)
+def put(p,obj):
+    b=raw(obj)
+    if p.exists(): assert p.read_bytes()==b,p
+    else:
+        with p.open('xb') as f:f.write(b)
+    return pin(p)
+def future(p,obj): return {'path':str(p),'sha256':sh(raw(obj))}
+assert (r/'exit.rc').read_text().strip()==(r/'formal_identity.exit.rc').read_text().strip()=='0'
+scope_ref={'path':str(c/'second_20261008_label_free_inputs.json'),'sha256':'97df79b5a973f211369d9d0da2c0c2b5a227afc50a423dd1837df8d4bfb67fdb'}
+scope=expect(scope_ref); bundle=expect(scope['second_binding']); site=expect(scope['site_draft'])
+exp=load(c/'experiment_bound.json')
+assert scope['site_to_sign']==future(Path(scope['site_to_sign']['path']),dict(site,status='approved_for_bound_operations'))
+assert not Path(scope['site_to_sign']['path']).exists()
+lock=site['source_lock_sha256']; impl=verify_implementation(check_package(lock))
+assert exp['implementation_sha256']==impl and exp['inputs_sha256']==scope['inputs_sha256']
+receipts={}
+for arm,spec in bundle['arms'].items():
+    q=root/'second'/arm/'identity'
+    ident=q/'receipt.json'
+    receipt=approve_identity(root,internal_pin(root,ident),spec['candidate'],impl,exp['inputs_sha256'])
+    assert receipt['status']=='pass'
+    ledger=q/'ledger'; head=load(ledger/'HEADER.json')
+    assert head['batch_size']==128 and head['store']=='full' and head['model']['checkpoint_sha256']==spec['checkpoint']['sha256']
+    rows=[json.loads(x) for x in (ledger/'LEDGER.jsonl').read_bytes().splitlines()]
+    assert len(rows)==spec['candidate']['expected_windows']==2915 and sum(x['n_actions'] for x in rows)==1688922
+    mounts=q/'P6_mounts.json'; m=load(mounts)
+    assert m['bound_truth_unmounted'] and m['p6_before_sha256']==scope['p6_before']['sha256']
+    assert str(Path(spec['checkpoint']['path']).parent) in m['readonly']
+    assert str(p) in m['readonly'] and site['truth_root'] not in m['readonly']
+    receipts[arm]={'identity':pin(ident),'ledger':str(ledger),'header':pin(ledger/'HEADER.json'),'index':pin(ledger/'LEDGER.jsonl'),
+                   'P6_mounts':pin(mounts),'windows':len(rows),'actions':sum(x['n_actions'] for x in rows),
+                   'checkpoint':spec['checkpoint'],'candidate':spec['candidate'],'model_identity':pin(q/'identity.json'),
+                   'training_identity':spec['training_identity'],'accepted_p4':spec['accepted_p4'],
+                   'native_execution':pin(q/'native_execution.json'),'invariants':pin(q/'CL131_invariants.json')}
+review=put(c/'second_20261008_label_free_acceptance.json',{'status':'accepted','pair':'second','inputs_sha256':scope['inputs_sha256'],
+    'target_label_free_rehearsal_receipt_sha256':sh(raw(receipts)),'native_identity_receipts':receipts,
+    'adoption_log':pin(r/'formal_identity.log'),'source_lock_sha256':lock})
+access=AccessLedger(Path(site['fixed_registry']))
+ops=[]
+for row in scope['ops']:
+    arm,phase,purpose,op_id=map(row.get,('arm','phase','purpose','operation_id'))
+    spec=bundle['arms'][arm]
+    reg=expect(row['registration_unsigned'])
+    approved=row['registration_to_sign']
+    assert approved==future(Path(approved['path']),dict(reg,status='approved_for_real_read'))
+    assert spec['candidate']['authorizations'][purpose]==approved['sha256']
+    assert reg['inputs_sha256']==scope['inputs_sha256']
+    access.require_unused(native_identity(spec['candidate']),purpose)
+    sign_body=dict(operation_id=op_id,registration_sha256=approved['sha256'],phase=phase,status='approved')
+    sign=future(c/(op_id+'.purpose_signoff.json'),sign_body)
+    op=dict(schema='cl417-production-operation-v1',status='draft_no_authority',operation_id=op_id,
+            site_sha256=scope['site_to_sign']['sha256'],phase=phase,arm=arm,pair='second',native_run_id=row['native_run_id'],
+            purpose=purpose,timeout_seconds=3600,p6_before=scope['p6_before'],registration=approved,purpose_signoff=sign,
+            second_binding=scope['second_binding'])
+    if phase=='f3': op['pre_spend_review']=review
+    op_future=future(c/(op_id+'.operation_approved.json'),dict(op,status='approved_for_one_operation'))
+    holder={'claim':str(Path(site['fixed_registry'])/row['registry_key']),'operation_output':str(root/'operations'/op_id),
+            'arm_output':str(root/'second'/arm/('f3' if phase=='f3' else 'score'))}
+    assert all(not Path(x).exists() for x in [approved['path'],sign['path'],op_future['path'],*holder.values()])
+    scope_data={'H5_truth':reg['truth']}
+    if phase=='f3':
+        a=reg['A1']
+        scope_data['A1']={k:v for k,v in a.items() if k!='scene_members'}
+        scope_data['A1'].update(scene_member_count=len(a['scene_members']),disclosure=reg.get('A1_disclosure'),scope=reg.get('A1_scope'),
+                               expected_identities_sha256=reg['expected_A1_identities_sha256'])
+    ops.append(dict(row,operation_unsigned=put(c/(op_id+'.operation.json'),op),operation_to_sign=op_future,purpose_signoff_to_sign=sign,
+                    registration_scope=scope_data,destinations=holder,P6_mount_witness=receipts[arm]['P6_mounts']))
+out={'status':'ready_for_joint_signoff_truth_disabled','host':'newslab-server-241','pair':'second','seed':20261008,
+     'inputs_sha256':scope['inputs_sha256'],'second_pair_binding':scope['second_binding'],'actual_inputs':scope_ref,
+     'site_unsigned':scope['site_draft'],'site_to_sign':scope['site_to_sign'],'plan':scope['plan'],'append':scope['append'],
+     'label_free_acceptance':review,'arm_receipts':receipts,'purposes':ops,'output_root':site['output_root'],'registry':site['fixed_registry'],
+     'production':{'source_lock':pin(p/'PRODUCTION_SOURCE_LOCK_r3.json'),'implementation_sha256':impl,
+                   'entry':pin(p/'production_entry.py'),'runner':pin(p/'run_241_operation_DRAFT.sh'),'environment':site['environment']},
+     'P6':{'before':scope['p6_before'],'manifest':scope['p6_manifest'],'site_metadata':scope['p6_site']},
+     'reuse':{'first_committed_experiment':site['experiment'],'B3':exp['b3'],'preaccess':exp['preaccess'],
+              'label_free_index':bundle['arms']['M_X']['label_free_index'],'label_free_origin':bundle['arms']['M_X']['label_free_origin'],
+              'frozen_analysis_binding':load(root/'trigger_control/decision.json')['experiment_binding']},
+     'execution_after_joint_signoff':{'start_order':['M_X F3 joint A1/A2','M_Y F3 joint A1/A2','confirm both F3 passed','M_X scoring, persistence, T6, same-arm reconciliation and seal','M_Y scoring, persistence, T6, same-arm reconciliation and seal','existing P6 final readback after all writers close'],'failures':'Existing F3 and recovery disposition applies. Preserve access claims, release only by the existing authority, never re-claim a consumed purpose.','current_state':'Four operations and purpose signoffs remain inactive.'},
+     'raw':{'native_execution':pin(r/'process.log'),'formal_adoption':pin(r/'formal_identity.log'),'exposure_audit':pin(r/'MY_full_exposure.stdout.txt'),
+            'CL135_403':pin(r/'CL135_403.stdout.txt'),'native_model_CL143':pin(r/'native_model_CL143.stdout.txt'),
+            'production_before_first_pair':pin(c/'actual_inputs.json')}}
+ref=put(c/'CL417_SECOND_PAIR_FOUR_PURPOSE_SIGNOFF_20261008.json',out)
+print('MERGED_PIN '+json.dumps(ref,sort_keys=True),flush=True)
+print('SIGNOFF_HOLD '+json.dumps({'purposes':len(ops),'truth_enabled':False, 'registry_claimed':False},sort_keys=True),flush=True)
+SECOND_PURPOSES
+MERGE_SIGNOFF
+printf 'SECOND_SIGNOFF_CONTINUATION_PID %s\n' "$!"
+date -Iseconds

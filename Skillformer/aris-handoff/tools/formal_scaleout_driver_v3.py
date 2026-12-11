@@ -1,0 +1,635 @@
+"""Windows-local sequential driver for frozen-parent formal extraction batches.
+
+Version 3 retains the v2 full-role ledger and one-parent semantics, but fixes the
+initiating environment to Windows CPython 3.9 plus the system OpenSSH client.
+The one-SSH timeout covers the full remote gate wait, extraction timeout, and a
+fixed cleanup/transport margin.  Windows cleanup uses ``Popen.kill()`` with a
+bounded wait and never calls POSIX process-group APIs.
+"""
+from __future__ import annotations
+
+import hashlib
+import base64
+import binascii
+import json
+import math
+import os
+import platform
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import formal_extraction_ledger_v2 as ledger_v2
+import formal_parent_receipt_v2 as receipt_v2
+from formal_frozen_parents_v1 import load_frozen_parents, role_parents
+
+
+CONTRACT = "SF-OBS-BOUNDARY-20261026-v1"
+SHA = re.compile(r"[0-9a-f]{64}")
+PIN_KEYS = frozenset({"path", "sha256"})
+PLAN_KEYS = frozenset({"schema", "contract_id", "role", "work_root", "parents_csv",
+                       "freeze_sha256", "stat_report", "map_reports", "role_ledger",
+                       "jobs", "gates",
+                       "start_deadline_utc", "next_mainline_action_utc", "disk_reserve_bytes",
+                       "created_at_utc"})
+JOB_KEYS = frozenset({"parent_log", "attempt_id", "request_sha256", "policy_sha256",
+                      "worker_argv"})
+GATE_VALUES = {
+    "hard_load1_max": 24.0,
+    "mem_available_kib_min": 8 * 1024 * 1024,
+    "hard_io_some_avg60_max": 10.0,
+    "hard_io_full_avg60_max": 5.0,
+    "start_io_some_avg60_max": 2.0,
+    "start_io_full_avg60_max": 1.0,
+    "consecutive_start_samples": 2,
+    "sample_interval_seconds": 30,
+    "minimum_cooldown_seconds": 60,
+    "max_gate_wait_seconds": 1800,
+    "parent_timeout_seconds": 1080,
+    "stop_before_mainline_seconds": 2880,
+}
+PER_RECORD_BYTES = {"D0": 171208, "V0": 171208, "A": 170232}
+JSON_LIMIT = 32 << 20
+MIB = 1 << 20
+GIB = 1 << 30
+WINDOWS_SSH = r"C:\Windows\System32\OpenSSH\ssh.exe"
+LOCAL_SSH_TIMEOUT_MARGIN_SECONDS = 120
+LOCAL_SSH_TIMEOUT_SECONDS = (GATE_VALUES["max_gate_wait_seconds"]
+                             + GATE_VALUES["parent_timeout_seconds"]
+                             + LOCAL_SSH_TIMEOUT_MARGIN_SECONDS)
+REQUIRED_WORKER_PLACEHOLDERS = {
+    "{parent_log}", "{attempt_id}", "{max_records}", "{fsize_bytes}",
+    "{output_cap_bytes}", "{read_bytes_limit}", "{rchar_limit}",
+    "{shard_bytes}", "{map_bytes}"
+}
+
+
+class Refused(ValueError):
+    pass
+
+
+class StopBatch(Exception):
+    def __init__(self, status, reason):
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
+def require(condition, message):
+    if not condition:
+        raise Refused(message)
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def sha256_file(path):
+    hasher = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def valid_sha(value):
+    return isinstance(value, str) and SHA.fullmatch(value) is not None
+
+
+def canonical(value):
+    return (json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False,
+                       separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def validate_windows_runtime():
+    require(os.name == "nt" and platform.system() == "Windows",
+            "scaleout driver v3 must run in Windows Python")
+    require(sys.version_info[:2] == (3, 9),
+            "scaleout driver v3 requires Windows Python 3.9")
+    ssh = Path(WINDOWS_SSH)
+    require(ssh.is_absolute() and ssh.is_file() and not ssh.is_symlink(),
+            "Windows system OpenSSH client is unavailable")
+    return str(ssh)
+
+
+def write_new(path, value):
+    path = Path(path)
+    require(path.is_absolute() and path.parent.is_dir() and not os.path.lexists(path),
+            "output must be a new absolute file")
+    with open(path, "xb") as handle:
+        handle.write(canonical(value))
+    return {"path": str(path), "sha256": sha256_file(path)}
+
+
+def read_pinned_json(pin, what, canonical_required=True):
+    require(isinstance(pin, dict) and set(pin) == PIN_KEYS and valid_sha(pin.get("sha256")),
+            what + " pin differs")
+    path = Path(pin["path"])
+    require(path.is_absolute() and path.is_file() and not path.is_symlink(),
+            what + " must be an absolute plain file")
+    raw = path.read_bytes()
+    require(len(raw) <= JSON_LIMIT and digest(raw) == pin["sha256"], what + " SHA/size differs")
+    value = json.loads(raw)
+    if canonical_required:
+        require(canonical(value) == raw, what + " is not canonical JSON")
+    return value, raw
+
+
+def parse_time(value, what):
+    require(isinstance(value, str) and value, what + " is missing")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    require(parsed.tzinfo is not None, what + " must be timezone-aware")
+    return parsed.astimezone(timezone.utc)
+
+
+def ceil_mib(value):
+    require(type(value) is int and value > 0, "byte value must be a positive integer")
+    return ((value + MIB - 1) // MIB) * MIB
+
+
+def derive_limits(role, grid_points, shard_bytes, map_bytes):
+    require(role in PER_RECORD_BYTES and all(type(value) is int and value > 0
+            for value in (grid_points, shard_bytes, map_bytes)), "limit inputs differ")
+    margin = max(8, (5 * grid_points + 99) // 100)
+    max_records = grid_points + margin
+    fsize = ceil_mib(MIB + 153600 * max_records)
+    payload = (5 * max_records * PER_RECORD_BYTES[role] + 3) // 4
+    output_cap = ceil_mib(2 * MIB + payload)
+    return {
+        "max_records": max_records,
+        "fsize_bytes": fsize,
+        "output_cap_bytes": output_cap,
+        "read_bytes_limit": shard_bytes + map_bytes + 2 * GIB,
+        "rchar_limit": 4 * (shard_bytes + map_bytes) + 512 * MIB,
+        "shard_bytes": shard_bytes,
+        "map_bytes": map_bytes,
+        "grid_points": grid_points,
+        "per_record_bytes": PER_RECORD_BYTES[role],
+    }
+
+
+def load_plan(plan_path, plan_sha):
+    require(valid_sha(plan_sha), "plan SHA-256 differs")
+    path = Path(plan_path)
+    require(path.is_absolute() and path.is_file() and not path.is_symlink(), "plan path differs")
+    raw = path.read_bytes()
+    require(len(raw) <= JSON_LIMIT and digest(raw) == plan_sha, "plan SHA/size differs")
+    value = json.loads(raw)
+    require(canonical(value) == raw, "plan is not canonical JSON")
+    return value
+
+
+def validate_policy(policy_path, policy_sha, entry_name, plan_sha, role):
+    require(valid_sha(policy_sha) and isinstance(entry_name, str) and entry_name,
+            "policy binding differs")
+    path = Path(policy_path)
+    require(path.is_absolute() and path.is_file() and not path.is_symlink(), "policy path differs")
+    raw = path.read_bytes()
+    require(digest(raw) == policy_sha, "policy changed or SHA-256 differs")
+    value = json.loads(raw)
+    entry = value.get(entry_name, {})
+    require(entry.get("batch_driver_execution_authorized") is True
+            and entry.get("formal_extraction_authorized") is True
+            and entry.get("real_data_read_authorized") is True
+            and entry.get("server_write_authorized") is True
+            and entry.get("execution_forbidden") is False,
+            "batch driver or extraction policy switch is closed")
+    require(entry.get("approved_plan_sha256") == plan_sha
+            and entry.get("approved_driver_sha256") == sha256_file(Path(__file__))
+            and entry.get("approved_ledger_v2_sha256") == sha256_file(Path(ledger_v2.__file__))
+            and entry.get("approved_role") == role,
+            "policy does not bind this plan/driver/ledger/role")
+    require(entry.get("B_access_authorized") is False
+            and entry.get("mini_read_authorized") is False
+            and entry.get("installation_authorized") is False
+            and entry.get("gpu_authorized") is False
+            and entry.get("loader_execution_authorized") is False
+            and entry.get("model_execution_authorized") is False
+            and entry.get("scientific_analysis_authorized") is False
+            and entry.get("automatic_retry_authorized") is False
+            and entry.get("automatic_cleanup_authorized") is False,
+            "policy is broader than sequential extraction")
+    return entry
+
+
+def validate_plan(plan, plan_sha, policy_path, policy_sha, policy_entry):
+    require(isinstance(plan, dict) and set(plan) == PLAN_KEYS
+            and plan["schema"] == "skillformer_scaleout_batch_plan_v3"
+            and plan["contract_id"] == CONTRACT and plan["role"] in {"D0", "V0", "A"},
+            "plan schema/role differs")
+    work_root = Path(plan["work_root"])
+    require(work_root.is_absolute() and work_root.is_dir() and not work_root.is_symlink(),
+            "work root differs")
+    require(plan["gates"] == GATE_VALUES and plan["disk_reserve_bytes"] == 8 * GIB,
+            "gate values or disk reserve differ from design v5")
+    start_deadline = parse_time(plan["start_deadline_utc"], "start deadline")
+    mainline = parse_time(plan["next_mainline_action_utc"], "next mainline action")
+    cutoff = min(start_deadline,
+                 mainline - timedelta(seconds=GATE_VALUES["stop_before_mainline_seconds"]))
+    frozen = load_frozen_parents(plan["parents_csv"], str(work_root), require)
+    require(valid_sha(plan["parents_csv"].get("sha256")), "parents.csv binding differs")
+    stat_report, _ = read_pinned_json(plan["stat_report"], "stat report")
+    require(stat_report.get("schema") == "skillformer_parent_shard_stat_report_v3"
+            and stat_report.get("contract_id") == CONTRACT
+            and stat_report.get("parents_csv") == plan["parents_csv"]
+            and stat_report.get("data_opened") is False
+            and stat_report.get("map_content_opened") is False
+            and stat_report.get("directory_listed") is False,
+            "stat report identity/scope differs")
+    stat_parents = {row.get("parent_log"): row for row in stat_report.get("parents", [])}
+    stat_maps = {(row.get("location"), row.get("version")): row
+                 for row in stat_report.get("map_files", [])}
+    map_reports = {}
+    require(isinstance(plan["map_reports"], dict) and plan["map_reports"],
+            "map report pins are missing")
+    for city, pin in plan["map_reports"].items():
+        # The v4 map writer deliberately uses indent=2.  Identity is the exact
+        # pinned SHA; canonical serialization is not part of that report's contract.
+        value, _ = read_pinned_json(pin, "map report " + city, canonical_required=False)
+        require(value.get("schema") == "skillformer_server_parent_map_report_v4"
+                and value.get("contract_id") == CONTRACT and value.get("role") == "D0"
+                and value.get("city") == city
+                and value.get("aligned_by_precommitted_rule") is True
+                and value.get("parents_csv") == plan["parents_csv"],
+                "map report identity/alignment differs: " + city)
+        map_reports[city] = value
+    ledger_pin = plan["role_ledger"]
+    require(isinstance(ledger_pin, dict) and set(ledger_pin) == PIN_KEYS
+            and valid_sha(ledger_pin.get("sha256")), "role ledger pin differs")
+    ledger_path = Path(ledger_pin["path"])
+    require(ledger_path.is_absolute() and ledger_path.is_file() and not ledger_path.is_symlink()
+            and os.path.commonpath((str(ledger_path), str(work_root))) == str(work_root)
+            and os.path.realpath(str(ledger_path)) == str(ledger_path),
+            "role ledger path escapes the approved work root or uses a symlink")
+    ledger = ledger_v2.validate_ledger_chain(ledger_pin["path"], ledger_pin["sha256"])
+    complete_role_parents = role_parents(frozen, plan["role"])
+    ledger_parents = [row["parent_log"] for row in ledger["entries"]]
+    require(ledger["role"] == plan["role"]
+            and ledger["freeze_sha256"] == plan["freeze_sha256"]
+            and ledger["parents_sha256"] == plan["parents_csv"]["sha256"]
+            and ledger_parents == complete_role_parents,
+            "role ledger is not the single complete frozen-role ledger")
+    ledger_states = {row["parent_log"]: row["state"] for row in ledger["entries"]}
+    jobs = plan["jobs"]
+    require(isinstance(jobs, list) and jobs, "plan jobs are empty")
+    parents = [job.get("parent_log") for job in jobs]
+    require(len(set(parents)) == len(parents), "plan parents are duplicated")
+    limits = {}
+    for job in jobs:
+        require(isinstance(job, dict) and set(job) == JOB_KEYS
+                and isinstance(job["attempt_id"], str) and job["attempt_id"]
+                and valid_sha(job["request_sha256"]) and valid_sha(job["policy_sha256"]),
+                "job fields differ")
+        parent = job["parent_log"]
+        frozen_row = frozen.get(parent)
+        require(frozen_row is not None and frozen_row["role"] == plan["role"],
+                "planned parent is outside the selected frozen role")
+        require(ledger_states.get(parent) == "NOT_STARTED",
+                "planned parent is not NOT_STARTED in the pinned role ledger")
+        stat_row = stat_parents.get(parent)
+        require(isinstance(stat_row, dict) and stat_row.get("role") == plan["role"]
+                and stat_row.get("archive") == frozen_row["archive"]
+                and stat_row.get("city") == frozen_row["city"]
+                and stat_row.get("shard_count") == frozen_row["db_shards"],
+                "planned parent stat/frozen identity differs")
+        city = frozen_row["city"]
+        map_report = map_reports.get(city)
+        require(map_report is not None, "planned city lacks an accepted D0 map gate")
+        map_value = map_report.get("map", {})
+        stat_map = stat_maps.get((map_value.get("location"), map_value.get("version")))
+        require(isinstance(stat_map, dict)
+                and stat_map.get("size_bytes") == map_value.get("size_bytes"),
+                "map gate differs from the full stat report")
+        argv = job["worker_argv"]
+        require(isinstance(argv, list) and argv and all(isinstance(item, str) and item
+                and "\n" not in item and "\r" not in item for item in argv),
+                "worker argv differs")
+        require(Path(argv[0]).is_absolute()
+                and os.path.normcase(os.path.normpath(argv[0]))
+                == os.path.normcase(os.path.normpath(WINDOWS_SSH))
+                and "-I" not in argv,
+                "worker must use the fixed Windows system ssh.exe and must not use -I")
+        require({item for item in argv if item in REQUIRED_WORKER_PLACEHOLDERS}
+                == REQUIRED_WORKER_PLACEHOLDERS
+                and all(argv.count(item) == 1 for item in REQUIRED_WORKER_PLACEHOLDERS),
+                "worker argv placeholders differ")
+        limits[parent] = derive_limits(plan["role"], frozen_row["grid_points"],
+                                       stat_row["total_size_bytes"], stat_map["size_bytes"])
+    require(valid_sha(plan["freeze_sha256"])
+            and isinstance(plan["created_at_utc"], str) and plan["created_at_utc"],
+            "plan freeze/time binding differs")
+    validate_policy(policy_path, policy_sha, policy_entry, plan_sha, plan["role"])
+    return {"work_root": work_root, "frozen": frozen, "jobs": jobs, "limits": limits,
+            "ledger": ledger, "ledger_pin": ledger_pin,
+            "cutoff": cutoff, "start_deadline": start_deadline, "mainline": mainline}
+
+
+def wait_for_local_cooldown(cutoff, last_end, now_fn, sleep_fn):
+    """Keep the inter-parent cooldown local; server gates run inside each SSH worker."""
+    if last_end is None:
+        return 0.0
+    ready = last_end + timedelta(seconds=GATE_VALUES["minimum_cooldown_seconds"])
+    now = now_fn()
+    if ready > cutoff:
+        raise StopBatch("STOPPED_AT_START_CUTOFF", "cooldown reaches the start cutoff")
+    seconds = max(0.0, (ready - now).total_seconds())
+    if seconds:
+        sleep_fn(seconds)
+    if now_fn() >= cutoff:
+        raise StopBatch("STOPPED_AT_START_CUTOFF", "start cutoff reached during cooldown")
+    return seconds
+
+
+def expand_argv(template, parent, attempt, limits):
+    replacements = {"{parent_log}": parent, "{attempt_id}": attempt}
+    replacements.update({"{%s}" % key: str(limits[key]) for key in (
+        "max_records", "fsize_bytes", "output_cap_bytes", "read_bytes_limit",
+        "rchar_limit", "shard_bytes", "map_bytes")})
+    return [replacements.get(item, item) for item in template]
+
+
+def run_worker(argv, stdout_path, stderr_path, timeout_seconds):
+    process = None
+    timed_out = False
+    cleanup_errors = []
+    with open(stdout_path, "xb") as stdout, open(stderr_path, "xb") as stderr:
+        try:
+            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=stdout,
+                                       stderr=stderr, shell=False)
+            try:
+                return process.wait(timeout=timeout_seconds), False, None
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                try:
+                    process.kill()
+                except OSError as exc:
+                    cleanup_errors.append("process.kill failed: %s: %s" %
+                                          (type(exc).__name__, exc))
+                try:
+                    process.wait(timeout=10.0)
+                except subprocess.TimeoutExpired:
+                    cleanup_errors.append("worker remained alive after bounded Windows kill wait")
+                return process.returncode, timed_out, "; ".join(cleanup_errors) or None
+        except OSError:
+            if process is not None and process.poll() is None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    # The caller will preserve a failure record; no wait is unbounded.
+                    pass
+            raise
+
+
+def make_transition(role, parent, from_state, to_state, job, when, record=None):
+    return {"schema": "skillformer_extraction_ledger_transition_v2",
+            "contract_id": CONTRACT, "role": role, "parent_log": parent,
+            "from_state": from_state, "to_state": to_state,
+            "attempt_id": job["attempt_id"], "occurred_at_utc": when,
+            "request_sha256": job["request_sha256"],
+            "policy_sha256": job["policy_sha256"], "record": record,
+            "retry_approval": None}
+
+
+def apply_transition(current_path, current_sha, change, ledger_dir):
+    revision = json.loads(Path(current_path).read_bytes())["revision"] + 1
+    change_path = ledger_dir / ("transition_%06d.json" % revision)
+    output = ledger_dir / ("ledger_revision_%06d.json" % revision)
+    pin = write_new(change_path, change)
+    ledger_v2.transition(str(current_path), current_sha, pin["path"], pin["sha256"], str(output))
+    return output, sha256_file(output)
+
+
+def failure_record(role, parent, attempt, reason, exit_code, when):
+    return {"schema": "skillformer_parent_failure_record_v1", "contract_id": CONTRACT,
+            "role": role, "parent_log": parent, "attempt_id": attempt,
+            "reason": reason, "worker_exit_code": exit_code,
+            "recorded_at_utc": when}
+
+
+def validate_remote_gate_samples(samples):
+    require(isinstance(samples, list) and len(samples) >= 2,
+            "worker result lacks two server gate samples")
+    required = {"at_utc", "load1", "mem_available_kib", "io_some_avg60",
+                "io_full_avg60", "hard_pass", "conservative_pass"}
+    for sample in samples:
+        require(isinstance(sample, dict) and set(sample) == required
+                and sample["hard_pass"] is True
+                and isinstance(sample["at_utc"], str) and sample["at_utc"],
+                "server gate sample differs or failed the hard gate")
+        require(sample["load1"] <= GATE_VALUES["hard_load1_max"]
+                and sample["mem_available_kib"] >= GATE_VALUES["mem_available_kib_min"]
+                and sample["io_some_avg60"] <= GATE_VALUES["hard_io_some_avg60_max"]
+                and sample["io_full_avg60"] <= GATE_VALUES["hard_io_full_avg60_max"],
+                "server gate sample values exceed the hard gate")
+    require(all(sample["conservative_pass"] is True
+                and sample["io_some_avg60"] <= GATE_VALUES["start_io_some_avg60_max"]
+                and sample["io_full_avg60"] <= GATE_VALUES["start_io_full_avg60_max"]
+                for sample in samples[-2:]),
+            "last two server samples do not pass the conservative gate")
+    return samples
+
+
+def validate_worker_result(path, role, parent, job, attempt_dir):
+    raw = Path(path).read_bytes()
+    require(len(raw) <= JSON_LIMIT, "worker result exceeds size limit")
+    value = json.loads(raw)
+    require(canonical(value) == raw
+            and set(value) == {"schema", "contract_id", "role", "parent_log", "attempt_id",
+                               "status", "receipt_b64", "receipt_sha256", "server_gate_samples",
+                               "stderr_validation",
+                               "ssh_connections", "retry_performed", "cleanup_performed"}
+            and value["schema"] == "skillformer_scaleout_worker_result_v3"
+            and value["contract_id"] == CONTRACT and value["role"] == role
+            and value["parent_log"] == parent and value["attempt_id"] == job["attempt_id"]
+            and value["status"] == "ENGINEERING_ACCEPTED"
+            and isinstance(value["receipt_b64"], str) and valid_sha(value["receipt_sha256"])
+            and value["ssh_connections"] == 1 and value["retry_performed"] is False
+            and value["cleanup_performed"] is False, "worker result differs")
+    stderr = value["stderr_validation"]
+    require(isinstance(stderr, dict)
+            and set(stderr) == {"disposition", "warning_repetitions", "whitelist_sha256"}
+            and stderr["disposition"] in {"EMPTY", "REVIEWED_NONFATAL"}
+            and type(stderr["warning_repetitions"]) is int and stderr["warning_repetitions"] >= 0
+            and valid_sha(stderr["whitelist_sha256"])
+            and (stderr["disposition"] == "EMPTY") == (stderr["warning_repetitions"] == 0),
+            "worker stderr validation differs")
+    validate_remote_gate_samples(value["server_gate_samples"])
+    try:
+        receipt_raw = base64.b64decode(value["receipt_b64"], validate=True)
+    except (binascii.Error, ValueError, TypeError) as exc:
+        raise Refused("worker receipt base64 differs") from exc
+    require(len(receipt_raw) <= JSON_LIMIT and digest(receipt_raw) == value["receipt_sha256"],
+            "worker receipt payload SHA/size differs")
+    receipt_value = json.loads(receipt_raw)
+    require(receipt_v2.canonical(receipt_value) == receipt_raw,
+            "worker receipt payload is not canonical")
+    receipt_path = Path(attempt_dir) / "parent_receipt.json"
+    require(not os.path.lexists(receipt_path), "local receipt path already exists")
+    with open(receipt_path, "xb") as handle:
+        handle.write(receipt_raw)
+    receipt, _ = receipt_v2.load_receipt(str(receipt_path.resolve()), value["receipt_sha256"])
+    require(receipt["role"] == role and receipt["parent_log"] == parent
+            and receipt["attempt_id"] == job["attempt_id"]
+            and receipt["control_sha256"]["request"] == job["request_sha256"]
+            and receipt["control_sha256"]["policy"] == job["policy_sha256"]
+            and receipt["stderr_disposition"] == stderr["disposition"],
+            "worker receipt identity/control/stderr binding differs")
+    return {"path": str(receipt_path.resolve()), "sha256": value["receipt_sha256"]}, value
+
+
+def run_batch(plan_path, plan_sha, policy_path, policy_sha, policy_entry, output_root,
+              now_fn=None, sleep_fn=None, worker_fn=None):
+    validate_windows_runtime()
+    now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+    sleep_fn = sleep_fn or time.sleep
+    worker_fn = worker_fn or run_worker
+    plan = load_plan(plan_path, plan_sha)
+    validated = validate_plan(plan, plan_sha, policy_path, policy_sha, policy_entry)
+    output_root = Path(output_root)
+    require(output_root.is_absolute() and output_root.parent.is_dir()
+            and not os.path.lexists(output_root), "batch output root must be new")
+    require(os.path.commonpath((str(output_root), str(validated["work_root"])))
+            == str(validated["work_root"]), "batch output root escapes work root")
+    output_root.mkdir(mode=0o700)
+    ledger_dir = Path(validated["ledger_pin"]["path"]).parent
+    require(ledger_dir.is_absolute() and ledger_dir.is_dir() and not ledger_dir.is_symlink()
+            and os.path.commonpath((str(ledger_dir), str(validated["work_root"])))
+            == str(validated["work_root"]), "role ledger directory escapes the approved work root")
+    events, accepted = [], []
+    status, reason, last_end = "RUNNING", None, None
+    plan_parents = [job["parent_log"] for job in validated["jobs"]]
+    current_path = Path(validated["ledger_pin"]["path"])
+    current_sha = validated["ledger_pin"]["sha256"]
+    limits_by_parent = validated["limits"]
+    try:
+        for index, job in enumerate(validated["jobs"]):
+            parent = job["parent_log"]
+            now = now_fn()
+            if now >= validated["cutoff"]:
+                raise StopBatch("STOPPED_AT_START_CUTOFF", "no new parent may start at/after cutoff")
+            cooldown_seconds = wait_for_local_cooldown(validated["cutoff"], last_end,
+                                                       now_fn, sleep_fn)
+            if now_fn() >= validated["cutoff"]:
+                raise StopBatch("STOPPED_AT_START_CUTOFF", "cutoff reached after gate sampling")
+            validate_policy(policy_path, policy_sha, policy_entry, plan_sha, plan["role"])
+            attempt_dir = output_root / ("%03d_%s_%s" % (index + 1, parent, job["attempt_id"]))
+            attempt_dir.mkdir(mode=0o700)
+            limits = {"schema": "skillformer_parent_hard_limits_v1", "contract_id": CONTRACT,
+                      "role": plan["role"], "parent_log": parent,
+                      "attempt_id": job["attempt_id"], **limits_by_parent[parent]}
+            limits_pin = write_new(attempt_dir / "limits.json", limits)
+            start_time = now_fn().isoformat()
+            current_path, current_sha = apply_transition(
+                current_path, current_sha,
+                make_transition(plan["role"], parent, "NOT_STARTED", "RUNNING", job,
+                                start_time), ledger_dir)
+            stdout_path, stderr_path = attempt_dir / "worker.stdout.bin", attempt_dir / "worker.stderr.bin"
+            result_path = attempt_dir / "worker_result.json"
+            argv = expand_argv(job["worker_argv"], parent, job["attempt_id"], limits)
+            launch_error = None
+            try:
+                validate_policy(policy_path, policy_sha, policy_entry, plan_sha, plan["role"])
+                exit_code, timed_out, cleanup_error = worker_fn(
+                    argv, stdout_path, stderr_path, LOCAL_SSH_TIMEOUT_SECONDS)
+            except (Refused, OSError, ValueError, KeyError, TypeError,
+                    subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+                exit_code, timed_out, cleanup_error = None, False, None
+                launch_error = "%s: %s" % (type(exc).__name__, exc)
+            terminal_time = now_fn().isoformat()
+            failure_reason = None
+            record_pin = None
+            if launch_error is not None:
+                failure_reason = "worker launch/policy failure: " + launch_error
+            elif cleanup_error is not None:
+                failure_reason = "worker cleanup failure: " + cleanup_error
+            elif timed_out:
+                failure_reason = "worker timeout"
+            elif exit_code != 0:
+                failure_reason = "worker exit code %s" % exit_code
+            elif Path(stderr_path).read_bytes() != b"":
+                failure_reason = "SSH/worker transport stderr was nonempty"
+            elif not stdout_path.is_file() or stdout_path.is_symlink():
+                failure_reason = "worker stdout result missing or symlink"
+            else:
+                try:
+                    record_pin, worker_result = validate_worker_result(
+                        stdout_path, plan["role"], parent, job, attempt_dir)
+                    with open(result_path, "xb") as handle:
+                        handle.write(Path(stdout_path).read_bytes())
+                except (Refused, OSError, ValueError, KeyError, TypeError,
+                        UnicodeError, json.JSONDecodeError) as exc:
+                    failure_reason = "worker result invalid: %s: %s" % (type(exc).__name__, exc)
+            if failure_reason is None:
+                current_path, current_sha = apply_transition(
+                    current_path, current_sha,
+                    make_transition(plan["role"], parent, "RUNNING", "ENGINEERING_ACCEPTED",
+                                    job, terminal_time, record_pin), ledger_dir)
+                accepted.append(parent)
+                events.append({"parent_log": parent, "status": "ENGINEERING_ACCEPTED",
+                               "attempt_id": job["attempt_id"], "limits": limits_pin,
+                               "server_gate_samples": worker_result["server_gate_samples"],
+                               "local_cooldown_seconds": cooldown_seconds,
+                               "worker_exit_code": exit_code})
+                last_end = now_fn()
+                continue
+            failure_pin = write_new(
+                attempt_dir / "failure_record.json",
+                failure_record(plan["role"], parent, job["attempt_id"], failure_reason,
+                               exit_code, terminal_time))
+            current_path, current_sha = apply_transition(
+                current_path, current_sha,
+                make_transition(plan["role"], parent, "RUNNING", "FAILED_PRESERVED",
+                                job, terminal_time, failure_pin), ledger_dir)
+            events.append({"parent_log": parent, "status": "FAILED_PRESERVED",
+                           "attempt_id": job["attempt_id"], "limits": limits_pin,
+                           "local_cooldown_seconds": cooldown_seconds,
+                           "worker_exit_code": exit_code,
+                           "reason": failure_reason})
+            raise StopBatch("STOPPED_PARENT_FAILURE", failure_reason)
+        status = "COMPLETE_ALL_PLANNED_PARENTS_ENGINEERING_ACCEPTED"
+    except StopBatch as exc:
+        status, reason = exc.status, exc.reason
+    except (Refused, OSError, ValueError, KeyError, TypeError, UnicodeError,
+            json.JSONDecodeError) as exc:
+        status, reason = "STOPPED_DRIVER_ERROR", "%s: %s" % (type(exc).__name__, exc)
+    summary = {"schema": "skillformer_scaleout_batch_driver_summary_v3",
+               "contract_id": CONTRACT, "status": status, "reason": reason,
+               "role": plan["role"], "plan_sha256": plan_sha, "policy_sha256": policy_sha,
+               "planned_parents": plan_parents, "accepted_parents": accepted,
+               "events": events, "final_ledger": {"path": str(current_path),
+                                                    "sha256": current_sha},
+               "start_cutoff_utc": validated["cutoff"].isoformat(),
+               "single_parent_concurrency": 1, "retry_performed": False,
+               "local_ssh_timeout_seconds": LOCAL_SSH_TIMEOUT_SECONDS,
+               "automatic_cleanup_performed": False,
+               "recorded_at_utc": now_fn().isoformat()}
+    write_new(output_root / "batch_summary.json", summary)
+    return summary
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        require(len(argv) == 6,
+                "usage: formal_scaleout_driver_v3.py PLAN PLAN_SHA POLICY POLICY_SHA ENTRY OUT")
+        summary = run_batch(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5])
+        print(json.dumps({"status": summary["status"],
+                          "accepted": len(summary["accepted_parents"])}, sort_keys=True))
+        return 0 if summary["status"] == "COMPLETE_ALL_PLANNED_PARENTS_ENGINEERING_ACCEPTED" else 2
+    except (Refused, OSError, ValueError, KeyError, TypeError, UnicodeError,
+            json.JSONDecodeError) as exc:
+        print("REFUSED: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+

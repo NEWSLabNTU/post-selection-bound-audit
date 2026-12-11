@@ -1,0 +1,1355 @@
+Review the following experiment implementation for correctness.
+
+## Experiment Plan
+===== FILE INCIDENT_E_B2_R1_UNRESOLVED_V1.md (sha256 3bca9501a26b0231e9106667e79f94c60ca4a3af1ce7761756617237f3146a33) =====
+# Incident: b2 readback r1 READBACK_PASS but UNRESOLVED (watchdog proof absent), 2026-11-17
+
+中文摘要：
+- **训练本身：** 6 次运行全部正常结束：
+  - 每次退出码都是 0，状态为 CHILD_EXIT0，各自的 training/completion.json 都已读回；
+  - batch_result 为 ALL_RUNS_ENDED，state.json 为 COMPLETE，result.json 为 BATCH_TERMINAL；
+  - 服务器上已没有任何带我们标记的进程。
+- **问题：** 远端读回只有在 watchdog.json 存在、证明 watchdog 正常收尾时，才会给出 COMPLETE。这次读回时 watchdog.json 不存在：
+  - 不是因为文件超过 64 KiB 上限，超限会报错，而这次回复里没有错误；
+  - watchdog 进程也已经不在了。
+- **结果：**
+  - 读回 r1 记为 READBACK_PASS，但结果是 UNRESOLVED；
+  - 门没有做对账，b2 的占用仍是 LAUNCHED，账本里 6 行仍是"发射待定"；
+  - 后续所有动作（C7 证据读回、下一批）都会被这个占用挡住。
+- **还剩：** 读回槽 r2、r3；运行授权到 2026-11-20T04:25:22Z。
+- **需要用户决定：** 下一步怎么查（见第 3 节）。
+
+## 1. Facts (records)
+| item | record | value |
+|---|---|---|
+| r1 executor | E_B2/r1g_executor_console.txt (v16g, review CODEX_REVIEW_ATTEMPT49, probe e2r1g_p2, VPN e2r1g_v, clock e2r1g_c) | READBACK_PASS, runner 1 call, close 1 |
+| r1 remote reply | CHAIN_S2EF/A4_ACTIONS/a4_s2e_b99548f5_b2_r1/ATTEMPT1/stdout.bin | outcome UNRESOLVED; watchdog None; state status COMPLETE (seq 3, child_exit 0); terminal task status BATCH_TERMINAL; census matches [] unknown 0 |
+| batch result | RETURNED/batch/batch_result.json | ALL_RUNS_ENDED, finished 2026-11-17T13:19:41Z; six runs CHILD_EXIT0, exit 0, one admission each |
+| run durations (UTC) | batch_result | 1001 o 04:33-12:33 (8.0 h); 1001 r 12:33-20:31 (8.0 h); 1002 o 20:31-01:13 (4.7 h); 1002 r 01:13-04:08 (2.9 h); 1003 o 04:08-09:17 (5.2 h); 1003 r 09:17-13:19 (4.0 h) |
+| per-run evidence | run_evidence | each run: training/completion.json, child_a1 stdout/stderr, gpu_checks_a1 startup/post_load |
+| policy after | execution_policy.json | b2 LAUNCHED / LAUNCHED, terminal_by_readback null; b2_r1 READBACK_PASS, readback_result outcome UNRESOLVED |
+| ledger | LEDGER_S2/b99548f5/q1_* | t3 register_launch (b2), pending; no stage1 |
+
+## 2. Code path
+- remote v18f readback(), lines 371-466: watchdog.json is read with document(META_CAP). A missing file gives None; a file over the cap raises, and r1 did not raise.
+- The outcome becomes state["status"] only when:
+  - the watchdog schema matches, and
+  - either the status is NOT_NEEDED with a terminal, or the status is CLEARED with a terminal.
+  
+  Otherwise it stays UNRESOLVED. The batch branch has no other path to COMPLETE.
+- supervisor v17 watchdog(), lines 411-481: every normal exit calls write_watchdog → proc.bounded_receipt(root/watchdog.json). A watchdog that is gone without that file ended abnormally (an exception in bounded_receipt or in a scan, or an external termination). That cannot be decided from the r1 reply.
+- remote launch() redirects the watchdog's stdout and stderr to <root>/watchdog.stdout and <root>/watchdog.stderr. Those files would show a traceback. They are outside the readback allowlist, so r1 did not return them.
+
+## 3. Options (need the user's decision)
+- **A, recommended:** one read-only look at our own task root, a4_s2e_b99548f5_b2:
+  - the file listing (names, sizes, mtimes);
+  - watchdog.stdout and watchdog.stderr;
+  - whether watchdog.json exists.
+  
+  It reads only our own files, with no write and no signal, as a one-off command recorded like the probe. With the cause known, we design the fix: either a reviewed recovery that certifies the batch from its terminal evidence and a clear census (analogous to 2f's non-start proof), or a remote readback fix.
+- **B:** use r2 now. If watchdog.json truly is absent, r2 returns the same UNRESOLVED and spends a slot without new information. Not recommended.
+- **C:** go straight to a design package (2h) for a stage-1 certification without the watchdog proof. Riskier without knowing the cause.
+
+Nothing was deleted or signalled; no other process was touched.
+
+## 4. Findings of option A (user: "Yes, option A"; read-only, records TASKROOT_LOOK_b2l1 and TASKROOT_LOOK2_b2l2)
+- The task root has no watchdog.json, but it has **watchdog.json.pending** (1,504 bytes, 2026-11-17 21:20:55 Taipei, SHA-256 77154ed84d25d9c66faedd4b9d7f1cd4906f96f64d8ff55f26cbbd77f826817e). watchdog.stdout and watchdog.stderr are empty.
+- The pending proof is complete canonical JSON:
+  - schema skillformer_a4_detached_watchdog_v2, status **NOT_NEEDED**;
+  - entry, marker and plan of b2; written_at 13:20:55Z;
+  - two cancel scans.
+- **Root cause:** supervisor v17 write_watchdog gives proc.bounded_receipt a deadline of min(now + 1 s, hard - 0.5 s). The forked writer wrote and fsynced the pending file, but the fsync/rename did not finish within about 1 s; the shared disk was under load, with other-mainline processes in D state. The parent then failed the receipt and the watchdog exited 2 without a traceback. The batch itself completed: state COMPLETE, result BATCH_TERMINAL, six runs exit 0, and no marker process remained at r1.
+- **Consequence for the chain:** remote readback reads only watchdog.json, so every readback of b2 returns UNRESOLVED (r2 and r3 would too). The run plans pin remote v18f in their chain, so a new remote cannot be used for b2's readbacks without new plans.
+
+## 5. Correction (CODEX_REVIEW_ATTEMPT50 NB4)
+- Section 4's root-cause line overstates: the 1-second receipt deadline is a plausible cause. The writer child suppresses its exceptions, so an interruption during fsync or another caught writer error would leave the same visible pending file. Only the completeness of the pending proof is established.
+
+## 6. Resolution (package 2h, 2026-11-17)
+- 第 2h 包的恢复工具已在真实记录上运行完成（2026-11-17 约 22:58 台北时间）：
+  - 第一次运行时，探测连到了 243，工具在写入前拒绝；
+  - 第二次用 241 的探测 e2h_171457 运行，退出码 0，从 S0 走完 23 步。
+- b2 的占用已释放；第一阶段认定为 COMPLETE（本地恢复认定），批次状态 ALL_RUNS_ENDED，6 行账本都记为 stage1 COMPLETE。
+- r1 读回时的原始结果 UNRESOLVED 原样保留在 readback_result_as_returned。
+- 记录：
+  - 恢复文件 E_B2/RECOVERY_R1/（恢复记录 639a378c…）；
+  - 运行前后检查 E_B2/RECOVERY_R1_PRECHECK/（含 POSTCHECK.json）；
+  - 策略 SHA 从 5a671f6e 变为 97cf1db8，只有 b2 和 b2_r1 两个条目改变。
+- 接下来：
+  - C7 证据读回，每个都要单独的逐动作复审和委托批准；
+  - Part B（supervisor 写证明的期限）在下一批发射前单独设计。
+
+
+===== FILE RESPONSE_TEXT.md (sha256 365afe92a77ff6bd8fab6e8751363e463f0ecc510c0120e961426d1de038f3ff) =====
+VERDICT: BLOCK
+REVIEWED_INPUT_SHA256: 287aae3cd7d58dc46cad4b00d26b97ad82d0ae5baca1f3c134e06000d4903e7f
+## BLOCKING
+1. B1 — Specify a consistent partial-commit/resume path and a stable recovery record. PACKAGE2H_WATCHDOG_PENDING_DESIGN_V1.md:59-63 requires b2 LAUNCHED with no terminal, r1 UNRESOLVED, and reproduction of the current r1 result from the original wire. Lines 87-90 then change r1 to COMPLETE, release b2, and only afterwards write six ledger transitions. A stop after the first policy write violates the stated r1 prerequisites and reproduction equality; a stop after release also violates the target prerequisites, while the ledger may remain partially pending. Line 93's generic instruction to skip identical steps does not define which of these intermediate states are authorized or how original evidence is reverified after the policy changes. In addition, lines 85 and 88-89 pin WATCHDOG_PENDING_RECOVERY.json into policy, while line 93 says that same recovery record records every step. Updating it after either policy write invalidates those pins.
+
+   Revise the design to distinguish the untouched starting state, each exact partially committed state, and the completed state. On resume, reverify the original wire against the preserved original result, recompute the recovered result, and require already committed policy fields, stage-1 files and individual ledger rows to equal this recovery's expected values; refuse foreign changes. Finalize the recovery evidence document before policy entries reference it and keep it immutable; record progress separately or infer it from the existing audited writes. Explicitly prevent a partially completed recovery from being treated as permission to begin another action. The existing write ordering need not be replaced with a general transaction framework. Expand the promised interruption tests to include both individual policy writes, each ledger row, a completed rerun, and confirmation that recovery references still resolve after completion.
+
+## NON-BLOCKING
+1. The central acceptance approach is sound in principle. The pending proof is not sufficient by itself, but passing the augmented wire through the unchanged acceptor retains watchdog/launch/state identity, monotonic budget, cleanup, terminal, batch-file and per-run checks (a4_detached_accept_v17f.py:363-485). Preserve the original stdout, SUMMARY and returned result; describe the new result as a local recovery certification, not as the server's original reply. The proposed stage-1 summary and completion helpers match the gate's existing entry layout. COMPLETE at this stage does not establish the later C7 engineering gates or Q decision.
+
+2. Make the existing evidence verification explicit during implementation. The look's sha256sum and content must be linked to LOOK.json's recorded stdout digest and exact reviewed command/root, not merely compared with each other inside an unverified text file. Verify the pinned r1 SUMMARY and original streams through record_result, including the known launch acknowledgement as the gate does. Reuse the existing verification rules; no new authentication scheme is needed. Test mismatched look records/stdout and a different launch acknowledgement as well as edited pending bytes.
+
+3. The fresh-probe wording overstates what the standard probe observes. Design lines 13 and 55 refer to proving absence of marker processes, but readonly_server_probe_v2.py:26-31 collects command lines and GPU data, not process environments. Line 78 can establish only absence of the marker/root in command lines. Distinguish that supplementary fresh check from the authenticated marker census already in r1. If a fresh environment-marker census is intended as an additional prerequisite, specify its authorized read-only producer and refusal behavior; do not silently interpret ps output as such a census.
+
+4. Qualify the incident's root-cause statement. Design line 32 and INCIDENT_E_B2_R1_UNRESOLVED_V1.md section 4 assert that fsync completed and the rename missed its deadline. a4_detached_process_v3.py:289-325 shows that a complete visible pending file can also remain after interruption during fsync or another caught writer error; the empty stderr does not distinguish them because the child suppresses exceptions. The observed pending bytes support recovery validation, but do not prove the precise I/O failure point. Describe the one-second receipt budget as a plausible cause unless additional evidence establishes it. Keeping Part B in a separate design round is appropriate; increasing that budget is not approved here.
+
+5. I read the complete 76,587-character input and verified its supplied digest and all six request-record file digests. The downstream C7 checks inspect the recovered policy state and stage-1 ledger/entry; the proposed copied-state C7 admission test is therefore useful and should remain. No server command, SSH, training or recovery was run. This is a design review only; only this response file was created.
+
+REVIEWER_MODEL: GPT-6
+
+
+## Method Description
+===== FILE PACKAGE2I_RECEIPT_BUDGET_DESIGN_V1.md (sha256 44a5633452f90416db8cb7e32f2e0ef5856bf47568f1b66eb21a44b25cc9d496) =====
+# Package 2i (2h Part B): the watchdog receipt budget, design V1 (2026-11-17)
+
+中文摘要：
+- **起因：** b2 的 watchdog 证明写完了 .pending，但没有在约 1 秒的期限内改名为 watchdog.json（可能的原因，见 E_B2/INCIDENT_E_B2_R1_UNRESOLVED_V1.md）。结果读回只能给 UNRESOLVED，靠 2h 恢复才收尾。下一批（Q1c）发射前必须修好。
+- **改法（只改一处）：** 新的 supervisor v17i 里，写 watchdog 证明的期限从"现在 + 1 秒"改为"现在 + 120 秒"，仍以"hard − 0.5 秒"为上限。
+  - 正常结束（NOT_NEEDED）时，证明在批次结束后立即写，离 hard 还有几个小时，所以实际得到 120 秒；
+  - 接近 hard 的清理路径（CLEARED/UNVERIFIED）仍受 hard − 0.5 限制，行为不变；
+  - 写入子进程超时仍被杀，返回失败，与现在相同。
+- **为什么要新链：** supervisor 的文件名被 common、runner、accept、remote 按名字钉住，也在每批上传的 bundle 里。所以按 2f 的做法派生链 s2ei：supervisor v17i 是唯一的功能改动，其余模块只改名字；执行器从 v16g 派生，保留 sshd 修复。链 s2ef 保持冻结，b2 的记录继续由它核验。
+- **不做（建议推迟）：** 远端读回在 watchdog.json 缺失时改读完整的 .pending。理由：这会改远端读回的判定，复审面大；有了 120 秒期限，正常路径不再依赖它；万一再发生，2h 的恢复方法可以照搬。若复审认为必须做，另开一轮。
+- **测试（241）：**
+  - 单元测试：在写入子进程里注入 2 秒延迟，v17 失败、v17i 成功；接近 hard 时期限仍被 hard − 0.5 截住；超时的写入子进程仍被杀；
+  - 派生检查：除改名外，supervisor 只有这一处不同；
+  - 重跑 2f 在 241 上的 detached 测试（p2frem / p2fgate），改用链 s2ei。
+
+## 1. Facts
+- Supervisor v17 lines 484-489:
+  ```
+  def write_watchdog(root, launch, identity, status, scans, signals, hard):
+      proof = {..., "written_monotonic": time.monotonic()}
+      return proc.bounded_receipt(root / "watchdog.json", proof, min(time.monotonic() + 1, hard - 0.5), ...)
+  ```
+- a4_detached_process_v3 bounded_receipt (301-327):
+  - it forks a writer that runs atomic_file (pending "xb", write, fsync, os.replace);
+  - the parent polls until deadline − 0.1;
+  - if the writer has not finished by then, the parent SIGKILLs it (signal_bound) and returns False.
+- The caller paths:
+  - NOT_NEEDED is written from the cancel loop (lines 449-454) right after the batch ends, long before `term` (hard − 10 s), so hours of budget remain;
+  - CLEARED/UNVERIFIED is written after the term/kill sweep (line 481), at most hard − 1.5 s, so less than 1 s remains either way.
+- b2: the pending proof was complete (1,504 bytes, canonical, NOT_NEEDED), and watchdog.json was absent. The 1 s budget is the plausible cause; the exact failure point is not established (2h design V3 section 1).
+- Readers:
+  - remote v18f readback reads only watchdog.json;
+  - accept v17f checks `origin <= written_monotonic < hard`, which is unchanged by this fix (the stamp is taken before the write).
+
+## 2. Change
+### 2.1 Supervisor v17i (the only functional change)
+- New constant `RECEIPT_SECONDS = 120`. write_watchdog's deadline becomes `min(time.monotonic() + RECEIPT_SECONDS, hard - 0.5)`.
+- Nothing else changes:
+  - the proof document, its schema and the bounded writer;
+  - the kill on timeout and the return value;
+  - the cancel loop, the term/kill sweep, the supervise path and the state/result writers.
+- **Why 120 s:**
+  - the watchdog has nothing else to do at that point;
+  - the shared 241 disk showed other-mainline processes in D state at b2's end, so fsync stalls of seconds to tens of seconds are plausible;
+  - 120 s stays negligible against the batch budget.
+- **The effect of a longer write on a concurrent readback is bounded:**
+  - while the writer runs, the watchdog and its writer still carry the marker, so a readback in that window sees an active census;
+  - it would report RUNNING_BY_READBACK or UNRESOLVED, as before the batch ended;
+  - readbacks are run hours later in practice.
+
+### 2.2 Chain s2ei (derived, as 2f derived s2ef)
+- **Derivation:** P2I_BUILD_PARTS/derive_chain_s2ei.py, by asserted replacements from the frozen chain s2ef plus executor v16g.
+- **Supervisor:** a4_detached_supervisor_v17i.py is v17 with the 2.1 edit and a header.
+- **Name swaps, nothing else:**
+  - common v26i: CHAIN_FILES, bundle files and the process-line patterns name supervisor v17i and the i files;
+  - gate v26i, runner v26i, accept v17i (`import a4_detached_supervisor_v17i as sup`);
+  - accept_evidence v2i, bindings v2i;
+  - remote v18i: the import, and the launch command names the v17i file;
+  - executor v16i, derived from v16g (keeps the sshd fix; records under EXECUTION_V16I).
+- **Unchanged imports:** ledger v2 / v2f, step2_entries, prepare v2c, the stage files and a4_detached_process_v3.
+- **Every replacement is asserted** by token counts in each file's code body, as in derive_chain_s2ef.
+- **Chain s2ef stays frozen** and keeps serving b2's records: its plans pin it, and C7 is done.
+- **New batches** (Q1c first) are bound with bindings v2i. Their bundle upload carries supervisor v17i; the launch, readbacks and evidence readbacks run through chain s2ei.
+
+### 2.3 Not in this package (recommended deferral)
+- A remote readback fallback to a complete .pending proof when watchdog.json is absent. It would change remote readback semantics and needs its own acceptance review.
+- With the 120 s budget, the normal path no longer depends on it.
+- If it ever recurs, the 2h method (look, then a local certification through the frozen acceptor) applies by analogy, under a new reviewed instance.
+
+## 3. Tests
+1. **241 unit test** (P2I/test_p2i_receipt_v1.py; real a4_detached_process_v3, real fork, pidfd and /proc), with an injected 2 s sleep in the writer child before fsync (test wrapper around atomic_file):
+   - v17 write_watchdog returns False and leaves .pending, which reproduces b2's visible state;
+   - v17i returns True and leaves watchdog.json byte-equal to the proof;
+   - with hard − 0.5 near (hard = now + 1.5), v17i's deadline is hard − 0.5 and the delayed writer is killed (False, no watchdog.json);
+   - a writer stalled beyond 120 s, simulated with RECEIPT_SECONDS patched to 3 and an injected 5 s sleep, is killed, and the call returns False.
+2. **Derivation check** (local and 241):
+   - the supervisor v17 → v17i diff is the header plus the one line and the constant;
+   - every other file differs from its s2ef/v16g source only by the listed name tokens;
+   - common v26i's chain_pins names the i files.
+3. **241 detached suites:** the 2f server tests p2frem and p2fgate (and p2gprobe for the executor), rerun through chain s2ei by a run_server_tests_241p2i layer. The real remote launch with the test bundle and shim then exercises supervisor v17i's watchdog to NOT_NEEDED. The test asserts that watchdog.json exists and that no .pending remains.
+4. **Local walk walk_s2ei_v1:** bindings v2i on a TEST batch (b9xx) through gate v26i init/open/close/record-result with an injected SSH reply, as W-2f.
+
+## 4. Scope and approvals
+- User decision "Yes, start Part B" (2026-11-17).
+- Codex reviews the design and the code. The freeze needs the user's approval.
+- The bundle upload and the first launch on chain s2ei go through the normal per-action reviews.
+- No contract, hypothesis or amendment change. The Q1c batch itself is a separate step after the freeze.
+
+
+## Implementation
+===== FILE a4_detached_supervisor_v17.py (sha256 9246cd36ef08db501fa67869c94882bc5f9ec11d32d2a7d4b77d163af4cc3b9c) =====
+"""a4_detached_supervisor_v17 (chain s2e, batch E; package 2b, 2026-11-14; PACKAGE2B_DESIGN_ADDENDUM_V3.md section 7, design PASS CODEX_REVIEW_ATTEMPT20).
+Derived from the frozen a4_detached_supervisor_v16 (d67a8ccf..., chain s2, still serving the pre-U calibration batch) by
+P2B_BUILD_PARTS/derive_chain_s2e.py. Changes: the stage file is a4_remote_stage_v20.py and its batch result schema is skillformer_stage2_batch_result_v3; nothing else.
+Predecessor text follows.
+
+Detached A4 supervisor and independent pidfd watchdog.
+
+v9: stage v12 (raw or output_only); on success the prefix curve is read, checked against the
+provenance and final checkpoint, and returned with the products (outside the output byte count).
+v10 (deployment review 1): stage v13 and artifacts v2 (curve counters cross-checked).
+v11 (deployment re-review): artifacts v3 / stage v14 / chain v18 names only.
+v12 (Codex review of fix2): artifacts v4 / stage v15 / chain v19 names only.
+v13 (Codex review of fix3): artifacts v5 / stage v16 / chain v20 names only.
+v15 (diagnostic reruns, design RERUN_CHAIN_DESIGN_V10_1.md, Codex design round 10 PASS): serves only the stage
+`diag_rerun` (stage v17r, one run). Differences from v14:
+- the stage runs from this file's own bundle as `a4_remote_stage_v17r.py batch` with both deadlines:
+  `--supervised-deadline` = origin + timeouts.inner and `--supervised-deadline-utc` derived from the launch receipt's
+  paired sample `launch_clock_pair` (D_utc = pair.utc + (D_mono - pair.monotonic)); the stage derives neither;
+- the result body carries `server_started_monotonic` (the receipt pair's monotonic), `child_started_monotonic`,
+  `child_finished_monotonic` and `terminal_finished_monotonic` beside the UTC fields (monotonic interval check);
+- each run's class also attests `training_dir_present` and, per admission m, `gpu_checks_dir_present[m]` (lstat);
+- the not-started classes include NOT_STARTED_SPAWN_LATE and CLOCK_INCONSISTENT_NOT_SPAWNED (no training/);
+- raw/output_only stages are refused.
+- round 3 (in place; v15 had not been deployed): the watchdog's cancel census is retried every CANCEL_RETRY_SECONDS
+  while it shows only uncertainty (no live marker process), instead of one census and then waiting for the term
+  deadline; a clear census still ends with NOT_NEEDED and a live marker process still goes to the term phase.
+v16 (step-2 profile, package 2a; PACKAGE2_DESIGN_ADDENDUM_V2 sections 2 and 3.2, design PASS CODEX_REVIEW_ATTEMPT14):
+serves only the stage `stage2_batch` (stage v19 `batch`, 1 to 23 runs from the approved spec). Differences from v15:
+- the stage file is `a4_remote_stage_v19.py`; both supervised deadlines are passed as in v15;
+- the scheduler's stdout must be BATCH_SCHEDULER_COMPLETE with a batch_status ALL_RUNS_ENDED or PAUSED_AFTER_FAILURE
+  equal to batch_result.json (stage v19 result v2); the detached outcome COMPLETE means only that the supervision
+  ended (decision 5, option A), never that a run succeeded;
+- a run's head is read from its own request file (pinned in the spec; stage v19 specs carry no run_heads);
+- never-started statuses are stage v19's (NOT_STARTED_GPU/DEADLINE/PAUSED, no training directory) with the
+  scheduler's not_started_cause reported per run;
+- every terminal-classified run carries a checkpoint observation {present, bytes, sha256} of training/checkpoint.pt
+  (streamed SHA on the server; never "not looked at") and the training/prefix name listing; never-started runs carry
+  null; the rolling recorder snapshot is pinned (size and SHA) but, like checkpoints, never returned;
+- COMPLETE runs are checked with stabilization_artifacts_v8 (the step-2 artifacts) instead of v6.
+It inherits nothing of the diag_rerun roster (one run), time cap or classification: only the process, watchdog,
+sweep, state and result mechanics (V10.1 section 2 sharing boundary).
+v14 (2026-11-08 diagnostic batch): adds the stage `diag_batch` (stage v17 `batch` mode); raw/output_only unchanged.
+- The batch counts as RUNNING once the scheduler's `batch/batch_state.json` exists; the per-run GPU observations
+  belong to the runs.
+- `finish_batch` replaces `finish_stage` for the batch. The scheduler must exit 0 with an empty stderr and the
+  `BATCH_SCHEDULER_COMPLETE` stdout, and its `batch_result.json` must name all 18 runs. Each run is then
+  classified from its own files:
+  - COMPLETE: a completion receipt whose checkpoint/provenance SHAs match, a curve and log valid for its head;
+  - FAILED: a failure record;
+  - NOT_STARTED_GPU / NOT_STARTED_DEADLINE: no training directory and the scheduler's matching status;
+  - UNKNOWN: anything else.
+  The result holds per-run sizes and SHAs only, never file contents; the readback collects the evidence.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import selectors
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import a4_detached_process_v3 as proc
+import a4_detached_supervisor_scan_v1 as supervisor_scan
+import a4_action_remote_v7 as remote
+from stabilization_artifacts_v8 import (CURVE, CURVE_CAP, HEADS, LOG, stage_of, validate_curve, validate_log,
+                                        validate_prefix_success)
+from a4_action_wire_v3 import (
+    GPU_OBSERVATION_CAP, GPU_PHASES, GPU_STAGE_STATUS, GPU_STATUS, GPU_SUCCESS_FIELDS, STDERR_CAP,
+    canonical, digest, instant, now, read_file, validate_gpu_observation,
+)
+
+RUNNING = {"STARTING", "RUNNING"}
+BATCH_STAGE = "stage2_batch"
+MAX_RUNS = 23  # stage v19 MAX_RUNS; the run set is the approved spec's own
+STAGE_FILE = "a4_remote_stage_v20.py"
+NOT_STARTED = {"NOT_STARTED_GPU", "NOT_STARTED_DEADLINE", "NOT_STARTED_PAUSED"}  # == stage v19 NEVER_STARTED
+BATCH_STATUSES = ("ALL_RUNS_ENDED", "PAUSED_AFTER_FAILURE")
+RUN_FILES = ("training/completion.json", "training/provenance.json", "training/checkpoint.pt",
+             "training/gradient_norm_rescaled.jsonl", "training/prefix/prefix_curve.json",
+             "training/prefix/failure_record.json", "training/diagnostics/steps.jsonl",
+             "training/diagnostics/diagnostics.jsonl", "training/diagnostics/TRUNCATED.json",
+             "training/diagnostics/snapshot_rolling.pt")
+PREFIX_LIST_MAX = 64
+REQUEST_CAP = 64 << 10
+RUN_FILE_CAP = 1 << 31
+TERMINAL = {"COMPLETE", "FAILED", "GPU_INSUFFICIENT", "CHILD_HARD_KILLED"}
+STATE_SCHEMA = "skillformer_a4_detached_state_v2"
+WATCHDOG_SCHEMA = "skillformer_a4_detached_watchdog_v2"
+CANCEL_RETRY_SECONDS = 1.0  # round 3: an uncertain cancel census is retried at this interval until term
+CANCEL_KEEP = 4  # round 3: cancel censuses kept in the proof (the first and the last three)
+FAILURE_SCHEMA = "skillformer_a4_failure_evidence_v1"
+RESULT_SCHEMA = "skillformer_a4_detached_result_v2"
+
+
+def stamp():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def local_identity(deadline):
+    return proc.proc_stat(Path("/proc") / str(os.getpid()), deadline)
+
+
+def state(root, launch, status, seq, deadline, **extra):
+    value = {"schema": STATE_SCHEMA, "entry": launch["entry"], "plan_sha256": launch["plan_sha256"],
+             "marker": launch["marker"], "attempt": 1, "status": status, "seq": seq,
+             "written_at_utc": stamp(), **extra}
+    proc.atomic_file(root / "state.json", canonical(value), deadline)
+
+
+def supervise(root, launch, command, notified, *, test_session=None):
+    """Run one stage in this session, then prove its descendants are gone."""
+    limits = proc.times(launch["origin"], launch["timeouts"])
+    scope = proc.selector(launch["marker"])
+    supervisor = local_identity(limits["inner"])
+    watchdog = proc.proc_stat(Path("/proc") / str(os.getppid()), limits["inner"])
+    batch = launch["stage"] == BATCH_STAGE
+    proc.require(supervisor["session"] == watchdog["session"] == watchdog["pid"],
+                 "stage supervisor must be inside the detached watchdog session")
+    proc.require(os.environ.get(proc.MARKER) == launch["marker"], "supervisor marker differs")
+    state(root, launch, "STARTING", 1, limits["inner"], supervisor=supervisor, watchdog=watchdog)
+    result = {"schema": remote.RESULT_SCHEMA, "entry": launch["entry"], "action": "task",
+              "plan_sha256": launch["plan_sha256"], "remote_root": str(root),
+              "server_started_at": launch["server_started_at"], "server_finished_at": None,
+              "child_started_at": stamp(), "child_finished_at": None, "child_exit": None,
+              "status": remote.FAILURE, "error": None, "details": None,
+              "verified_files": launch["verified_files"], "artifacts": {}, "task_stderr": None,
+              "server_started_monotonic": launch["launch_clock_pair"]["monotonic"], "child_started_monotonic": None,
+              "child_finished_monotonic": None, "terminal_finished_monotonic": None}
+    proc.before(limits["inner"])
+    child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             cwd=root, env=remote.child_environment(root), close_fds=True, shell=False)
+    result["child_started_monotonic"] = time.monotonic()
+    status, overflow, seq = "FAILED", False, 1
+    with selectors.DefaultSelector() as ready, (root / "stdout.bin").open("xb") as out, \
+            (root / "stderr.bin").open("xb") as err:
+        for source, destination, cap in ((child.stdout, out, 1 << 20), (child.stderr, err, STDERR_CAP)):
+            ready.register(source, selectors.EVENT_READ, (destination, cap))
+        while time.monotonic() < limits["child_hard"]:
+            result["child_exit"] = child.poll()
+            if result["child_exit"] is not None and result["child_finished_at"] is None:
+                result["child_finished_at"] = stamp()
+                result["child_finished_monotonic"] = time.monotonic()
+            if seq == 1 and result["child_exit"] is None and batch:
+                if (root / "batch" / "batch_state.json").is_file():
+                    try:
+                        stage = proc.proc_stat(Path("/proc") / str(child.pid), limits["child_hard"])
+                    except FileNotFoundError:
+                        continue
+                    seq = 2
+                    state(root, launch, "RUNNING", seq, limits["child_hard"],
+                          supervisor=supervisor, watchdog=watchdog, stage=stage, startup=None)
+            elif seq == 1 and result["child_exit"] is None:
+                startup = root / "gpu_checks" / "startup.json"
+                if startup.is_file():
+                    try:
+                        observation = validate_gpu_observation(json.loads(read_file(startup, GPU_OBSERVATION_CAP)),
+                                                              "startup", launch["gpu_memory_cap_mib"])
+                    except (ValueError, OSError, KeyError):
+                        observation = None  # Stage may still be writing its exclusive startup file.
+                    if observation and observation["decision"] == "PASS":
+                        try:
+                            stage = proc.proc_stat(Path("/proc") / str(child.pid), limits["child_hard"])
+                        except FileNotFoundError:
+                            continue
+                        seq = 2
+                        state(root, launch, "RUNNING", seq, limits["child_hard"],
+                              supervisor=supervisor, watchdog=watchdog, stage=stage, startup=observation)
+            if result["child_exit"] is not None or overflow:
+                # Drain bytes already available. An inherited pipe cannot
+                # indefinitely delay the orphan cleanup.
+                timeout = 0
+            else:
+                timeout = min(0.1, max(0.0, limits["child_hard"] - time.monotonic()))
+            events = ready.select(timeout) if ready.get_map() else ()
+            for key, _ in events:
+                dst, cap = key.data
+                remaining = cap - dst.tell()
+                data = os.read(key.fd, min(65536, remaining + 1))
+                if not data:
+                    ready.unregister(key.fileobj)
+                else:
+                    dst.write(data[:remaining])
+                    if len(data) > remaining:
+                        overflow = True
+            if overflow or (result["child_exit"] is not None and not events):
+                break
+            if not ready.get_map() and result["child_exit"] is None:
+                time.sleep(timeout)
+    child.stdout.close()
+    child.stderr.close()
+    expired = time.monotonic() >= limits["child_hard"]
+    if expired:
+        status = "CHILD_HARD_KILLED"
+    cleanup_deadline = min(limits["term"], time.monotonic() + 3) if expired else limits["child_hard"]
+    cleared, sweeps = supervisor_scan.sweep(scope, cleanup_deadline, limits["term"], (supervisor, watchdog),
+                                            session=test_session, task_session=watchdog["session"], reap=child.poll)
+    result["child_exit"] = child.poll()
+    result["child_finished_at"] = result["child_finished_at"] or (
+        stamp() if result["child_exit"] is not None else None)
+    if result["child_exit"] is not None and result["child_finished_monotonic"] is None:
+        result["child_finished_monotonic"] = time.monotonic()
+    if not cleared:
+        state(root, launch, "CLEANUP_UNVERIFIED", seq + 1, limits["term"],
+              supervisor=supervisor, watchdog=watchdog, cleanup=sweeps)
+        return
+    try:
+        proc.require(not overflow and not expired, "child hard deadline or output limit reached")
+        status = finish_batch(root, launch, result) if batch else finish_stage(root, launch, result)
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        result.update(status=remote.FAILURE, error=str(exc)[:4096] or type(exc).__name__,
+                      artifacts={}, details=None, task_stderr=None)
+    result["server_finished_at"] = stamp()
+    result["terminal_finished_monotonic"] = time.monotonic()  # finalised just before result.json is written
+    body = {"schema": RESULT_SCHEMA, "task": result, "cleanup": sweeps}
+    if status not in {"COMPLETE", "GPU_INSUFFICIENT"}:
+        body["failure_schema"] = FAILURE_SCHEMA
+    raw = canonical(body)
+    proc.require(len(raw) <= launch["limits"]["return_bytes"], "detached terminal result exceeds cap")
+    proc.atomic_file(root / "result.json", raw, limits["term"])
+    state(root, launch, status, seq + 1, limits["term"], supervisor=supervisor, watchdog=watchdog,
+          result_sha256=digest(raw), cleanup=sweeps, child_exit=result["child_exit"])
+    os.write(notified, b"1")
+
+
+def finish_stage(root, launch, result):
+    """Preserve the original E2/GPU/artifact checks and success envelope."""
+    checks, gpu_files = remote.gpu_artifacts(root, result, launch["gpu_memory_cap_mib"])
+    stderr = remote.check_task_child(root, result["child_exit"], [])
+    value = json.loads(read_file(root / "stdout.bin", 1 << 20))
+    if result["child_exit"] == 3:
+        phase = list(checks)[-1] if checks else None
+        proc.require(phase is not None and checks[phase]["decision"] in {"INSUFFICIENT", "UNKNOWN"}
+                     and value == {"status": GPU_STAGE_STATUS, "phase": phase, "retry": False,
+                                   "observation": checks[phase]}
+                     and not (root / "training").exists(), "GPU refusal evidence differs")
+        result.update(status=GPU_STATUS, details=value, artifacts=gpu_files)
+        return "GPU_INSUFFICIENT"
+    hashes = {phase: digest(canonical(obs)) for phase, obs in checks.items()}
+    proc.require(result["child_exit"] == 0 and set(value) == GPU_SUCCESS_FIELDS
+                 and value["status"] == "COMPLETE" and list(checks) == list(GPU_PHASES)
+                 and all(obs["decision"] == "PASS" for obs in checks.values())
+                 and value["gpu_checks_sha256"] == hashes, "A4 task completion differs")
+    artifacts, remaining = {}, launch["limits"]["output_bytes"]
+    fields = {"checkpoint.pt": "checkpoint_sha256", "provenance.json": "provenance_sha256",
+              "completion.json": "completion_sha256"}
+    for name, field in fields.items():
+        item = remote.artifact(root / "training" / name, remaining)
+        proc.require(item["sha256"] == value[field], "training artifact SHA differs: " + name)
+        remaining -= item["size_bytes"]
+        artifacts[name] = item
+    provenance = json.loads(read_file(root / "training/provenance.json", launch["limits"]["output_bytes"]))
+    log_path = root / "training" / LOG
+    log = None
+    if os.path.lexists(log_path):
+        proc.require(log_path.resolve() == log_path and log_path.is_file(), "rescale log path differs")
+        log = read_file(log_path, remaining)
+        artifacts[LOG] = remote.encode_artifact(log)
+    validate_log(provenance, log)
+    validate_curve(provenance["result"], provenance["training_request"], launch["stage"])
+    proc.require(value["artifact_bytes"] == sum(artifacts[name]["size_bytes"]
+                                                for name in artifacts if name != "completion.json"),
+                 "training artifact byte accounting differs")
+    curve_path = root / "training" / CURVE
+    proc.require(os.path.lexists(curve_path) and curve_path.resolve() == curve_path and curve_path.is_file(),
+                 "prefix curve path differs")
+    curve = read_file(curve_path, CURVE_CAP)
+    validate_prefix_success(provenance, curve, artifacts["checkpoint.pt"]["sha256"],
+                            provenance["input_control_sha256"]["preregistration"])
+    artifacts[CURVE] = remote.encode_artifact(curve)
+    proc.require(provenance["gpu_checks"] == checks
+                 and provenance["gpu_memory_cap_mib"] == launch["gpu_memory_cap_mib"], "GPU evidence differs")
+    result.update(status="TASK_COMPLETE", details=value, artifacts=artifacts,
+                  task_stderr=remote.encode_artifact(stderr) if stderr else None)
+    return "COMPLETE"
+
+
+def supervised_deadline_utc(launch, deadline):
+    """D_utc from the authenticated receipt's paired sample (design v10.1 §4.0); accept v15 uses the same formula."""
+    pair = launch["launch_clock_pair"]
+    proc.require(isinstance(pair, dict) and set(pair) == {"utc", "monotonic"}
+                 and isinstance(pair["monotonic"], float) and launch["origin"] <= pair["monotonic"] <= deadline,
+                 "launch clock pair differs")
+    return instant(pair["utc"]) + timedelta(seconds=deadline - pair["monotonic"])
+
+
+def file_pin(path):
+    """Size and SHA of a plain file without loading it whole (checkpoints and logs can be large)."""
+    proc.require(path.resolve() == path and path.is_file(), "run file path differs: " + str(path))
+    digest_ = hashlib.sha256()
+    size = 0
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            size += len(block)
+            proc.require(size <= RUN_FILE_CAP, "run file exceeds cap: " + path.name)
+            digest_.update(block)
+    return {"size_bytes": size, "sha256": digest_.hexdigest()}
+
+
+def checkpoint_observation(files):
+    """{present, bytes, sha256} of training/checkpoint.pt from the run's own file pins (v16)."""
+    pin = files.get("training/checkpoint.pt")
+    if pin is None:
+        return {"present": False, "bytes": None, "sha256": None}
+    proc.require(pin["size_bytes"] > 0, "an empty checkpoint file")
+    return {"present": True, "bytes": pin["size_bytes"], "sha256": pin["sha256"]}
+
+
+def prefix_listing(training):
+    """Sorted names in training/prefix (lstat only), or None when the directory is absent (v16)."""
+    prefix = training / "prefix"
+    if not os.path.lexists(prefix):
+        return None
+    proc.require(prefix.resolve() == prefix and prefix.is_dir(), "prefix directory path differs")
+    names = sorted(p.name for p in prefix.iterdir())
+    proc.require(len(names) <= PREFIX_LIST_MAX, "prefix directory lists too many entries")
+    return names
+
+
+def classify_run(run_root, scheduler_status, head, admissions, cause=None):
+    """Terminal class of one run from its own files (never from the exit code alone)."""
+    training = run_root / "training"
+    files = {name: file_pin(run_root / name) for name in RUN_FILES if (run_root / name).is_file()}
+    if "training/completion.json" in files:
+        completion = json.loads(read_file(run_root / "training/completion.json", 1 << 20))
+        proc.require(completion.get("status") == "ACCEPTED_BY_PARENT_SUPERVISOR"
+                     and completion.get("checkpoint_sha256") == files.get("training/checkpoint.pt", {}).get("sha256")
+                     and completion.get("provenance_sha256") == files.get("training/provenance.json", {}).get("sha256"),
+                     "completion receipt does not bind the run's checkpoint and provenance")
+        provenance = json.loads(read_file(run_root / "training/provenance.json", 64 << 20))
+        log_path = run_root / "training" / LOG
+        validate_log(provenance, read_file(log_path, 64 << 20) if log_path.is_file() else None)
+        proc.require(provenance["training_request"].get("head") == head, "provenance head differs from the request")
+        validate_curve(provenance["result"], provenance["training_request"], stage_of(provenance["training_request"]))
+        validate_prefix_success(provenance, read_file(run_root / "training" / CURVE, CURVE_CAP),
+                                files["training/checkpoint.pt"]["sha256"],
+                                provenance["input_control_sha256"]["preregistration"])
+        status = "COMPLETE"
+    elif "training/prefix/failure_record.json" in files:
+        status = "FAILED"
+    elif not os.path.lexists(training) and scheduler_status in NOT_STARTED:
+        status = scheduler_status
+    else:
+        status = "UNKNOWN"
+    gpu = {}
+    if not run_root.is_dir():  # never admitted: the scheduler creates the run directory only at admission
+        proc.require(status in NOT_STARTED and not files and admissions == 0,
+                     "a run without a directory must be a not-started run with no admission")
+        return {"status": status, "files": files, "gpu_evidence": gpu, "child_logs": {},
+                "training_dir_present": False, "gpu_checks_dir_present": {}, "not_started_cause": cause,
+                "checkpoint": None, "prefix_names": None}
+    for directory in sorted(p for p in run_root.iterdir() if p.is_dir() and p.name.startswith("gpu_checks_a")):
+        for phase in ("startup", "post_load"):
+            path = directory / (phase + ".json")
+            if path.is_file():
+                gpu[directory.name + "/" + phase + ".json"] = file_pin(path)
+    logs = {p.name: file_pin(p) for p in sorted(run_root.glob("child_a*_std*.bin"))}
+    present = {str(m): os.path.lexists(run_root / ("gpu_checks_a%d" % m)) for m in range(1, admissions + 1)}
+    never = status in NOT_STARTED
+    proc.require(not never or not os.path.lexists(training), "a never-started run has a training directory")
+    return {"status": status, "files": files, "gpu_evidence": gpu, "child_logs": logs,
+            "training_dir_present": os.path.lexists(training), "gpu_checks_dir_present": present,
+            "not_started_cause": cause if never else None,
+            "checkpoint": None if never else checkpoint_observation(files),
+            "prefix_names": None if never else prefix_listing(training)}
+
+
+def finish_batch(root, launch, result):
+    """Scheduler success envelope plus one certified class per run; contents stay on the server."""
+    stderr = remote.check_task_child(root, result["child_exit"], [])
+    proc.require(stderr == b"", "batch scheduler stderr must be empty")
+    value = json.loads(read_file(root / "stdout.bin", 1 << 20))
+    spec = json.loads(read_file(root / "task_spec.json", 64 << 10))
+    batch_dir = root / "batch"
+    summary = json.loads(read_file(batch_dir / "batch_result.json", 8 << 20))
+    runs = spec["runs"]
+    proc.require(value.get("status") == "BATCH_SCHEDULER_COMPLETE" and 1 <= len(runs) <= MAX_RUNS
+                 and spec["batch_output_dir"] == str(batch_dir)
+                 and summary.get("schema") == "skillformer_stage2_batch_result_v3"
+                 and value.get("batch_status") in BATCH_STATUSES and value["batch_status"] == summary["batch_status"]
+                 and set(summary["runs"]) == {r["run_id"] for r in runs}
+                 and value["runs"] == {k: v["status"] for k, v in summary["runs"].items()},
+                 "batch scheduler result differs")
+    heads = {}
+    for entry in runs:  # v16: the head comes from the run's own pinned request (stage v19 specs have no run_heads)
+        raw = read_file(Path(entry["request"]["path"]), REQUEST_CAP)
+        proc.require(digest(raw) == entry["request"]["sha256"], "run request differs from its pin")
+        heads[entry["run_id"]] = json.loads(raw)["training"]["head"]
+    classes = {}
+    for entry in runs:
+        run_root = Path(entry["output_dir"]).parent
+        proc.require(run_root.parent == root / "runs" and run_root.name == entry["run_id"]
+                     and entry["output_dir"] == str(run_root / "training"), "run directory layout differs")
+        row = summary["runs"][entry["run_id"]]
+        classes[entry["run_id"]] = classify_run(run_root, row["status"], heads[entry["run_id"]],
+                                                len(row["admissions"]), row.get("not_started_cause"))
+    result.update(status="BATCH_TERMINAL", details={
+        "scheduler": value, "batch_status": summary["batch_status"], "pause": summary.get("pause"),
+        "batch_result_sha256": file_pin(batch_dir / "batch_result.json")["sha256"],
+        "batch_state_sha256": file_pin(batch_dir / "batch_state.json")["sha256"], "runs": classes},
+        artifacts={}, task_stderr=None)
+    return "COMPLETE"
+
+
+def watchdog(root, launch, supervisor_argv, *, test_session=None):
+    """Bound the whole marker-owned tree independently of the SSH connection."""
+    proc.supported()
+    limits = proc.times(launch["origin"], launch["timeouts"])
+    scope = proc.selector(launch["marker"])
+    myself = local_identity(limits["inner"])
+    proc.require(myself["pid"] == myself["session"] == os.getpgrp()
+                 and os.environ.get(proc.MARKER) == launch["marker"], "watchdog session or marker differs")
+    test_session = myself["session"] if test_session == "isolated" else test_session
+    proc.subreaper()
+    # A caught handler resets on exec. SIG_IGN would make stage inherit
+    # ignored TERM and unintentionally skip the graceful phase.
+    signal.signal(signal.SIGTERM, lambda *_: None)
+    read_end, write_end = os.pipe()
+    os.set_blocking(read_end, False)
+    proc.before(limits["inner"])
+    child = subprocess.Popen([*supervisor_argv, str(write_end)], stdin=subprocess.DEVNULL,
+                             pass_fds=(write_end,), close_fds=True, shell=False)
+    os.close(write_end)
+    note = b""
+    scans, signals = [], []
+
+    def reap():
+        child.poll()
+        try:
+            proc.reap_adopted(child.pid, min(limits["hard"], time.monotonic() + 0.1))
+        except (OSError, ValueError):
+            pass  # The subsequent scan, not this best-effort reap, proves absence.
+
+    try:
+        with selectors.DefaultSelector() as waiting:
+            waiting.register(read_end, selectors.EVENT_READ)
+            cancel_after = 0.0
+            while time.monotonic() < limits["term"]:
+                reap()
+                if note == b"1" and child.poll() is not None and time.monotonic() >= cancel_after:
+                    reap()
+                    scan_end = min(limits["term"], time.monotonic() + proc.SWEEP_SECONDS)
+                    census = proc.scan(scope, scan_end, session=test_session, task_session=myself["session"])
+                    scans.append({"phase": "cancel", "census": census})
+                    if len(scans) > CANCEL_KEEP:
+                        del scans[1:len(scans) - CANCEL_KEEP + 1]
+                    if proc.clear(census, (myself,)):
+                        return write_watchdog(root, launch, myself, "NOT_NEEDED", scans, signals, limits["hard"])
+                    if proc.active(census, (myself,)):
+                        break  # a live process carries the marker: the term phase handles it, as before
+                    cancel_after = time.monotonic() + CANCEL_RETRY_SECONDS  # uncertainty only: scan again
+                remaining = min(0.1, max(0.0, limits["term"] - time.monotonic()))
+                if waiting.get_map():
+                    if waiting.select(remaining):
+                        new = os.read(read_end, 2)
+                        if not new:
+                            waiting.unregister(read_end)
+                        else:
+                            note = (note + new)[:2]
+                else:
+                    time.sleep(remaining)
+    finally:
+        os.close(read_end)
+    time.sleep(max(0.0, limits["term"] - time.monotonic()))
+    reap()
+    census = proc.scan(scope, limits["kill"], session=test_session, task_session=myself["session"])
+    scans.append({"phase": "term", "census": census, "at_monotonic": time.monotonic()})
+    for row in proc.active(census, (myself,)):
+        status = proc.send(row, scope, signal.SIGTERM, limits["kill"])
+        signals.append({"signal": "TERM", "pid": row["pid"], "starttime": row["starttime"], "status": status})
+    time.sleep(max(0.0, limits["kill"] - time.monotonic()))
+    cleared, sweeps = proc.sweep(scope, min(limits["kill"] + 3, limits["hard"] - 1.5),
+                                (myself,), session=test_session, task_session=myself["session"], reap=reap)
+    scans.extend(sweeps)
+    return write_watchdog(root, launch, myself, "CLEARED" if cleared else "UNVERIFIED", scans, signals, limits["hard"])
+
+
+def write_watchdog(root, launch, identity, status, scans, signals, hard):
+    proof = {"schema": WATCHDOG_SCHEMA, "entry": launch["entry"], "plan_sha256": launch["plan_sha256"],
+             "marker": launch["marker"], "attempt": 1, "status": status, "scans": scans,
+             "signals": signals, "watchdog": identity, "written_at_utc": stamp(), "written_monotonic": time.monotonic()}
+    return proc.bounded_receipt(root / "watchdog.json", proof, min(time.monotonic() + 1, hard - 0.5),
+                                proc.selector(launch["marker"]))
+
+
+def main(argv):
+    mode, root_name, expected_sha, *extra = argv
+    root = remote.own_root(root_name)
+    raw = read_file(root / "launch.json", 64 << 10)
+    launch = json.loads(raw)
+    proc.require(hashlib.sha256(raw).hexdigest() == expected_sha and canonical(launch) == raw
+                 and launch["remote_root"] == str(root) and launch["stage"] == BATCH_STAGE
+                 and os.environ.get(proc.MARKER) == launch["marker"], "launch config bytes or identity differ")
+    deadline = proc.times(launch["origin"], launch["timeouts"])["inner"]
+    proc.before(deadline)
+    if mode == "watchdog":
+        proc.require(not extra, "unexpected watchdog arguments")
+        args = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "supervise", root_name, expected_sha]
+        return 0 if watchdog(root, launch, args) else 2
+    proc.require(mode == "supervise" and len(extra) == 1, "supervisor arguments differ")
+    bundle = remote.own_root(launch["bundle_root"])
+    command = [sys.executable, "-I", "-B", str(bundle / STAGE_FILE), "batch",
+               "--spec", str(root / "task_spec.json"), "--spec-sha256", launch["files"]["task_spec.json"],
+               "--supervised-deadline", repr(deadline),
+               "--supervised-deadline-utc", supervised_deadline_utc(launch, deadline).isoformat()]
+    with os.fdopen(int(extra[0]), "wb", closefd=True):
+        supervise(root, launch, command, int(extra[0]))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+
+
+===== FILE a4_detached_process_v3.py (sha256 989d3574bcd0ee140f961b26e85db002427c9c54afb4e7ac0f622969684288f1) =====
+"""Process identity, absolute budgets and immutable evidence for detached A4."""
+from __future__ import annotations
+
+import json
+import ctypes
+import errno
+import os
+import platform
+import re
+import select
+import signal
+import sys
+import time
+from functools import lru_cache
+from pathlib import Path
+
+MARKER = "SF_A4_TASK_MARKER"
+MARKER_RE = re.compile(r"a4_[a-z0-9_]+:1:[0-9a-f]{32}")
+PROTECTED_CMDLINE = b"unitraj_av2_v1"
+EXCLUDED_FIELDS = ("pid", "comm", "ppid", "starttime")
+PROC_CAP = 2 << 20
+SWEEP_ROUNDS = 6
+SWEEP_SECONDS = 0.5
+WRITE_SECONDS = 1
+EXIT_SECONDS = 0.5
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def before(deadline):
+    if time.monotonic() >= deadline:
+        raise TimeoutError("detached absolute deadline reached")
+
+
+def times(origin, original, *, rounds=SWEEP_ROUNDS):
+    hard = origin + original["remote_hard"]
+    result = {"inner": origin + original["inner"], "child_hard": origin + original["inner"] + 20,
+              "term": hard - 10, "kill": hard - 5, "hard": hard}
+    require(result["inner"] < result["child_hard"] < result["term"] < result["kill"] < hard,
+            "detached deadlines out of order")
+    require(type(rounds) is int and rounds > 0
+            and rounds * SWEEP_SECONDS + WRITE_SECONDS + EXIT_SECONDS < hard - result["kill"],
+            "detached scan/write/exit budgets exceed hard deadline")
+    return result
+
+
+def supported():
+    """Perform a harmless syscall probe before any task root is written."""
+    fd = pidfd_open(os.getpid())
+    try:
+        pidfd_send_signal(fd, 0)
+    finally:
+        os.close(fd)
+
+
+def native_pidfd():
+    return (callable(getattr(os, "pidfd_open", None))
+            and callable(getattr(signal, "pidfd_send_signal", None)))
+
+
+@lru_cache(maxsize=1)
+def libc_syscall():
+    syscall = ctypes.CDLL(None, use_errno=True).syscall
+    syscall.argtypes = (ctypes.c_long,)
+    syscall.restype = ctypes.c_long
+    return syscall
+
+
+def pidfd_syscall(number, *args):
+    require(sys.platform == "linux" and platform.machine() == "x86_64",
+            "pidfd syscall fallback requires Linux x86_64")
+    result = libc_syscall()(number, *args)
+    if result == -1:
+        code = ctypes.get_errno()
+        error = ProcessLookupError if code == errno.ESRCH else OSError
+        raise error(code, os.strerror(code))
+    return result
+
+
+def pidfd_open(pid):
+    if native_pidfd():
+        return os.pidfd_open(pid)
+    return pidfd_syscall(434, ctypes.c_int(pid), ctypes.c_uint(0))
+
+
+def pidfd_send_signal(fd, sig):
+    if native_pidfd():
+        signal.pidfd_send_signal(fd, sig)
+    else:
+        pidfd_syscall(424, ctypes.c_int(fd), ctypes.c_int(sig), ctypes.c_void_p(), ctypes.c_uint(0))
+
+
+def subreaper():
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # Linux PR_SET_CHILD_SUBREAPER
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+
+
+def reap_adopted(except_pid, deadline):
+    path = Path("/proc/self/task") / str(os.getpid()) / "children"
+    if time.monotonic() >= deadline:
+        return
+    for token in bounded_file(path, PROC_CAP, deadline).split():
+        pid = int(token)
+        if pid == except_pid:
+            continue
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            pass
+
+
+def bounded_file(path, cap, deadline):
+    before(deadline)
+    with path.open("rb", buffering=0) as stream:
+        raw = stream.read(cap + 1)
+    before(deadline)
+    require(len(raw) <= cap, "bounded file exceeds limit")
+    return raw
+
+
+def proc_stat(path, deadline):
+    head, tail = bounded_file(path / "stat", 8192, deadline).rsplit(b")", 1)
+    number, comm = head.split(b" (", 1)
+    pid = int(number)
+    require(pid == int(path.name), "proc stat pid differs")
+    fields = tail.split()
+    return {"pid": pid, "comm": comm.decode("utf-8", errors="backslashreplace"),
+            "state": fields[0].decode("ascii"), "ppid": int(fields[1]),
+            "session": int(fields[3]), "starttime": int(fields[19])}
+
+
+def same_instance(first, second):
+    return all(first[key] == second[key] for key in ("pid", "starttime"))
+
+
+def owner(path, deadline):
+    status = bounded_file(path / "status", 65536, deadline)
+    match = re.search(rb"(?m)^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)$", status)
+    require(match is not None, "proc uid missing")
+    return tuple(int(value) for value in match.groups())
+
+
+def matches(env, selector):
+    fields = env.split(b"\0")
+    for key, value in selector.items():
+        prefix = key.encode() + b"="
+        if [field for field in fields if field.startswith(prefix)] != [prefix + value.encode()]:
+            return False
+    return True
+
+
+def selector(marker=None, *, legacy_root=None):
+    if marker is None:
+        require(isinstance(legacy_root, str) and legacy_root.startswith("/"), "legacy task root missing")
+        return {"HOME": legacy_root, "TMPDIR": legacy_root}
+    require(legacy_root is None and MARKER_RE.fullmatch(marker), "task marker differs")
+    return {MARKER: marker}
+
+
+def scan(scope, deadline, *, proc=Path("/proc"), uid=None, session=None, task_session=None):
+    """Return matches, uncertainty counts and only the stat identity of exclusions."""
+    uid = os.getuid() if uid is None else uid
+    rows, excluded, unreadable, unknown = [], [], 0, 0
+    try:
+        kernel = bounded_file(proc / "stat", PROC_CAP, deadline)
+        boot = int(re.search(rb"(?m)^btime (\d+)$", kernel).group(1))
+        ticks = os.sysconf("SC_CLK_TCK")
+        for path in proc.iterdir():
+            before(deadline)
+            if not path.name.isdecimal():
+                continue
+            try:
+                if uid not in owner(path, deadline)[:2]:
+                    continue
+                row = proc_stat(path, deadline)
+                if session is not None and row["session"] != session:
+                    continue
+                try:
+                    env = bounded_file(path / "environ", PROC_CAP, deadline)
+                except TimeoutError:
+                    raise
+                except (OSError, ValueError):
+                    env = None
+                check = proc_stat(path, deadline)
+                if not same_instance(row, check):
+                    unknown += 1
+                    continue
+                if env is None:
+                    if MARKER in scope:
+                        unrelated = task_session is not None and check["session"] != task_session
+                    else:
+                        unrelated = not check["comm"].startswith("python")
+                    if unrelated:
+                        excluded.append({key: check[key] for key in EXCLUDED_FIELDS})
+                    else:
+                        unreadable += 1
+                elif matches(env, scope):
+                    started = boot + row["starttime"] / ticks
+                    row.update(started_at_epoch=started, etime=max(0.0, time.time() - started))
+                    rows.append(row)
+                elif row["state"] == "Z":
+                    # Zombies have empty environ. A same-session zombie cannot
+                    # prove absence of a task instance until reaped.
+                    if row["session"] in (session, task_session):
+                        unknown += 1
+            except TimeoutError:
+                raise
+            except (OSError, IndexError, ValueError):
+                unknown += 1
+    except (TimeoutError, OSError, AttributeError, ValueError):
+        unknown += 1
+    return {"matches": sorted(rows, key=lambda row: row["pid"]), "unreadable": unreadable, "unknown": unknown,
+            "excluded": sorted(excluded, key=lambda row: row["pid"])}
+
+
+def active(census, excepted=()):
+    return [row for row in census["matches"] if not any(same_instance(row, skip) for skip in excepted)]
+
+
+def clear(census, excepted=()):
+    return not active(census, excepted) and census["unreadable"] == census["unknown"] == 0
+
+
+def signal_bound(fd, row, scope, sig, deadline, *, proc=Path("/proc"), uid=None):
+    try:
+        uid = os.getuid() if uid is None else uid
+        path = proc / str(row["pid"])
+        current = proc_stat(path, deadline)
+        if not same_instance(row, current) or uid not in owner(path, deadline)[:2]:
+            return "UNVERIFIED"
+        if not matches(bounded_file(path / "environ", PROC_CAP, deadline), scope):
+            return "UNVERIFIED"
+        require(same_instance(row, proc_stat(path, deadline)), "signal instance changed")
+        cmdline = bounded_file(path / "cmdline", PROC_CAP, deadline)
+        require(cmdline and PROTECTED_CMDLINE not in cmdline, "signal target command line is empty or protected")
+        before(deadline)
+        pidfd_send_signal(fd, sig)
+        return "SENT"
+    except ProcessLookupError:
+        return "EXITED"
+    except (OSError, IndexError, ValueError):
+        return "UNVERIFIED"
+
+
+def send(row, scope, sig, deadline):
+    """Signal only the exact instance opened before the final identity checks."""
+    try:
+        before(deadline)
+        fd = pidfd_open(row["pid"])
+    except ProcessLookupError:
+        return "EXITED"
+    except OSError:
+        return "UNVERIFIED"
+    try:
+        return signal_bound(fd, row, scope, sig, deadline)
+    finally:
+        os.close(fd)
+
+
+def sweep(scope, deadline, excepted, *, session=None, task_session=None, reap=lambda: None):
+    rows = []
+    for _ in range(SWEEP_ROUNDS):
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        slot = min(now + SWEEP_SECONDS, deadline)
+        reap()
+        census = scan(scope, slot, session=session, task_session=task_session)
+        rows.append({"at_monotonic": now, "census": census, "signals": []})
+        if clear(census, excepted):
+            return True, rows
+        for row in active(census, excepted):
+            status = send(row, scope, signal.SIGKILL, slot)
+            rows[-1]["signals"].append({"pid": row["pid"], "starttime": row["starttime"], "status": status})
+        time.sleep(max(0.0, slot - time.monotonic()))
+    return False, rows
+
+
+def canonical(value):
+    return (json.dumps(value, ensure_ascii=True, sort_keys=True, allow_nan=False,
+                       separators=(",", ":")) + "\n").encode("ascii")
+
+
+def atomic_file(path, raw, deadline):
+    before(deadline)
+    pending = path.with_name(path.name + ".pending")
+    with pending.open("xb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    before(deadline)
+    os.replace(pending, path)
+    before(deadline)
+
+
+def bounded_receipt(path, value, deadline, scope):
+    """Keep filesystem I/O outside the watchdog's deadline-bearing process."""
+    before(deadline)
+    raw = canonical(value)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            atomic_file(path, raw, deadline)
+        except BaseException:
+            os._exit(1)
+        os._exit(0)
+    fd = pidfd_open(pid)
+    try:
+        work_deadline = deadline - 0.1
+        identity = proc_stat(Path("/proc") / str(pid), deadline)
+        require(identity["ppid"] == os.getpid(), "receipt writer identity differs")
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        if poller.poll(max(0, int((work_deadline - time.monotonic()) * 1000))):
+            waited, status = os.waitpid(pid, os.WNOHANG)
+            return waited == pid and status == 0 and time.monotonic() < deadline
+        signal_bound(fd, identity, scope, signal.SIGKILL, deadline)
+        poller.poll(max(0, int((deadline - time.monotonic()) * 1000)))
+        os.waitpid(pid, os.WNOHANG)
+        return False
+    finally:
+        os.close(fd)
+
+
+===== FILE derive_chain_s2ef.py (sha256 b102522e64acd0b4f4b64aac4031ab2dd902f3adc14f5277d9da6493cd5055ec) =====
+# -*- coding: utf-8 -*-
+"""Derive chain s2ef (batch-E launch fix; package 2f) from the frozen chain s2ec (P2E_FROZEN_SHAS_20261116.txt) by
+asserted replacements. PACKAGE2F_LAUNCH_FIX_DESIGN_V3.md section 2 (design PASS CODEX_REVIEW_ATTEMPT42).
+- remote v18f (from remote v18): batch_controls exempts task_spec.json plus EXTRA_CONTROLS; launch() raises
+  PreWriteRefusal for any failure before base.write_files is entered (flag entered_write); run() maps a
+  PreWriteRefusal, and the transport-window check of a launch, to LAUNCH_REFUSED (exit 2) with the preflight
+  never-started proof when preflight_nonstart gives one;
+- common v26f: P2F on the path; CHAIN_FILES names the f files plus P2F/attempt_ledger_v2f.py and
+  P2F/finish_proven_withdraw_v1.py; new ledger_v2f_for and proven_withdraw (shared by gate v26f and the finisher);
+- gate v26f: record-result of a LAUNCH_REFUSED launch with a validated proof, ledger_launch_registered true and
+  transport_started true queues ("proven_withdraw", ...); ledger_step hands it to common.proven_withdraw;
+- runner v26f, accept v17f, accept_evidence v2f, executor v16f (EXECUTION_V16F), bindings v2f: name swaps only;
+- supervisor v17: byte-identical copy (it imports a4_action_remote_v7 from the bundle, never remote v18).
+Chain s2ec stays frozen.
+usage: python -I -B derive_chain_s2ef.py <CHAIN_S2EC folder> <CHAIN_S2EF folder (new)>
+"""
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+SRC = {
+    "a4_action_common_v26c.py": "392c36903738c2749248aad89cdbfe2975da5056d5a8f4ea230fd5a7fc9100b1",
+    "a4_action_gate_v26c.py": "a2f63768cfd22490ec49284b433e8f47a75a35c53dd9316df35ca60d8b9a3a74",
+    "a4_action_runner_v26c.py": "616a709e4699237981e72eb4ba1bfdbbf34e4668b89ad6d1e2cb5ec975ead712",
+    "a4_detached_accept_v17c.py": "a6eeefca8bf14233eb3d41433acbaf1581f3cba79db4ea1a32d07c50cc9d16ed",
+    "accept_evidence_v2c.py": "104fd385688d74faf9c17f9518e4c7cbf56b17e3798e0dc9c4620568eea06c7c",
+    "execute_delegated_action_v16c.py": "b39aeaaef349b9afafc4bcad4cd279abd8bf2fd45d2ef8398842b001856c0c9e",
+    "bindings_s2_v2c.py": "46f6ea8c5675b12aded869871924c02db7d26d8f9138110b694c3fe213bd89bb",
+    "a4_detached_remote_v18.py": "a0f8f2344a75301a25886250714a39c22bda8e9ae0bd05a7e7c696ff6df96c71",
+}
+COPIES = {"a4_detached_supervisor_v17.py": "9246cd36ef08db501fa67869c94882bc5f9ec11d32d2a7d4b77d163af4cc3b9c"}
+RENAME = {"a4_action_common_v26c": "a4_action_common_v26f", "a4_action_gate_v26c": "a4_action_gate_v26f",
+          "a4_action_runner_v26c": "a4_action_runner_v26f", "a4_detached_accept_v17c": "a4_detached_accept_v17f",
+          "accept_evidence_v2c": "accept_evidence_v2f", "execute_delegated_action_v16c": "execute_delegated_action_v16f",
+          "bindings_s2_v2c": "bindings_s2_v2f", "EXECUTION_V16C": "EXECUTION_V16F",
+          "a4_detached_remote_v18": "a4_detached_remote_v18f"}
+# expected token counts in each file's code body (after its module docstring), from the frozen bytes
+COUNTS = {
+    "a4_action_common_v26c.py": {"a4_action_common_v26c": 1, "a4_action_gate_v26c": 1, "a4_action_runner_v26c": 1,
+                                 "a4_detached_accept_v17c": 1, "accept_evidence_v2c": 1,
+                                 "execute_delegated_action_v16c": 1, "a4_detached_remote_v18": 1},
+    "a4_action_gate_v26c.py": {"a4_action_common_v26c": 1, "a4_action_runner_v26c": 2, "a4_detached_accept_v17c": 1,
+                               "accept_evidence_v2c": 1},
+    "a4_action_runner_v26c.py": {"a4_action_common_v26c": 1, "a4_detached_accept_v17c": 1, "accept_evidence_v2c": 1,
+                                 "a4_detached_remote_v18": 2},
+    "a4_detached_accept_v17c.py": {"a4_action_common_v26c": 1, "a4_detached_remote_v18": 1},
+    "accept_evidence_v2c.py": {"a4_action_common_v26c": 1, "a4_detached_remote_v18": 1},
+    "execute_delegated_action_v16c.py": {"a4_action_common_v26c": 1, "a4_action_gate_v26c": 1,
+                                         "a4_action_runner_v26c": 1, "EXECUTION_V16C": 1},
+    "bindings_s2_v2c.py": {"a4_action_common_v26c": 1},
+    "a4_detached_remote_v18.py": {},
+}
+OUTNAME = {name: RENAME[name[:-3]] + ".py" for name in SRC}
+HEADER = ('{new} (chain s2ef: batch-E launch fix; package 2f, 2026-11-16; PACKAGE2F_LAUNCH_FIX_DESIGN_V3.md section 2, '
+          'design PASS CODEX_REVIEW_ATTEMPT42).\nDerived from the frozen {old} ({sha8}..., chain s2ec, frozen) by '
+          'P2F_BUILD_PARTS/derive_chain_s2ef.py.\nChanges: {what}\nPredecessor text follows.\n\n')
+WHAT_SWAP = ("chain s2ef names in the code body (common/gate/runner v26f, accept v17f, accept_evidence_v2f, executor "
+             "v16f, bindings_s2_v2f, remote v18f); supervisor v17 unchanged (byte-identical copy beside this file); "
+             "nothing else.")
+
+WHAT = {
+    "a4_detached_remote_v18.py": (
+        "batch_controls exempts task_spec.json plus a new EXTRA_CONTROLS constant (gates.json, q_lock.json, "
+        "joint_identity_decision.json, continuation.json; equal to common's; design V3 2.1); launch() raises PreWriteRefusal for any "
+        "failure before base.write_files is entered (flag entered_write set immediately before the call; a failure "
+        "after it keeps LAUNCH_UNKNOWN); run() maps a PreWriteRefusal and, for a launch, the transport-window check to "
+        "LAUNCH_REFUSED (exit 2) with the existing preflight never-started proof (phase PIDFD_PREFLIGHT) when "
+        "preflight_nonstart gives one (none when it fails or the root exists); readbacks unchanged; nothing else."),
+    "a4_action_common_v26c.py": (
+        "P2F on the path; CHAIN_FILES names the f files plus P2F/attempt_ledger_v2f.py and "
+        "P2F/finish_proven_withdraw_v1.py; new ledger_v2f_for and proven_withdraw (design V3 2.2 / 3A.3, shared by "
+        "gate v26f record-result and finish_proven_withdraw_v1); " + WHAT_SWAP),
+    "a4_action_gate_v26c.py": (
+        "record-result of a task-launch with status LAUNCH_REFUSED, a validated never_started proof, "
+        "ledger_launch_registered true and transport_started true also queues (\"proven_withdraw\", plan, summary_pin, "
+        "proof); ledger_step hands it to common.proven_withdraw (occupancy release unchanged: the proof alone; design "
+        "V3 2.2); " + WHAT_SWAP),
+}
+
+COMMON_FUNCS = '''
+
+def ledger_v2f_for(spec, requests, ledger_root=None):
+    """v26f: the ledger_for ledger through attempt_ledger_v2f (the same on-disk format; adds the proof writer)."""
+    import attempt_ledger_v2f as LF
+    led = ledger_for(spec, requests, ledger_root)
+    return LF.Ledger(led.root, led.plan_schema, led.plan_sha256, led.segment, led.attention, led.q_lock_sha256)
+
+
+def proven_withdraw(launch_plan, name, action_record_sha256, proof, ledger_root=None):
+    """v26f (design V3 2.2 / 3A.3): withdraw this launch's still-pending ledger launches on proof of non-start.
+    Shared by gate v26f record-result (action record = the launch SUMMARY SHA, proof = the accepted remote proof),
+    finish_proven_withdraw_v1 (the same, after a reported gate stop) and recover_nonstart_v1 (action record = the
+    recovery record SHA, proof = its pin). Every row is classified before anything is written:
+    - pending with this launch's attempt id and launch entry -> withdrawn now;
+    - no pending launch, last transition launch_withdrawn with this attempt id, this entry and this action record
+      SHA -> already done (only for this same recorded result);
+    - anything else refuses (another attempt or entry pending, a withdrawal pinning another record, the attempt id
+      already in the history)."""
+    require(valid_sha(action_record_sha256), "action record SHA malformed")
+    spec, requests, _ = task_config(launch_plan)
+    led = ledger_v2f_for(spec, requests, ledger_root)
+    rulings = plan_rulings(launch_plan)
+    todo, done = [], []
+    for run in spec["runs"]:
+        rid = run["run_id"]
+        row, row_rulings, attempt = batch_row(rid, requests), rulings.get(rid), requests[rid]["attempt_id"]
+        history, pending, _ = led.state(row, row_rulings)
+        require(all(a["attempt_id"] != attempt for a in history["attempts"]),
+                "run %s: the attempt id is already in the history" % rid)
+        if pending is not None:
+            require(pending["attempt_id"] == attempt and pending["launch_entry"] == name,
+                    "run %s: a launch of another attempt or entry is pending" % rid)
+            todo.append((rid, row, attempt, row_rulings))
+        else:
+            last = led.last_transition(row, row_rulings)
+            require(last["event"] == "launch_withdrawn" and last["attempt_id"] == attempt
+                    and last["action_entry"] == name and last["action_record_sha256"] == action_record_sha256,
+                    "run %s: neither pending for this launch nor withdrawn by this recorded result" % rid)
+            done.append(rid)
+    withdrawn = []
+    for rid, row, attempt, row_rulings in todo:
+        led.launch_withdrawn_on_proof(row, attempt, name, action_record_sha256, proof, row_rulings)
+        withdrawn.append(rid)
+    return {"withdrawn": withdrawn, "already_done": done}
+'''
+
+REMOTE_EDITS = [
+    ('MAX_RUNS = 23\n',
+     'MAX_RUNS = 23\n'
+     'EXTRA_CONTROLS = frozenset({"gates.json", "q_lock.json", "joint_identity_decision.json", "continuation.json"})'
+     '  # v18f: equal to common v26f EXTRA_CONTROLS (asserted by p2frem T1)\n'),
+    ('def batch_controls(files):\n    names = set(files) - {"task_spec.json", "continuation.json"}\n',
+     'class PreWriteRefusal(ValueError):\n'
+     '    """v18f: a launch check failed before base.write_files was entered (nothing written, no process started)."""\n'
+     '\n\n'
+     'def batch_controls(files):\n'
+     '    names = set(files) - ({"task_spec.json"} | EXTRA_CONTROLS)  # v18f: every batch-E extra control\n'),
+    ('def launch(config, origin, deadline):\n    proc.require(config["stage"] == BATCH,\n',
+     'def launch(config, origin, deadline):\n'
+     '    """v18f: any failure before base.write_files is entered becomes a PreWriteRefusal; later failures propagate."""\n'
+     '    progress = {"entered_write": False}\n'
+     '    try:\n'
+     '        return _launch(config, origin, deadline, progress)\n'
+     '    except PreWriteRefusal:\n'
+     '        raise\n'
+     '    except (OSError, ValueError, KeyError, TypeError) as exc:\n'
+     '        if progress["entered_write"]:\n'
+     '            raise\n'
+     '        raise PreWriteRefusal(str(exc) or type(exc).__name__) from exc\n'
+     '\n\n'
+     'def _launch(config, origin, deadline, progress):\n    proc.require(config["stage"] == BATCH,\n'),
+    ('    proc.before(deadline)\n    base.write_files(root, files, config["files"])\n',
+     '    proc.before(deadline)\n    progress["entered_write"] = True  # v18f: from here on a failure is LAUNCH_UNKNOWN\n'
+     '    base.write_files(root, files, config["files"])\n'),
+    ('    remaining = (instant(config["cutoff"]) - now()).total_seconds()\n'
+     '    proc.require(remaining > config["transport_seconds"], "transport authorization window insufficient")\n',
+     '    remaining = (instant(config["cutoff"]) - now()).total_seconds()\n'
+     '    window_ok = remaining > config["transport_seconds"]\n'
+     '    if config["action"] != "task-launch":  # v18f: a launch refuses this inside the proven refusal path\n'
+     '        proc.require(window_ok, "transport authorization window insufficient")\n'),
+    ('        try:\n            proc.supported()\n        except (OSError, ValueError) as exc:\n',
+     '        try:\n            proc.supported()\n'
+     '            proc.require(window_ok, "transport authorization window insufficient")  # v18f\n'
+     '        except (OSError, ValueError) as exc:\n'),
+    ('            response.update(launch(config, origin, deadline))\n',
+     '            try:\n'
+     '                response.update(launch(config, origin, deadline))\n'
+     '            except PreWriteRefusal as exc:  # v18f: refused before any write; the proof as in the preflight branch\n'
+     '                response.update(outcome="LAUNCH_REFUSED", error=(str(exc) or type(exc).__name__)[:4096])\n'
+     '                exit_code = 2\n'
+     '                try:\n'
+     '                    proof = preflight_nonstart(config["target"], deadline)\n'
+     '                except (OSError, ValueError, KeyError, TypeError):\n'
+     '                    proof = None\n'
+     '                if proof is not None:\n'
+     '                    response["never_started"] = proof\n'),
+]
+
+GATE_EDITS = [
+    ('                entry["result_summary_sha256"] = summary_pin["sha256"]\n',
+     '                entry["result_summary_sha256"] = summary_pin["sha256"]\n'
+     '                if (plan["action"] == "task-launch" and status == "LAUNCH_REFUSED"\n'
+     '                        and evidence.get("launch_result", {}).get("never_started") is not None\n'
+     '                        and summary.get("ledger_launch_registered") is True\n'
+     '                        and summary.get("transport_started") is True):  # v26f: ledger withdrawal on the proof\n'
+     '                    after.append(("proven_withdraw", plan, summary_pin, evidence["launch_result"]["never_started"]))\n'),
+    ('    if kind == "stage1":\n',
+     '    if kind == "proven_withdraw":  # v26f (design V3 2.2): a stop here is finished by finish_proven_withdraw_v1\n'
+     '        _, launch_plan, summary_pin, proof = step\n'
+     '        c.proven_withdraw(launch_plan, name, summary_pin["sha256"], proof, ledger_root)\n'
+     '        return\n'
+     '    if kind == "stage1":\n'),
+]
+
+COMMON_EDITS = [
+    ('P2E = STEP2 / "P2E"  # v26c\n', 'P2E = STEP2 / "P2E"  # v26c\nP2F = STEP2 / "P2F"  # v26f\n'),
+    ('sys.path[:0] = [str(HERE), str(P2E), str(P2B), str(STEP2), str(SITE241), str(P1), str(DIAG)]',
+     'sys.path[:0] = [str(HERE), str(P2F), str(P2E), str(P2B), str(STEP2), str(SITE241), str(P1), str(DIAG)]'),
+    ('"attempt_ledger_v2.py": P2B, ',
+     '"attempt_ledger_v2.py": P2B, "attempt_ledger_v2f.py": P2F, "finish_proven_withdraw_v1.py": P2F, '),
+]
+
+
+def main():
+    src_dir, out_dir = Path(sys.argv[1]), Path(sys.argv[2])
+    assert not out_dir.exists(), "the output folder exists already"
+
+    def load(name, expected):
+        raw = (src_dir / name).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == expected, "not the frozen " + name
+        assert b"\r" not in raw
+        return raw
+
+    def split_doc(text):
+        start = text.index('"""')
+        end = text.index('"""', start + 3) + 3
+        return text[:start], text[start:end], text[end:]
+
+    def token_swap(body, name):
+        for old, n in COUNTS[name].items():
+            pattern = re.compile(r"\b" + re.escape(old) + r"(?![0-9A-Za-z])")
+            found = len(pattern.findall(body))
+            assert found == n, (name, old, found, n)
+            body = pattern.sub(RENAME[old], body)
+        for old in RENAME:
+            if old not in COUNTS[name]:
+                assert not re.search(r"\b" + re.escape(old) + r"(?![0-9A-Za-z])", body), (name, old)
+        return body
+
+    def swap(text, old, new):
+        assert text.count(old) == 1, (text.count(old), old[:90])
+        return text.replace(old, new)
+
+    files = {}
+    for name, expected in SRC.items():
+        text = load(name, expected).decode("utf-8")
+        pre, doc, body = split_doc(text)
+        body = token_swap(body, name)
+        if name == "a4_detached_remote_v18.py":
+            for old, new in REMOTE_EDITS:
+                body = swap(body, old, new)
+        elif name == "a4_action_gate_v26c.py":
+            for old, new in GATE_EDITS:
+                body = swap(body, old, new)
+        elif name == "a4_action_common_v26c.py":
+            for old, new in COMMON_EDITS:
+                body = swap(body, old, new)
+            body = swap(body, "    return led\n\n\n# ---", "    return led\n" + COMMON_FUNCS + "\n\n# ---")
+        header = HEADER.format(new=OUTNAME[name][:-3], old=name[:-3], sha8=expected[:8], what=WHAT.get(name, WHAT_SWAP))
+        assert doc.startswith('"""')
+        files[OUTNAME[name]] = (pre + '"""' + header + doc[3:] + body).encode("utf-8")
+
+    out_dir.mkdir()
+    for name, raw in files.items():
+        (out_dir / name).write_bytes(raw)
+    for name, expected in COPIES.items():
+        raw = load(name, expected)
+        (out_dir / name).write_bytes(raw)
+        assert hashlib.sha256((out_dir / name).read_bytes()).hexdigest() == expected, "copy differs: " + name
+    for name in sorted(list(files) + list(COPIES)):
+        print(name, hashlib.sha256((out_dir / name).read_bytes()).hexdigest())
+
+
+if __name__ == "__main__":
+    main()
+
+
+Check for:
+1. Does the code correctly implement the method described in the proposal?
+2. Are all hyperparameters from the plan reflected in the code?
+3. Are there logic bugs: wrong loss, wrong data split, missing eval, leakage, metric mismatch?
+4. Is the evaluation metric computed against ground truth, not another model's output?
+5. Are seeds, result paths, logging, and failure handling sufficient for reproducible experiments?
+
+Output:
+- BLOCKING issues that must be fixed before deployment
+- NON-BLOCKING issues that can wait
+- Suggested patches or checks
+
+=== SCOPE LIMITS (these bound what you PROPOSE, never what you look for) ===
+Report anything that is actually wrong here — including a rare-looking case, if
+this repo actually produces it. Then keep the fix in scope:
+1. This is a RESEARCH-WORKFLOW tool, not a security paper. Verification is
+   welcome; over-defense is not. Assume a cooperating operator on their own
+   machine — a malicious local user is NOT in the threat model.
+2. Do NOT propose SHA / hash / content-fingerprint / digest-binding schemes.
+   Reporting a real defect in hashing code that already exists is fine.
+3. NO speculative machinery: do not add feature flags, migration frameworks,
+   compat layers, wrappers, pins, or similar mechanisms unless evidence shows
+   a current repo defect they fix or an explicit existing invariant they must
+   preserve. "Load-bearing", "compatibility", and "not scaffolding" are labels,
+   not evidence. Point to the failing path/artifact or invariant, and check the
+   proposal's factual premises, such as whether a named package version exists.
+4. NO corner-case obsession: exotic encodings, symlink races, RTL text and
+   millisecond races are out of scope unless you can show the case arises here.
+5. Where a rubric or checklist is genuinely needed, do not over-mechanize
+   judgement. A clear sentence a human reads beats a scored table nobody
+   maintains.
+Exception: code that runs remote commands, starts a network service, or installs
+an MCP server runs on the user's machine with their credentials — trust-boundary
+findings there are in scope and the default is strict.
+Say plainly when something is correct. Do not manufacture findings.
+
+Context added by the requester (output format and the user's rules only; the checks above are unchanged):
+DESIGN REVIEW round 1 of package 2i (Part B of package 2h): the watchdog receipt budget before the next batch launch. Plan slot: the b2 incident record (section 5/6: the 1 s budget is a plausible cause; resolution by the 2h local recovery) and your ATTEMPT50 response whose NB4 deferred the budget to a separate round. Method slot: design V1 - supervisor v17i with RECEIPT_SECONDS = 120 (still bounded by hard - 0.5) as the only functional change; a derived chain s2ei by asserted name swaps from frozen chain s2ef (common/gate/runner/accept/accept_evidence/bindings/remote) and executor v16i from the frozen v16g; chain s2ef stays frozen for b2; the remote .pending readback fallback recommended for deferral; tests: a 241 unit test with an injected writer delay (v17 fails like b2, v17i succeeds, hard - 0.5 cap, stall kill), a derivation diff check, the 2f detached server suites through chain s2ei, and a local walk. Implementation slot: the frozen supervisor v17 (write_watchdog lines 484-489; callers 454 and 481), a4_detached_process_v3 (bounded_receipt 301-327, atomic_file 289-299, times 38-47), and the 2f chain derivation script as the template. On disk (read-only): CHAIN_S2EF (common v26f name sites 132, 232-233, 968-969; runner v26f 58; accept v17f 84; remote v18f 76, 301), execute_delegated_action_v16g.py, P2G_BUILD_PARTS/derive_executor_v16g.py. Judge: whether the budget change is correct and sufficient for the observed failure mode; whether the near-hard path and the readback/acceptor invariants are unaffected; whether the derived-chain scope is right (and nothing missing, e.g. other name sites); whether deferring the readback fallback is acceptable; whether the tests are sufficient; anything blocking implementation. Design approval only.
+Begin your answer with exactly one line:
+VERDICT: PASS or VERDICT: BLOCK

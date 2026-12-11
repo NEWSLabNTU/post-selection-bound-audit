@@ -1,0 +1,36 @@
+# Amendment v6.1: U by a complete-schedule doubling test — review spec, round 2 (2026-11-13)
+
+中文摘要：
+- 第 1 轮（CODEX_REVIEW_ATTEMPT6）BLOCK，2 项阻断，本版逐项修正：①6 条 38,400 步 run 改为单独批准的"U 前校准批次"，不是 E、不是 E 证据；明确允许其被接受的证据作为 U 规则输入；E 与 Q-a/Q-b 在选定的 U 下进行；校准产物不替代 E 行或正式产物。②g、G 只经第 5 条公式进入判定；最低点步数与两臂差值只报告。
+- 同时吸收非阻断意见：门槛语义按诊断实现精确写出（不沿用 E 的"含 U/5"写法）；配对的前提与 β1 轨迹；失败分类保留 DD5 的区分；暴露声明不把开关当独立审计；"满足声明准则"不等于"证明训练充分"。自查另补一条：v5 §5.3"U 只由交接产生"在本修订下的改法。
+- 修订条目已在 AMENDMENT_REQUEST.md 原位改为 v6.1（第 1 轮原文保留在摘录 V1 与复审输入中）。
+
+## 1. Round-1 findings and changes
+| Round-1 item | Change in v6.1 |
+|---|---|
+| B1: calibration inside the E roster conflicts with "U approved before E" (DD5 D3) and "E products never enter U" (FG5 §2.1); a 38,400 run is not E-compatible if U = 19,200 | New section "U 前校准批次": a separately approved pre-U calibration batch, not E and not E evidence; may reuse the step-2 execution infrastructure; judged only by this amendment's rules; explicit exception allowing its accepted evidence as input to this U rule only; products are calibration-only (no training product, no formal LR selection, no B scoring, never replaces E rows or formal runs); E starts only after U is approved; all E runs (Q stage 1 at 1e-3, the Q-a/Q-b lock) run at the selected U; if U = 19,200 the 38,400 runs are not E evidence. |
+| B2: item 8 "g, G reported, never used" contradicts item 5 | Item 5 now states that g and G enter the decision only through its fixed formula; item 8 lists reporting-only quantities (update of each minimum, between-head V0 differences, other diagnostics) and notes that g, G are also reported. |
+| NB2: outcome wording | Item 5 adds: U = 19,200 means the declared criterion is met, not that training is sufficient throughout the grid; a median below 1 % does not bound every seed. |
+| NB3: pairing prerequisites, beta1 | Item 3: paired runs differ in the OneCycle LR and beta1 (momentum) trajectory and GPU non-determinism; the batch review checks D0 role bytes, codec-1, model configuration, training numerics and relevant software per pair; differences are disclosed; pairing reduces noise and is not a validity condition. |
+| NB4: alarm semantics | Item 6 spells out the diagnostic gate function (formal_s6_diag_record_v1, alarm_after=3,840) scaled to 38,400: both points of the pair strictly after 7,680 (first point at 9,600 at the earliest), both strictly above 3× the lowest scheduled V0 before the pair (step 0 excluded); the E gate's inclusive U/5 reading is not used. |
+| NB5: failure classes | Item 7 keeps DD5's distinct handling: accepted numeric or gate failure → stop, no U (stability finding); evidenced infrastructure failure → one registered retry (the OOM evidence definition must be settled by the user before the batch); NOT_STARTED → requeue under approval, neither failure nor retry; time limit, configuration, missing/incomplete evidence after one reread, UNKNOWN, transport and other OTHER → stop and report, never labelled numerical instability. |
+| NB6: exposure statement | "Per the project's execution records B and the test split have not been read; formal_test_unlock remains false; the flag is not an independent audit." |
+| Self-check | New line: amendment v5 §5.3 ("U only from the handoff") becomes: the H arm still only through the handoff and compute_u_v3's reviewed paths; the 2H arm from this calibration batch's accepted evidence; U computed by the new U tool; compute_u_v2 output stays a reference record. |
+
+## 2. The rule (v6.1, as in AMENDMENT_REQUEST.md)
+1. U_max = 38,400 (user budget). Selectable U: 19,200 or 38,400.
+2. H arm (reused): the six accepted Q diagnostic attempts — qraw1001 (original batch on 243, v5.4 certified completion), qraw1002 (a4_dr_qraw1002_k2), qraw1003, qout1001, qout1002, qout1003 (241 reruns), each a complete 19,200-update schedule. The registered A4 reuse is extended from seed 1001 to seeds 1002 and 1003 for this rule only.
+3. 2H arm (six runs of the pre-U calibration batch): candidate Q (QK RMS in the 6 main encoder self-attention layers), q=full, codec-1, D0 train / V0 eval, OneCycleLR max_lr 3e-4 (other parameters PyTorch defaults), total_steps 38,400 from initialization (no resume), V0 every 1,920 (20 evaluations) plus step 0, heads raw_waypoint and output_only_frozen_D, seeds 1001/1002/1003 with the same seed streams as the H arm. Pairing as in section 1 (NB3).
+4. Metric m: the lowest V0 ADE over the 20 scheduled evaluations (step 0 excluded); earliest on ties (affects only the reported update).
+5. Decision (g and G enter only through this formula): g_hs = (m_hs(19,200) − m_hs(38,400)) / m_hs(19,200); G_h = median over the three seeds. U = 19,200 iff G_raw < 0.01 and G_out < 0.01 (strict); otherwise U = 38,400, labelled "U_max; plateau not demonstrated". Negative g enters unchanged. Any m(19,200) = 0: stop and report. Wording: U = 19,200 means only that the declared criterion is met.
+6. Gates of each 2H run: numerical — complete 38,400 updates; loss, predictions, gradients, parameters and Adam state finite; zero clearing; zero FP32-overflow fallback. Learning — the 20 scheduled points form a complete, ordered, finite grid; median of the last five scheduled points below the step-0 V0; degradation alarm (fail) if two adjacent scheduled points are both strictly after update 7,680 and both strictly above 3× the lowest scheduled V0 before the pair (step 0 excluded). Same semantics as the diagnostic gate function with alarm_after=3,840, scaled.
+7. Failures: see section 1 (NB5).
+8. Reporting only: the update of each minimum; the between-head V0 differences at both lengths; other diagnostics (g and G are reported too, but enter only through item 5).
+9. The decision may not depend on: the head difference or its sign; which head binds; any reduced-q or B result; seed subsets or alternative checkpoints; result-motivated retries; any change of threshold or U_max after 2H results are read.
+10. Disclosure: the original rule, its official output and why it failed; the structural reason; everything seen at decision time (all 18 B/L/Q diagnostic V0 curves, incl. output_only below raw for all three Q seeds at 19,200; diagnostic candidate "B" is not confirmatory split B); the A4 reuse extension; the cross-site H arm; calibration only at q=full and 3e-4; the U_max label if it applies.
+
+## 3. Pre-U calibration batch and E (section 1, B1) — summary
+Separately approved; not E; reuses step-2 infrastructure; judged only by this amendment; accepted evidence explicitly allowed as input to this U rule only; products calibration-only; E (incl. the Q-a/Q-b lock) at the selected U after U approval; serial; about 22 GPU-hours; OOM evidence definition settled before the batch.
+
+## 4. Tools and unchanged
+New U tool (separate review): H arm via compute_u_v3's reviewed paths, 2H arm from the calibration batch's accepted evidence, items 4-6 computed deterministically; U approval check gets a matching path; the E plan cites its output; updates_U text and the final U go into the step-2 preregistration write, confirmed once by the user. Unchanged: contract, hypotheses, data roles, test split and B access, one U for all arms, all other E and grid rules, the retry rule; the four pending user matters. Method approval authorizes no training and does not replace scale confirmation or execution approvals.

@@ -1,0 +1,14 @@
+# CL770 Stage 1 preflight plan
+
+The current approval authorizes the 241 read-only preflight, exact payload landing and two generated inputs branches. The preflight precedes any remote write.
+
+| Property | Observation | Expected and governing source | Positive and refusal |
+|---|---|---|---|
+| Interpreter and isolation | GPU readout first, SSH timing, host and UID, canonical existing interpreter, isolated CPU imports, readonly environment and named projection, private PID/mount/network/IPC and device view, available scratch, exact case-root status | Current dispatch §§0–2, the locked target script and C03 plan. The four packages load from their bound origins with CUDA hidden, read-only projection works, free scratch is at least 536870912 bytes, and both exact case roots are absent. | Canonical system interpreter and all four packages in both views, then PASS. One missing package or nonprivate projection refuses stage progression. |
+| Two recipes and package source | Per-file SHA before local send, remote readback, per-case generated manifest and equal recipe SHA | C04 72-file manifest and C02 independent review. | Matching scope and bytes for both branches. One changed source byte or recipe refuses acceptance. |
+| Numeric input generation | Actual process rc and original streams, recorded window and recording counts, two native F3 gates and three native B3 comparisons per branch | C02/C03 and locked generator. Forty windows and recordings, both generated CL149 F3 results and the three original comparisons passed. | All observed counts and statuses match. One missing comparison or failing gate refuses acceptance. |
+| Stage limit | Successful run set consists of the read-only probe, two new roots and two foreground generate invocations with scoped readback | Current dispatch. | Stop after generation and readback. A site operation, initialized campaign or consumed purpose refuses this stage. |
+
+Historical context used to choose the read-only candidate is the exact prior CL770 CPU lock and SSH record 5129. It reports system Python /usr/bin/python3.10 and h5py missing at that time. The other recorded interpreter resolves beneath /mnt/evo. That path is outside the current read scope and the locked launcher's canonical-prefix admission. The new probe does not access it. It tests the in-scope system interpreter anew. No optional package installation, aliasing, or substitution is part of the preflight.
+
+The script and this plan are hashed before dispatch. Invoke the existing wrapper as a single foreground call with an SSH upper bound of 90 seconds. Save its original numbered request, output, and metadata. The wrapper's own exit is not the SSH exit. Compare the SSH receipt's rc and digests to the exact script and outputs before deciding whether to proceed. A nonpass, timeout or uncertain return stops this stage without a repeat or scratch creation.

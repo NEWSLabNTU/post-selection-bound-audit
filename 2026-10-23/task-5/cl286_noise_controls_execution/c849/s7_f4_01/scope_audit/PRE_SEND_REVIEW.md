@@ -1,0 +1,21 @@
+# S6 and S7 preparation scope
+
+The four identified rollout files are indexed in scan_calls.py. The snapshot in presend_01 includes 74 HQ calls, 57 remote-preparation calls, 39 main-witness calls and 63 comparison calls. Counts are tool invocations, including collaboration and local editing. Full arguments, operand expressions, tool response line locations and digests are preserved in each JSON. shell_index.txt is a convenience excerpt; read the full arguments when a shell string is dynamically assembled or truncated.
+
+## Dispositions
+
+| Branch and call | What happened | Handling |
+|---|---|---|
+| HQ S6, 10866 | Desktop control ran locally. The expected protected-file open was denied by the audit hook before filesystem access. The synthetic journal's malformed headings then caused the unexpected parser failure. The display command returned zero after Python had failed. | Original stdout, cause and stop report retained. S7 alone authorizes the new baseline and distinct recording of Python's exit status. |
+| HQ S7, 11082 | A valid scoped read of producer_consumer_control.py was followed by an absent path lookup for S7/payload_draft/PLAN.json with errors silenced. The shell return was 1. | No bytes from the second lookup were used. The actual plan and package have explicit paths. |
+| Remote-preparation S6 | A PowerShell placeholder was parsed as another positional argument. A separate rg call parsed -ErrorAction as an encoding option. | The two scoped corrections, original commands and captured errors are preserved in S6/read_correction and read_correction2. The first retained error is only its surviving last line. Neither lookup invoked a remote process. |
+| Remote-preparation S6 | A read looked for p14_small_native_cl562.py one directory too deep; a listing looked for checker_draft before it existed. | No missing path supplied evidence. The named driver in c827_go and later published files have independent identities. |
+| Comparison S6, calls 1495 and 1648 | The wrong location of check_case.py returned no file. A template edit expected an absent substring and aborted the generator before its output write. | The corrected source path was used. The unused substitution was removed; the later generated draft is distinct from an executed candidate. The original outputs are rollout lines 1498 and 1650. |
+| Main-witness S6, 1284 | The first two source reads succeeded. A scoped rg query against f4_witness.py found no matching main-witness symbol and returned 1. | The query yielded no evidence. The witness was traced to named f4_main_auth.py and f4_main_driver.py. |
+| Main-witness S7, audit readback | An audit display selected output line numbers 1498 and 1650 as if they were call keys. Two empty row selections produced PowerShell null-method diagnostics. | A read-only display over the same table selected the exact enclosing call ranges, showing call/output pairs 1495/1498 and 1648/1650. This display concerned provenance only. |
+
+## Boundary
+
+Local candidate/source reads, synthetic desktop controls, fixture and script generation, bundle assembly, SHA checks, status messaging and scans of the four specified rollout files are present. Literal SSH commands, remote roots, forbidden path names, and the upload payload appear in source text. The pre-send shell index shows no direct SSH/SCP invocation. Its named Python executions were checked by entry point: step-0/inventory scripts, desktop evidence, local driver generation, local payload assembly, a report gate, or local provenance tooling. build_payload wrote an uploader and a bundle on the PC. Command strings in that uploader do not show that it ran. The predeclared desktop guard negative attempted the protected name and received the expected denial; the evidence does not show that any protected bytes were read. Case preparation and comparisons against real labels were not observed.
+
+scope_audit/presend_01 covers only its saved cutoffs (see coverage.json). Tool-call records are not machine-wide filesystem or network traces. Parameterized source reads and embedded programs are retained in full; the index by itself does not certify an unobserved underlying library call. Run scan_calls.py with a fresh snapshot name at delivery to record later calls and attach their dispositions.

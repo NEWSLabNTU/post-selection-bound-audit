@@ -1,0 +1,7 @@
+# Push 47 (2026-11-18, UTC+08:00): draft v0.7 of addendum 04 to the WOMD registration; specification v0.2 for porting the one-forward arms (CL298) and its dispatch
+
+All times are local (UTC+08:00) on 2026-11-18.
+
+- `cl265_womd_addendum04/WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_7.md` (23:45) is a draft, not frozen. It revises v0.6 (push 46, commit 40a59aedfcdab6ee9149077d2c4db7008fa777d5, 23:34:28) after a third independent review (11 findings, 5 must-fix, four of them in the draft; listed below by hash). No arm, endpoint or state criterion is changed; the changes concern small cells, undefined bootstrap draws, a wrong cross-reference in the scoring of one forecast, and keeping points when bands are missing. No WOMD evaluation label has been read.
+- `cl303_codex_review_addendum04_v0_6/RULINGS_BY_REVIEWER_ON_CODEX_REVIEW_ADDENDUM04_v0_6.md`: the reviewer's handling of that review. The draft will next be reviewed together with the three execution specifications it names, before freezing.
+- `cl298_womd_one_forward_port/`: specification v0.2 (written by Codex after an independent review of v0.1), its brief, bound-file list, change table and notes, and the reviewer's dispatch (23:50). The task ports the one-forward arms to the WOMD data layout, back-tests them once against delivered nuPlan development-set results, and runs them on WOMD with stand-in truth. It reads no WOMD evaluation label. It is dispatched only after this push.

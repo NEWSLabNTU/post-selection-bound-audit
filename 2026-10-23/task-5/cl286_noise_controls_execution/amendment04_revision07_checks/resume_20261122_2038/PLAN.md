@@ -1,0 +1,9 @@
+CL507 resume plan, fixed before running checks. Authority: PROMPT_CL286_REV07_RESUME.md, SHA f25367f042fa15767fc4c1f630a0b672890fd899c3f297e62daa83b44bb2e348.
+
+Use the existing final run and documented ATTACH command only. Read deadline from STATUS_READONLY_FACTS_20261122.json and compare it to the actual receipt. First server command is nvidia-smi. All server helpers use nice19/BE7 and Python -B. No workload code changes, no deleted or overwritten existing files. Newly staged helper files live under root03/engineering_rev07/resume_20261122_2038; they are part of the permitted rehearsal directory.
+
+Precheck compares both package manifests and all 14 members, freeze/bindings/config/adapter identities, the original launch identity, current live PID/start/session/boot, a-h evidence digests, one unchanged receipt and no ack, and the deadline. Only then run the unchanged documented start_controller.py ATTACH helper with a new local job label. A mismatch stops; all original command outputs are retained. Later checks are prepared as separate new scripts before use, with exact scope declared there.
+
+run_recorded.py saves all local check-script SHA values before/after execution, stdout/stderr/exit in records. Each command within the precheck also has a distinct original output file. Existing scripts and prior delivered evidence are read, never edited. Final collection and audit must use saved remote script files, not python -c or inline checking.
+
+After completion: one durable receipt/ack reconciliation, full retained syscall audit, formal-log SHA and real pending emptiness, unchanged scope/function digest proof, then final report including real-mode waits and controller-loss detection proposal. Scan this chat's complete tool calls since the previous delivery; retain the raw matched calls and actual scan range. Stop after report delivery; no freeze/deployment/truth access.

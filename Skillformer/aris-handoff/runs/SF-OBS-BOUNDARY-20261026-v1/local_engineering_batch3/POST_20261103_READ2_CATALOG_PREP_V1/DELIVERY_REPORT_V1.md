@@ -1,0 +1,13 @@
+# 第4项：读取二真实回执catalog模板，本地快照
+
+状态UNFINISHED_NOT_EXECUTABLE，execution=false；没有真实执行请求、init、open或服务器动作。REAL_PARTIAL_CATALOG_V1/READ2_PARTIAL_CATALOG_NOT_EXECUTABLE_V1.json保留原read2 catalog精确4个顶层字段，可供原preparer以后使用；不可执行原因另在同目录CATALOG_STATUS_V1.json中与catalog SHA绑定，不扩展旧preparer schema。
+
+固定快照时已验收：D0 173/174、V0 66/133、A45/45，共284份。352个D0/V0/已验收A父日志全部枚举；未验收D0 1个（历史首个2021.05.14.00.01.18_veh-30）及V0 67个的path/SHA继续null。V0运行中项目也不能提前填成已验收。A45个全部实际ENGINEERING_ACCEPTED进入原因统计范围，仍是input-only候选，不称为完整有效A。
+
+来源为SOURCE_SNAPSHOTS_V1中一次性读取的三份不可变ledger revision及固定全量读取一scope，原路径/SHA在SNAPSHOT_ORIGINS_V1.json。CATALOG_SOURCES_V1.json SHA `1ea7d6c72d237396d8b3735aed64dc798551a84ee1627685156fdf1714e6b049`。以snapshot_at_utc为截止；v0b04后续新回执不混入这一版本，刷新时另存新版本。每份已验收回执必须由ledger最后终态parent_receipt path/SHA鉴别，再核schema/合同/role/parent/status与receipt未读数组声明。未扫描未验收产物冒充回执，也没有打开manifest内容或任何数组/排除/DB。
+
+catalog SHA `951d27d0e04eca25d18ac6ec6c83f199387fdfdf76d735cb0d2dbe394d51215e`，status SHA `8b618e9c53f1d0a41916adcd234776b347719c5ab82d882700635dc276f731e3`。catalog是数据回执的本地快照，不是新数据角色决定，也不修改读取二T8绑定等现有执行链代码；未来WK共存如有需要须另行准备/审查，不能借此模板绕过旧gate。
+
+新增纯本地prepare_partial_read2_catalog_v1.py，输入固定来源pins，失败非零，JSON有大小上限，唯一输出目录，不联网、不调用policy。真实CLI生成上述模板。test_partial_catalog_v1.py实跑正例、receipt SHA错、重复、B scope、未知state负例，均符合预期，证据test-evidence/RC1_98295be4。又把真实不完整catalog送入原prepare_read2_bundle_v1真实CLI：exit2（null回执路径拒绝），没有创建bundle目录，没有连接服务器或初始化条目。该拒绝证明缺项仍阻断，不声称旧preparer对null有特定友好报错。
+
+全部原ledger/回执及SCALEOUT_BATCHES_20261031只读，未更改。未修改真实policy、tracker以外的旧版本、合同/预注册/K规则，不用GPU。待Claude单独复审。完整V0、首D0真实导入、互斥解除及具体预算/clock/hold/逐动作批准等全部满足后，才能另做真实读取二请求；此模板永远不自动转为可执行。

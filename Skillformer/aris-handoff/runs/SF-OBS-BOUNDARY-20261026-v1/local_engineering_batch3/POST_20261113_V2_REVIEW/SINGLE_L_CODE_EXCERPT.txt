@@ -1,0 +1,139 @@
+# execute_delegated_action_v14.py (sha 5c2e78d106f0043d3e67acca7a1545f655815229df128dcf29919502ac25fa66), lines 318-362
+  318  def parse_probe(stdout, *, gpu_needed_mib=None, coexist=None, own_root=None):
+  319      """Conservative reading of the probe output; returns a summary or raises ValueError naming the reason."""
+  320      lines = stdout.replace("\r\n", "\n").split("\n")
+  321      if lines and lines[-1] == "":
+  322          lines.pop()
+  323      if lines.count("===GPU") != 1 or lines.count("===APPS") != 1:
+  324          raise ValueError("probe output sections are not exactly ps, ===GPU, ===APPS")
+  325      g, a = lines.index("===GPU"), lines.index("===APPS")
+  326      if not (0 < g < a) or not lines[0].split()[:1] == ["PID"]:
+  327          raise ValueError("probe output section order or ps header differs")
+  328      rows = []
+  329      for line in lines[1:g]:
+  330          parts = line.split(None, 6)
+  331          if len(parts) != 7 or not all(p.isdigit() for p in parts[:3]):
+  332              raise ValueError("unparsable ps row: " + line[:200])
+  333          rows.append({"pid": int(parts[0]), "ppid": int(parts[1]), "sid": int(parts[2]), "comm": parts[5],
+  334                       "args": parts[6]})
+  335      sshd = [r for r in rows if r["args"].startswith("sshd:")]
+  336      if len(sshd) != 1 or sshd[0]["args"] != "sshd: thsxw@notty":
+  337          raise ValueError("expected exactly one same-account sshd (this probe's own); found %d" % len(sshd))
+  338      parent = sshd[0]["pid"]
+  339      for args in PROBE_CHAIN:
+  340          link = [r for r in rows if r["args"] == args]
+  341          if len(link) != 1 or link[0]["ppid"] != parent:
+  342              raise ValueError("probe's own process chain differs at: " + args[:60])
+  343          parent = link[0]["pid"]
+  344      own = {sshd[0]["pid"]} | {r["pid"] for r in rows if r["args"] in PROBE_CHAIN}
+  345      if own_root:  # a readback: the authorized target's own tree, by exact command lines and session (round 2 item 4)
+  346          own |= c.target_tree(rows, own_root["identity"], own_root["spec_sha"], own_root["launch_sha"])
+  347      # other-mainline processes (command line under its root) may run and hold the GPU; they are never signalled
+  348      shared = [r for r in rows if r["pid"] not in own and coexist and OTHER_MAINLINE_ROOT in r["args"]]
+  349      # round 3 review item 2: one shared attribution. The other mainline's processes are exactly the rows that
+  350      # coexistence_evidence_v2.attribute assigns (own command line under its root, or a parent chain reaching such a
+  351      # row); the coverage checks (waiter refusal, then GPU work needs a listed job) apply to the same rows
+  352      if coexist:
+  353          if c.coexist.OTHER_ROOT != OTHER_MAINLINE_ROOT:
+  354              raise ValueError("coexistence root differs from the executor's other-mainline root")
+  355          attributed = c.coexist.attribute([r for r in rows if r["pid"] not in own])
+  356          shared = [r for r in rows if r["pid"] in attributed]
+  357      others = [r for r in rows if r["pid"] not in own and r not in shared]
+  358      unknown = [r for r in others if (r["comm"], r["args"]) not in ALLOWED]
+  359      if unknown:
+  360          raise ValueError("unrecognized same-account process (needs a human decision): %s"
+  361                           % "; ".join("%d %s" % (r["pid"], r["args"][:120]) for r in unknown))
+  362      if len({(r["comm"], r["args"]) for r in others}) != len(others):
+
+# execute_delegated_action_v14.py (sha 5c2e78d106f0043d3e67acca7a1545f655815229df128dcf29919502ac25fa66), lines 634-661
+  634                          or ctx["clock_root"] != CLOCKS.resolve() or ctx["clock_label"].upper().startswith("TEST")
+  635                          or ctx["calls_root"] != (HERE / "BATCH_CALLS").resolve()):
+  636          ex.refuse("inputs", "the live policy accepts only real probes under SERVER_PROBES, real VPN checks under "
+  637                              "VPN_CHECKS and real clock entries under CLOCK_GENERIC_V1")
+  638      bindings = ctx["bindings"]
+  639      approval_path, window_path = (bindings / RERUN_APPROVAL).resolve(), (bindings / WINDOW_FILE).resolve()
+  640      record_raw = guarded(ex, "approval_record", lambda: approval_path.read_bytes())
+  641      window_raw = guarded(ex, "window", lambda: window_path.read_bytes())
+  642      rerun = guarded(ex, "approval_record", lambda: c.check_rerun_approval(json.loads(record_raw), plan, plan_pin["sha256"]))
+  643      window = guarded(ex, "window", lambda: json.loads(window_raw))
+  644      guarded(ex, "review", lambda: c.require(
+  645          Path(review_path).resolve() == Path(rerun["review_response"]["path"]).resolve()
+  646          and c.sha(review_path) == rerun["review_response"]["sha256"], "review differs from the approval's review pin"))
+  647      records = guarded(ex, "coexistence", lambda: coexistence_records(window, bindings))
+  648      manifest_pin = plan["payload"].get("manifest") if plan["action"] == "task-launch" else None
+  649      required = {str(Path(__file__).resolve()): c.sha(__file__), request_pin["path"]: request_pin["sha256"],
+  650                  plan_pin["path"]: plan_pin["sha256"], str(window_path): digest(window_raw),
+  651                  **{str(path.resolve()): c.sha(path) for path in (GATE, RUNNER)},
+  652                  **{item[key]["path"]: item[key]["sha256"] for item in records.values() for key in ("decision", "reply")}}
+  653      if manifest_pin is not None:
+  654          manifest = guarded(ex, "manifest", lambda: c.json_pin(manifest_pin))
+  655          required.update({manifest_pin["path"]: manifest_pin["sha256"],
+  656                           manifest["amended_state"]["path"]: manifest["amended_state"]["sha256"]})
+  657      if rerun.get("batch_spec") is not None:  # amendment v5.2: a batch member
+  658          guarded(ex, "window", lambda: c.check_batch_window(rerun["batch_spec"], digest(window_raw), records))
+  659          required = {rerun["spec"]["path"]: rerun["spec"]["sha256"]}
+  660      review = guarded(ex, "review", lambda: check_review(review_path, required, rerun["review_request"]))
+  661      ex.note("review", "OK", review=review, plan=plan_pin, approval_record=pin(approval_path))
+
+# batch_call_v1.py (sha 3976a6cf2d2dd323f27b93ebb176bc00da183f1d9dc892a3cc8affe1aba9b156), lines 1-18
+    1  # -*- coding: utf-8 -*-
+    2  """Batch authorization before a batch member's preparatory remote calls (241 site profile; amendment v5.2,
+    3  RERUN_BATCH_APPROVAL_DESIGN_V4 §3.7).
+    4  
+    5  A batch member's read-only probe and clock measurement are made only through this wrapper:
+    6  1. the member is checked by the one validator (check_rerun_approval: batch, spec, code inventory, item, exact plan,
+    7     validity at this time), and the bindings' window and job records must be the spec's;
+    8  2. the remaining batch validity must cover the call's longest duration (c.batch_call_window), and the call must
+    9     belong to the item whose turn it is on the ledger: a launch only while amended_state gives NEXT_ATTEMPT(run, k)
+   10     on the current policy with the manifest's view, a readback only while its launch is active and the readback
+   11     entry is not yet in the policy and amended_state gives AWAIT_READBACK(launch, i) (the readback sequence and
+   12     predecessor rule; code review round 1 item 2), the upload only while no bundle entry exists;
+   13  3. the call claims its fixed slot BATCH_CALLS/<plan entry>/a1_<kind>/ by exclusive creation: one probe and one clock
+   14     measurement per action invocation (entry, attempt number 1, kind), whatever the label, the bindings folder or the
+   15     member file's path. A slot is never released, replaced or retried: a failed or uncertain call keeps it;
+   16  4. validity is checked again immediately before the tool runs; if it fails, RESULT.json says called: false;
+   17  5. the unchanged tool (readonly_server_probe_v2 / clock241_v1) runs once; RESULT.json binds its record's SHA.
+   18  The executor admits a member's probe and clock only with check_evidence on the slots of its own plan entry.
+
+# batch_call_v1.py (sha 3976a6cf2d2dd323f27b93ebb176bc00da183f1d9dc892a3cc8affe1aba9b156), lines 95-112
+   95  def slot_dir(root, entry, kind):
+   96      return Path(root) / entry / ("a1_" + kind)
+   97  
+   98  
+   99  def run(kind, bindings, key, label, *, root, tool, now, policy_path, record_root):
+  100      c.require(kind in RESERVE and isinstance(label, str) and LABEL.fullmatch(label) is not None,
+  101                "call kind or label differs")
+  102      call_tool, record_of = tool
+  103      at = now()
+  104      view, plan, plan_pin, member_pin = authorize(bindings, key, at)
+  105      c.batch_call_window(view, at, RESERVE[kind])
+  106      if policy_path is not None:
+  107          turn(policy_path, record_root, plan, key, view)
+  108      slot = slot_dir(root, plan["entry"], kind)
+  109      slot.parent.mkdir(parents=True, exist_ok=True)
+  110      slot.mkdir(exist_ok=False)  # the fixed slot (entry, attempt 1, kind): an existing slot refuses, whatever its state
+  111      (slot / "CALL.json").write_bytes(c.canonical({
+  112          "schema": CALL_SCHEMA, "slot": [plan["entry"], 1, kind], "kind": kind, "label": label, "action": key,
+
+# batch_call_v1.py (sha 3976a6cf2d2dd323f27b93ebb176bc00da183f1d9dc892a3cc8affe1aba9b156), lines 156-175
+  156  def check_evidence(bindings, plan_pin, kind, label, record_path, root=CALLS):
+  157      """The executor's check: the slot of this plan's entry and kind holds this label, member, plan and a completed
+  158      call whose record is the one the executor reads."""
+  159      bindings = Path(bindings).resolve()
+  160      plan = c.load_plan(plan_pin)
+  161      slot = slot_dir(root, plan["entry"], kind)
+  162      call = json.loads((slot / "CALL.json").read_bytes())
+  163      result = json.loads((slot / "RESULT.json").read_bytes())
+  164      c.require(call.get("schema") == CALL_SCHEMA and call.get("slot") == [plan["entry"], 1, kind]
+  165                and call.get("kind") == kind and call.get("entry") == plan["entry"]
+  166                and call.get("action") == c.action_key(plan) and call.get("label") == label
+  167                and call.get("member") == ex.pin(bindings / ex.RERUN_APPROVAL) and call.get("plan") == plan_pin,
+  168                "the %s slot of this action names another label, member or plan" % kind)
+  169      c.require(result.get("schema") == RESULT_SCHEMA and result.get("called") is True and result.get("exit_code") == 0
+  170                and result.get("error") is None and result.get("record") == ex.pin(record_path),
+  171                "the %s slot holds no completed call with this record" % kind)
+  172      return call
+  173  
+  174  
+  175  if __name__ == "__main__":
+

@@ -1,0 +1,4 @@
+A cd /mnt/evo/thsxw/womd_train/converted_v2 && nice -n 19 ionice -c2 -n7 tar -cf - 00268 | tee >(sha256sum | cut -c1-64 >&2); wait
+B G=$(nice -n 19 /home/thsxw/cl464/venv310/bin/python -I -B /tmp3/thsxw_wf/womd_v1/code/s3_throttle_r3.py gate 2>&1); case "$G" in *'"running": false'*) ;; *'"running": true'*) echo GATE_HOLD; exit 9;; *) echo GATE_ERROR; exit 10;; esac; mkdir -p /tmp3/thsxw_wf/womd_v1/converted/.staging && mkdir /tmp3/thsxw_wf/womd_v1/converted/.staging/00268.a1 && tee >(sha256sum | cut -c1-64 > /tmp3/thsxw_wf/womd_v1/converted/.staging/00268.a1.sha) | nice -n 19 ionice -c2 -n7 tar -C /tmp3/thsxw_wf/womd_v1/converted/.staging/00268.a1 -xf -; r=${PIPESTATUS[*]}; sleep 1; echo $(cat /tmp3/thsxw_wf/womd_v1/converted/.staging/00268.a1.sha) $r
+T 2026-12-07T13:15:07+08:00
+M test ! -e /tmp3/thsxw_wf/womd_v1/converted/00268 && mv /tmp3/thsxw_wf/womd_v1/converted/.staging/00268.a1/00268 /tmp3/thsxw_wf/womd_v1/converted/00268

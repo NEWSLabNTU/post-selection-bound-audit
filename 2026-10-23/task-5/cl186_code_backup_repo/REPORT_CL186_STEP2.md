@@ -1,0 +1,256 @@
+# CL186 第二步回报
+
+第 6 步发现文件与最终清单不一致，执行在提交和推送前停止。
+
+## 清单与远端
+
+- 第二步派发文件的完整 SHA-256 与用户更正后的值一致。第一步报告和三份清单的 SHA-256 均核对通过。
+- 最终清单列出 32,442 个文件，886,264,060 字节，低于 1.2 GB。此为清单统计，复制件的完整一致性尚未通过。
+- `SHA256SUMS_FINAL.txt` 的 SHA-256 为 `9d2507f7a6361509049507a1ea84baf65e375940c56b02ad1ef686bbfdb4d64f`。
+- 本地备份仓库已初始化。`git ls-remote origin` 成功返回空结果，确认远端当时为空。
+- 凭据模式命中项中有 867 个收入，1 个因 JSON/JSONL/CSV 的 10 MB 上限排除。带其他场景标记的凭据模式命中项按派发中对凭据命中文件的判定计入候选，然后应用体积上限。
+
+## 校验与推送
+
+- 第 6 步核对了前 4,113 项。第 4,114 项 `cl185_seed1_consistency_review/READ_FILES.json` 的大小和 SHA-256 与最终清单不同。
+- 清单记录为 32,548 字节，SHA-256 `69d9e4da9afe8b13e8bc7508d1f5e6fb90212bee38dec8332236b179ffa6bb2e`。
+- 复制件实测 35,326 字节，SHA-256 `d0e21e0a57b3bc0983dd2cc31a0256514a9e4472ecb78b6fe17c4a64806d2ad5`。
+- 已停止，保留本地备份目录和清单以供核对。第 7 步未执行，暂无批次提交、时间或推送输出。第 8 步未执行。
+
+## 新增排除（214 项）
+
+| 原因 | 文件数 |
+| --- | ---: |
+| JSON/JSONL/CSV 超过 10 MB | 26 |
+| 可能含原始轨迹或场景内容 | 116 |
+| 无法确认文本编码 | 58 |
+| 场景待审：至少 20 处数值坐标对或数组 | 4 |
+| 场景待审：坐标或轨迹字段 | 10 |
+
+## 最终清单按顶层目录的字节分布
+
+| 顶层目录 | 字节数 |
+| --- | ---: |
+| readonly_h5_inputs_and_filelock_20261026 | 167,689,957 |
+| cl98_server_test_d0_tools | 82,783,071 |
+| h5_native_baseline_inputs_draft_v0_2 | 76,277,921 |
+| cl172_additivity_and_cheap_estimators | 47,998,517 |
+| task_D_recovery_morning_snapshot_20261026 | 42,732,911 |
+| task_D_batch6_recovery_glue_v0_5 | 39,081,544 |
+| cl123_seed2_139_prep | 33,510,562 |
+| cl112_lit_review | 30,606,354 |
+| cl139_b_coverage_validation | 23,400,571 |
+| task_D_v0_27_production_contract | 21,629,295 |
+| cl61_h5_contract | 21,309,200 |
+| cl63_serial_driver | 18,129,472 |
+| cl107_formal_v3 | 16,455,291 |
+| task_D_batch6_recovery_approval_final_v0_2 | 14,218,143 |
+| cl117_port_entry | 9,987,225 |
+| cl162_policy_pipeline_code | 9,883,610 |
+| task_D_v0_23_frozen_ordinary_samples | 9,398,322 |
+| task_D_v0_47_scene_structure_readonly | 8,797,160 |
+| glue_v04_local_suite | 7,345,245 |
+| cl135_seed2_formal_labelfree | 6,972,599 |
+| cl125_transfer_139_to_241 | 6,935,465 |
+| h5_native_baseline_inputs_draft_v0_3 | 6,176,338 |
+| cl81_b0_supplement | 6,069,475 |
+| cl82_dev_v1_evidence | 5,953,317 |
+| cl76_supplement_6_7 | 5,888,590 |
+| cl90_c2r_0001_readonly_check | 5,574,199 |
+| cl97_0001_accept_g1_g3 | 5,427,539 |
+| task_D_batch6_index_gate_native_v0_6_execution_01 | 5,355,024 |
+| autobot_comparison_candidate_v0_1 | 5,149,805 |
+| cl75_driver_v4 | 5,058,755 |
+| task_D_batch6_index_gate_native_v0_6 | 5,049,708 |
+| cl133_dev_to_241_and_783 | 4,918,752 |
+| task_D_v0_9_missing_root_close_recovery | 4,683,027 |
+| h5_native_baseline_inputs_draft_v0_4 | 4,375,692 |
+| real_candidate_v0_5 | 4,044,036 |
+| first_scene_diagnostic_candidate_v0_1 | 3,826,910 |
+| real_candidate_v0_7 | 3,558,485 |
+| cl104_repack | 3,307,947 |
+| h5_native_baseline_inputs_draft_v0_1 | 3,144,319 |
+| real_candidate_v0_4 | 2,969,345 |
+| cl94_ledger_a_entrypoint_rev | 2,950,548 |
+| task_D_batch6_index_gate_native_v0_4 | 2,941,093 |
+| cl131_post_seed2_tools | 2,795,470 |
+| cl167_seed3_scoring_and_descriptives | 2,777,610 |
+| cl92_server_env_read | 2,750,000 |
+| task_D_v0_46_c1103_final_isolated_acceptance | 2,379,643 |
+| task_D_v0_33_index_recovery_integration | 2,343,478 |
+| real_candidate_v0_3_retry1 | 2,235,957 |
+| real_candidate_v0_2 | 2,229,342 |
+| cl141_timestamp_repo | 2,224,549 |
+| task_D_batch6_index_gate_native_v0_5 | 2,192,590 |
+| cl152_seed2_oracle_descriptives | 2,080,728 |
+| cl176_cross_seed_additivity | 2,032,263 |
+| cl83_4_c2_tools | 1,916,197 |
+| cl88_1_c2r_tools | 1,855,270 |
+| cl165_seed3_formal_labelfree | 1,821,008 |
+| task_D_v0_26_actual_adapters | 1,668,025 |
+| autobot_counterexample_diagnostic_v0_1 | 1,666,633 |
+| cl168_cross_seed_s2_s3 | 1,495,195 |
+| cl124_ba_repo_additivity | 1,368,328 |
+| cl96_g2_preflight_tool | 1,359,342 |
+| cl84_r14_r2 | 1,357,208 |
+| autobot_native_baseline_h5_candidate_v0_3 | 1,345,134 |
+| task_D_v0_25_actual_cli_preparation | 1,344,167 |
+| task_D_v0_41_c1101_real_acceptance | 1,336,049 |
+| real_candidate_v0_6 | 1,322,870 |
+| cl129_seed3_launch_241 | 1,310,811 |
+| cl108_cross_review | 1,287,849 |
+| task_D_v0_43_c1102_full_isolated_acceptance | 1,282,024 |
+| cl149_seed2_usability_gate | 1,263,124 |
+| task_D_v0_28_production_launch_batch2 | 1,257,192 |
+| cl102_postrun | 1,250,083 |
+| cl128_seed2_launch_241 | 1,233,026 |
+| cl166_seed3_usability_gate | 1,219,516 |
+| real_candidate_v0_1 | 1,206,678 |
+| task_D_v0_49_memory_tensor_compare | 1,172,197 |
+| cl160_seed2_uncertainty_vs_headroom | 1,107,066 |
+| cl83_3_c2_tools | 1,082,326 |
+| cl173_label_converter | 1,065,406 |
+| cl187_third_model_candidates | 1,050,493 |
+| real_candidate_v0_3 | 1,039,938 |
+| readonly_consumer_binding_20261026 | 966,822 |
+| cl169_seed3_posthoc_replication | 880,985 |
+| plan_2026-10-31_first_training | 876,213 |
+| lit_jerry_v2_cc | 847,746 |
+| task_D_v0_34_c19_real_index_integration | 820,055 |
+| cl83_3_stage_b | 780,206 |
+| cl87_c2_0003_readonly_check | 760,390 |
+| cl175_v1_1_two_fixes | 750,058 |
+| cl93_registration_fill | 719,383 |
+| cl83_4_stage_c | 701,839 |
+| cl151_seed2_dev_scoring | 697,343 |
+| cl111_launch_review | 689,122 |
+| cl156_policy_stage_registration | 667,148 |
+| cl83_4_preflight | 641,788 |
+| cl83_2_c2_tools | 637,128 |
+| task_D_order_compare_kernel_candidate_v0_2 | 631,004 |
+| task_D_v0_6_batch_plan_and_tiny_tests | 628,844 |
+| task_D_v0_11_sync_evidence_recovery | 626,239 |
+| task_D_v0_24_frozen_sample_runtime_binding | 620,798 |
+| task_D_v0_22_server_isolated_integration | 592,172 |
+| task_D_batch6_recovery_approval_final_v0_1 | 569,842 |
+| task_D_v0_12_held_preserving_gate_recovery | 568,028 |
+| cl134_registration_amendment | 558,742 |
+| task_D_v0_48_streaming_feasibility | 555,192 |
+| task_D_v0_8_gate_only_recovery | 552,122 |
+| glue_v03_regular_regression_copy | 547,251 |
+| task_D_v0_7_first_batch_limited_plan | 538,703 |
+| cl86_training_gate_prep | 536,888 |
+| task_D_order_compare_kernel_candidate_v0_3 | 535,883 |
+| cl81_dev_v1 | 513,640 |
+| cl83_driver_v4_1 | 477,437 |
+| cl89_training_entrypoint | 471,626 |
+| task_D_order_compare_kernel_candidate_v0_1 | 467,692 |
+| gpu_usage_3day_readback_20261026 | 453,750 |
+| task_D_v0_37_commit_snapshot_experiment | 418,897 |
+| task_D_v0_10_gate_only_recovery | 417,673 |
+| autobot_native_baseline_h5_candidate_v0_2 | 406,942 |
+| cl95_0001_residual_acceptance_prep | 389,343 |
+| cl83_1_c2_tools | 273,560 |
+| cl143_t3_supplement | 258,859 |
+| task_D_v0_18_autobot_close_and_continuation_rehearsal | 252,384 |
+| cl155_seed2_posthoc_analyses | 250,581 |
+| cl110_order_review | 238,173 |
+| task_D_v0_42_fontconfig_readonly_evidence | 237,355 |
+| cl83_stage_b | 236,964 |
+| task_D_v0_53_v0_only_candidate_v0_2 | 236,142 |
+| task_D_v0_21_c17_local_integration | 229,504 |
+| cl158_seed2_posthoc_round2 | 217,344 |
+| task_D_v0_5_batch_plan | 189,272 |
+| cl80_local_prep | 186,112 |
+| cl145_closing_review_fable | 182,399 |
+| cl81_c2_resume | 179,210 |
+| cl88_c2r_tools | 175,997 |
+| cl185_seed1_consistency_review | 174,989 |
+| task_D | 174,581 |
+| task_D_v0_4_batch_plan | 170,030 |
+| task_D_v0_45_map_store_readonly_chain | 161,614 |
+| task_D_v0_53_v0_only_candidate_v0_1 | 151,431 |
+| autobot_native_baseline_h5_plan_v0_1 | 145,507 |
+| task_D_v0_39_full_recording_test_lock | 125,088 |
+| readonly_selected_model_imports_20261026 | 114,074 |
+| cl60_readonly_checks | 113,719 |
+| cl179_ego_preprocessing_parity | 105,246 |
+| cl126_external_views | 100,139 |
+| cl74_contract_revision | 93,710 |
+| cl159_policy_registration_cross_review | 93,600 |
+| cl116_transfer_243_to_241 | 92,281 |
+| cl178_b6_ego_vs_nonego | 89,056 |
+| cl136_external_views_inference | 86,472 |
+| cl113_lit_crosscheck | 78,247 |
+| task_D_v0_36_postcommit_scope_readonly | 76,997 |
+| autobot_native_baseline_h5_candidate_v0_1 | 76,745 |
+| cl91_pretraining_plan | 76,696 |
+| cl67_training_gate_inventory | 75,857 |
+| cl137_inplace_equivalence | 73,082 |
+| cl100_f3_scorer | 72,122 |
+| cl138_external_views_estimand | 68,031 |
+| cl68_training_gates | 65,135 |
+| readonly_h5_four_indices_20261027 | 64,586 |
+| (T5 root) | 63,651 |
+| cl127_external_views_ego | 61,120 |
+| task_D_v0_14_ego_gate_readonly_diagnosis | 60,847 |
+| cl157_external_view_seed2_posthoc | 59,738 |
+| task_D_v0_32_index_ceiling_diagnosis | 59,629 |
+| cl115_port_prep | 57,226 |
+| task_D_v0_38_lifecycle_acceptance_preparation | 56,964 |
+| task_D_v0_29_completion_monitor | 55,020 |
+| cl114_new_servers_survey | 49,213 |
+| cl122_wayformer_readiness | 45,913 |
+| cl174_external_view_v11_and_additivity | 41,904 |
+| task_D_v0_44_maplock_readonly_classification | 38,872 |
+| cl109_ruling_audit | 37,701 |
+| cl77_training_approval | 36,256 |
+| h5_native_baseline_inputs_draft_v0_5 | 35,671 |
+| task_D_v0_13_stale_socket_restart_and_gate_failure | 34,920 |
+| cl81_local_prep | 32,798 |
+| cl101_eval_entry | 30,943 |
+| task_D_v0_20_final_controller_preparation | 29,827 |
+| cl118_transfer_243_to_139 | 29,140 |
+| task_D_v0_40_c110_real_acceptance | 28,624 |
+| cl154_external_view_seed2_oracle | 28,394 |
+| cl120_port_probe_241 | 24,545 |
+| cl121_trainspeed_241 | 24,489 |
+| task_D_v0_35_rec0_aux_readonly | 23,717 |
+| lit_jerry_efficient_oracle | 23,699 |
+| cl140_amendment_cross_review | 21,746 |
+| task_D_v0_17_autobot_writer_identity_close_review | 20,692 |
+| cl170_external_view_two_seeds | 19,916 |
+| cl132_code_verify_ego_samples | 18,733 |
+| cl146_external_view_coverage | 18,236 |
+| task_D_v0_19_continuation_integration_preparation | 18,085 |
+| cl119_readbench | 17,926 |
+| cl70_stage2_protocol | 14,702 |
+| cl142_external_view_t3 | 13,939 |
+| cl103_key_usage | 13,103 |
+| cl144_closing_review_codex | 10,853 |
+| task_D_v0_15_new_autobot_held_close_readonly_review | 9,995 |
+| readonly_pidfd_binding_20261026 | 9,703 |
+| cl85_dev_confirm | 9,692 |
+| task_D_v0_16_close_held_process_scan_semantics_review | 9,290 |
+| cl64_training_prep | 7,625 |
+| cl188b_lit_round3_claudecode | 6,007 |
+| cl188a_lit_round3_codex | 6,001 |
+| cl180_timestamp_push6 | 5,831 |
+| cl171_timestamp_push4 | 5,742 |
+| cl177_timestamp_push5 | 5,557 |
+| cl161_timestamp_push3 | 5,468 |
+| cl184_seed1_status_read_07 | 5,453 |
+| cl148_timestamp_push2 | 5,123 |
+| cl150_seed1_status_read_06 | 5,065 |
+| cl130_seed1_status_read_05 | 4,878 |
+| task_D_v0_31_one_time_progress_snapshot | 4,763 |
+| task_D_v0_30_two_hour_monitor_policy | 4,641 |
+| task_D_connectivity_diagnostic_20261026 | 4,510 |
+| cl186_code_backup_repo | 4,088 |
+| cl181_seed1_labelfree_and_gate | 3,820 |
+| cl183_seed1_cross_seed_and_slices | 3,321 |
+| cl182_seed1_scoring_store_b6 | 2,842 |
+| cl147_fix_confirmation | 2,311 |
+| cl163_seed3_status_read_05 | 1,996 |
+| cl164_seed3_status_read_06 | 1,852 |
+| cl153_seed3_status_read_03 | 1,785 |

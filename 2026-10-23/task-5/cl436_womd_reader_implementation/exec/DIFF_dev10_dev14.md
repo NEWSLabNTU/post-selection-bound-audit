@@ -1,0 +1,19 @@
+| 文件 | dev10 | dev14 |
+|---|---|---|
+| `receipts_real/cl211/final_aggregate.json` | （新文件） | `02fd9f3cbcaf…` |
+| `receipts_real/cl211/final_summary.json` | （新文件） | `66630da45e46…` |
+| `standin/cohort.py` | `8ed368c7f482…` | `b281c5143ef1…` |
+| `standin/harness.py` | `db474e575b6b…` | `94fb3bf22269…` |
+| `standin/harness_extra.py` | `fd8d643318ec…` | `40d7e5b38f5b…` |
+| `standin/harness_extra5.py` | （新文件） | `252aa7c93513…` |
+| `standin/harness_more.py` | `96619d0ce423…` | `43e9cb29bab1…` |
+| `standin/harness_supp.py` | （新文件） | `9d98f29cd7c6…` |
+| `standin/ref_core.py` | `b508e3b55ea9…` | `182423f3fb26…` |
+| `womdr/inputs.py` | `c86238f06d50…` | `e7c42a75a463…` |
+| `womdr/item12.py` | `5533ce93845e…` | `24f43a39cf36…` |
+| `womdr/noise.py` | `76073d237aa4…` | `7d061c0903b5…` |
+| `womdr/provider.py` | `4133bcf9778f…` | `76875f53b2b4…` |
+| `womdr/readings.py` | `6880ee304c41…` | `bf17a6b99a39…` |
+| `womdr/receipts.py` | （新文件） | `8b20a1e3f70d…` |
+| `womdr/seed_main.py` | `9025f0401efe…` | `b33ba7f3857f…` |
+| `womdr/writers.py` | `c4091381c98e…` | `ae7eb4086d49…` |

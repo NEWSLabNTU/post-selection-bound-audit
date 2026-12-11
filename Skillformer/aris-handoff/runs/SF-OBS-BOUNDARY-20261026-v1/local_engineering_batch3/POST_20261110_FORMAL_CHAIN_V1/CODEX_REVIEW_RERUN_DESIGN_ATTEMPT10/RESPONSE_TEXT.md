@@ -1,0 +1,16 @@
+<!-- Relayed by the user in the Claude Code session on 2026-11-10, pasted verbatim below. Reviewer as stated: gpt-6.1-sol, effort xhigh, ongoing Codex session; cross-family relative to the author. Request: CODEX_REVIEW_DISPATCH_RERUN_DESIGN_V10.md (design round 10). Reviewed design SHA: 5a1d1de3e4343487c6ff9b4e1217aaf67adc1cc94fab0134cd1da740525a9436. -->
+
+Model `gpt-6.1-sol` · Reasoning effort `xhigh`
+Codex / OpenAI GPT reviewing Claude Opus 5.5 / Anthropic in an ongoing, non-fresh session.
+I verified the supplied hashes. This was a read-only design review. No tests were run.
+All five round-9 blockers are closed at the design level.
+
+1. UTC deadline. The authenticated launch receipt fixes the UTC and monotonic pair before scheduler startup. The supervisor derives the deadline from that pair and passes it to v17r, so the scheduler cannot reset the reference after a clock step. [Deadline derivation (line 264)](/D:/Codex/Skillformer/aris-handoff/runs/SF-OBS-BOUNDARY-20261026-v1/local_engineering_batch3/POST_20261110_FORMAL_CHAIN_V1/RERUN_CHAIN_DESIGN_V10.md:264)
+2. Attempt cap. The classifier uses each attempt’s authenticated request and checks the correct cap for its origin, 21,600 s or 57,600 s. [Cap binding (line 270)](/D:/Codex/Skillformer/aris-handoff/runs/SF-OBS-BOUNDARY-20261026-v1/local_engineering_batch3/POST_20261110_FORMAL_CHAIN_V1/RERUN_CHAIN_DESIGN_V10.md:270)
+3. Lost acknowledgement. The fallback checks the returned receipt against the locked launch identity and pins, then records its SHA for exact re-verification. An existing policy SHA still requires an exact match. [Receipt recovery (line 281)](/D:/Codex/Skillformer/aris-handoff/runs/SF-OBS-BOUNDARY-20261026-v1/local_engineering_batch3/POST_20261110_FORMAL_CHAIN_V1/RERUN_CHAIN_DESIGN_V10.md:281)
+4. Backup reservations. The shared derivation preserves the run-ID suffix required by `run_scope` and gives each reservation distinct paths. The proposed tests exercise `_k2` and `_k3` through the stage’s own check. [Identity derivation (line 115)](/D:/Codex/Skillformer/aris-handoff/runs/SF-OBS-BOUNDARY-20261026-v1/local_engineering_batch3/POST_20261110_FORMAL_CHAIN_V1/RERUN_CHAIN_DESIGN_V10.md:115)
+5. Monitor authorization. The approval now covers the exact two-file read, timeout, output cap and call frequency. The sequence test accounts for monitor calls alongside the probe, clock measurement and action calls. [Monitor scope (line 423)](/D:/Codex/Skillformer/aris-handoff/runs/SF-OBS-BOUNDARY-20261026-v1/local_engineering_batch3/POST_20261110_FORMAL_CHAIN_V1/RERUN_CHAIN_DESIGN_V10.md:423) · [Call accounting (line 524)](/D:/Codex/Skillformer/aris-handoff/runs/SF-OBS-BOUNDARY-20261026-v1/local_engineering_batch3/POST_20261110_FORMAL_CHAIN_V1/RERUN_CHAIN_DESIGN_V10.md:524)
+
+Non-blocking clarification. §4.2 still repeats the legacy receipt-interval requirement in its rerun bullet. Align that sentence with §4.0 and §6 before coding. Reruns use the exact deadline derived from the authenticated pair. The receipt interval applies only to the original batch. [Margin wording (line 316)](/D:/Codex/Skillformer/aris-handoff/runs/SF-OBS-BOUNDARY-20261026-v1/local_engineering_batch3/POST_20261110_FORMAL_CHAIN_V1/RERUN_CHAIN_DESIGN_V10.md:316)
+I found no remaining design blockers.
+VERDICT: PASS

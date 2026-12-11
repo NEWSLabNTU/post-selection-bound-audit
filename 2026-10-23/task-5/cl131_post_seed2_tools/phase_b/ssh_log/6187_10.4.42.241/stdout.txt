@@ -1,0 +1,2628 @@
+index, memory.used [MiB], utilization.gpu [%]
+0, 6883 MiB, 99 %
+1, 20796 MiB, 1 %
+               total        used        free      shared  buff/cache   available
+Mem:             125          33           2           2          89          88
+==FILE /home/thsxw/cl131/cl965_apply_entry/cl449_v5_frozen/frozen/cl162v12/cl162/core.py 933547dfeb81e5cd035ca8416772cae0f255fd37bece3e6b106a4d9cad1b6a60 853 lines
+     1	"""CL162 FREEZE CANDIDATE: policy-stage engine of POLICY_STAGE_REGISTRATION_v1_0_FROZEN.md (3e59ed99...) P3-P6.
+     2	
+     3	Data, three-level aggregation, P3 standardization, P5 training (MSE regressor for G_direct / P_del, pairwise G_rank),
+     4	H_cv, the 12-point grid, the selection rule, nested evaluation and the final (B-line) procedure.
+     5	Labels enter only through cl162.labels.open_label_table (synthetic marker required).
+     6	"""
+     7	import csv
+     8	import hashlib
+     9	import io
+    10	import json
+    11	import math
+    12	import os
+    13	
+    14	import numpy as np
+    15	
+    16	K = 14
+    17	SYSTEMS = (20261006, 20261007, 20261008)
+    18	METRICS = ('top1', 'pw', 'min6')
+    19	BUDGETS = (1000, 3000, 10000)
+    20	RHOS = (0.01, 0.02, 0.05, 0.10, 0.15, 0.25, 0.35, 0.50, 0.75, 1.00)
+    21	N_GRID = 12
+    22	SEL_TOL_MM = 1e-6
+    23	BATCH = 8192
+    24	RANK_WINDOWS, RANK_PAIRS, RANK_EPS_MM = 64, 512, 0.01
+    25	N_FOLDS = 5
+    26	FINAL_A = 5                     # a' = 5 for the final policy's fits
+    27	LEARNED = ('G_direct', 'P_del', 'G_rank')
+    28	# v1.2 (CL224, POLICY_STAGE_REGISTRATION_v1_0_ADDENDUM_04 draft v0.2): G_direct label-variant diagnostics.  'own' is the
+    29	# v1.1 behaviour (regression target = the target system's own Top-1 gain); the other two replace only the regression
+    30	# target of each fit (section 2); scoring, selection and every other path keep reading the original labels.
+    31	LABEL_VARIANTS = ('own', 'additive', 'loso_mean')
+    32	VARIANT_ID = {'additive': 'V_add', 'loso_mean': 'V_loso'}
+    33	
+    34	
+    35	class FitStopped(RuntimeError):
+    36	    """A fit stopped by rule (zero weight sum, non-finite loss / input); the policy's evaluation is incomplete."""
+    37	
+    38	
+    39	class VariantRefused(RuntimeError):
+    40	    """v1.2: a label-variant shape / action-binding / slice / finiteness check failed; the run stops (addendum 04 s2)."""
+    41	
+    42	
+    43	def ukey(s):
+    44	    return s.encode('utf-8')
+    45	
+    46	
+    47	def sha256_bytes(b):
+    48	    return hashlib.sha256(b).hexdigest()
+    49	
+    50	
+    51	def sha256_file(path):
+    52	    h = hashlib.sha256()
+    53	    with open(path, 'rb') as f:
+    54	        for chunk in iter(lambda: f.read(1 << 22), b''):
+    55	            h.update(chunk)
+    56	    return h.hexdigest()
+    57	
+    58	
+    59	def fsum_mean(values):
+    60	    values = list(values)
+    61	    return math.fsum(values) / len(values)
+    62	
+    63	
+    64	# ================================================================================================ data
+    65	class Dev:
+    66	    """Label-free dev structure: evaluation windows, replaceable windows, features, H_cv geometry."""
+    67	
+    68	    def __init__(self, feat_dir, verify=True, load_x=True):
+    69	        self.feat_dir = feat_dir
+    70	        with open(os.path.join(feat_dir, 'MANIFEST.json'), encoding='utf-8') as f:
+    71	            self.manifest = json.load(f)
+    72	        if verify:
+    73	            for name, ent in sorted(self.manifest.items()):
+    74	                if sha256_file(os.path.join(feat_dir, name)) != ent['sha256']:
+    75	                    raise RuntimeError('feature file %s differs from MANIFEST.json' % name)
+    76	        with open(os.path.join(feat_dir, 'eval_windows.csv'), newline='', encoding='utf-8') as f:
+    77	            ev = list(csv.DictReader(f))
+    78	        with open(os.path.join(feat_dir, 'windows_index.csv'), newline='', encoding='utf-8') as f:
+    79	            wi = list(csv.DictReader(f))
+    80	        self.window_id = [r['window_id'] for r in ev]
+    81	        if self.window_id != sorted(self.window_id, key=ukey):
+    82	            raise RuntimeError('eval_windows.csv not in window_id byte order')
+    83	        self.n = len(ev)
+    84	        self.day_names = sorted({r['vehicle_day'] for r in ev}, key=ukey)
+    85	        self.rec_names = sorted({r['recording_id'] for r in ev}, key=ukey)
+    86	        dpos = {d: j for j, d in enumerate(self.day_names)}
+    87	        rpos = {r: j for j, r in enumerate(self.rec_names)}
+    88	        self.day = np.array([dpos[r['vehicle_day']] for r in ev], dtype=np.int64)
+    89	        self.rec = np.array([rpos[r['recording_id']] for r in ev], dtype=np.int64)
+    90	        self.rec_day = np.full(len(self.rec_names), -1, dtype=np.int64)
+    91	        for e in range(self.n):
+    92	            if self.rec_day[self.rec[e]] not in (-1, self.day[e]):
+    93	                raise RuntimeError('recording in two vehicle-days')
+    94	            self.rec_day[self.rec[e]] = self.day[e]
+    95	        self.day_city = {}
+    96	        self.day_fold = {}
+    97	        for r in ev:
+    98	            d = dpos[r['vehicle_day']]
+    99	            if self.day_city.setdefault(d, r['city_stratum']) != r['city_stratum'] or \
+   100	                    self.day_fold.setdefault(d, int(r['fold'])) != int(r['fold']):
+   101	                raise RuntimeError('day with two strata or folds')
+   102	        self.fold = np.array([int(r['fold']) for r in ev], dtype=np.int64)
+   103	        self.L = np.array([int(r['L_w']) for r in ev], dtype=np.int64)
+   104	        self.repl = np.array([int(r['replaceable']) for r in ev], dtype=bool)
+   105	        self.widx = np.array([int(r['widx']) for r in ev], dtype=np.int64)
+   106	        self.v0 = np.array([float(r['ego_speed_t0_mps']) for r in ev], dtype=np.float64)
+   107	        # recording / day membership (lists of eval indices) for the exact (fsum) aggregation
+   108	        self.rec_members = [[] for _ in self.rec_names]
+   109	        for e in range(self.n):
+   110	            self.rec_members[self.rec[e]].append(e)
+   111	        self.day_recs = [[] for _ in self.day_names]
+   112	        for r in range(len(self.rec_names)):
+   113	            self.day_recs[self.rec_day[r]].append(r)
+   114	        n_rec_day = np.array([len(self.day_recs[d]) for d in range(len(self.day_names))], dtype=np.float64)
+   115	        n_win_rec = np.array([len(m) for m in self.rec_members], dtype=np.float64)
+   116	        # alpha_w: the window's share in the three-level aggregation over all dev evaluation windows
+   117	        self.alpha = 1.0 / (len(self.day_names) * n_rec_day[self.day] * n_win_rec[self.rec])
+   118	        # P5 window share inside a training day: 1 / (recordings of the day x evaluation windows of the recording)
+   119	        self.win_share = 1.0 / (n_rec_day[self.day] * n_win_rec[self.rec])
+   120	        # replaceable windows
+   121	        self.n_repl = len(wi)
+   122	        self.repl_eval = np.empty(self.n_repl, dtype=np.int64)
+   123	        pos = {w: e for e, w in enumerate(self.window_id)}
+   124	        self.row_off = np.array([int(r['row_offset']) for r in wi], dtype=np.int64)
+   125	        self.n_rows = np.array([int(r['n_rows']) for r in wi], dtype=np.int64)
+   126	        self.cand_off = np.array([int(r['cand_offset']) for r in wi], dtype=np.int64)
+   127	        for j, r in enumerate(wi):
+   128	            if int(r['widx']) != j:
+   129	                raise RuntimeError('windows_index.csv widx order')
+   130	            self.repl_eval[j] = pos[r['window_id']]
+   131	            if self.widx[pos[r['window_id']]] != j:
+   132	                raise RuntimeError('eval_windows widx mismatch')
+   133	        self.n_oi = int(self.n_rows.sum())
+   134	        self.n_o = K * self.n_repl
+   135	        self.row_window = np.repeat(np.arange(self.n_repl), self.n_rows)        # widx of each x_oi row
+   136	        idx = np.load(os.path.join(feat_dir, 'index_oi.npy'))
+   137	        self.row_o = idx[:, 1].astype(np.int64)
+   138	        self.row_i = idx[:, 2].astype(np.int64)
+   139	        if not np.array_equal(idx[:, 0].astype(np.int64), self.row_window):
+   140	            raise RuntimeError('index_oi.npy window column differs from windows_index.csv')
+   141	        # H_cv geometry
+   142	        self.m_o = np.load(os.path.join(feat_dir, 'hcv_m_o.npy'))
+   143	        self.m_i = np.load(os.path.join(feat_dir, 'hcv_m_i.npy'))
+   144	        self.hcv_s, self.hcv_row = self._hcv()
+   145	        # E-prox per action: m(o) - m(i), NaN when either side is not scoreable
+   146	        self.prox = self.m_o[self.row_window, self.row_o - 1] - self.m_i[self.cand_off[self.row_window] + self.row_i]
+   147	        self.x_oi = self.x_o = None
+   148	        if load_x:
+   149	            self.x_oi = np.load(os.path.join(feat_dir, 'x_oi.npy'))
+   150	            self.x_o = np.load(os.path.join(feat_dir, 'x_o.npy'))
+   151	            if self.x_oi.shape != (self.n_oi, 111) or self.x_o.shape != (self.n_o, 43):
+   152	                raise RuntimeError('feature table shapes')
+   153	            if not (np.isfinite(self.x_oi).all() and np.isfinite(self.x_o).all()):
+   154	                raise FitStopped('non-finite feature value (P3: stop)')
+   155	
+   156	    def _hcv(self):
+   157	        """Per replaceable window: s_w (NaN = H_cv unscoreable) and the x_oi row of (o*, i*) (-1 if unscoreable)."""
+   158	        s = np.full(self.n_repl, np.nan)
+   159	        row = np.full(self.n_repl, -1, dtype=np.int64)
+   160	        for w in range(self.n_repl):
+   161	            mo = self.m_o[w]
+   162	            L = int(self.n_rows[w] // K)
+   163	            mi = self.m_i[self.cand_off[w]:self.cand_off[w] + L]
+   164	            so = np.flatnonzero(np.isfinite(mo))
+   165	            si = np.flatnonzero(np.isfinite(mi))
+   166	            if len(so) == 0 or len(si) == 0:
+   167	                continue
+   168	            o = int(so[np.argmax(mo[so])])           # first maximum = smallest slot on ties
+   169	            i = int(si[np.argmin(mi[si])])           # first minimum = earliest in ledger order on ties
+   170	            s[w] = mo[o] - mi[i]
+   171	            row[w] = self.row_off[w] + o * L + i
+   172	        return s, row
+   173	
+   174	    def days_mask(self, days):
+   175	        """Evaluation-window mask of a set of day indices."""
+   176	        return np.isin(self.day, np.asarray(sorted(days), dtype=np.int64))
+   177	
+   178	    def fold_days(self, a):
+   179	        return {d for d, f in self.day_fold.items() if f == a}
+   180	
+   181	
+   182	# ================================================================================================ aggregation
+   183	def agg3(dev, values, keep=None):
+   184	    """Three-level aggregation (window -> recording -> vehicle-day, equal day weight) with exact fsum means.
+   185	
+   186	    values: per evaluation window.  keep: boolean mask of the windows that enter (None = all).  A recording with no
+   187	    kept window and a day with no kept recording drop out (conditional mean).  Returns
+   188	    {'mean', 'day_values' {day index: value}, 'n_windows', 'n_recordings', 'n_days'}; mean is NaN when nothing is kept.
+   189	    """
+   190	    values = np.asarray(values, dtype=np.float64)
+   191	    if keep is None:
+   192	        keep = np.ones(dev.n, dtype=bool)
+   193	    rec_val = {}
+   194	    for r, members in enumerate(dev.rec_members):
+   195	        kept = [values[e] for e in members if keep[e]]
+   196	        if kept:
+   197	            if not all(math.isfinite(v) for v in kept):
+   198	                raise FitStopped('non-finite window value in aggregation')
+   199	            rec_val[r] = fsum_mean(kept)
+   200	    day_val = {}
+   201	    for d, recs in enumerate(dev.day_recs):
+   202	        kept = [rec_val[r] for r in recs if r in rec_val]
+   203	        if kept:
+   204	            day_val[d] = fsum_mean(kept)
+   205	    mean = fsum_mean(day_val.values()) if day_val else math.nan
+   206	    return {'mean': mean, 'day_values': day_val, 'n_windows': int(np.sum(keep)), 'n_recordings': len(rec_val),
+   207	            'n_days': len(day_val)}
+   208	
+   209	
+   210	# ================================================================================================ thresholds and selection
+   211	def quantile7(sorted_s, p):
+   212	    """Hyndman-Fan type 7 on an ascending array (window-equal)."""
+   213	    n = len(sorted_s)
+   214	    if n == 1:
+   215	        return float(sorted_s[0])
+   216	    h = (n - 1) * p
+   217	    lo = int(math.floor(h))
+   218	    if lo >= n - 1:
+   219	        return float(sorted_s[-1])
+   220	    return float(sorted_s[lo] + (h - lo) * (sorted_s[lo + 1] - sorted_s[lo]))
+   221	
+   222	
+   223	def grid_thresholds(S):
+   224	    """The 12 P6 grid points for the score set S (finite scores).  Returns [(grid number 1..12, tau)].
+   225	    S empty: no quantile is computed and every point is full abstention (+inf), so the selection rule ends at point 1."""
+   226	    S = np.sort(np.asarray(S, dtype=np.float64))
+   227	    if len(S) == 0:
+   228	        return [(g, math.inf) for g in range(1, N_GRID + 1)]
+   229	    out = [(1, math.inf)]
+   230	    for j, rho in enumerate(RHOS):
+   231	        out.append((j + 2, -math.inf if rho == 1.00 else quantile7(S, 1.0 - rho)))
+   232	    out.append((12, 0.0))
+   233	    return out
+   234	
+   235	
+   236	def select_candidate(cands):
+   237	    """cands: dicts with U, rate, T (None for H_cv -> treated as 0), grid.  P6 selection rule."""
+   238	    if not cands:
+   239	        raise ValueError('no candidates')
+   240	    u_max = max(c['U'] for c in cands)
+   241	    kept = [c for c in cands if u_max - c['U'] <= SEL_TOL_MM]
+   242	    return min(kept, key=lambda c: (c['rate'], c['T'] if c['T'] is not None else 0, c['grid']))
+   243	
+   244	
+   245	# ================================================================================================ policy actions
+   246	class Actions:
+   247	    """One policy's actions over all evaluation windows (abstention: g = 0, row = -1, o = 0)."""
+   248	
+   249	    def __init__(self, dev, kind):
+   250	        self.kind = kind                                   # 'swap' or 'del'
+   251	        self.g = np.zeros(dev.n, dtype=bool)
+   252	        self.row = np.full(dev.n, -1, dtype=np.int64)      # x_oi row of the chosen swap
+   253	        self.o = np.zeros(dev.n, dtype=np.int64)           # chosen slot (swap: o of the row; del: deleted slot)
+   254	        self.score = np.full(dev.n, np.nan)               # s_w (NaN: no score / not replaceable / unscoreable)
+   255	        self.pred = np.full(dev.n, np.nan)                # predicted score of the chosen action (mm; MSE models)
+   256	        self.tau = np.full(dev.n, np.nan)                 # threshold applied in this window
+   257	        self.T = np.zeros(dev.n, dtype=np.int64)          # budget of the snapshot that scored the window (0: none)
+   258	
+   259	    def digest(self):
+   260	        b = io.BytesIO()
+   261	        for a in (self.g.astype(np.int8), self.row, self.o):
+   262	            b.write(np.ascontiguousarray(a).tobytes())
+   263	        return sha256_bytes(b.getvalue())
+   264	
+   265	
+   266	def window_values(dev, lab, s, acts, metric='top1'):
+   267	    """U_w (zero-extended) of the actions under system index s's labels for one metric."""
+   268	    mi = METRICS.index(metric)
+   269	    u = np.zeros(dev.n)
+   270	    on = np.flatnonzero(acts.g)
+   271	    if acts.kind == 'swap':
+   272	        u[on] = lab['D'][s, mi, acts.row[on]]
+   273	    else:
+   274	        u[on] = lab['Gdel'][s, mi, dev.widx[on] * K + acts.o[on] - 1]
+   275	    return u
+   276	
+   277	
+   278	def components(dev, lab, s, acts):
+   279	    """P4 component arithmetic (Top-1 ADE): U, Del, F, F_excess, Del_rand (P_del), theta2 term (P_del)."""
+   280	    U = window_values(dev, lab, s, acts)
+   281	    on = np.flatnonzero(acts.g)
+   282	    Del = np.zeros(dev.n); F = np.zeros(dev.n); Fx = np.zeros(dev.n); Dr = np.zeros(dev.n); t2 = np.zeros(dev.n)
+   283	    G = lab['Gdel'][s, 0]
+   284	    w = dev.widx[on]
+   285	    if acts.kind == 'swap':
+   286	        gdel = G[w * K + acts.o[on] - 1]
+   287	        Del[on] = gdel
+   288	        F[on] = U[on] - gdel
+   289	        L = dev.n_rows[w] // K
+   290	        start = dev.row_off[w] + (acts.o[on] - 1) * L
+   291	        D = lab['D'][s, 0]
+   292	        rowmean = np.array([fsum_mean(D[a:a + l]) for a, l in zip(start, L)])
+   293	        Fx[on] = U[on] - rowmean
+   294	        return {'U': U, 'Del': Del, 'F': F, 'F_excess': Fx}
+   295	    Gw = G.reshape(-1, K)
+   296	    Del[on] = U[on]
+   297	    mean14 = np.array([fsum_mean(Gw[j]) for j in w])
+   298	    Dr[on] = mean14
+   299	    t2[on] = U[on] - mean14
+   300	    return {'U': U, 'Del': Del, 'F': F, 'Del_rand': Dr, 'theta2_term': t2}
+   301	
+   302	
+   303	def apply_threshold(dev, kind, scores, best, tau, eval_idx, pred=None, T=0):
+   304	    """Actions for the evaluation windows `eval_idx` from per-window scores (aligned with eval_idx; NaN = no score),
+   305	    the best action per window (x_oi row for swap, slot for del) and a numeric threshold: act iff s_w > tau."""
+   306	    a = Actions(dev, kind)
+   307	    sc = np.asarray(scores, dtype=np.float64)
+   308	    act = np.isfinite(sc) & (sc > tau)
+   309	    a.score[eval_idx] = sc
+   310	    a.tau[eval_idx] = tau
+   311	    a.T[eval_idx] = T
+   312	    on = eval_idx[act]
+   313	    a.g[on] = True
+   314	    if kind == 'swap':
+   315	        a.row[on] = best[act]
+   316	        a.o[on] = dev.row_o[best[act]]
+   317	    else:
+   318	        a.o[on] = best[act]
+   319	    if pred is not None:
+   320	        a.pred[on] = pred[act]
+   321	    return a
+   322	
+   323	
+   324	def merge(acts_list, dev):
+   325	    out = Actions(dev, acts_list[0].kind)
+   326	    for a in acts_list:
+   327	        m = ~np.isnan(a.tau)                               # windows this part assigned (tau may be +-inf)
+   328	        for name in ('g', 'row', 'o', 'score', 'pred', 'tau', 'T'):
+   329	            getattr(out, name)[m] = getattr(a, name)[m]
+   330	    return out
+   331	
+   332	
+   333	# ================================================================================================ training
+   334	class Config:
+   335	    def __init__(self, budgets=BUDGETS, batch=BATCH, rank_windows=RANK_WINDOWS, rank_pairs=RANK_PAIRS,
+   336	                 clip=None, device='cpu', threads=8, score_batch=65536):
+   337	        self.budgets = tuple(int(b) for b in budgets)
+   338	        self.batch = int(batch)
+   339	        self.rank_windows = int(rank_windows)
+   340	        self.rank_pairs = int(rank_pairs)
+   341	        self.clip = None if clip in (None, 'none', 'None') else float(clip)
+   342	        self.device = device
+   343	        self.threads = int(threads)
+   344	        self.score_batch = int(score_batch)
+   345	
+   346	    def as_dict(self):
+   347	        return dict(budgets=list(self.budgets), batch=self.batch, rank_windows=self.rank_windows,
+   348	                    rank_pairs=self.rank_pairs, clip=self.clip, device=self.device, threads=self.threads,
+   349	                    score_batch=self.score_batch)
+   350	
+   351	
+   352	def setup_torch(cfg):
+   353	    import torch
+   354	    torch.set_num_threads(cfg.threads)
+   355	    torch.use_deterministic_algorithms(True)
+   356	    torch.backends.cudnn.benchmark = False
+   357	    torch.backends.cuda.matmul.allow_tf32 = False
+   358	    torch.backends.cudnn.allow_tf32 = False
+   359	    torch.set_float32_matmul_precision('highest')
+   360	    return torch
+   361	
+   362	
+   363	def make_net(d, init_seed):
+   364	    """Q2 Ranker structure; parameters drawn on CPU from a dedicated torch generator state (init stream)."""
+   365	    import torch
+   366	    import torch.nn as nn
+   367	
+   368	    class Ranker(nn.Module):
+   369	        def __init__(self, d):
+   370	            super().__init__()
+   371	            self.net = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 64), nn.SiLU(), nn.Linear(64, 32), nn.SiLU(),
+   372	                                     nn.Linear(32, 1))
+   373	
+   374	        def forward(self, x):
+   375	            return self.net(x).squeeze(-1)
+   376	
+   377	    with torch.random.fork_rng(devices=[]):
+   378	        torch.manual_seed(init_seed)
+   379	        net = Ranker(d)
+   380	    return net
+   381	
+   382	
+   383	def derived_seed(s, a, b):
+   384	    """P5: seed = s x 100 + 10 a' + b'."""
+   385	    return int(s) * 100 + 10 * int(a) + int(b)
+   386	
+   387	
+   388	def stream_seeds(seed):
+   389	    """Independent streams of one fit: init (torch.manual_seed value) and sampling (numpy PCG64), both from
+   390	    numpy SeedSequence([seed, stream id]) with stream ids 1 (init) and 2 (sampling)."""
+   391	    init = int(np.random.SeedSequence([seed, 1]).generate_state(1, np.uint64)[0] % (2 ** 63))
+   392	    samp = np.random.SeedSequence([seed, 2])
+   393	    return init, samp
+   394	
+   395	
+   396	class Standardizer:
+   397	    def __init__(self, mean, sd, mask):
+   398	        self.mean, self.sd, self.mask = mean, sd, mask
+   399	
+   400	    @classmethod
+   401	    def fit(cls, X, p, chunk=200000):
+   402	        """P3: weights p (sum 1), float64 weighted population mean / variance over the whole training table."""
+   403	        d = X.shape[1]
+   404	        s1 = np.zeros(d)
+   405	        for a0 in range(0, X.shape[0], chunk):
+   406	            s1 += (p[a0:a0 + chunk, None] * X[a0:a0 + chunk]).sum(axis=0)
+   407	        mean = s1
+   408	        s2 = np.zeros(d)
+   409	        for a0 in range(0, X.shape[0], chunk):
+   410	            s2 += (p[a0:a0 + chunk, None] * (X[a0:a0 + chunk] - mean) ** 2).sum(axis=0)
+   411	        sd = np.sqrt(s2)
+   412	        mask = sd < 1e-6
+   413	        return cls(mean, sd, mask)
+   414	
+   415	    def transform(self, X, chunk=200000):
+   416	        out = np.empty(X.shape, dtype=np.float32)
+   417	        sd = np.where(self.mask, 1.0, self.sd)
+   418	        for a0 in range(0, X.shape[0], chunk):
+   419	            z = np.clip((np.asarray(X[a0:a0 + chunk], dtype=np.float64) - self.mean) / sd, -10.0, 10.0)
+   420	            z[:, self.mask] = 0.0
+   421	            out[a0:a0 + chunk] = z.astype(np.float32)
+   422	        return out
+   423	
+   424	    def digest(self):
+   425	        return sha256_bytes(self.mean.tobytes() + self.sd.tobytes() + self.mask.astype(np.int8).tobytes())
+   426	
+   427	
+   428	def weighted_draw(rng, cdf, size):
+   429	    """Sampling with replacement proportional to the normalized weights: u ~ U[0, 1) from PCG64, index =
+   430	    searchsorted(cdf, u * cdf[-1], side='right'), clipped to the last row."""
+   431	    u = rng.random(size)
+   432	    idx = np.searchsorted(cdf, u * cdf[-1], side='right')
+   433	    return np.minimum(idx, len(cdf) - 1)
+   434	
+   435	
+   436	class TrainTable:
+   437	    """Training action table of one fit for G_direct / G_rank (x_oi rows) or P_del (x_o rows)."""
+   438	
+   439	    def __init__(self, dev, lab, s, policy, train_days, variant='own'):
+   440	        if variant != 'own' and policy != 'G_direct':
+   441	            raise ValueError('label variants exist only for G_direct')
+   442	        dm = dev.days_mask(train_days)
+   443	        wins = np.sort(dev.widx[dm & dev.repl])                  # replaceable training windows, byte order
+   444	        self.wins = wins
+   445	        if policy == 'P_del':
+   446	            rows = (wins[:, None] * K + np.arange(K)[None, :]).ravel()
+   447	            self.X = dev.x_o
+   448	            self.y = lab['Gdel'][s, 0, rows]
+   449	            n_act = np.full(len(wins), K)
+   450	        else:
+   451	            rows = np.concatenate([np.arange(dev.row_off[w], dev.row_off[w] + dev.n_rows[w]) for w in wins]) \
+   452	                if len(wins) else np.zeros(0, dtype=np.int64)
+   453	            self.X = dev.x_oi
+   454	            if variant == 'own':
+   455	                self.y = lab['D'][s, 0, rows]
+   456	            else:                                                # v1.2: only the regression target changes
+   457	                self.y = variant_target(dev, lab, s, variant, wins)
+   458	            n_act = dev.n_rows[wins]
+   459	        self.rows = rows.astype(np.int64)
+   460	        share = dev.win_share[dev.repl_eval[wins]]
+   461	        w = np.repeat(share / n_act, n_act)
+   462	        tot = math.fsum(w.tolist()) if len(w) else 0.0
+   463	        if not tot > 0.0:
+   464	            raise FitStopped('training table weight sum is 0: the fit stops and no model is produced')
+   465	        self.p = w / tot
+   466	        self.n_act = n_act
+   467	        self.win_p = share / math.fsum(share.tolist())            # G_rank window draw weights
+   468	        self.win_start = np.concatenate([[0], np.cumsum(n_act)[:-1]]).astype(np.int64) if len(wins) else np.zeros(0, np.int64)
+   469	
+   470	    def digest(self):
+   471	        return sha256_bytes(self.rows.tobytes() + self.y.astype(np.float64).tobytes() + self.p.tobytes())
+   472	
+   473	
+   474	def train(dev, lab, s, policy, train_days, seed, cfg, max_step, log, variant='own'):
+   475	    """One fit; returns (standardizer, {T: state_dict}) for the budgets <= max_step.  Snapshots are taken right
+   476	    after the T-th parameter update.  Training only up to the largest needed budget gives the same parameters at
+   477	    that budget as a full 10,000-step run (same streams, same order)."""
+   478	    torch = setup_torch(cfg)
+   479	    import torch.nn.functional as Fn
+   480	    tt = TrainTable(dev, lab, s, policy, train_days, variant)
+   481	    Xtr = tt.X[tt.rows]
+   482	    std = Standardizer.fit(Xtr, tt.p)
+   483	    Z = std.transform(Xtr)
+   484	    del Xtr
+   485	    dev_t = torch.device(cfg.device)
+   486	    Zt = torch.from_numpy(Z).to(dev_t)
+   487	    init_seed, samp_ss = stream_seeds(seed)
+   488	    rng = np.random.Generator(np.random.PCG64(samp_ss))
+   489	    net = make_net(Z.shape[1], init_seed).to(dev_t)
+   490	    opt = torch.optim.AdamW(net.parameters(), lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=1e-4)
+   491	    snaps = {}
+   492	    want = [b for b in cfg.budgets if b <= max_step]
+   493	    rec = {'policy': policy, 'system': SYSTEMS[s], 'seed': seed, 'init_seed': init_seed,
+   494	           'sampling_seedsequence': [seed, 2], 'train_days': [dev.day_names[d] for d in sorted(train_days)],
+   495	           'train_windows': int(len(tt.wins)), 'train_rows': int(len(tt.rows)), 'train_table_sha256': tt.digest(),
+   496	           'standardizer_sha256': std.digest(), 'masked_columns': [int(j) for j in np.flatnonzero(std.mask)],
+   497	           'steps': int(max_step), 'snapshots': {}, 'loss_at_snapshot': {}}
+   498	    if variant != 'own':
+   499	        rec['label_variant'] = variant
+   500	    if policy in ('G_direct', 'P_del'):
+   501	        yt = torch.from_numpy((tt.y / 100.0).astype(np.float32)).to(dev_t)
+   502	        cdf = np.cumsum(tt.p)
+   503	        for step in range(1, max_step + 1):
+   504	            idx = torch.from_numpy(weighted_draw(rng, cdf, cfg.batch)).to(dev_t)
+   505	            pred = net(Zt[idx])
+   506	            loss = torch.mean((pred - yt[idx]) ** 2)
+   507	            opt.zero_grad(set_to_none=True)
+   508	            loss.backward()
+   509	            if cfg.clip is not None:
+   510	                torch.nn.utils.clip_grad_norm_(net.parameters(), cfg.clip)
+   511	            opt.step()
+   512	            lv = float(loss.detach())
+   513	            if not math.isfinite(lv):
+   514	                raise FitStopped('non-finite training loss at step %d' % step)
+   515	            if step in want:
+   516	                snaps[step] = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+   517	                rec['loss_at_snapshot'][str(step)] = lv
+   518	    else:  # G_rank
+   519	        y = tt.y
+   520	        wcdf = np.cumsum(tt.win_p)
+   521	        for step in range(1, max_step + 1):
+   522	            picks = weighted_draw(rng, wcdf, cfg.rank_windows)
+   523	            seg_rows, coef_b, tgt, pa, pb, coef_p, sgn = [], [], [], [], [], [], []
+   524	            for k in picks:
+   525	                a0, n = int(tt.win_start[k]), int(tt.n_act[k])
+   526	                dv = y[a0:a0 + n]
+   527	                valid = np.abs(dv) > RANK_EPS_MM
+   528	                nv = int(valid.sum())
+   529	                ia = rng.integers(0, n, cfg.rank_pairs)
+   530	                ib = rng.integers(0, n, cfg.rank_pairs)
+   531	                dd = dv[ia] - dv[ib]
+   532	                keep = np.abs(dd) > RANK_EPS_MM
+   533	                nk = int(keep.sum())
+   534	                seg_rows.append(np.arange(a0, a0 + n))
+   535	                coef_b.append(valid / nv / cfg.rank_windows if nv else np.zeros(n))
+   536	                tgt.append((dv > 0).astype(np.float64))
+   537	                pa.append(a0 + ia)
+   538	                pb.append(a0 + ib)
+   539	                coef_p.append(keep / nk / cfg.rank_windows if nk else np.zeros(cfg.rank_pairs))
+   540	                sgn.append(np.sign(dd))
+   541	            R = np.concatenate(seg_rows); A = np.concatenate(pa); B = np.concatenate(pb)
+   542	            allrows = torch.from_numpy(np.concatenate([R, A, B])).to(dev_t)
+   543	            sc = net(Zt[allrows])
+   544	            nR, nA = len(R), len(A)
+   545	            s_r, s_a, s_b = sc[:nR], sc[nR:nR + nA], sc[nR + nA:]
+   546	            cb = torch.from_numpy(np.concatenate(coef_b).astype(np.float32)).to(dev_t)
+   547	            tg = torch.from_numpy(np.concatenate(tgt).astype(np.float32)).to(dev_t)
+   548	            cp = torch.from_numpy(np.concatenate(coef_p).astype(np.float32)).to(dev_t)
+   549	            sg = torch.from_numpy(np.concatenate(sgn).astype(np.float32)).to(dev_t)
+   550	            bce = Fn.binary_cross_entropy_with_logits(s_r, tg, reduction='none')
+   551	            loss = 2.0 * torch.sum(cb * bce) + torch.sum(cp * Fn.softplus(-sg * (s_a - s_b)))
+   552	            opt.zero_grad(set_to_none=True)
+   553	            loss.backward()
+   554	            if cfg.clip is not None:
+   555	                torch.nn.utils.clip_grad_norm_(net.parameters(), cfg.clip)
+   556	            opt.step()
+   557	            lv = float(loss.detach())
+   558	            if not math.isfinite(lv):
+   559	                raise FitStopped('non-finite training loss at step %d' % step)
+   560	            if step in want:
+   561	                snaps[step] = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+   562	                rec['loss_at_snapshot'][str(step)] = lv
+   563	    for T, sd in snaps.items():
+   564	        b = io.BytesIO()
+   565	        for k in sorted(sd):
+   566	            b.write(k.encode() + b'\0' + sd[k].numpy().tobytes())
+   567	        rec['snapshots'][str(T)] = sha256_bytes(b.getvalue())
+   568	    log.append(rec)
+   569	    return std, snaps, net
+   570	
+   571	
+   572	def predict(dev, cfg, policy, std, state, net, rows):
+   573	    """Scores of x_oi rows (G_direct, G_rank) or x_o rows (P_del) with one snapshot; mm (x100) for MSE models,
+   574	    raw for G_rank.  float32 forward, returned as float64."""
+   575	    import torch
+   576	    X = dev.x_o if policy == 'P_del' else dev.x_oi
+   577	    net.load_state_dict(state)
+   578	    net.eval()
+   579	    dev_t = torch.device(cfg.device)
+   580	    out = np.empty(len(rows), dtype=np.float64)
+   581	    with torch.inference_mode():
+   582	        for a0 in range(0, len(rows), cfg.score_batch):
+   583	            z = std.transform(X[rows[a0:a0 + cfg.score_batch]])
+   584	            out[a0:a0 + cfg.score_batch] = net(torch.from_numpy(z).to(dev_t)).double().cpu().numpy()
+   585	    net.train()
+   586	    if not np.isfinite(out).all():
+   587	        raise FitStopped('non-finite prediction')
+   588	    return out * 100.0 if policy in ('G_direct', 'P_del') else out
+   589	
+   590	
+   591	def window_scores(dev, policy, wins, preds):
+   592	    """Per replaceable window (wins = widx array): s_w = max prediction and the first maximizing action in ledger
+   593	    order (x_oi row for swaps, slot 1..14 for deletions).  preds aligned with the concatenated rows of wins."""
+   594	    s = np.empty(len(wins)); best = np.empty(len(wins), dtype=np.int64); pbest = np.empty(len(wins))
+   595	    off = 0
+   596	    for j, w in enumerate(wins):
+   597	        n = K if policy == 'P_del' else int(dev.n_rows[w])
+   598	        seg = preds[off:off + n]
+   599	        k = int(np.argmax(seg))
+   600	        s[j] = seg[k]
+   601	        pbest[j] = seg[k]
+   602	        best[j] = (k + 1) if policy == 'P_del' else int(dev.row_off[w]) + k
+   603	        off += n
+   604	    return s, best, pbest
+   605	
+   606	
+   607	def rows_of(dev, policy, wins):
+   608	    if policy == 'P_del':
+   609	        return (np.asarray(wins)[:, None] * K + np.arange(K)[None, :]).ravel()
+   610	    return np.concatenate([np.arange(dev.row_off[w], dev.row_off[w] + dev.n_rows[w]) for w in wins]) \
+   611	        if len(wins) else np.zeros(0, dtype=np.int64)
+   612	
+   613	
+   614	# ================================================================================================ candidates
+   615	def candidate_table(dev, lab, s, kind, train_days, scored):
+   616	    """All P6 candidates on the training days.  scored: {T: (eval_idx, s_w, best, pred)} with T = None for H_cv.
+   617	    The score set S of a T is the finite held-out scores; U and the action rate are zero-extended day-equal means
+   618	    over every evaluation window of the training days."""
+   619	    keep = dev.days_mask(train_days)
+   620	    rows = []
+   621	    for T in sorted(scored, key=lambda t: -1 if t is None else t):
+   622	        eidx, sc, best, pred = scored[T]
+   623	        S = sc[np.isfinite(sc)]
+   624	        for grid, tau in grid_thresholds(S):
+   625	            acts = apply_threshold(dev, kind, sc, best, tau, eidx, pred)
+   626	            u = window_values(dev, lab, s, acts)
+   627	            U = agg3(dev, u, keep)
+   628	            R = agg3(dev, acts.g.astype(np.float64), keep)
+   629	            rows.append({'T': T, 'grid': grid, 'tau': tau, 'U': U['mean'], 'rate': R['mean'],
+   630	                         'acted': int(np.sum(acts.g & keep)), 'S_size': int(len(S))})
+   631	    return rows
+   632	
+   633	
+   634	def fit_and_score(dev, lab, s, policy, fit_days, score_wins, seed, cfg, budgets, log, keep_preds=False, variant='own'):
+   635	    std, snaps, net = train(dev, lab, s, policy, fit_days, seed, cfg, max(budgets), log, variant)
+   636	    rows = rows_of(dev, policy, score_wins)
+   637	    out = {}
+   638	    for T in budgets:
+   639	        p = predict(dev, cfg, policy, std, snaps[T], net, rows)
+   640	        sc, best, pb = window_scores(dev, policy, score_wins, p)
+   641	        out[T] = (sc, best, pb, p if keep_preds else None)
+   642	    return out, std, snaps
+   643	
+   644	
+   645	def kind_of(policy):
+   646	    return 'del' if policy == 'P_del' else 'swap'
+   647	
+   648	
+   649	def hcv_scored(dev, wins):
+   650	    eidx = dev.repl_eval[wins]
+   651	    return eidx, dev.hcv_s[wins], dev.hcv_row[wins]
+   652	
+   653	
+   654	def nested(dev, lab, s, policy, cfg, log, variant='own'):
+   655	    """P6 nested evaluation for one system and policy.  Returns OOF actions (all 2,915 windows), forced-action
+   656	    diagnostic actions (G_direct), per-fold selections and the E-sel score vector (G_direct).
+   657	    v1.2: variant != 'own' (G_direct only) replaces the regression target of every fit (inner and outer) and nothing
+   658	    else: candidate scoring, the selection of (T*, tau*) and the actions read the original labels `lab`; no forced
+   659	    actions and no E-sel vector are produced (addendum 04 s1)."""
+   660	    if variant not in LABEL_VARIANTS:
+   661	        raise ValueError('unknown label variant %r' % variant)
+   662	    diag = variant != 'own'
+   663	    if diag and policy != 'G_direct':
+   664	        raise ValueError('label variants exist only for G_direct')
+   665	    si = s
+   666	    sysv = SYSTEMS[si]
+   667	    kind = kind_of(policy)
+   668	    parts, forced_parts, selections = [], [], []
+   669	    esel = np.full(dev.n_oi, np.nan) if policy == 'G_direct' and not diag else None
+   670	    for a in range(N_FOLDS):
+   671	        train_days = set(range(len(dev.day_names))) - dev.fold_days(a)
+   672	        test_wins = np.sort(dev.widx[dev.days_mask(dev.fold_days(a)) & dev.repl])
+   673	        test_eidx = dev.repl_eval[test_wins]
+   674	        if policy == 'H_cv':
+   675	            tr_wins = np.sort(dev.widx[dev.days_mask(train_days) & dev.repl])
+   676	            e, sc, best = hcv_scored(dev, tr_wins)
+   677	            cands = candidate_table(dev, lab, si, kind, train_days, {None: (e, sc, best, None)})
+   678	            ch = select_candidate(cands)
+   679	            e2, sc2, best2 = hcv_scored(dev, test_wins)
+   680	            parts.append(apply_threshold(dev, kind, sc2, best2, ch['tau'], e2))
+   681	            selections.append({'outer_fold': a, 'chosen': ch, 'candidates': cands})
+   682	            continue
+   683	        scored = {T: ([], [], [], []) for T in cfg.budgets}
+   684	        for b in range(N_FOLDS):
+   685	            if b == a:
+   686	                continue
+   687	            fit_days = train_days - dev.fold_days(b)
+   688	            wins_b = np.sort(dev.widx[dev.days_mask(dev.fold_days(b)) & dev.repl])
+   689	            res, _, _ = fit_and_score(dev, lab, si, policy, fit_days, wins_b, derived_seed(sysv, a, b), cfg,
+   690	                                      cfg.budgets, log, variant=variant)
+   691	            for T in cfg.budgets:
+   692	                sc, best, pb, _ = res[T]
+   693	                scored[T][0].append(dev.repl_eval[wins_b]); scored[T][1].append(sc)
+   694	                scored[T][2].append(best); scored[T][3].append(pb)
+   695	        scored = {T: tuple(np.concatenate(v) for v in vals) for T, vals in scored.items()}
+   696	        cands = candidate_table(dev, lab, si, kind, train_days, scored)
+   697	        ch = select_candidate(cands)
+   698	        res, std, snaps = fit_and_score(dev, lab, si, policy, train_days, test_wins, derived_seed(sysv, a, 5), cfg,
+   699	                                        (ch['T'],), log, keep_preds=(policy == 'G_direct' and not diag),
+   700	                                        variant=variant)
+   701	        sc, best, pb, p = res[ch['T']]
+   702	        parts.append(apply_threshold(dev, kind, sc, best, ch['tau'], test_eidx,
+   703	                                     pred=pb if policy != 'G_rank' else None, T=ch['T']))
+   704	        if policy == 'G_direct' and not diag:
+   705	            forced_parts.append(apply_threshold(dev, kind, sc, best, -math.inf, test_eidx, pred=pb, T=ch['T']))
+   706	            esel[rows_of(dev, policy, test_wins)] = p
+   707	        selections.append({'outer_fold': a, 'chosen': ch, 'candidates': cands,
+   708	                           'outer_seed': derived_seed(sysv, a, 5)})
+   709	    out = {'oof': merge(parts, dev), 'selections': selections}
+   710	    if diag:
+   711	        out['label_variant'] = variant
+   712	    elif policy == 'G_direct':
+   713	        out['forced'] = merge(forced_parts, dev)
+   714	        out['esel'] = esel
+   715	    return out
+   716	
+   717	
+   718	# ================================================================================================ v1.2 label variants
+   719	def variant_target(dev, lab, s, variant, wins):
+   720	    """Addendum 04 v0.2 s2: float64 regression target (mm) of the G_direct training rows of the windows `wins`
+   721	    (training windows of one fit, byte order), aligned with TrainTable.rows.  Reads only these windows' labels.
+   722	
+   723	    additive: per window, the full 14 x L_w Top-1 table M (row r = row_offset[w] + (o-1) L_w + i) is replaced by its
+   724	      cell-equal least-squares additive fit  M^_oi = mean_i(M_oi) + mean_o(M_oi) - mean(M)  (math.fsum means);
+   725	      L_w = 1 copies the window's labels unchanged.
+   726	    loso_mean: D[s', 0, r] and D[s'', 0, r] of the two other systems (table order), (a + b) / 2 in float64.
+   727	    The caller (train) applies v1.1's / 100 and float32 conversion unchanged."""
+   728	    D = lab['D']
+   729	    parts = []
+   730	    if variant == 'loso_mean':
+   731	        s1, s2 = [x for x in range(len(SYSTEMS)) if x != s]
+   732	    for w in wins:
+   733	        a, n = int(dev.row_off[w]), int(dev.n_rows[w])
+   734	        L = n // K
+   735	        if variant == 'additive':
+   736	            M = np.asarray(D[s, 0, a:a + n], dtype=np.float64).reshape(K, L)
+   737	            if L == 1:
+   738	                parts.append(M.reshape(-1).copy())
+   739	                continue
+   740	            mu = math.fsum(M.reshape(-1).tolist()) / n
+   741	            row = np.array([math.fsum(M[o].tolist()) / L for o in range(K)])        # mean over i for each o
+   742	            col = np.array([math.fsum(M[:, i].tolist()) / K for i in range(L)])     # mean over o for each i
+   743	            parts.append((row[:, None] + col[None, :] - mu).reshape(-1))
+   744	        elif variant == 'loso_mean':
+   745	            x1 = np.asarray(D[s1, 0, a:a + n], dtype=np.float64)
+   746	            x2 = np.asarray(D[s2, 0, a:a + n], dtype=np.float64)
+   747	            parts.append((x1 + x2) / 2.0)
+   748	        else:
+   749	            raise ValueError('unknown label variant %r' % variant)
+   750	    y = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float64)
+   751	    if not np.isfinite(y).all():
+   752	        raise VariantRefused('non-finite label-variant target')
+   753	    return y
+   754	
+   755	
+   756	def variant_binding_check(dev, lab, variant):
+   757	    """Addendum 04 v0.2 s2 checks, run once before any diagnostic fit; any failure raises VariantRefused (stop).
+   758	    shape: D is (3 systems, 3 metrics, n_oi) float64.  action binding: every x_oi row r of window w carries
+   759	    index_oi (w, o, i) with r = row_offset[w] + (o-1) L_w + i, o = 1..14, i = 0..L_w-1 (the common feature / action
+   760	    index the table is bound to through its feature binding).  system order / slices (loso_mean): a real table's
+   761	    slices name (20261006, 20261007, 20261008) in table order and each system's D equals its bound slice SHA
+   762	    (np.save bytes, as cl162.labels); a synthetic table's header lists that system order.  finiteness: Top-1 of all
+   763	    three systems.  The table's own unlock and SHA checks (cl162.labels.open_label_table) are unchanged."""
+   764	    if variant not in LABEL_VARIANTS or variant == 'own':
+   765	        raise ValueError('not a label variant: %r' % variant)
+   766	    D = lab['D']
+   767	    if not (isinstance(D, np.ndarray) and D.dtype == np.float64 and D.ndim == 3 and
+   768	            D.shape == (len(SYSTEMS), len(METRICS), dev.n_oi)):
+   769	        raise VariantRefused('D shape / dtype %s %s, need (3, 3, %d) float64'
+   770	                             % (getattr(D, 'shape', None), getattr(D, 'dtype', None), dev.n_oi))
+   771	    for w in range(dev.n_repl):
+   772	        a, n = int(dev.row_off[w]), int(dev.n_rows[w])
+   773	        L = n // K
+   774	        if n != K * L or L < 1:
+   775	            raise VariantRefused('window %d: n_rows %d is not 14 x L_w' % (w, n))
+   776	        if not (np.array_equal(dev.row_window[a:a + n], np.full(n, w)) and
+   777	                np.array_equal(dev.row_o[a:a + n], np.repeat(np.arange(1, K + 1), L)) and
+   778	                np.array_equal(dev.row_i[a:a + n], np.tile(np.arange(L), K))):
+   779	            raise VariantRefused('window %d: index_oi rows differ from r = row_offset + (o-1) L_w + i' % w)
+   780	    if variant == 'loso_mean':
+   781	        hdr = lab.get('header') or {}
+   782	        sl = hdr.get('slices')
+   783	        if sl is not None:
+   784	            if not isinstance(sl, list) or len(sl) != len(SYSTEMS):
+   785	                raise VariantRefused('real table does not bind three system slices')
+   786	            for k, ent in enumerate(sl):
+   787	                if not isinstance(ent, dict) or ent.get('system') != SYSTEMS[k]:
+   788	                    raise VariantRefused('slice %d does not name system %d' % (k, SYSTEMS[k]))
+   789	                b = io.BytesIO()
+   790	                np.save(b, np.ascontiguousarray(D[k]), allow_pickle=False)
+   791	                if sha256_bytes(b.getvalue()) != (ent.get('arrays') or {}).get('D'):
+   792	                    raise VariantRefused('system %d: D differs from its bound slice SHA (action binding)' % SYSTEMS[k])
+   793	        elif list(hdr.get('systems') or []) != list(SYSTEMS):
+   794	            raise VariantRefused('label header system order %r, need %r' % (hdr.get('systems'), list(SYSTEMS)))
+   795	    for k in range(len(SYSTEMS)):
+   796	        if not np.isfinite(D[k, 0]).all():
+   797	            raise VariantRefused('non-finite Top-1 label of system %d' % SYSTEMS[k])
+   798	    return True
+   799	
+   800	
+   801	def final_policy(dev, lab, s, policy, cfg, log, out_dir=None):
+   802	    """B line: five-fold held-out scores on all 40 days select (T*, tau*); refit on 40 days (a' = 5, b' = 5)."""
+   803	    sysv = SYSTEMS[s]
+   804	    kind = kind_of(policy)
+   805	    all_days = set(range(len(dev.day_names)))
+   806	    if policy == 'H_cv':
+   807	        wins = np.sort(dev.widx[dev.repl])
+   808	        e, sc, best = hcv_scored(dev, wins)
+   809	        cands = candidate_table(dev, lab, s, kind, all_days, {None: (e, sc, best, None)})
+   810	        ch = select_candidate(cands)
+   811	        return {'chosen': ch, 'candidates': cands, 'selected_not_nested_U': ch['U']}
+   812	    scored = {T: ([], [], [], []) for T in cfg.budgets}
+   813	    for b in range(N_FOLDS):
+   814	        fit_days = all_days - dev.fold_days(b)
+   815	        wins_b = np.sort(dev.widx[dev.days_mask(dev.fold_days(b)) & dev.repl])
+   816	        res, _, _ = fit_and_score(dev, lab, s, policy, fit_days, wins_b, derived_seed(sysv, FINAL_A, b), cfg,
+   817	                                  cfg.budgets, log)
+   818	        for T in cfg.budgets:
+   819	            sc, best, pb, _ = res[T]
+   820	            scored[T][0].append(dev.repl_eval[wins_b]); scored[T][1].append(sc)
+   821	            scored[T][2].append(best); scored[T][3].append(pb)
+   822	    scored = {T: tuple(np.concatenate(v) for v in vals) for T, vals in scored.items()}
+   823	    cands = candidate_table(dev, lab, s, kind, all_days, scored)
+   824	    ch = select_candidate(cands)
+   825	    std, snaps, net = train(dev, lab, s, policy, all_days, derived_seed(sysv, FINAL_A, 5), cfg, ch['T'], log)
+   826	    out = {'chosen': ch, 'candidates': cands, 'selected_not_nested_U': ch['U'],
+   827	           'final_seed': derived_seed(sysv, FINAL_A, 5), 'standardizer_sha256': std.digest()}
+   828	    if out_dir is not None:
+   829	        os.makedirs(out_dir, exist_ok=True)
+   830	        stem = os.path.join(out_dir, '%s_s%d' % (policy, sysv))
+   831	        out['standardizer_file_sha256'] = save_arrays(stem + '_standardizer',
+   832	                                                      {'mean': std.mean, 'sd': std.sd, 'mask': std.mask.astype(np.int8)})
+   833	        out['weights_file_sha256'] = save_arrays(stem + '_weights', {k: v.numpy() for k, v in snaps[ch['T']].items()})
+   834	    return out
+   835	
+   836	
+   837	def save_arrays(stem, arrays):
+   838	    """Deterministic container (no zip timestamps, no torch serialization id): <stem>.bin holds the arrays' C-order
+   839	    bytes in sorted key order; <stem>.json lists key, dtype, shape, byte offset and the .bin SHA-256."""
+   840	    keys = sorted(arrays)
+   841	    b = io.BytesIO()
+   842	    index = []
+   843	    for k in keys:
+   844	        a = np.ascontiguousarray(arrays[k])
+   845	        index.append({'key': k, 'dtype': str(a.dtype), 'shape': list(a.shape), 'offset': b.tell()})
+   846	        b.write(a.tobytes())
+   847	    data = b.getvalue()
+   848	    with open(stem + '.bin', 'wb') as f:
+   849	        f.write(data)
+   850	    meta = {'arrays': index, 'bin_sha256': sha256_bytes(data), 'byte_order': 'little'}
+   851	    with open(stem + '.json', 'w', encoding='utf-8') as f:
+   852	        json.dump(meta, f, indent=1, sort_keys=True)
+   853	    return meta['bin_sha256']
+==FILE /home/thsxw/cl131/cl965_apply_entry/cl449_v5_frozen/frozen/cl162v12/cl162/features_v1.py aed1535f657420decc03812d684b1d27409ce2040e59cfd8898ef72e62d91bb5 447 lines
+     1	"""CL162 FREEZE CANDIDATE: policy-stage features of POLICY_STAGE_REGISTRATION_v1_0_FROZEN.md (3e59ed99...) P3 and
+     2	the H_cv geometry of P4.  Ported from the CL156 candidate policy_features.py (978469e1..., draft v0.1).
+     3	
+     4	Label-free: reads only cache_v2 (HEADER.json, WINDOWS.jsonl, per-window meta and the four arrays s0_/cand_
+     5	obj_trajs[_mask]) and the registered fold table folds.csv (7eba2e8a...).  It never opens a ledger, truth or scoring
+     6	output and never calls a predictor.
+     7	
+     8	Changes against the CL156 candidate (v1.0 P3):
+     9	 - length / width (c columns 7-8) and the ego valid-frame fraction (ctx column 19) removed: x(o, i) 111, x(o) 43;
+    10	 - path length has one reading only: consecutive valid frames joined across gaps (CL156 reading 'A');
+    11	 - the ego rate in ctx is the h column 11 algorithm on the ego (last two valid frames);
+    12	 - an evaluation window whose ego is invalid at the anchor frame stops the pre-check (FeatureError);
+    13	 - H_cv: a window whose ego is not valid at frames 19 and 20 has no scoreable object (H_cv unscoreable, abstains);
+    14	   it is no longer an error.
+    15	obj_trajs layout: see REPORT_CL156.md section 1.  Frames k = 0..20, anchor 20, t_k = 0.1 (k - 20) s.
+    16	"""
+    17	import argparse
+    18	import csv
+    19	import hashlib
+    20	import json
+    21	import math
+    22	import os
+    23	import sys
+    24	import time
+    25	
+    26	import numpy as np
+    27	
+    28	PAST, ANCHOR, DT, K = 21, 20, 0.1, 14
+    29	COL_TYPE = (6, 7, 8)
+    30	COL_SIN, COL_COS = 33, 34
+    31	COL_TS = 32
+    32	HCV_HORIZON = 3.0
+    33	FEATURE_VERSION = 'policy-features-v1.0'
+    34	
+    35	H_NAMES = ['last_x', 'last_y', 'vavg_x', 'vavg_y', 'dist_last', 'dist_min', 'dist_mean', 'type_vehicle',
+    36	           'type_pedestrian', 'type_cyclist', 'speed_last2', 'path_rate', 'heading_sin', 'heading_cos',
+    37	           'valid_frac', 'time_span']
+    38	H_DEFS = ['x of the last valid frame (m)', 'y of the last valid frame (m)',
+    39	          '(p_last - p_first) / (t_last - t_first), x; 0 with one valid frame',
+    40	          '(p_last - p_first) / (t_last - t_first), y; 0 with one valid frame',
+    41	          'distance of the last valid frame to the origin', 'min of that distance over valid frames',
+    42	          'mean of that distance over valid frames', 'obj_trajs col 6 at the last valid frame',
+    43	          'obj_trajs col 7 at the last valid frame', 'obj_trajs col 8 at the last valid frame',
+    44	          'displacement / time between the last two valid frames; 0 with one valid frame',
+    45	          'path length (valid frames joined across gaps) / time_span; 0 with one valid frame',
+    46	          'heading sin at the last valid frame', 'heading cos at the last valid frame',
+    47	          'valid frames / 21', 't_last - t_first (s)']
+    48	C_NAMES = ['last_x', 'last_y', 'dv_x', 'dv_y', 'heading_sin', 'heading_cos']
+    49	C_DEFS = ['x at the last valid frame', 'y at the last valid frame', 'velocity x over the last two valid frames (0 if one)',
+    50	          'velocity y over the last two valid frames (0 if one)', 'heading sin at the last valid frame',
+    51	          'heading cos at the last valid frame']
+    52	RANK_NAMES = ['o_slot_div14', 'ri_div_Nw', 'ri_minus_o_div_Nw', 'Nw_div100', 'Lw_div100']
+    53	RANK_DEFS = ['slot of o / 14', 'r_i / N_w', '(r_i - slot of o) / N_w', 'N_w / 100', 'L_w / 100']
+    54	CTX_NAMES = ['mean_h%02d_%s' % (j + 1, n) for j, n in enumerate(H_NAMES)] + ['ego_speed_last2', 'ego_path_len']
+    55	CTX_DEFS = ['mean over S0 slots 1-14 of h column %d' % (j + 1) for j in range(16)] + [
+    56	    'ego displacement / time between its last two valid frames', 'ego history path length (valid frames joined across gaps)']
+    57	
+    58	
+    59	def _block(prefix, names, defs, what):
+    60	    return [(prefix + n, '%s: %s' % (what, d)) for n, d in zip(names, defs)]
+    61	
+    62	
+    63	X_OI_COLS = (_block('rank_', RANK_NAMES, RANK_DEFS, 'rank')
+    64	             + [('ho%02d_%s' % (j + 1, n), 'h(o) col %d: %s' % (j + 1, d)) for j, (n, d) in enumerate(zip(H_NAMES, H_DEFS))]
+    65	             + [('hi%02d_%s' % (j + 1, n), 'h(i) col %d: %s' % (j + 1, d)) for j, (n, d) in enumerate(zip(H_NAMES, H_DEFS))]
+    66	             + [('hd%02d_%s' % (j + 1, n), 'h(i) - h(o) col %d' % (j + 1)) for j, n in enumerate(H_NAMES)]
+    67	             + [('ha%02d_%s' % (j + 1, n), '|h(i) - h(o)| col %d' % (j + 1)) for j, n in enumerate(H_NAMES)]
+    68	             + [('ctx_' + n, 'ctx: ' + d) for n, d in zip(CTX_NAMES, CTX_DEFS)]
+    69	             + [('co%d_%s' % (j + 1, n), 'c(o) col %d: %s' % (j + 1, d)) for j, (n, d) in enumerate(zip(C_NAMES, C_DEFS))]
+    70	             + [('ci%d_%s' % (j + 1, n), 'c(i) col %d: %s' % (j + 1, d)) for j, (n, d) in enumerate(zip(C_NAMES, C_DEFS))]
+    71	             + [('cd%d_%s' % (j + 1, n), 'c(i) - c(o) col %d' % (j + 1)) for j, n in enumerate(C_NAMES)]
+    72	             + [('ca%d_%s' % (j + 1, n), '|c(i) - c(o)| col %d' % (j + 1)) for j, n in enumerate(C_NAMES)])
+    73	X_OI_NAMES = [c[0] for c in X_OI_COLS]
+    74	# x(o): rank columns 1, 4, 5; h(o); ctx; c(o)  -> positions inside x(o, i)
+    75	X_O_POS = [0, 3, 4] + list(range(5, 21)) + list(range(69, 87)) + list(range(87, 93))
+    76	X_O_NAMES = [X_OI_NAMES[p] for p in X_O_POS]
+    77	assert len(X_OI_NAMES) == 111 and len(X_O_POS) == 43 and len(CTX_NAMES) == 18
+    78	assert X_OI_NAMES[69] == 'ctx_mean_h01_last_x' and X_OI_NAMES[87] == 'co1_last_x' and X_OI_NAMES[93] == 'ci1_last_x'
+    79	
+    80	
+    81	class FeatureError(Exception):
+    82	    pass
+    83	
+    84	
+    85	# ------------------------------------------------------------------------------------------------ per object
+    86	def valid_frames(mask):
+    87	    v = np.flatnonzero(np.asarray(mask).astype(bool))
+    88	    if len(v) == 0:
+    89	        raise FeatureError('object without a valid history frame')
+    90	    return v
+    91	
+    92	
+    93	def path_length(p, V):
+    94	    """Sum of segment lengths joining consecutive valid frames in time order; gaps are bridged (the only reading)."""
+    95	    return math.fsum(float(np.hypot(*(p[V[j + 1]] - p[V[j]]))) for j in range(len(V) - 1))
+    96	
+    97	
+    98	def last2_velocity(p, V):
+    99	    if len(V) < 2:
+   100	        return np.zeros(2)
+   101	    kl, kp = int(V[-1]), int(V[-2])
+   102	    return (p[kl] - p[kp]) / (DT * (kl - kp))
+   103	
+   104	
+   105	def h_vec(traj, mask):
+   106	    """h(x), 16 values (v1.0 P3)."""
+   107	    traj = np.asarray(traj)
+   108	    V = valid_frames(mask)
+   109	    p = traj[:, 0:2].astype(np.float64)
+   110	    kf, kl = int(V[0]), int(V[-1])
+   111	    pl = p[kl]
+   112	    n = len(V)
+   113	    span = DT * (kl - kf)
+   114	    vavg = (pl - p[kf]) / span if n >= 2 else np.zeros(2)
+   115	    d = np.hypot(p[V, 0], p[V, 1])
+   116	    if n >= 2:
+   117	        speed = float(np.hypot(*last2_velocity(p, V)))
+   118	        rate = path_length(p, V) / span
+   119	    else:
+   120	        speed, rate = 0.0, 0.0
+   121	    ty = [float(traj[kl, c]) for c in COL_TYPE]
+   122	    return np.array([pl[0], pl[1], vavg[0], vavg[1], d[-1], d.min(), d.mean(), ty[0], ty[1], ty[2], speed, rate,
+   123	                     float(traj[kl, COL_SIN]), float(traj[kl, COL_COS]), n / PAST, span], dtype=np.float64)
+   124	
+   125	
+   126	def c_vec(traj, mask):
+   127	    """c(x), 6 values at the last valid frame (v1.0 P3)."""
+   128	    traj = np.asarray(traj)
+   129	    V = valid_frames(mask)
+   130	    p = traj[:, 0:2].astype(np.float64)
+   131	    kl = int(V[-1])
+   132	    dv = last2_velocity(p, V)
+   133	    return np.array([p[kl, 0], p[kl, 1], dv[0], dv[1], float(traj[kl, COL_SIN]), float(traj[kl, COL_COS])],
+   134	                    dtype=np.float64)
+   135	
+   136	
+   137	def anchor_dist(traj, mask):
+   138	    if not bool(np.asarray(mask)[ANCHOR]):
+   139	        return False, None
+   140	    xy = np.asarray(traj)[ANCHOR, 0:2].astype(np.float64)
+   141	    return True, float(np.hypot(xy[0], xy[1]))
+   142	
+   143	
+   144	# ------------------------------------------------------------------------------------------------ H_cv
+   145	def hcv_scoreable(mask):
+   146	    m = np.asarray(mask).astype(bool)
+   147	    return bool(m[ANCHOR - 1] and m[ANCHOR])
+   148	
+   149	
+   150	def hcv_m(traj, ego_traj):
+   151	    """m(x) = min over t in [0, 3] s of |r + u t| (closed form; u = 0 -> t = 0)."""
+   152	    p = np.asarray(traj)[:, 0:2].astype(np.float64)
+   153	    pe = np.asarray(ego_traj)[:, 0:2].astype(np.float64)
+   154	    r = p[ANCHOR] - pe[ANCHOR]
+   155	    u = (p[ANCHOR] - p[ANCHOR - 1]) / DT - (pe[ANCHOR] - pe[ANCHOR - 1]) / DT
+   156	    uu = float(u @ u)
+   157	    t = 0.0 if uu == 0.0 else min(max(-float(r @ u) / uu, 0.0), HCV_HORIZON)
+   158	    return float(np.hypot(*(r + u * t)))
+   159	
+   160	
+   161	def hcv_window(s0_trajs, s0_mask, cand_trajs, cand_mask):
+   162	    """m per S0 slot 1-14 and candidate (None = not scoreable), (o*, i*), s_w (None = H_cv unscoreable)."""
+   163	    ego_ok = hcv_scoreable(s0_mask[0])
+   164	    ego = s0_trajs[0]
+   165	    m_o = [hcv_m(s0_trajs[s], ego) if ego_ok and hcv_scoreable(s0_mask[s]) else None for s in range(1, K + 1)]
+   166	    m_i = [hcv_m(cand_trajs[i], ego) if ego_ok and hcv_scoreable(cand_mask[i]) else None for i in range(len(cand_trajs))]
+   167	    o_star = i_star = None
+   168	    for s, m in enumerate(m_o, 1):              # slots ascending; strict > keeps the smaller slot on ties
+   169	        if m is not None and (o_star is None or m > m_o[o_star - 1]):
+   170	            o_star = s
+   171	    for i, m in enumerate(m_i):                 # ledger order; strict < keeps the earlier candidate on ties
+   172	        if m is not None and (i_star is None or m < m_i[i_star]):
+   173	            i_star = i
+   174	    s_w = None if o_star is None or i_star is None else m_o[o_star - 1] - m_i[i_star]
+   175	    return {'m_o': m_o, 'm_i': m_i, 'o_star': o_star, 'i_star': i_star, 's_w': s_w, 'ego_scoreable': ego_ok,
+   176	            'n_scoreable_o': sum(m is not None for m in m_o), 'n_scoreable_i': sum(m is not None for m in m_i)}
+   177	
+   178	
+   179	# ------------------------------------------------------------------------------------------------ per window
+   180	def candidate_ranks(cand_trajs, cand_mask, cand_ids):
+   181	    """r_i = 14 + 1-based place: anchor-valid candidates first by anchor distance ascending, ties by ID UTF-8 bytes;
+   182	    anchor-invalid candidates after them, ordered by ID UTF-8 bytes only."""
+   183	    keys = []
+   184	    for i in range(len(cand_ids)):
+   185	        ok, d = anchor_dist(cand_trajs[i], cand_mask[i])
+   186	        keys.append((0, d, cand_ids[i].encode('utf-8'), i) if ok else (1, 0.0, cand_ids[i].encode('utf-8'), i))
+   187	    r = np.empty(len(cand_ids), dtype=np.int64)
+   188	    for pos, key in enumerate(sorted(keys)):
+   189	        r[key[3]] = K + 1 + pos
+   190	    return r
+   191	
+   192	
+   193	def ego_precheck(s0_mask):
+   194	    if not bool(np.asarray(s0_mask)[0][ANCHOR]):
+   195	        raise FeatureError('ego invalid at the anchor frame (P3: such a window must not exist; stop)')
+   196	
+   197	
+   198	def ctx_vec(s0_trajs, s0_mask):
+   199	    H = np.stack([h_vec(s0_trajs[s], s0_mask[s]) for s in range(1, K + 1)])
+   200	    ego_precheck(s0_mask)
+   201	    p = np.asarray(s0_trajs[0])[:, 0:2].astype(np.float64)
+   202	    V = valid_frames(s0_mask[0])
+   203	    speed = float(np.hypot(*last2_velocity(p, V))) if len(V) >= 2 else 0.0
+   204	    return np.concatenate([H.mean(axis=0), [speed, path_length(p, V)]])
+   205	
+   206	
+   207	def window_features(w):
+   208	    """w: s0_obj_trajs (15,21,39), s0_obj_trajs_mask (15,21), cand_obj_trajs (L,21,39), cand_obj_trajs_mask (L,21),
+   209	    slot_ids, cand_ids, N_w, L_w.  Returns x_oi (14 L, 111), x_o (14, 43) and the index columns (ledger order)."""
+   210	    s0t, s0m = np.asarray(w['s0_obj_trajs']), np.asarray(w['s0_obj_trajs_mask']).astype(bool)
+   211	    ct, cm = np.asarray(w['cand_obj_trajs']), np.asarray(w['cand_obj_trajs_mask']).astype(bool)
+   212	    L, N = int(w['L_w']), int(w['N_w'])
+   213	    if L < 1 or N != K + L or len(w['cand_ids']) != L or ct.shape[0] != L:
+   214	        raise FeatureError('not a replaceable window or inconsistent N_w / L_w')
+   215	    if any(x is None for x in w['slot_ids'][:K + 1]):
+   216	        raise FeatureError('S0 not full in a replaceable window')
+   217	    ego_precheck(s0m)
+   218	    h_o = np.stack([h_vec(s0t[s], s0m[s]) for s in range(1, K + 1)])
+   219	    h_i = np.stack([h_vec(ct[i], cm[i]) for i in range(L)])
+   220	    c_o = np.stack([c_vec(s0t[s], s0m[s]) for s in range(1, K + 1)])
+   221	    c_i = np.stack([c_vec(ct[i], cm[i]) for i in range(L)])
+   222	    ctx = ctx_vec(s0t, s0m)
+   223	    r = candidate_ranks(ct, cm, w['cand_ids'])
+   224	    o_idx = np.repeat(np.arange(1, K + 1), L)
+   225	    i_idx = np.tile(np.arange(L), K)
+   226	    ho, hi, co, ci = h_o[o_idx - 1], h_i[i_idx], c_o[o_idx - 1], c_i[i_idx]
+   227	    rank = np.column_stack([o_idx / K, r[i_idx] / N, (r[i_idx] - o_idx) / N, np.full(len(o_idx), N / 100.0),
+   228	                            np.full(len(o_idx), L / 100.0)])
+   229	    x_oi = np.column_stack([rank, ho, hi, hi - ho, np.abs(hi - ho), np.tile(ctx, (len(o_idx), 1)),
+   230	                            co, ci, ci - co, np.abs(ci - co)])
+   231	    x_o = np.column_stack([np.arange(1, K + 1) / K, np.full(K, N / 100.0), np.full(K, L / 100.0), h_o,
+   232	                           np.tile(ctx, (K, 1)), c_o])
+   233	    return {'x_oi': x_oi, 'x_o': x_o, 'o': o_idx, 'i': i_idx, 'r_i': r}
+   234	
+   235	
+   236	def mechanical_checks(w, feats):
+   237	    """The four mechanical checks (CL156): finite; x(o) columns identical over a window's (o, i) rows and equal to
+   238	    the separate x(o); S0 anchor distances non-decreasing over valid slots; r_i a permutation of 15..N_w."""
+   239	    out = {'finite': bool(np.isfinite(feats['x_oi']).all() and np.isfinite(feats['x_o']).all())}
+   240	    L = int(w['L_w'])
+   241	    same = True
+   242	    for o in range(1, K + 1):
+   243	        rows = feats['x_oi'][(o - 1) * L:o * L][:, X_O_POS]
+   244	        if not (np.array_equal(rows, np.tile(rows[0], (L, 1))) and np.array_equal(rows[0], feats['x_o'][o - 1])):
+   245	            same = False
+   246	    out['x_o_identical'] = same
+   247	    s0t, s0m = np.asarray(w['s0_obj_trajs']), np.asarray(w['s0_obj_trajs_mask']).astype(bool)
+   248	    d = [anchor_dist(s0t[s], s0m[s]) for s in range(1, K + 1)]
+   249	    dv = [x[1] for x in d if x[0]]
+   250	    out['s0_dist_nondecreasing'] = all(dv[j] >= dv[j - 1] for j in range(1, len(dv)))
+   251	    out['s0_dist_ties'] = sum(1 for j in range(1, len(dv)) if dv[j] == dv[j - 1])
+   252	    out['s0_anchor_invalid_slots'] = [s for s, x in zip(range(1, K + 1), d) if not x[0]]
+   253	    out['r_i_permutation'] = sorted(feats['r_i'].tolist()) == list(range(K + 1, int(w['N_w']) + 1))
+   254	    return out
+   255	
+   256	
+   257	# ------------------------------------------------------------------------------------------------ driver (241)
+   258	def sha256_file(path):
+   259	    h = hashlib.sha256()
+   260	    with open(path, 'rb') as f:
+   261	        for chunk in iter(lambda: f.read(1 << 20), b''):
+   262	            h.update(chunk)
+   263	    return h.hexdigest()
+   264	
+   265	
+   266	def read_jsonl(path):
+   267	    with open(path, encoding='utf-8') as f:
+   268	        return [json.loads(line) for line in f if line.strip()]
+   269	
+   270	
+   271	def load_cache_window(cache_dir, row, keys=('s0_obj_trajs', 's0_obj_trajs_mask', 'cand_obj_trajs', 'cand_obj_trajs_mask')):
+   272	    mp = os.path.join(cache_dir, row['meta_file'])
+   273	    if sha256_file(mp) != row['meta_sha256']:
+   274	        raise FeatureError('cache meta SHA mismatch %s' % mp)
+   275	    with open(mp, encoding='utf-8') as f:
+   276	        meta = json.load(f)
+   277	    arrays = None
+   278	    if row.get('npz_file'):
+   279	        ap = os.path.join(cache_dir, row['npz_file'])
+   280	        if sha256_file(ap) != row['npz_sha256']:
+   281	            raise FeatureError('cache npz SHA mismatch %s' % ap)
+   282	        with np.load(ap, allow_pickle=False) as z:
+   283	            arrays = {k: np.asarray(z[k]) for k in keys}
+   284	    return meta, arrays
+   285	
+   286	
+   287	def wcsv(path, rows, cols):
+   288	    with open(path, 'w', newline='', encoding='utf-8') as f:
+   289	        wr = csv.DictWriter(f, fieldnames=cols, lineterminator='\n')
+   290	        wr.writeheader()
+   291	        for r in rows:
+   292	            wr.writerow({k: ('' if r.get(k) is None else (repr(r[k]) if isinstance(r[k], float) else r[k])) for k in cols})
+   293	
+   294	
+   295	def write_manifest(out):
+   296	    man = {}
+   297	    for name in sorted(os.listdir(out)):
+   298	        p = os.path.join(out, name)
+   299	        if name == 'MANIFEST.json' or not os.path.isfile(p):
+   300	            continue
+   301	        ent = {'sha256': sha256_file(p), 'bytes': os.path.getsize(p)}
+   302	        if name.endswith('.npy'):
+   303	            arr = np.load(p, mmap_mode='r')
+   304	            ent.update(shape=list(arr.shape), dtype=str(arr.dtype))
+   305	        man[name] = ent
+   306	    with open(os.path.join(out, 'MANIFEST.json'), 'w', encoding='utf-8') as f:
+   307	        json.dump(man, f, indent=1, sort_keys=True)
+   308	    return man
+   309	
+   310	
+   311	def run(a):
+   312	    t0 = time.time()
+   313	    if sha256_file(os.path.join(a.cache, 'HEADER.json')) != a.cache_header_sha256:
+   314	        raise FeatureError('cache HEADER.json SHA mismatch')
+   315	    if sha256_file(a.folds_csv) != a.folds_sha256:
+   316	        raise FeatureError('folds.csv SHA mismatch')
+   317	    with open(a.folds_csv, newline='', encoding='utf-8') as f:
+   318	        folds = {r['vehicle_day']: r for r in csv.DictReader(f)}
+   319	    rows = {r['window_id']: r for r in read_jsonl(os.path.join(a.cache, 'WINDOWS.jsonl'))}
+   320	    wids = sorted(rows, key=lambda s: s.encode('utf-8'))
+   321	    metas = {wid: load_cache_window(a.cache, dict(rows[wid], npz_file=None))[0] for wid in wids}
+   322	    missing = sorted({metas[w]['vehicle_day'] for w in wids} - set(folds))
+   323	    if missing:
+   324	        raise FeatureError('cache vehicle_days not in folds.csv: %s' % missing)
+   325	    repl = [wid for wid in wids if int(metas[wid]['N_w']) > K]
+   326	    n_rows = sum(K * int(metas[w]['L_w']) for w in repl)
+   327	    n_cand = sum(int(metas[w]['L_w']) for w in repl)
+   328	    os.makedirs(a.out, exist_ok=False)
+   329	    x_oi = np.lib.format.open_memmap(os.path.join(a.out, 'x_oi.npy'), 'w+', np.float64, (n_rows, 111))
+   330	    x_o = np.lib.format.open_memmap(os.path.join(a.out, 'x_o.npy'), 'w+', np.float64, (len(repl) * K, 43))
+   331	    idx_oi = np.lib.format.open_memmap(os.path.join(a.out, 'index_oi.npy'), 'w+', np.int32, (n_rows, 4))  # widx, o, i, r_i
+   332	    m_o = np.lib.format.open_memmap(os.path.join(a.out, 'hcv_m_o.npy'), 'w+', np.float64, (len(repl), K))
+   333	    m_i = np.lib.format.open_memmap(os.path.join(a.out, 'hcv_m_i.npy'), 'w+', np.float64, (n_cand,))
+   334	    checks = {'feature_version': FEATURE_VERSION, 'evaluation_windows': len(wids), 'replaceable_windows': len(repl),
+   335	              'rows_x_oi': n_rows, 'rows_x_o': len(repl) * K, 'candidates': n_cand,
+   336	              'ego_anchor_invalid_windows': [], 'finite': True, 'x_o_identical': True, 'r_i_permutation': True,
+   337	              's0_nonmonotone_windows': [], 's0_dist_ties': 0, 's0_anchor_invalid_slots': 0,
+   338	              'windows_with_s0_anchor_invalid': 0, 'ego_with_gap_windows': 0, 'ego_frame19_invalid_windows': 0}
+   339	    # pre-check over every evaluation window: ego valid at the anchor frame
+   340	    for wid in wids:
+   341	        meta, arr = load_cache_window(a.cache, rows[wid], keys=('s0_obj_trajs_mask',))
+   342	        if not bool(np.asarray(arr['s0_obj_trajs_mask'])[0][ANCHOR]):
+   343	            checks['ego_anchor_invalid_windows'].append(wid)
+   344	    if checks['ego_anchor_invalid_windows']:
+   345	        with open(os.path.join(a.out, 'CHECKS.json'), 'w', encoding='utf-8') as f:
+   346	            json.dump(checks, f, indent=1, sort_keys=True)
+   347	        raise FeatureError('pre-check: %d windows with the ego invalid at the anchor frame' % len(checks['ego_anchor_invalid_windows']))
+   348	    win_rows, hcv_rows = [], []
+   349	    off = coff = 0
+   350	    for widx, wid in enumerate(repl):
+   351	        meta, arr = load_cache_window(a.cache, rows[wid])
+   352	        w = dict(arr, slot_ids=meta['slot_ids'], cand_ids=meta['cand_ids'], N_w=meta['N_w'], L_w=meta['L_w'])
+   353	        L = int(meta['L_w'])
+   354	        ft = window_features(w)
+   355	        ck = mechanical_checks(w, ft)
+   356	        checks['finite'] &= ck['finite']
+   357	        checks['x_o_identical'] &= ck['x_o_identical']
+   358	        checks['r_i_permutation'] &= ck['r_i_permutation']
+   359	        if not ck['s0_dist_nondecreasing']:
+   360	            checks['s0_nonmonotone_windows'].append(wid)
+   361	        checks['s0_dist_ties'] += ck['s0_dist_ties']
+   362	        checks['s0_anchor_invalid_slots'] += len(ck['s0_anchor_invalid_slots'])
+   363	        checks['windows_with_s0_anchor_invalid'] += int(bool(ck['s0_anchor_invalid_slots']))
+   364	        em = np.asarray(arr['s0_obj_trajs_mask'])[0].astype(bool)
+   365	        Ve = np.flatnonzero(em)
+   366	        checks['ego_with_gap_windows'] += int(len(Ve) >= 2 and bool(np.any(np.diff(Ve) > 1)))
+   367	        checks['ego_frame19_invalid_windows'] += int(not em[ANCHOR - 1])
+   368	        n = K * L
+   369	        x_oi[off:off + n] = ft['x_oi']
+   370	        x_o[widx * K:(widx + 1) * K] = ft['x_o']
+   371	        idx_oi[off:off + n] = np.column_stack([np.full(n, widx), ft['o'], ft['i'], ft['r_i'][ft['i']]])
+   372	        hv = hcv_window(arr['s0_obj_trajs'], arr['s0_obj_trajs_mask'], arr['cand_obj_trajs'], arr['cand_obj_trajs_mask'])
+   373	        m_o[widx] = [np.nan if x is None else x for x in hv['m_o']]
+   374	        m_i[coff:coff + L] = [np.nan if x is None else x for x in hv['m_i']]
+   375	        win_rows.append({'widx': widx, 'window_id': wid, 'vehicle_day': meta['vehicle_day'],
+   376	                         'recording_id': meta['recording_id'], 'N_w': meta['N_w'], 'L_w': L, 'row_offset': off,
+   377	                         'n_rows': n, 'cand_offset': coff})
+   378	        hcv_rows.append({'widx': widx, 'window_id': wid, 'ego_scoreable': int(hv['ego_scoreable']),
+   379	                         'n_scoreable_o': hv['n_scoreable_o'], 'n_scoreable_i': hv['n_scoreable_i'],
+   380	                         'o_star': hv['o_star'], 'i_star': hv['i_star'], 's_w': hv['s_w'],
+   381	                         'unscoreable': int(hv['s_w'] is None)})
+   382	        off += n
+   383	        coff += L
+   384	        if (widx + 1) % 250 == 0:
+   385	            print('[cl162-features] %d / %d windows, %.0f s' % (widx + 1, len(repl), time.time() - t0), flush=True)
+   386	    for v in (x_oi, x_o, idx_oi, m_o, m_i):
+   387	        v.flush()
+   388	    widx_of = {r['window_id']: r['widx'] for r in win_rows}
+   389	    eval_rows = []
+   390	    for wid in wids:
+   391	        m = metas[wid]
+   392	        fr = folds[m['vehicle_day']]
+   393	        eval_rows.append({'window_id': wid, 'vehicle_day': m['vehicle_day'], 'recording_id': m['recording_id'],
+   394	                          'city_stratum': fr['city_stratum'], 'fold': int(fr['fold']), 'N_w': int(m['N_w']),
+   395	                          'L_w': int(m['L_w']), 'replaceable': int(int(m['N_w']) > K), 'widx': widx_of.get(wid, -1),
+   396	                          'ego_speed_t0_mps': float(m['ego_speed_t0_mps'])})
+   397	    wcsv(os.path.join(a.out, 'windows_index.csv'), win_rows,
+   398	         ['widx', 'window_id', 'vehicle_day', 'recording_id', 'N_w', 'L_w', 'row_offset', 'n_rows', 'cand_offset'])
+   399	    wcsv(os.path.join(a.out, 'eval_windows.csv'), eval_rows,
+   400	         ['window_id', 'vehicle_day', 'recording_id', 'city_stratum', 'fold', 'N_w', 'L_w', 'replaceable', 'widx',
+   401	          'ego_speed_t0_mps'])
+   402	    wcsv(os.path.join(a.out, 'hcv_windows.csv'), hcv_rows,
+   403	         ['widx', 'window_id', 'ego_scoreable', 'n_scoreable_o', 'n_scoreable_i', 'o_star', 'i_star', 's_w', 'unscoreable'])
+   404	    write_column_list(os.path.join(a.out, 'columns_v1_0.csv'))
+   405	    checks['hcv_counts'] = {'replaceable': len(hcv_rows), 'scoreable_windows': sum(1 for r in hcv_rows if not r['unscoreable']),
+   406	                            'unscoreable_windows': sum(r['unscoreable'] for r in hcv_rows),
+   407	                            'windows_ego_not_scoreable': sum(1 for r in hcv_rows if not r['ego_scoreable']),
+   408	                            'windows_no_scoreable_o': sum(1 for r in hcv_rows if r['n_scoreable_o'] == 0),
+   409	                            'windows_no_scoreable_i': sum(1 for r in hcv_rows if r['n_scoreable_i'] == 0)}
+   410	    folds_eval = {}
+   411	    for r in eval_rows:
+   412	        f_ = folds_eval.setdefault(r['fold'], {'days': set(), 'recordings': set(), 'replaceable': 0, 'evaluation': 0})
+   413	        f_['days'].add(r['vehicle_day']); f_['recordings'].add(r['recording_id'])
+   414	        f_['replaceable'] += r['replaceable']; f_['evaluation'] += 1
+   415	    checks['folds'] = {str(k): {'days': len(v['days']), 'recordings': len(v['recordings']), 'replaceable': v['replaceable'],
+   416	                                'evaluation': v['evaluation']} for k, v in sorted(folds_eval.items())}
+   417	    checks['seconds'] = time.time() - t0
+   418	    checks['numpy_version'] = np.__version__
+   419	    checks['python_version'] = sys.version
+   420	    with open(os.path.join(a.out, 'CHECKS.json'), 'w', encoding='utf-8') as f:
+   421	        json.dump(checks, f, indent=1, sort_keys=True, ensure_ascii=False)
+   422	    write_manifest(a.out)
+   423	    ok = (checks['finite'] and checks['x_o_identical'] and checks['r_i_permutation']
+   424	          and not checks['s0_nonmonotone_windows'] and not checks['ego_anchor_invalid_windows'])
+   425	    print('[cl162-features] done; mechanical checks pass=%s' % ok, file=sys.stderr)
+   426	    return 0 if ok else 5
+   427	
+   428	
+   429	def write_column_list(path):
+   430	    rows = [{'table': 'x_oi', 'position': j, 'name': n, 'definition': d} for j, (n, d) in enumerate(X_OI_COLS)]
+   431	    rows += [{'table': 'x_o', 'position': j, 'name': X_OI_NAMES[p], 'definition': 'x_oi position %d' % p}
+   432	             for j, p in enumerate(X_O_POS)]
+   433	    wcsv(path, rows, ['table', 'position', 'name', 'definition'])
+   434	
+   435	
+   436	def main(argv=None):
+   437	    ap = argparse.ArgumentParser(description='CL162: v1.0 label-free policy features, H_cv geometry, column list')
+   438	    ap.add_argument('--cache', required=True)
+   439	    ap.add_argument('--cache-header-sha256', required=True)
+   440	    ap.add_argument('--folds-csv', required=True)
+   441	    ap.add_argument('--folds-sha256', required=True)
+   442	    ap.add_argument('--out', required=True)
+   443	    return run(ap.parse_args(argv))
+   444	
+   445	
+   446	if __name__ == '__main__':
+   447	    sys.exit(main())
+==FILE /home/thsxw/cl131/cl965_apply_entry/cl449_v5_frozen/frozen/cl131/cl131/common.py 26b6cd53f62f0338f41668a4da7526b055c24b6fc907240e8dff84dce12211aa 168 lines
+     1	"""CL131 shared constants, hashing, atomic writes and the blind-state gate.
+     2	
+     3	Definitions come only from v0.70 (STAGE2_PROTOCOL_OF_RECORD_v0_70_DRAFT.md) sections 1-4 and 11,
+     4	protocol V1.2 sections 2.3/4/5 and the 11-10 rulings; see REPORT_CL131_A.md for line references.
+     5	"""
+     6	import hashlib
+     7	import json
+     8	import os
+     9	import re
+    10	
+    11	K = 14                 # AutoBot non-target budget (V1.2 3.2)
+    12	A = K + 1              # slots including the target (slot 0)
+    13	PAST = 21              # history frames, anchor = frame 20
+    14	FUT = 60               # model output frames
+    15	SCORE_FRAMES = 30      # +0.1 .. +3.0 s
+    16	MODES = 6
+    17	CUR = PAST - 1         # current-frame index inside the history window
+    18	
+    19	# H5 fields the label-free steps may read.  Everything else in a dev group is either future truth
+    20	# or derived from the future (kalman_difficulty, trajectory_type) and is never opened by them.
+    21	AGENT_FIELDS = ('obj_trajs', 'obj_trajs_mask', 'obj_trajs_pos', 'obj_trajs_last_pos')
+    22	WINDOW_FIELDS = ('map_polylines', 'map_polylines_mask', 'map_polylines_center', 'track_index_to_predict',
+    23	                 'center_objects_world', 'map_center', 'center_objects_type')
+    24	IDENT_FIELDS = ('center_objects_id', 'scenario_id', 'dataset_name')
+    25	H5_INPUT_WHITELIST = frozenset(AGENT_FIELDS + WINDOW_FIELDS + IDENT_FIELDS)
+    26	H5_FUTURE_FIELDS = frozenset(('center_gt_trajs', 'center_gt_trajs_mask', 'center_gt_final_valid_idx', 'center_gt_trajs_src',
+    27	                              'obj_trajs_future_state', 'obj_trajs_future_mask', 'kalman_difficulty', 'trajectory_type'))
+    28	H5_TRUTH_FIELDS = frozenset(('center_gt_trajs', 'center_gt_trajs_mask'))
+    29	# T1 compares every field the model or the action construction consumes.
+    30	T1_FIELDS = AGENT_FIELDS + ('map_polylines', 'map_polylines_mask', 'map_polylines_center', 'track_index_to_predict',
+    31	                            'center_objects_world', 'map_center')
+    32	
+    33	SPLITS_OPEN = ('synthetic', 'train')
+    34	SPLITS_NEVER = ('confirmation', 'sealed', 'sealed20')
+    35	_CLOSED_SEGMENT = re.compile(r'(^|[\\/_.\-])(confirmation|sealed\d*)([\\/_.\-]|$)', re.IGNORECASE)
+    36	
+    37	A_S0, A_DEL, A_REP = 0, 1, 2
+    38	ACTION_NAMES = {A_S0: 'S0', A_DEL: 'D', A_REP: 'R'}
+    39	
+    40	
+    41	class BlindRefused(RuntimeError):
+    42	    """A step would touch future truth (or a closed split) without the explicit unlock."""
+    43	
+    44	
+    45	class InvariantFailed(RuntimeError):
+    46	    """T1-T5: engineering or representation problem, stop before any scientific reading."""
+    47	
+    48	
+    49	def guard_path(path):
+    50	    """confirmation and sealed are never read or listed: refuse any path naming them."""
+    51	    if _CLOSED_SEGMENT.search(str(path)):
+    52	        raise BlindRefused('path names a closed split (confirmation/sealed): %s' % path)
+    53	    return path
+    54	
+    55	
+    56	def check_split(split, purpose, unlock=None):
+    57	    """Truth-reading steps call this before constructing any truth reader.
+    58	
+    59	    synthetic/train: allowed.  confirmation/sealed: never.  dev: refused unless `unlock` is a dict
+    60	    {'purpose': purpose, 'phrase': 'DEV-UNBLIND:<purpose>:<registration_sha256>', 'registration_sha256': <64 hex>,
+    61	     'registration_path': file whose SHA-256 equals registration_sha256}.  The default (None) refuses.
+    62	    """
+    63	    if split in SPLITS_OPEN:
+    64	        return {'split': split, 'purpose': purpose, 'unlocked': False}
+    65	    if split in SPLITS_NEVER or split not in ('dev',):
+    66	        raise BlindRefused('split %r is closed for %s' % (split, purpose))
+    67	    if not unlock:
+    68	        raise BlindRefused('dev %s refused: dev truth stays blind until the registration amendment is final; '
+    69	                           'pass an explicit unlock to override' % purpose)
+    70	    reg = str(unlock.get('registration_sha256', ''))
+    71	    if unlock.get('purpose') != purpose or not re.fullmatch(r'[0-9a-f]{64}', reg) \
+    72	            or unlock.get('phrase') != 'DEV-UNBLIND:%s:%s' % (purpose, reg):
+    73	        raise BlindRefused('dev %s refused: unlock does not match purpose/registration' % purpose)
+    74	    path = unlock.get('registration_path')
+    75	    if not path or not os.path.isfile(path) or sha256_file(path) != reg:
+    76	        raise BlindRefused('dev %s refused: registration file missing or SHA differs' % purpose)
+    77	    return {'split': split, 'purpose': purpose, 'unlocked': True, 'registration_sha256': reg}
+    78	
+    79	
+    80	def load_json(path):
+    81	    with open(guard_path(path), encoding='utf-8') as f:
+    82	        return json.load(f)
+    83	
+    84	
+    85	def read_bytes(path):
+    86	    with open(guard_path(path), 'rb') as f:
+    87	        return f.read()
+    88	
+    89	
+    90	def sha256_bytes(data):
+    91	    return hashlib.sha256(data).hexdigest()
+    92	
+    93	
+    94	def sha256_file(path, chunk=1 << 22):
+    95	    h = hashlib.sha256()
+    96	    with open(guard_path(path), 'rb') as f:
+    97	        while True:
+    98	            b = f.read(chunk)
+    99	            if not b:
+   100	                return h.hexdigest()
+   101	            h.update(b)
+   102	
+   103	
+   104	def canonical_json(obj):
+   105	    return json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=True)
+   106	
+   107	
+   108	def sha256_json(obj):
+   109	    return sha256_bytes(canonical_json(obj).encode('utf-8'))
+   110	
+   111	
+   112	def atomic_write_bytes(path, data):
+   113	    guard_path(path)
+   114	    tmp = path + '.part'
+   115	    with open(tmp, 'wb') as f:
+   116	        f.write(data)
+   117	        f.flush()
+   118	        os.fsync(f.fileno())
+   119	    os.replace(tmp, path)
+   120	    return sha256_bytes(data)
+   121	
+   122	
+   123	def atomic_write_json(path, obj):
+   124	    return atomic_write_bytes(path, (canonical_json(obj) + '\n').encode('utf-8'))
+   125	
+   126	
+   127	def append_jsonl(path, obj):
+   128	    guard_path(path)
+   129	    with open(path, 'a', encoding='utf-8') as f:
+   130	        f.write(canonical_json(obj) + '\n')
+   131	        f.flush()
+   132	        os.fsync(f.fileno())
+   133	
+   134	
+   135	def read_jsonl(path):
+   136	    if not os.path.exists(path):
+   137	        return []
+   138	    rows = []
+   139	    with open(guard_path(path), encoding='utf-8') as f:
+   140	        for line in f:
+   141	            line = line.strip()
+   142	            if line:
+   143	                try:
+   144	                    rows.append(json.loads(line))
+   145	                except ValueError:
+   146	                    break  # a torn last line from an interrupted append; everything before it stands
+   147	    return rows
+   148	
+   149	
+   150	def window_id(recording_id, anchor_us, track='ego'):
+   151	    """Composite key fixed by the 11-03 gate record: recording|timestamp|track."""
+   152	    return '%s|%d|%s' % (recording_id, int(anchor_us), track)
+   153	
+   154	
+   155	def shard_key(wid):
+   156	    return sha256_bytes(wid.encode('utf-8'))[:24]
+   157	
+   158	
+   159	def tools_sha256():
+   160	    """SHA over this package's source files, bound into every cache/ledger header."""
+   161	    here = os.path.dirname(os.path.abspath(__file__))
+   162	    h = hashlib.sha256()
+   163	    for name in sorted(os.listdir(here)):
+   164	        if name.endswith('.py'):
+   165	            with open(os.path.join(here, name), 'rb') as f:
+   166	                data = f.read()
+   167	            h.update(name.encode() + b'\0' + hashlib.sha256(data).digest())
+   168	    return h.hexdigest()
+==FILE /home/thsxw/cl131/cl965_apply_entry/cl449_v5_frozen/frozen/cl131/cl131/cache_build.py b3d4303c8f57c7b467283f7b3149245a39c7f2c73a8e4b090ee4c789e5475aa3 371 lines
+     1	"""Tool 1: dev action-input cache (label-free).
+     2	
+     3	Per window of the registered list: S0 agent/map tensors exactly as stored in the H5 record (whitelisted fields only),
+     4	the outside candidates E_w with their native rows (native_rows.recompute), N_w, L_w = max(N_w - K, 0), and
+     5	history-only per-object features.  T1 is checked here: S0 rebuilt from the recomputed rows by provenance slot ids
+     6	must equal the H5 tensors bit for bit, which is also what shows E_w rows went through the same transform.
+     7	Windows without an H5 ego record (the 783 coverage gap, A5) get N_w/L_w from the scene alone and no tensors.
+     8	"""
+     9	import argparse
+    10	import csv
+    11	import gzip
+    12	import io
+    13	import json
+    14	import os
+    15	import sys
+    16	
+    17	import numpy as np
+    18	
+    19	from . import native_rows as NR
+    20	from .common import (load_json, read_bytes, A, K, PAST, CUR, AGENT_FIELDS, WINDOW_FIELDS, H5_INPUT_WHITELIST, T1_FIELDS, BlindRefused,
+    21	                     InvariantFailed, append_jsonl, atomic_write_bytes, atomic_write_json, guard_path, read_jsonl,
+    22	                     sha256_file, sha256_json, shard_key, tools_sha256, window_id)
+    23	from .semantics import arrays_equal
+    24	
+    25	CACHE_VERSION = 'cl131-cache-1'
+    26	
+    27	
+    28	class H5InputSource:
+    29	    """Reads only whitelisted datasets of a group; future fields are never opened."""
+    30	
+    31	    def __init__(self, path):
+    32	        import h5py  # server only
+    33	        self.path = guard_path(path)
+    34	        self._f = h5py.File(path, 'r')
+    35	        self.opened = []
+    36	
+    37	    def read(self, group, fields):
+    38	        bad = set(fields) - H5_INPUT_WHITELIST
+    39	        if bad:
+    40	            raise BlindRefused('label-free step asked for non-whitelisted H5 fields %s' % sorted(bad))
+    41	        g = self._f[group]
+    42	        out = {}
+    43	        for f in fields:
+    44	            v = g[f][()]
+    45	            if isinstance(v, bytes):
+    46	                v = v.decode('utf-8')
+    47	            out[f] = v
+    48	            self.opened.append((group, f))
+    49	        return out
+    50	
+    51	    def close(self):
+    52	        self._f.close()
+    53	
+    54	
+    55	class DictInputSource:
+    56	    """Same interface over an in-memory {group: record} (synthetic fixtures)."""
+    57	
+    58	    def __init__(self, records):
+    59	        self.records = records
+    60	        self.opened = []
+    61	
+    62	    def read(self, group, fields):
+    63	        bad = set(fields) - H5_INPUT_WHITELIST
+    64	        if bad:
+    65	            raise BlindRefused('label-free step asked for non-whitelisted H5 fields %s' % sorted(bad))
+    66	        out = {}
+    67	        for f in fields:
+    68	            v = self.records[group][f]
+    69	            out[f] = v.decode('utf-8') if isinstance(v, bytes) else (np.array(v) if isinstance(v, np.ndarray) else v)
+    70	            self.opened.append((group, f))
+    71	        return out
+    72	
+    73	    def close(self):
+    74	        pass
+    75	
+    76	
+    77	def read_window_list(path):
+    78	    guard_path(path)
+    79	    opener = gzip.open if path.endswith('.gz') else open
+    80	    with opener(path, 'rt', encoding='utf-8', newline='') as f:
+    81	        rows = list(csv.DictReader(f))
+    82	    out = []
+    83	    for r in rows:
+    84	        out.append({'window_id': window_id(r['recording_id'], r['actual_anchor_timestamp_us']),
+    85	                    'vehicle_day': r['vehicle_day'], 'recording_id': r['recording_id'],
+    86	                    'anchor_us': int(r['actual_anchor_timestamp_us'])})
+    87	    ids = [r['window_id'] for r in out]
+    88	    if len(set(ids)) != len(ids):
+    89	        raise InvariantFailed('window list has duplicate window ids')
+    90	    return out
+    91	
+    92	
+    93	def read_manifest(path):
+    94	    m = load_json(guard_path(path))
+    95	    by_key = {}
+    96	    for s in m['scenes']:
+    97	        by_key[(s['recording_id'], int(s['actual_anchor_timestamp_us']))] = s
+    98	    return by_key
+    99	
+   100	
+   101	def read_provenance(path):
+   102	    by_scene = {}
+   103	    for line in read_jsonl(path):
+   104	        by_scene.setdefault(str(line['scenario_id']), []).append(line)
+   105	    return by_scene
+   106	
+   107	
+   108	def _type_code(row_trajs, row_mask):
+   109	    idx = np.flatnonzero(row_mask)
+   110	    if not len(idx):
+   111	        return 0
+   112	    onehot = row_trajs[idx[-1], 6:9]
+   113	    return int(np.argmax(onehot)) + 1 if onehot.any() else 4
+   114	
+   115	
+   116	def object_features(rows_by_id, ids):
+   117	    """History-only per-object features: anchor-frame distance to the ego (centre frame), anchor validity,
+   118	    number of valid history frames, type code (1 veh, 2 ped, 3 cyc, 4 other)."""
+   119	    dist, cur, nvf, typ = [], [], [], []
+   120	    for oid in ids:
+   121	        r = rows_by_id[oid]
+   122	        m = np.asarray(r['obj_trajs_mask']).astype(bool)
+   123	        cur.append(bool(m[CUR]))
+   124	        dist.append(float(np.hypot(*np.asarray(r['obj_trajs'][CUR, 0:2], dtype=np.float64))) if m[CUR] else float('nan'))
+   125	        nvf.append(int(m.sum()))
+   126	        typ.append(_type_code(np.asarray(r['obj_trajs']), m))
+   127	    return {'dist_t0_m': np.array(dist, dtype=np.float64), 'cur_valid': np.array(cur, dtype=bool),
+   128	            'hist_valid_frames': np.array(nvf, dtype=np.int16), 'type_code': np.array(typ, dtype=np.int8)}
+   129	
+   130	
+   131	def ego_features(s0):
+   132	    t, m = np.asarray(s0['obj_trajs'][0], dtype=np.float64), np.asarray(s0['obj_trajs_mask'][0]).astype(bool)
+   133	    speed = float(np.hypot(t[CUR, 35], t[CUR, 36])) if m[CUR] else float('nan')
+   134	    path = 0.0
+   135	    for k in range(1, PAST):
+   136	        if m[k] and m[k - 1]:
+   137	            path += float(np.hypot(t[k, 0] - t[k - 1, 0], t[k, 1] - t[k - 1, 1]))
+   138	    return {'ego_speed_t0_mps': speed, 'ego_hist_path_m': path, 'ego_hist_valid_frames': int(m.sum())}
+   139	
+   140	
+   141	def t1_compare(h5, rebuilt):
+   142	    res = {}
+   143	    for f in T1_FIELDS:
+   144	        res[f] = arrays_equal(h5[f], rebuilt[f])
+   145	    return res
+   146	
+   147	
+   148	def rebuild_s0(rec, slot_ids):
+   149	    s0 = {}
+   150	    for f in AGENT_FIELDS:
+   151	        proto = rec['rows'][slot_ids[0]][f]
+   152	        arr = np.zeros((A,) + proto.shape, dtype=proto.dtype)
+   153	        for k, oid in enumerate(slot_ids):
+   154	            if oid is not None:
+   155	                arr[k] = rec['rows'][oid][f]
+   156	        s0[f] = arr
+   157	    for f, v in rec['window'].items():
+   158	        s0[f] = np.asarray(v)
+   159	    return s0
+   160	
+   161	
+   162	def build_window(w, scene_entry, prov_lines, source, native_cls, read_config, scene_root=None):
+   163	    """One window -> (meta, arrays or None)."""
+   164	    path = scene_entry['path'] if scene_root is None else os.path.join(scene_root, os.path.basename(scene_entry['path']))
+   165	    raw = NR.load_scene_bytes(path, scene_entry['sha256'])
+   166	    scene, globals_seen = NR.unpickle_scene(raw)
+   167	    del raw
+   168	    sdc = str(scene['metadata']['sdc_id'])
+   169	    hist = NR.history_only(scene, PAST)
+   170	    del scene
+   171	    n_pool, n_pool_cur_invalid = NR.count_pool(hist, sdc, PAST)
+   172	    meta = dict(w, scenario_id=scene_entry['scenario_id'], scene_sha256=scene_entry['sha256'], sdc_id=sdc,
+   173	                N_w=n_pool, L_w=max(n_pool - K, 0), pool_cur_invalid=n_pool_cur_invalid, pickle_globals=globals_seen)
+   174	    ego_lines = [p for p in prov_lines if str(p['center_objects_id']) == sdc]
+   175	    if not ego_lines:
+   176	        meta['status'] = 'no_h5_record'
+   177	        return meta, None
+   178	    if len(ego_lines) != 1:
+   179	        raise InvariantFailed('%s: %d ego provenance lines' % (w['window_id'], len(ego_lines)))
+   180	    line = ego_lines[0]
+   181	    slot_ids = [None if x is None else str(x) for x in line['slot_object_ids']]
+   182	    if len(slot_ids) != A or slot_ids[0] != sdc:
+   183	        raise InvariantFailed('%s: provenance slots %r' % (w['window_id'], slot_ids))
+   184	    h5 = source.read(line['group_name'], AGENT_FIELDS + WINDOW_FIELDS + ('center_objects_id', 'scenario_id'))
+   185	    if str(h5['center_objects_id']) != sdc or str(h5['scenario_id']) != scene_entry['scenario_id']:
+   186	        raise InvariantFailed('%s: H5 group %s is not this scene/ego' % (w['window_id'], line['group_name']))
+   187	    t1 = None
+   188	    attempts = {}
+   189	    for centers in ('ego', 'native'):
+   190	        try:
+   191	            rec = NR.recompute(native_cls, read_config, hist, sdc, centers=centers)
+   192	        except InvariantFailed as exc:   # e.g. the writer's filter drops this ego: recorded, judged below as a T1 failure
+   193	            attempts[centers] = {'error': str(exc)}
+   194	            continue
+   195	        rebuilt = rebuild_s0(rec, slot_ids)
+   196	        t1 = t1_compare(h5, rebuilt)
+   197	        attempts[centers] = {'t1_failed_fields': sorted(k for k, v in t1.items() if not v)}
+   198	        if 'map_polylines' in attempts[centers]['t1_failed_fields']:
+   199	            a = np.asarray(h5['map_polylines']).reshape(len(h5['map_polylines']), -1)
+   200	            b = np.asarray(rebuilt['map_polylines']).reshape(len(rebuilt['map_polylines']), -1)
+   201	            attempts[centers]['map_polyline_multiset_equal'] = sorted(r.tobytes() for r in a) == sorted(r.tobytes() for r in b)
+   202	        if all(t1.values()):
+   203	            break
+   204	    if t1 is None:
+   205	        meta.update(status='t1_fail', problems=['no recompute succeeded'], t1_attempts=attempts)
+   206	        return meta, None
+   207	    order = rec['order']
+   208	    nv = sum(1 for x in slot_ids if x is not None)
+   209	    meta.update(h5_group=line['group_name'], slot_ids=slot_ids, n_valid=nv, t1=t1, t1_centers=rec['centers'],
+   210	                provenance_n_valid=int(line['n_valid_slots']), t1_attempts=attempts)
+   211	    pool = [o for o in order if o != sdc]
+   212	    problems = []
+   213	    if len(pool) != n_pool:
+   214	        problems.append('recomputed pool %d != scene count %d' % (len(pool), n_pool))
+   215	    if nv != min(len(order), A) or int(line['n_valid_slots']) != nv:
+   216	        problems.append('n_valid %d, provenance %s, recomputed objects %d' % (nv, line['n_valid_slots'], len(order)))
+   217	    if not set(slot_ids[:nv]) <= set(order):
+   218	        problems.append('S0 ids not in the recomputed history-valid set')
+   219	    if not all(t1.values()):
+   220	        problems.append('T1 failed: %s' % sorted(k for k, v in t1.items() if not v))
+   221	    if problems:
+   222	        meta.update(status='t1_fail', problems=problems)
+   223	        return meta, None
+   224	    in_s0 = set(slot_ids[:nv])
+   225	    cand_ids = sorted((o for o in pool if o not in in_s0), key=lambda s: s.encode('utf-8'))
+   226	    if len(cand_ids) != meta['L_w']:
+   227	        raise InvariantFailed('%s: |E_w| %d != L_w %d' % (w['window_id'], len(cand_ids), meta['L_w']))
+   228	    s0 = {f: np.asarray(h5[f]) for f in AGENT_FIELDS}
+   229	    arrays = {'s0_' + f: s0[f] for f in AGENT_FIELDS}
+   230	    for f in WINDOW_FIELDS:
+   231	        arrays['w_' + f] = np.asarray(h5[f])
+   232	    for f in AGENT_FIELDS:
+   233	        proto = s0[f][0]
+   234	        c = np.zeros((len(cand_ids),) + proto.shape, dtype=proto.dtype)
+   235	        for j, oid in enumerate(cand_ids):
+   236	            c[j] = rec['rows'][oid][f]
+   237	        arrays['cand_' + f] = c
+   238	    feat_ids = slot_ids[1:nv] + cand_ids
+   239	    for k, v in object_features(rec['rows'], feat_ids).items():
+   240	        arrays['feat_' + k] = v
+   241	    meta.update(status='cached', cand_ids=cand_ids, feat_ids=feat_ids, n_occ=nv - 1,
+   242	                cand_cur_invalid=int(sum(1 for o in cand_ids if not np.asarray(rec['rows'][o]['obj_trajs_mask'])[CUR])),
+   243	                **ego_features(s0))
+   244	    return meta, arrays
+   245	
+   246	
+   247	def npz_bytes(arrays):
+   248	    buf = io.BytesIO()
+   249	    np.savez(buf, **arrays)
+   250	    return buf.getvalue()
+   251	
+   252	
+   253	def load_window(cache_dir, row):
+   254	    """Verified read of one cached window: (meta, arrays)."""
+   255	    mp, ap = os.path.join(cache_dir, row['meta_file']), os.path.join(cache_dir, row['npz_file']) if row.get('npz_file') else None
+   256	    if sha256_file(mp) != row['meta_sha256']:
+   257	        raise InvariantFailed('cache meta SHA mismatch: %s' % mp)
+   258	    meta = load_json(mp)
+   259	    arrays = None
+   260	    if ap:
+   261	        if sha256_file(ap) != row['npz_sha256']:
+   262	            raise InvariantFailed('cache shard SHA mismatch: %s' % ap)
+   263	        with np.load(ap, allow_pickle=False) as z:
+   264	            arrays = {k: z[k] for k in z.files}
+   265	    return meta, arrays
+   266	
+   267	
+   268	def cache_index(cache_dir):
+   269	    header = load_json(os.path.join(cache_dir, 'HEADER.json'))
+   270	    rows = {r['window_id']: r for r in read_jsonl(os.path.join(cache_dir, 'WINDOWS.jsonl'))}
+   271	    return header, rows
+   272	
+   273	
+   274	def _verified(cache_dir, row):
+   275	    try:
+   276	        load_window(cache_dir, row)
+   277	        return True
+   278	    except (InvariantFailed, OSError, ValueError):
+   279	        return False
+   280	
+   281	
+   282	def build_cache(out_dir, windows, manifest, provenance, source, native_cls, read_config, header_extra, scene_root=None,
+   283	                log=print):
+   284	    """Resumable: windows already listed with verifying SHAs are skipped."""
+   285	    os.makedirs(guard_path(out_dir), exist_ok=True)
+   286	    os.makedirs(os.path.join(out_dir, 'w'), exist_ok=True)
+   287	    header = dict(header_extra, version=CACHE_VERSION, tools_sha256=tools_sha256(), K=K, A=A)
+   288	    hp = os.path.join(out_dir, 'HEADER.json')
+   289	    if os.path.exists(hp):
+   290	        old = load_json(hp)
+   291	        if sha256_json(old) != sha256_json(header):
+   292	            raise InvariantFailed('cache dir %s holds a cache with a different header; use a new directory' % out_dir)
+   293	    else:
+   294	        atomic_write_json(hp, header)
+   295	    done = {r['window_id']: r for r in read_jsonl(os.path.join(out_dir, 'WINDOWS.jsonl'))}
+   296	    stats = {'skipped': 0, 'built': 0, 'repaired': 0}
+   297	    for w in windows:
+   298	        wid = w['window_id']
+   299	        if wid in done and _verified(out_dir, done[wid]):
+   300	            stats['skipped'] += 1
+   301	            continue
+   302	        if wid in done:
+   303	            stats['repaired'] += 1
+   304	        entry = manifest.get((w['recording_id'], w['anchor_us']))
+   305	        if entry is None:
+   306	            raise InvariantFailed('%s: no scene in the manifest' % wid)
+   307	        meta, arrays = build_window(w, entry, provenance.get(str(entry['scenario_id']), []), source, native_cls, read_config,
+   308	                                    scene_root)
+   309	        key = shard_key(wid)
+   310	        row = {'window_id': wid, 'status': meta['status'], 'meta_file': 'w/%s.json' % key}
+   311	        if arrays is not None:
+   312	            row['npz_file'] = 'w/%s.npz' % key
+   313	            row['npz_sha256'] = atomic_write_bytes(os.path.join(out_dir, row['npz_file']), npz_bytes(arrays))
+   314	        row['meta_sha256'] = atomic_write_json(os.path.join(out_dir, row['meta_file']), meta)
+   315	        append_jsonl(os.path.join(out_dir, 'WINDOWS.jsonl'), row)
+   316	        stats['built'] += 1
+   317	        log('%s %s N=%d L=%d' % (wid, meta['status'], meta['N_w'], meta['L_w']))
+   318	    return stats
+   319	
+   320	
+   321	def main(argv=None):
+   322	    ap = argparse.ArgumentParser(description='CL131 tool 1: label-free dev action-input cache')
+   323	    ap.add_argument('--out', required=True)
+   324	    ap.add_argument('--split', required=True, choices=('dev', 'train', 'synthetic'))
+   325	    ap.add_argument('--window-list', required=True)
+   326	    ap.add_argument('--scene-manifest', required=True)
+   327	    ap.add_argument('--scene-root', help='directory holding the scene files when they are not at the manifest path')
+   328	    ap.add_argument('--provenance', required=True)
+   329	    ap.add_argument('--h5', required=True)
+   330	    ap.add_argument('--h5-sha256', help='expected SHA of the H5 file; hashed before use when given')
+   331	    ap.add_argument('--read-config', required=True)
+   332	    ap.add_argument('--unitraj-root', required=True)
+   333	    ap.add_argument('--provenance-base-dataset', required=True)
+   334	    ap.add_argument('--provenance-base-dataset-sha256', required=True,
+   335	                    help='SHA of the writer that built this H5 (old dev H5: 8eb457b6...; CL133 dev H5: 651d3030...); '
+   336	                         'the file is refused unless it hashes to this value')
+   337	    ap.add_argument('--windows', help='file with one window id per line (default: all)')
+   338	    ap.add_argument('--first', type=int)
+   339	    a = ap.parse_args(argv)
+   340	    for p in (a.out, a.window_list, a.scene_manifest, a.provenance, a.h5, a.read_config):
+   341	        guard_path(p)
+   342	    if sha256_file(a.read_config) != NR.READ_CONFIG_SHA256:
+   343	        raise SystemExit('read config SHA differs from the bound c99862...')
+   344	    read_config = load_json(a.read_config)
+   345	    windows = read_window_list(a.window_list)
+   346	    if a.windows:
+   347	        want = [l.strip() for l in open(a.windows, encoding='utf-8') if l.strip()]
+   348	        by = {w['window_id']: w for w in windows}
+   349	        windows = [by[x] for x in want]
+   350	    if a.first:
+   351	        windows = windows[:a.first]
+   352	    h5_sha = sha256_file(a.h5) if a.h5_sha256 else None
+   353	    if a.h5_sha256 and h5_sha != a.h5_sha256:
+   354	        raise SystemExit('H5 SHA differs')
+   355	    native_cls, native_sha = NR.load_native_class(a.unitraj_root, a.provenance_base_dataset, a.provenance_base_dataset_sha256)
+   356	    header = {'split': a.split, 'window_list_sha256': sha256_file(a.window_list),
+   357	              'scene_manifest_sha256': sha256_file(a.scene_manifest), 'provenance_sha256': sha256_file(a.provenance),
+   358	              'h5_path': a.h5, 'h5_sha256': h5_sha, 'read_config_sha256': NR.READ_CONFIG_SHA256,
+   359	              'native_base_dataset_sha256': native_sha}
+   360	    source = H5InputSource(a.h5)
+   361	    try:
+   362	        stats = build_cache(a.out, windows, read_manifest(a.scene_manifest), read_provenance(a.provenance), source,
+   363	                            native_cls, read_config, header, a.scene_root)
+   364	    finally:
+   365	        source.close()
+   366	    print(json.dumps(stats))
+   367	    print('h5_fields_opened', sorted({f for _, f in source.opened}))
+   368	
+   369	
+   370	if __name__ == '__main__':
+   371	    sys.exit(main())
+==FILE /home/thsxw/cl131/cl965_apply_entry/cl449_v5_frozen/frozen/cl131/cl131/model_adapter.py 24348af8c2644459982e3c190cc25e6d29945647fa66e6844fa6ebf80c461ccb 116 lines
+     1	"""Label-free AutoBot forward and checkpoint loading.
+     2	
+     3	AutoBotEgo.forward (autobot.py ab3e1f1e..., lines 355-380) assembles ego_in / agents_in / roads from the batch,
+     4	calls _forward, then get_loss, which reads center_gt_trajs.  The ledger must not hold future truth, so this adapter
+     5	repeats the same assembly (same ops in the same order) and calls _forward only.  tests/test_model_adapter.py shows
+     6	the outputs are bit-identical to forward(batch)[0] with a dummy truth on the bound source.
+     7	"""
+     8	import hashlib
+     9	import importlib
+    10	import os
+    11	import sys
+    12	
+    13	import numpy as np
+    14	
+    15	from .common import InvariantFailed, sha256_file
+    16	
+    17	AUTOBOT_SHA256 = 'ab3e1f1ef9b6859536c90eb6d817a854dd25780f3cc9b27f86cf0c22cb24a431'
+    18	MATMUL_CHOICES = ('highest', 'high', 'medium')
+    19	
+    20	
+    21	class LabelFreeAutoBot:
+    22	    """forward(obj_trajs, obj_trajs_mask, map_polylines, map_polylines_mask, track_index) -> (traj, probs) numpy."""
+    23	
+    24	    def __init__(self, model, device, identity):
+    25	        import torch
+    26	        self.torch = torch
+    27	        self.model = model.to(device)
+    28	        self.model.eval()
+    29	        self.device = torch.device(device)
+    30	        self.identity = identity   # dict: checkpoint sha, source shas, matmul precision, device, versions
+    31	        self.calls = 0
+    32	        self.items = 0
+    33	
+    34	    def assemble(self, obj_trajs, obj_trajs_mask, map_polylines, map_polylines_mask, track_index):
+    35	        torch = self.torch
+    36	        agents_in, agents_mask = obj_trajs, obj_trajs_mask
+    37	        ego_in = torch.gather(agents_in, 1, track_index.view(-1, 1, 1, 1).repeat(1, 1, *agents_in.shape[-2:])).squeeze(1)
+    38	        ego_mask = torch.gather(agents_mask, 1, track_index.view(-1, 1, 1).repeat(1, 1, agents_mask.shape[-1])).squeeze(1)
+    39	        agents_in = torch.cat([agents_in[..., :2], agents_mask.unsqueeze(-1)], dim=-1)
+    40	        agents_in = agents_in.transpose(1, 2)
+    41	        ego_in = torch.cat([ego_in[..., :2], ego_mask.unsqueeze(-1)], dim=-1)
+    42	        roads = torch.cat([map_polylines[..., :2], map_polylines_mask.unsqueeze(-1)], dim=-1)
+    43	        return {'ego_in': ego_in, 'agents_in': agents_in, 'roads': roads}
+    44	
+    45	    def to_tensors(self, obj_trajs, obj_trajs_mask, map_polylines, map_polylines_mask, track_index):
+    46	        t = self.torch
+    47	        d = self.device
+    48	        return (t.from_numpy(np.ascontiguousarray(obj_trajs)).to(d), t.from_numpy(np.ascontiguousarray(obj_trajs_mask)).to(d),
+    49	                t.from_numpy(np.ascontiguousarray(map_polylines)).to(d), t.from_numpy(np.ascontiguousarray(map_polylines_mask)).to(d),
+    50	                t.from_numpy(np.ascontiguousarray(track_index, dtype=np.int64)).to(d))
+    51	
+    52	    def forward(self, obj_trajs, obj_trajs_mask, map_polylines, map_polylines_mask, track_index):
+    53	        if self.model.training:
+    54	            raise InvariantFailed('model is in training mode')
+    55	        with self.torch.no_grad():
+    56	            tensors = self.to_tensors(obj_trajs, obj_trajs_mask, map_polylines, map_polylines_mask, track_index)
+    57	            out = self.model._forward(self.assemble(*tensors))
+    58	            traj = out['predicted_trajectory'].float().cpu().numpy()
+    59	            probs = out['predicted_probability'].float().cpu().numpy()
+    60	        self.calls += 1
+    61	        self.items += traj.shape[0]
+    62	        return traj, probs
+    63	
+    64	
+    65	def top1(probs):
+    66	    """argmax over modes, lowest index on exact ties (ego_scorer convention)."""
+    67	    return np.argmax(probs, axis=-1).astype(np.int16)
+    68	
+    69	
+    70	def install_unitraj(unitraj_root, bound):
+    71	    """Verify the bound AutoBot chain, then import it without running unitraj/__init__ files (rev11 route)."""
+    72	    from .native_rows import install_namespace
+    73	    for rel in ('unitraj/models/autobot/autobot.py', 'unitraj/models/base_model/base_model.py',
+    74	                'unitraj/datasets/common_utils.py', 'unitraj/configs/config.yaml', 'unitraj/configs/method/autobot.yaml'):
+    75	        got = sha256_file(os.path.join(unitraj_root, rel))
+    76	        if bound.get(rel) != got:
+    77	            raise InvariantFailed('bound source %s: expected %s, found %s' % (rel, bound.get(rel), got))
+    78	    if bound['unitraj/models/autobot/autobot.py'] != AUTOBOT_SHA256:
+    79	        raise InvariantFailed('autobot.py binding is not the seed-2 one')
+    80	    install_namespace(unitraj_root, ('unitraj', 'unitraj.datasets', 'unitraj.utils', 'unitraj.models',
+    81	                                     'unitraj.models.base_model', 'unitraj.models.autobot'))
+    82	    return importlib.import_module('unitraj.models.autobot.autobot')
+    83	
+    84	
+    85	def load_checkpoint_model(unitraj_root, bound, ckpt_path, ckpt_sha256, device, matmul_precision, deterministic=True):
+    86	    """Server side: AutoBotEgo(config) from the bound YAMLs, strict load of the checkpoint state_dict."""
+    87	    if matmul_precision not in MATMUL_CHOICES:
+    88	        raise SystemExit('--matmul-precision must be given explicitly: %s' % (MATMUL_CHOICES,))
+    89	    got = sha256_file(ckpt_path)
+    90	    if got != ckpt_sha256:
+    91	        raise InvariantFailed('checkpoint SHA %s != %s' % (got, ckpt_sha256))
+    92	    import torch
+    93	    from omegaconf import OmegaConf
+    94	    torch.set_float32_matmul_precision(matmul_precision)
+    95	    if deterministic:
+    96	        torch.backends.cudnn.deterministic = True
+    97	        torch.backends.cudnn.benchmark = False
+    98	        torch.use_deterministic_algorithms(True, warn_only=False)
+    99	    mod = install_unitraj(unitraj_root, bound)
+   100	    base = OmegaConf.load(os.path.join(unitraj_root, 'unitraj/configs/config.yaml'))
+   101	    method = OmegaConf.load(os.path.join(unitraj_root, 'unitraj/configs/method/autobot.yaml'))
+   102	    OmegaConf.set_struct(base, False)
+   103	    base.method = method
+   104	    cfg = OmegaConf.merge(base, method)
+   105	    model = mod.AutoBotEgo(config=cfg)
+   106	    ck = torch.load(ckpt_path, map_location='cpu', weights_only=False)  # our own training checkpoint (rev11 publisher)
+   107	    missing, unexpected = model.load_state_dict(ck['state_dict'], strict=True)
+   108	    meta = ck.get('cl89_meta', {})
+   109	    identity = {'checkpoint_sha256': got, 'checkpoint_path': ckpt_path, 'epoch_completed': meta.get('epoch_completed'),
+   110	                'run_id': meta.get('run_id'), 'global_step': meta.get('global_step'),
+   111	                'autobot_sha256': AUTOBOT_SHA256, 'matmul_precision': matmul_precision, 'deterministic': deterministic,
+   112	                'device': str(device), 'torch': torch.__version__, 'cuda': torch.version.cuda,
+   113	                'cudnn': torch.backends.cudnn.version(),
+   114	                'config_fingerprint': hashlib.sha256(OmegaConf.to_yaml(cfg).encode()).hexdigest()}
+   115	    del ck
+   116	    return LabelFreeAutoBot(model, device, identity)
+==FILE /home/thsxw/cl131/cl965_apply_entry/cl449_v5_frozen/frozen/cl131/cl131/ledger.py 45cecb1b2bd74d0e39a24aaf50555ab024e037bd3a7e542a0f1fb76a69df03f5 225 lines
+     1	"""Tool 3: label-free action ledger.
+     2	
+     3	For every cached window: S0, one D(o) per occupied non-target slot, the full K x L_w grid of R(o,i) (v0.70 section 3).
+     4	Each action's complete model output is stored (all modes' trajectories with the 5 Gaussian parameters, mode
+     5	probabilities, Top-1 index) together with its identity (window, type, slot o and its object id, candidate i id) and
+     6	a post-action input identity (SHA of the slot-id list, SHA of the agent tensors).  No truth is read.
+     7	
+     8	Batches never mix windows and are cut at fixed offsets, so a window's output depends only on (window, batch size,
+     9	checkpoint, environment) - a resumed run reproduces an uninterrupted one.  One shard per window with its SHA in
+    10	LEDGER.jsonl; a rerun skips shards whose SHA and cache binding verify.  T1 (S0 path), T2 (write-back) and T4
+    11	(identity) are checked on every window before anything is written.
+    12	"""
+    13	import argparse
+    14	import io
+    15	import json
+    16	import os
+    17	import shutil
+    18	import sys
+    19	
+    20	import numpy as np
+    21	
+    22	from . import cache_build as CB
+    23	from .common import (load_json, read_bytes, A, K, MODES, FUT, AGENT_FIELDS, A_S0, A_DEL, A_REP, InvariantFailed, append_jsonl,
+    24	                     atomic_write_bytes, atomic_write_json, guard_path, read_jsonl, sha256_file, sha256_json,
+    25	                     sha256_bytes, shard_key, tools_sha256, canonical_json)
+    26	from . import semantics as S
+    27	from .model_adapter import top1
+    28	
+    29	LEDGER_VERSION = 'cl131-ledger-1'
+    30	STORE_BYTES = {'full': MODES * FUT * 5 * 4, 'xy30': MODES * 30 * 2 * 4}
+    31	PER_ACTION_OVERHEAD = MODES * 4 + 2 + 1 + 2 + 4 + 2 * 65   # probs, top1, type, o, i, two hex digests
+    32	
+    33	
+    34	def actions_for(meta):
+    35	    return S.enumerate_actions(meta['slot_ids'], meta['cand_ids'])
+    36	
+    37	
+    38	def estimate_bytes(metas, store='full'):
+    39	    n = sum(len(actions_for(m)) for m in metas if m['status'] == 'cached')
+    40	    return n, n * (STORE_BYTES[store] + PER_ACTION_OVERHEAD)
+    41	
+    42	
+    43	def check_volume(out_dir, est_bytes, free_bytes=None, fraction=0.10):
+    44	    free = shutil.disk_usage(out_dir).free if free_bytes is None else free_bytes
+    45	    ok = est_bytes <= fraction * free
+    46	    return {'estimated_bytes': int(est_bytes), 'free_bytes': int(free), 'limit_bytes': int(fraction * free), 'ok': bool(ok)}
+    47	
+    48	
+    49	def window_batches(meta, arrays):
+    50	    s0 = {f: arrays['s0_' + f] for f in AGENT_FIELDS}
+    51	    cand = {f: arrays['cand_' + f] for f in AGENT_FIELDS}
+    52	    return s0, cand
+    53	
+    54	
+    55	def check_window(meta, s0, cand, acts, built):
+    56	    """T1 (S0 path), T2, T4 on every action of one window; raises InvariantFailed."""
+    57	    center = meta['slot_ids'][0]
+    58	    post = []
+    59	    for j, (kind, o, i) in enumerate(acts):
+    60	        post.append(S.check_identity(meta['slot_ids'], kind, o, meta['cand_ids'], i, center))
+    61	        if kind == A_S0:
+    62	            for f in AGENT_FIELDS:
+    63	                if not S.arrays_equal(built[f][j], s0[f]):
+    64	                    raise InvariantFailed('T1: S0 action tensor %s differs from the cache/H5' % f)
+    65	        elif kind == A_DEL:
+    66	            back = S.writeback({f: built[f][j] for f in AGENT_FIELDS}, o, {f: s0[f][o] for f in AGENT_FIELDS})
+    67	            for f in AGENT_FIELDS:
+    68	                if not S.arrays_equal(back[f], s0[f]):
+    69	                    raise InvariantFailed('T2: write-back of slot %d does not restore S0 (%s)' % (o, f))
+    70	        else:
+    71	            for f in AGENT_FIELDS:
+    72	                if not S.arrays_equal(built[f][j][A - 1], cand[f][i]):
+    73	                    raise InvariantFailed('R(%d,%d): tail slot is not the candidate row (%s)' % (o, i, f))
+    74	    return post
+    75	
+    76	
+    77	def run_window(adapter, meta, arrays, batch_size, store='full'):
+    78	    s0, cand = window_batches(meta, arrays)
+    79	    acts = actions_for(meta)
+    80	    n = len(acts)
+    81	    traj = np.empty((n, MODES, FUT, 5), dtype=np.float32)
+    82	    probs = np.empty((n, MODES), dtype=np.float32)
+    83	    post_sha, tens_sha = [], []
+    84	    mp, mm = arrays['w_map_polylines'], arrays['w_map_polylines_mask']
+    85	    ti = np.asarray(arrays['w_track_index_to_predict']).reshape(())
+    86	    if int(ti) != 0:
+    87	        raise InvariantFailed('track_index_to_predict is %d, not 0' % int(ti))
+    88	    for start in range(0, n, batch_size):
+    89	        chunk = acts[start:start + batch_size]
+    90	        built = S.build_actions(s0, cand, chunk)
+    91	        post = check_window(meta, s0, cand, chunk, built)
+    92	        b = len(chunk)
+    93	        t, p = adapter.forward(built['obj_trajs'], built['obj_trajs_mask'],
+    94	                               np.broadcast_to(mp, (b,) + mp.shape), np.broadcast_to(mm, (b,) + mm.shape),
+    95	                               np.zeros(b, dtype=np.int64))
+    96	        traj[start:start + b], probs[start:start + b] = t, p
+    97	        for j in range(b):
+    98	            post_sha.append(sha256_bytes(canonical_json(post[j]).encode()))
+    99	            tens_sha.append(S.tensor_digest(built, j))
+   100	    out = {'top1': top1(probs), 'probs': probs,
+   101	           'a_type': np.array([a[0] for a in acts], dtype=np.int8), 'o_slot': np.array([a[1] for a in acts], dtype=np.int16),
+   102	           'i_index': np.array([a[2] for a in acts], dtype=np.int32)}
+   103	    out['traj'] = traj if store == 'full' else np.ascontiguousarray(traj[:, :, :30, :2])
+   104	    side = {'window_id': meta['window_id'], 'slot_ids': meta['slot_ids'], 'cand_ids': meta['cand_ids'],
+   105	            'post_ids_sha256': post_sha, 'tensor_sha256': tens_sha, 'n_actions': n,
+   106	            'checks': {'T1_s0_path': True, 'T2_writebacks': sum(1 for a in acts if a[0] == A_DEL), 'T4_actions': n}}
+   107	    return out, side
+   108	
+   109	
+   110	def _ledger_rows(out_dir):
+   111	    return {r['window_id']: r for r in read_jsonl(os.path.join(out_dir, 'LEDGER.jsonl'))}
+   112	
+   113	
+   114	def load_shard(out_dir, row):
+   115	    p = os.path.join(out_dir, row['file'])
+   116	    if sha256_file(p) != row['sha256']:
+   117	        raise InvariantFailed('ledger shard SHA mismatch: %s' % p)
+   118	    with np.load(p, allow_pickle=False) as z:
+   119	        arrays = {k: z[k] for k in z.files if k != 'side_json'}
+   120	        side = json.loads(bytes(z['side_json']).decode('utf-8'))
+   121	    return arrays, side
+   122	
+   123	
+   124	def run_ledger(cache_dir, out_dir, adapter, batch_size, store='full', windows=None, free_bytes=None, log=print):
+   125	    cheader, crows = CB.cache_index(cache_dir)
+   126	    os.makedirs(guard_path(out_dir), exist_ok=True)
+   127	    os.makedirs(os.path.join(out_dir, 'w'), exist_ok=True)
+   128	    wanted = sorted(crows) if windows is None else list(windows)
+   129	    metas = []
+   130	    for wid in wanted:
+   131	        meta, _ = CB.load_window(cache_dir, dict(crows[wid], npz_file=None))
+   132	        metas.append(meta)
+   133	    n_est, est = estimate_bytes(metas, store)
+   134	    vol = check_volume(out_dir, est, free_bytes)
+   135	    if not vol['ok']:
+   136	        raise InvariantFailed('STOP: estimated ledger volume %d B exceeds 10%% of free space (%d B)' % (est, vol['free_bytes']))
+   137	    header = {'version': LEDGER_VERSION, 'tools_sha256': tools_sha256(), 'cache_header_sha256': sha256_json(cheader),
+   138	              'split': cheader['split'], 'model': adapter.identity, 'batch_size': int(batch_size), 'store': store}
+   139	    hp = os.path.join(out_dir, 'HEADER.json')
+   140	    if os.path.exists(hp):
+   141	        if sha256_json(load_json(hp)) != sha256_json(header):
+   142	            raise InvariantFailed('ledger dir %s was written with another header (checkpoint/cache/batch/tools); use a new dir' % out_dir)
+   143	    else:
+   144	        atomic_write_json(hp, header)
+   145	    done = _ledger_rows(out_dir)
+   146	    stats = {'skipped': 0, 'written': 0, 'repaired': 0, 'not_cached': 0, 'actions': 0, 'volume': vol, 'estimated_actions': n_est}
+   147	    for meta in metas:
+   148	        wid = meta['window_id']
+   149	        crow = crows[wid]
+   150	        if meta['status'] != 'cached':
+   151	            stats['not_cached'] += 1
+   152	            continue
+   153	        if wid in done and done[wid].get('cache_npz_sha256') == crow['npz_sha256']:
+   154	            try:
+   155	                load_shard(out_dir, done[wid])
+   156	                stats['skipped'] += 1
+   157	                continue
+   158	            except (InvariantFailed, OSError, ValueError, KeyError):
+   159	                stats['repaired'] += 1
+   160	        _, arrays = CB.load_window(cache_dir, crow)
+   161	        out, side = run_window(adapter, meta, arrays, batch_size, store)
+   162	        side['cache_npz_sha256'] = crow['npz_sha256']
+   163	        buf = io.BytesIO()
+   164	        np.savez(buf, side_json=np.frombuffer(canonical_json(side).encode('utf-8'), dtype=np.uint8), **out)
+   165	        name = 'w/%s.npz' % shard_key(wid)
+   166	        digest = atomic_write_bytes(os.path.join(out_dir, name), buf.getvalue())
+   167	        append_jsonl(os.path.join(out_dir, 'LEDGER.jsonl'), {'window_id': wid, 'file': name, 'sha256': digest,
+   168	                                                             'n_actions': side['n_actions'], 'cache_npz_sha256': crow['npz_sha256']})
+   169	        stats['written'] += 1
+   170	        stats['actions'] += side['n_actions']
+   171	        log('%s actions=%d' % (wid, side['n_actions']))
+   172	    return stats
+   173	
+   174	
+   175	def action_table(side, arrays):
+   176	    """Rows keyed by action identity (window, type, o slot, o id, i id) - the cross-seed alignment key."""
+   177	    rows = []
+   178	    for j in range(len(arrays['a_type'])):
+   179	        kind, o, i = int(arrays['a_type'][j]), int(arrays['o_slot'][j]), int(arrays['i_index'][j])
+   180	        rows.append((side['window_id'], kind, o, side['slot_ids'][o] if o >= 0 else None,
+   181	                     side['cand_ids'][i] if i >= 0 else None))
+   182	    return rows
+   183	
+   184	
+   185	def align(ledger_dirs):
+   186	    """Cross-seed: same cache, identical action identities in identical order per window; returns the common windows."""
+   187	    headers = [load_json(os.path.join(d, 'HEADER.json')) for d in ledger_dirs]
+   188	    if len({h['cache_header_sha256'] for h in headers}) != 1:
+   189	        raise InvariantFailed('ledgers were built on different caches')
+   190	    rows = [_ledger_rows(d) for d in ledger_dirs]
+   191	    common = sorted(set.intersection(*[set(r) for r in rows]))
+   192	    for wid in common:
+   193	        tables = []
+   194	        for d, r in zip(ledger_dirs, rows):
+   195	            arrays, side = load_shard(d, r[wid])
+   196	            tables.append(action_table(side, arrays))
+   197	        if any(t != tables[0] for t in tables[1:]):
+   198	            raise InvariantFailed('%s: action identities differ between ledgers' % wid)
+   199	    return {'windows': common, 'checkpoints': [h['model'].get('checkpoint_sha256') for h in headers]}
+   200	
+   201	
+   202	def main(argv=None):
+   203	    ap = argparse.ArgumentParser(description='CL131 tool 3: label-free action ledger')
+   204	    ap.add_argument('--cache', required=True)
+   205	    ap.add_argument('--out', required=True)
+   206	    ap.add_argument('--unitraj-root', required=True)
+   207	    ap.add_argument('--bound-json', required=True, help='JSON {relpath: sha256} of the bound UniTraj sources (seed-2 payload)')
+   208	    ap.add_argument('--checkpoint', required=True)
+   209	    ap.add_argument('--checkpoint-sha256', required=True)
+   210	    ap.add_argument('--device', required=True)
+   211	    ap.add_argument('--matmul-precision', required=True, choices=('highest', 'high', 'medium'))
+   212	    ap.add_argument('--batch-size', type=int, required=True)
+   213	    ap.add_argument('--store', default='full', choices=('full', 'xy30'))
+   214	    ap.add_argument('--windows', help='file with window ids (default: all cached)')
+   215	    a = ap.parse_args(argv)
+   216	    from .model_adapter import load_checkpoint_model
+   217	    bound = load_json(a.bound_json)
+   218	    adapter = load_checkpoint_model(a.unitraj_root, bound, a.checkpoint, a.checkpoint_sha256, a.device, a.matmul_precision)
+   219	    windows = [l.strip() for l in open(a.windows, encoding='utf-8') if l.strip()] if a.windows else None
+   220	    stats = run_ledger(a.cache, a.out, adapter, a.batch_size, a.store, windows)
+   221	    print(json.dumps(stats))
+   222	
+   223	
+   224	if __name__ == '__main__':
+   225	    sys.exit(main())
+==FILE /home/thsxw/cl131/cl965_apply_entry/cl449_v5_frozen/frozen/cl131/cl131/semantics.py ca3bd07a307617417c66ff6d2429ad6d857635db74de5358fd1eba8ea7ee6289 120 lines
+     1	"""v0.70 section 3 action semantics on one window, numpy only.
+     2	
+     3	S0: the provenance slots (slot 0 = target, slots 1..n_valid-1 = native Top-K non-target objects, tail = native padding).
+     4	D(o): drop o, keep the others' native relative order, compact, pad the tail (native padding = zeros / mask False).
+     5	R(o,i): D(o), then i goes into the last occupied slot, i.e. the slot the compaction freed (index n_valid-1); its
+     6	         rows are the ones the native transform produced for i (same post-truncation transform, no new argsort).
+     7	The target (slot 0) is never deleted.  Derived per-slot quantities (history features, type one-hot, validity, mask,
+     8	pos, last_pos) move with the row, so nothing stale stays behind.
+     9	"""
+    10	import hashlib
+    11	
+    12	import numpy as np
+    13	
+    14	from .common import A, AGENT_FIELDS, A_S0, A_DEL, A_REP, InvariantFailed
+    15	
+    16	
+    17	def n_valid(slot_ids):
+    18	    n = 0
+    19	    for x in slot_ids:
+    20	        if x is None:
+    21	            break
+    22	        n += 1
+    23	    if any(x is not None for x in slot_ids[n:]):
+    24	        raise InvariantFailed('slot ids have a hole: %r' % (slot_ids,))
+    25	    return n
+    26	
+    27	
+    28	def enumerate_actions(slot_ids, cand_ids):
+    29	    """S0, one D(o) per occupied non-target slot, and the full K x L grid of R(o,i) (only when L > 0)."""
+    30	    nv = n_valid(slot_ids)
+    31	    acts = [(A_S0, -1, -1)]
+    32	    acts += [(A_DEL, o, -1) for o in range(1, nv)]
+    33	    if cand_ids:
+    34	        if nv != A:
+    35	            raise InvariantFailed('outside candidates exist but S0 is not full (n_valid=%d)' % nv)
+    36	        acts += [(A_REP, o, i) for o in range(1, nv) for i in range(len(cand_ids))]
+    37	    return acts
+    38	
+    39	
+    40	def post_ids(slot_ids, kind, o, cand_ids, i):
+    41	    ids = list(slot_ids)
+    42	    if kind == A_S0:
+    43	        return ids
+    44	    if o <= 0:
+    45	        raise InvariantFailed('the target (slot 0) is never deleted')
+    46	    nv = n_valid(slot_ids)
+    47	    if not 1 <= o < nv:
+    48	        raise InvariantFailed('slot %d is not an occupied non-target slot' % o)
+    49	    ids = ids[:o] + ids[o + 1:] + [None]
+    50	    if kind == A_REP:
+    51	        ids[nv - 1] = cand_ids[i]
+    52	    return ids
+    53	
+    54	
+    55	def check_identity(slot_ids, kind, o, cand_ids, i, center_id):
+    56	    """T4: candidate is not the centre, not already present; the post-action identity set is exactly S0 - {o} + {i}."""
+    57	    after = post_ids(slot_ids, kind, o, cand_ids, i)
+    58	    if after[0] != center_id or slot_ids[0] != center_id:
+    59	        raise InvariantFailed('T4: slot 0 is not the centre after %s' % ((kind, o, i),))
+    60	    present = [x for x in after if x is not None]
+    61	    if len(set(present)) != len(present):
+    62	        raise InvariantFailed('T4: duplicate ids after %s: %r' % ((kind, o, i), after))
+    63	    before = set(x for x in slot_ids if x is not None)
+    64	    expect = set(before)
+    65	    if kind != A_S0:
+    66	        expect.discard(slot_ids[o])
+    67	    if kind == A_REP:
+    68	        c = cand_ids[i]
+    69	        if c == center_id or c in before:
+    70	            raise InvariantFailed('T4: candidate %r is the centre or already in S0' % (c,))
+    71	        expect.add(c)
+    72	    if set(present) != expect:
+    73	        raise InvariantFailed('T4: identity set after %s differs' % ((kind, o, i),))
+    74	    return after
+    75	
+    76	
+    77	def build_actions(s0, cand, actions):
+    78	    """Stack the agent tensors of `actions` -> dict field -> (n, A, ...).  s0[f]: (A, ...); cand[f]: (L, ...)."""
+    79	    n = len(actions)
+    80	    out = {f: np.empty((n,) + s0[f].shape, dtype=s0[f].dtype) for f in AGENT_FIELDS}
+    81	    for j, (kind, o, i) in enumerate(actions):
+    82	        for f in AGENT_FIELDS:
+    83	            src, dst = s0[f], out[f][j]
+    84	            if kind == A_S0:
+    85	                dst[...] = src
+    86	                continue
+    87	            dst[:o] = src[:o]
+    88	            dst[o:A - 1] = src[o + 1:]
+    89	            dst[A - 1] = 0
+    90	            if kind == A_REP:
+    91	                dst[A - 1] = cand[f][i]   # n_valid == A whenever candidates exist
+    92	    return out
+    93	
+    94	
+    95	def writeback(deleted, o, row):
+    96	    """T2: put o's rows back at its original slot; the shifted tail drops the padding row added by D(o)."""
+    97	    out = {}
+    98	    for f in AGENT_FIELDS:
+    99	        d = deleted[f]
+   100	        r = np.empty_like(d)
+   101	        r[:o] = d[:o]
+   102	        r[o] = row[f]
+   103	        r[o + 1:] = d[o:A - 1]
+   104	        out[f] = r
+   105	    return out
+   106	
+   107	
+   108	def tensor_digest(arrays, j=None):
+   109	    h = hashlib.sha256()
+   110	    for f in AGENT_FIELDS:
+   111	        a = arrays[f] if j is None else arrays[f][j]
+   112	        h.update(f.encode() + str(a.dtype).encode() + str(a.shape).encode())
+   113	        h.update(np.ascontiguousarray(a).tobytes())
+   114	    return h.hexdigest()
+   115	
+   116	
+   117	def arrays_equal(a, b):
+   118	    """Bitwise equality (also for NaN), with dtype and shape."""
+   119	    a, b = np.asarray(a), np.asarray(b)
+   120	    return a.dtype == b.dtype and a.shape == b.shape and np.ascontiguousarray(a).tobytes() == np.ascontiguousarray(b).tobytes()
+==FILE /home/thsxw/cl131/policy_pipeline_v1_0/features/MANIFEST.json
+{
+ "CHECKS.json": {
+  "bytes": 1299,
+  "sha256": "9341f62a71ef32809b0f9a493a0c567927afc357d1f0daf3ff448816f4348edf"
+ },
+ "columns_v1_0.csv": {
+  "bytes": 8682,
+  "sha256": "33b4d0ada9deba33ed279d471bcef8ae7af4e0ea928d3e08f84ff57d13101bee"
+ },
+ "eval_windows.csv": {
+  "bytes": 397541,
+  "sha256": "b28fda46a667fdb9afabdf29be67b285db2f0ec827f5b670f4c81b053097e81e"
+ },
+ "hcv_m_i.npy": {
+  "bytes": 941840,
+  "dtype": "float64",
+  "sha256": "fa8fe319e5ee7b3a1bdd494fff7d249ba5f639c6754a676bf5f9aa7801aa6e8f",
+  "shape": [
+   117714
+  ]
+ },
+ "hcv_m_o.npy": {
+  "bytes": 275088,
+  "dtype": "float64",
+  "sha256": "15be0b258a6b07b93396cb68db1fa716c6d0ce012f285138d493d5193b76b22e",
+  "shape": [
+   2455,
+   14
+  ]
+ },
+ "hcv_windows.csv": {
+  "bytes": 211381,
+  "sha256": "ba835d0dc372a988e139c5aeb10b3aa3a9327559220efbd2418b07ef1f59b645"
+ },
+ "index_oi.npy": {
+  "bytes": 26368064,
+  "dtype": "int32",
+  "sha256": "fed311e41635dda34d81917975f155b41829360f3f616cc91bb610737a780d12",
+  "shape": [
+   1647996,
+   4
+  ]
+ },
+ "windows_index.csv": {
+  "bytes": 298226,
+  "sha256": "855d54eb9c060607a4da9c8ebacfe3490333cffca46cf90411b48a48d9b38325"
+ },
+ "x_o.npy": {
+  "bytes": 11823408,
+  "dtype": "float64",
+  "sha256": "8217885868bf8f8a3fad22076463bf6ecea86fa2920e6742f87e9263f903d38f",
+  "shape": [
+   34370,
+   43
+  ]
+ },
+ "x_oi.npy": {
+  "bytes": 1463420576,
+  "dtype": "float64",
+  "sha256": "9faa8ace60be1201ffd0b3eca5009bc24c1da7aa51c2ecc39cdc0fa440629ca7",
+  "shape": [
+   1647996,
+   111
+  ]
+ }
+}
+==FILE /home/thsxw/cl131/policy_pipeline_v1_0/features/CHECKS.json
+{
+ "candidates": 117714,
+ "ego_anchor_invalid_windows": [],
+ "ego_frame19_invalid_windows": 0,
+ "ego_with_gap_windows": 0,
+ "evaluation_windows": 2915,
+ "feature_version": "policy-features-v1.0",
+ "finite": true,
+ "folds": {
+  "0": {
+   "days": 10,
+   "evaluation": 940,
+   "recordings": 47,
+   "replaceable": 685
+  },
+  "1": {
+   "days": 9,
+   "evaluation": 680,
+   "recordings": 34,
+   "replaceable": 592
+  },
+  "2": {
+   "days": 9,
+   "evaluation": 540,
+   "recordings": 27,
+   "replaceable": 475
+  },
+  "3": {
+   "days": 7,
+   "evaluation": 455,
+   "recordings": 23,
+   "replaceable": 441
+  },
+  "4": {
+   "days": 5,
+   "evaluation": 300,
+   "recordings": 15,
+   "replaceable": 262
+  }
+ },
+ "hcv_counts": {
+  "replaceable": 2455,
+  "scoreable_windows": 2348,
+  "unscoreable_windows": 107,
+  "windows_ego_not_scoreable": 0,
+  "windows_no_scoreable_i": 107,
+  "windows_no_scoreable_o": 0
+ },
+ "numpy_version": "2.2.6",
+ "python_version": "3.10.22 | packaged by conda-forge | (main, Oct  6 2026, 23:02:24) [GCC 14.4.0]",
+ "r_i_permutation": true,
+ "replaceable_windows": 2455,
+ "rows_x_o": 34370,
+ "rows_x_oi": 1647996,
+ "s0_anchor_invalid_slots": 194,
+ "s0_dist_ties": 0,
+ "s0_nonmonotone_windows": [],
+ "seconds": 134.2208058834076,
+ "windows_with_s0_anchor_invalid": 77,
+ "x_o_identical": true
+}
+==FILE /home/thsxw/cl131/policy_pipeline_v1_0/features/columns_v1_0.csv
+table,position,name,definition
+x_oi,0,rank_o_slot_div14,rank: slot of o / 14
+x_oi,1,rank_ri_div_Nw,rank: r_i / N_w
+x_oi,2,rank_ri_minus_o_div_Nw,rank: (r_i - slot of o) / N_w
+x_oi,3,rank_Nw_div100,rank: N_w / 100
+x_oi,4,rank_Lw_div100,rank: L_w / 100
+x_oi,5,ho01_last_x,h(o) col 1: x of the last valid frame (m)
+x_oi,6,ho02_last_y,h(o) col 2: y of the last valid frame (m)
+x_oi,7,ho03_vavg_x,"h(o) col 3: (p_last - p_first) / (t_last - t_first), x; 0 with one valid frame"
+x_oi,8,ho04_vavg_y,"h(o) col 4: (p_last - p_first) / (t_last - t_first), y; 0 with one valid frame"
+x_oi,9,ho05_dist_last,h(o) col 5: distance of the last valid frame to the origin
+x_oi,10,ho06_dist_min,h(o) col 6: min of that distance over valid frames
+x_oi,11,ho07_dist_mean,h(o) col 7: mean of that distance over valid frames
+x_oi,12,ho08_type_vehicle,h(o) col 8: obj_trajs col 6 at the last valid frame
+x_oi,13,ho09_type_pedestrian,h(o) col 9: obj_trajs col 7 at the last valid frame
+x_oi,14,ho10_type_cyclist,h(o) col 10: obj_trajs col 8 at the last valid frame
+x_oi,15,ho11_speed_last2,h(o) col 11: displacement / time between the last two valid frames; 0 with one valid frame
+x_oi,16,ho12_path_rate,h(o) col 12: path length (valid frames joined across gaps) / time_span; 0 with one valid frame
+x_oi,17,ho13_heading_sin,h(o) col 13: heading sin at the last valid frame
+x_oi,18,ho14_heading_cos,h(o) col 14: heading cos at the last valid frame
+x_oi,19,ho15_valid_frac,h(o) col 15: valid frames / 21
+x_oi,20,ho16_time_span,h(o) col 16: t_last - t_first (s)
+x_oi,21,hi01_last_x,h(i) col 1: x of the last valid frame (m)
+x_oi,22,hi02_last_y,h(i) col 2: y of the last valid frame (m)
+x_oi,23,hi03_vavg_x,"h(i) col 3: (p_last - p_first) / (t_last - t_first), x; 0 with one valid frame"
+x_oi,24,hi04_vavg_y,"h(i) col 4: (p_last - p_first) / (t_last - t_first), y; 0 with one valid frame"
+x_oi,25,hi05_dist_last,h(i) col 5: distance of the last valid frame to the origin
+x_oi,26,hi06_dist_min,h(i) col 6: min of that distance over valid frames
+x_oi,27,hi07_dist_mean,h(i) col 7: mean of that distance over valid frames
+x_oi,28,hi08_type_vehicle,h(i) col 8: obj_trajs col 6 at the last valid frame
+x_oi,29,hi09_type_pedestrian,h(i) col 9: obj_trajs col 7 at the last valid frame
+x_oi,30,hi10_type_cyclist,h(i) col 10: obj_trajs col 8 at the last valid frame
+x_oi,31,hi11_speed_last2,h(i) col 11: displacement / time between the last two valid frames; 0 with one valid frame
+x_oi,32,hi12_path_rate,h(i) col 12: path length (valid frames joined across gaps) / time_span; 0 with one valid frame
+x_oi,33,hi13_heading_sin,h(i) col 13: heading sin at the last valid frame
+x_oi,34,hi14_heading_cos,h(i) col 14: heading cos at the last valid frame
+x_oi,35,hi15_valid_frac,h(i) col 15: valid frames / 21
+x_oi,36,hi16_time_span,h(i) col 16: t_last - t_first (s)
+x_oi,37,hd01_last_x,h(i) - h(o) col 1
+x_oi,38,hd02_last_y,h(i) - h(o) col 2
+x_oi,39,hd03_vavg_x,h(i) - h(o) col 3
+x_oi,40,hd04_vavg_y,h(i) - h(o) col 4
+x_oi,41,hd05_dist_last,h(i) - h(o) col 5
+x_oi,42,hd06_dist_min,h(i) - h(o) col 6
+x_oi,43,hd07_dist_mean,h(i) - h(o) col 7
+x_oi,44,hd08_type_vehicle,h(i) - h(o) col 8
+x_oi,45,hd09_type_pedestrian,h(i) - h(o) col 9
+x_oi,46,hd10_type_cyclist,h(i) - h(o) col 10
+x_oi,47,hd11_speed_last2,h(i) - h(o) col 11
+x_oi,48,hd12_path_rate,h(i) - h(o) col 12
+x_oi,49,hd13_heading_sin,h(i) - h(o) col 13
+x_oi,50,hd14_heading_cos,h(i) - h(o) col 14
+x_oi,51,hd15_valid_frac,h(i) - h(o) col 15
+x_oi,52,hd16_time_span,h(i) - h(o) col 16
+x_oi,53,ha01_last_x,|h(i) - h(o)| col 1
+x_oi,54,ha02_last_y,|h(i) - h(o)| col 2
+x_oi,55,ha03_vavg_x,|h(i) - h(o)| col 3
+x_oi,56,ha04_vavg_y,|h(i) - h(o)| col 4
+x_oi,57,ha05_dist_last,|h(i) - h(o)| col 5
+x_oi,58,ha06_dist_min,|h(i) - h(o)| col 6
+x_oi,59,ha07_dist_mean,|h(i) - h(o)| col 7
+x_oi,60,ha08_type_vehicle,|h(i) - h(o)| col 8
+x_oi,61,ha09_type_pedestrian,|h(i) - h(o)| col 9
+x_oi,62,ha10_type_cyclist,|h(i) - h(o)| col 10
+x_oi,63,ha11_speed_last2,|h(i) - h(o)| col 11
+x_oi,64,ha12_path_rate,|h(i) - h(o)| col 12
+x_oi,65,ha13_heading_sin,|h(i) - h(o)| col 13
+x_oi,66,ha14_heading_cos,|h(i) - h(o)| col 14
+x_oi,67,ha15_valid_frac,|h(i) - h(o)| col 15
+x_oi,68,ha16_time_span,|h(i) - h(o)| col 16
+x_oi,69,ctx_mean_h01_last_x,ctx: mean over S0 slots 1-14 of h column 1
+x_oi,70,ctx_mean_h02_last_y,ctx: mean over S0 slots 1-14 of h column 2
+x_oi,71,ctx_mean_h03_vavg_x,ctx: mean over S0 slots 1-14 of h column 3
+x_oi,72,ctx_mean_h04_vavg_y,ctx: mean over S0 slots 1-14 of h column 4
+x_oi,73,ctx_mean_h05_dist_last,ctx: mean over S0 slots 1-14 of h column 5
+x_oi,74,ctx_mean_h06_dist_min,ctx: mean over S0 slots 1-14 of h column 6
+x_oi,75,ctx_mean_h07_dist_mean,ctx: mean over S0 slots 1-14 of h column 7
+x_oi,76,ctx_mean_h08_type_vehicle,ctx: mean over S0 slots 1-14 of h column 8
+x_oi,77,ctx_mean_h09_type_pedestrian,ctx: mean over S0 slots 1-14 of h column 9
+x_oi,78,ctx_mean_h10_type_cyclist,ctx: mean over S0 slots 1-14 of h column 10
+x_oi,79,ctx_mean_h11_speed_last2,ctx: mean over S0 slots 1-14 of h column 11
+x_oi,80,ctx_mean_h12_path_rate,ctx: mean over S0 slots 1-14 of h column 12
+x_oi,81,ctx_mean_h13_heading_sin,ctx: mean over S0 slots 1-14 of h column 13
+x_oi,82,ctx_mean_h14_heading_cos,ctx: mean over S0 slots 1-14 of h column 14
+x_oi,83,ctx_mean_h15_valid_frac,ctx: mean over S0 slots 1-14 of h column 15
+x_oi,84,ctx_mean_h16_time_span,ctx: mean over S0 slots 1-14 of h column 16
+x_oi,85,ctx_ego_speed_last2,ctx: ego displacement / time between its last two valid frames
+x_oi,86,ctx_ego_path_len,ctx: ego history path length (valid frames joined across gaps)
+x_oi,87,co1_last_x,c(o) col 1: x at the last valid frame
+x_oi,88,co2_last_y,c(o) col 2: y at the last valid frame
+x_oi,89,co3_dv_x,c(o) col 3: velocity x over the last two valid frames (0 if one)
+x_oi,90,co4_dv_y,c(o) col 4: velocity y over the last two valid frames (0 if one)
+x_oi,91,co5_heading_sin,c(o) col 5: heading sin at the last valid frame
+x_oi,92,co6_heading_cos,c(o) col 6: heading cos at the last valid frame
+x_oi,93,ci1_last_x,c(i) col 1: x at the last valid frame
+x_oi,94,ci2_last_y,c(i) col 2: y at the last valid frame
+x_oi,95,ci3_dv_x,c(i) col 3: velocity x over the last two valid frames (0 if one)
+x_oi,96,ci4_dv_y,c(i) col 4: velocity y over the last two valid frames (0 if one)
+x_oi,97,ci5_heading_sin,c(i) col 5: heading sin at the last valid frame
+x_oi,98,ci6_heading_cos,c(i) col 6: heading cos at the last valid frame
+x_oi,99,cd1_last_x,c(i) - c(o) col 1
+x_oi,100,cd2_last_y,c(i) - c(o) col 2
+x_oi,101,cd3_dv_x,c(i) - c(o) col 3
+x_oi,102,cd4_dv_y,c(i) - c(o) col 4
+x_oi,103,cd5_heading_sin,c(i) - c(o) col 5
+x_oi,104,cd6_heading_cos,c(i) - c(o) col 6
+x_oi,105,ca1_last_x,|c(i) - c(o)| col 1
+x_oi,106,ca2_last_y,|c(i) - c(o)| col 2
+x_oi,107,ca3_dv_x,|c(i) - c(o)| col 3
+x_oi,108,ca4_dv_y,|c(i) - c(o)| col 4
+x_oi,109,ca5_heading_sin,|c(i) - c(o)| col 5
+x_oi,110,ca6_heading_cos,|c(i) - c(o)| col 6
+x_o,0,rank_o_slot_div14,x_oi position 0
+x_o,1,rank_Nw_div100,x_oi position 3
+x_o,2,rank_Lw_div100,x_oi position 4
+x_o,3,ho01_last_x,x_oi position 5
+x_o,4,ho02_last_y,x_oi position 6
+x_o,5,ho03_vavg_x,x_oi position 7
+x_o,6,ho04_vavg_y,x_oi position 8
+x_o,7,ho05_dist_last,x_oi position 9
+x_o,8,ho06_dist_min,x_oi position 10
+x_o,9,ho07_dist_mean,x_oi position 11
+x_o,10,ho08_type_vehicle,x_oi position 12
+x_o,11,ho09_type_pedestrian,x_oi position 13
+x_o,12,ho10_type_cyclist,x_oi position 14
+x_o,13,ho11_speed_last2,x_oi position 15
+x_o,14,ho12_path_rate,x_oi position 16
+x_o,15,ho13_heading_sin,x_oi position 17
+x_o,16,ho14_heading_cos,x_oi position 18
+x_o,17,ho15_valid_frac,x_oi position 19
+x_o,18,ho16_time_span,x_oi position 20
+x_o,19,ctx_mean_h01_last_x,x_oi position 69
+x_o,20,ctx_mean_h02_last_y,x_oi position 70
+x_o,21,ctx_mean_h03_vavg_x,x_oi position 71
+x_o,22,ctx_mean_h04_vavg_y,x_oi position 72
+x_o,23,ctx_mean_h05_dist_last,x_oi position 73
+x_o,24,ctx_mean_h06_dist_min,x_oi position 74
+x_o,25,ctx_mean_h07_dist_mean,x_oi position 75
+x_o,26,ctx_mean_h08_type_vehicle,x_oi position 76
+x_o,27,ctx_mean_h09_type_pedestrian,x_oi position 77
+x_o,28,ctx_mean_h10_type_cyclist,x_oi position 78
+x_o,29,ctx_mean_h11_speed_last2,x_oi position 79
+x_o,30,ctx_mean_h12_path_rate,x_oi position 80
+x_o,31,ctx_mean_h13_heading_sin,x_oi position 81
+x_o,32,ctx_mean_h14_heading_cos,x_oi position 82
+x_o,33,ctx_mean_h15_valid_frac,x_oi position 83
+x_o,34,ctx_mean_h16_time_span,x_oi position 84
+x_o,35,ctx_ego_speed_last2,x_oi position 85
+x_o,36,ctx_ego_path_len,x_oi position 86
+x_o,37,co1_last_x,x_oi position 87
+x_o,38,co2_last_y,x_oi position 88
+x_o,39,co3_dv_x,x_oi position 89
+x_o,40,co4_dv_y,x_oi position 90
+x_o,41,co5_heading_sin,x_oi position 91
+x_o,42,co6_heading_cos,x_oi position 92
+==FILE /home/thsxw/cl131/policy_pipeline_v1_0/features/windows_index.csv (head)
+widx,window_id,vehicle_day,recording_id,N_w,L_w,row_offset,n_rows,cand_offset
+0,2021.05.13.17.53.42_veh-35|1620928605001142|ego,2021.05.13_veh-35,2021.05.13.17.53.42_veh-35,135,121,0,1694,0
+1,2021.05.13.17.53.42_veh-35|1620928860001106|ego,2021.05.13_veh-35,2021.05.13.17.53.42_veh-35,53,39,1694,546,121
+2456
+==FILE /home/thsxw/cl131/policy_pipeline_v1_0/features/hcv_windows.csv (head)
+widx,window_id,ego_scoreable,n_scoreable_o,n_scoreable_i,o_star,i_star,s_w,unscoreable
+0,2021.05.13.17.53.42_veh-35|1620928605001142|ego,1,14,100,14,69,10.585185689860598,0
+1,2021.05.13.17.53.42_veh-35|1620928860001106|ego,1,14,32,9,10,9.259472638977456,0
+==DIR /home/thsxw/cl131/policy_pipeline_v1_0
+total 76
+drwxr-xr-x 10 thsxw users 4096 Nov 14 00:39 .
+drwxr-xr-x 64 thsxw users 4096 Dec  6 11:01 ..
+drwxr-xr-x  5 thsxw users 4096 Nov 14 00:48 cl162b
+drwxr-xr-x  5 thsxw users 4096 Nov 13 19:41 code
+drwxr-xr-x  5 thsxw users 4096 Nov 13 20:08 code_s2
+drwxr-xr-x  2 thsxw users 4096 Nov 13 19:43 features
+drwxr-xr-x  5 thsxw users 4096 Nov 13 19:43 labels
+drwxr-xr-x  2 thsxw users 4096 Nov 13 23:17 logs
+drwxr-xr-x 10 thsxw users 4096 Nov 13 20:37 runs
+-rw-r--r--  1 thsxw users    8 Nov 13 19:41 stage1.pid
+-rw-r--r--  1 thsxw users   92 Nov 13 19:45 stage1.rc
+-rw-r--r--  1 thsxw users 2364 Nov 13 19:41 stage1.sh
+-rw-r--r--  1 thsxw users    8 Nov 13 20:08 stage2.pid
+-rw-r--r--  1 thsxw users  116 Nov 13 21:02 stage2.rc
+-rw-r--r--  1 thsxw users 3195 Nov 13 20:08 stage2.sh
+-rw-r--r--  1 thsxw users    8 Nov 13 20:09 t8.pid
+-rw-r--r--  1 thsxw users    8 Nov 13 23:17 t8.rc
+-rw-r--r--  1 thsxw users 1482 Nov 13 20:09 t8.sh
+drwxr-xr-x  3 thsxw users 4096 Nov 14 00:51 tmp
+==END

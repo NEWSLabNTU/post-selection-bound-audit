@@ -1,0 +1,17 @@
+VERDICT: PASS
+REVIEWED_INPUT_SHA256: 678613eb43ee823b4262666947c11e72ef1f826d52b6ac5aecd65c002fbf8fc0
+## BLOCKING
+none
+
+## NON-BLOCKING
+1. The implementation matches the approved design. CHAIN_S2EF/execute_delegated_action_v16g.py:372-386 identifies the unique exact probe head, requires its parent PID to identify one exact same-account sshd, and retains the unique-member/parent-link chain walk. Other sessions are counted for disclosure, not admitted as the probe's own processes. The target-tree, coexistence, could-be-ours and GPU checks remain unchanged, as do check_probe, review binding, approvals and finalization. I independently reconstructed the derived bytes in memory from the frozen predecessor and the derive script's asserted replacements; the result exactly matches the on-disk v16g, SHA-256 66384170bf854d8d96b659237e5bc68b9f23d56ccbbb0a28409d03b972672370. The complete diff is confined to the documented header and parse_probe changes. All 26 entries in P2F_FROZEN_SHAS_20261116.txt still match.
+
+2. The submitted regression coverage is sufficient for this narrow change. P2G/test_p2g_probe_v1.py:84-169 exercises real multi-session acceptance with predecessor rejection, single-session equivalence, target-tree admission and refusal without that target, duplicate/missing heads, invalid parents, duplicate inner links, the could-be-ours refusal and insufficient free GPU memory. Lines 170-200 call the real check_probe and reject altered inspection and probe records. The submitted SERVER_TESTS_t241p2g1.log reports six passing tests. I verified all fourteen fixture files against the original probe records and stdout files. The absence of a new whole-executor policy-copy walk is acceptable here because the complete byte comparison establishes that the execution and approval paths are unchanged. I inspected the suite and recorded results; I did not run server tests or execute the operational entry point.
+
+3. One optional test improvement: test_p2g_probe_v1.py:202-217 limits changed lines using a keyword regex, which is weaker than proving that edits are confined to parse_probe. A future unrelated line containing one of those words could satisfy that assertion. This does not block these bytes: the independent complete diff and exact reconstruction establish the claimed scope. When maintaining the suite, prefer comparing the unchanged source regions directly. The explicit broken-parent-link case from the design would also be a useful small addition; the corresponding production check is preserved unchanged and duplicate inner-link rejection is already exercised.
+
+4. Carry-forward remains as stated in P2G_SELF_CHECK_V1.md section 3 and design section 3: existing plans still identify frozen v16f in their chain manifest, while the actual v16g must be named in the new action review binding and method record. Obtain the required freeze approval and a new action-specific review/approval before use; do not reuse ATTEMPT45's approval for v16g. Re-check r1's current entry/claim before preparing its package because the scheduled v16f retry may have consumed it. Preserve the earlier refusal and approval evidence. This code review authorizes no freeze, server action or training.
+
+5. Review integrity: the complete 39,683-character input matches the requested digest, and all eight files listed in REQUEST_RECORD.json match. Local verification was read-only and created no test artifacts. Only this response file was created.
+
+REVIEWER_MODEL: GPT-6

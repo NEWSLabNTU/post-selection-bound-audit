@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""Single-writer cross-stage reservation ledger and local RPC service.
+
+Only :class:`LedgerScheduler` opens SQLite.  Workers use ledger_client.py over a
+local socket, so reservation admission and registration occur in one SQLite
+transaction owned by the scheduler process.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import socketserver
+import sqlite3
+import stat
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+
+SCHEMA_VERSION = 1
+COUNTED_STATES = ("ACTIVE", "HELD")
+
+
+class LedgerError(RuntimeError):
+    code = "LEDGER_ERROR"
+
+
+class BudgetRejected(LedgerError):
+    code = "PROJECT_BUDGET_REJECTED"
+
+
+class DiskRejected(LedgerError):
+    code = "DISK_GATE_REJECTED"
+
+
+class ExtensionRequired(LedgerError):
+    code = "EXTENSION_REQUIRED"
+
+
+class StateRejected(LedgerError):
+    code = "STATE_REJECTED"
+
+
+class ConfigRejected(LedgerError):
+    code = "CONFIG_REJECTED"
+
+
+def _now_ns() -> int:
+    return time.time_ns()
+
+
+def _canonical_json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _safe_resolve_under(root: Path, value: str | Path) -> Path:
+    root = root.resolve()
+    target = Path(value).resolve()
+    if target != root and root not in target.parents:
+        raise ConfigRejected(f"path escapes project root: {target}")
+    return target
+
+
+def _tree_allocated_bytes(root: Path) -> int:
+    if not root.exists() or root.is_symlink():
+        raise ConfigRejected(f"legacy committed path is missing or a symlink: {root}")
+    total = 0
+    for path in [root, *root.rglob("*")]:
+        if path.is_symlink():
+            raise ConfigRejected(f"symlink in legacy committed tree: {path}")
+        stat_result = path.stat()
+        blocks = getattr(stat_result, "st_blocks", None)
+        total += int(blocks * 512 if blocks is not None else stat_result.st_size)
+    return total
+
+
+@dataclass(frozen=True)
+class Budget:
+    name: str
+    cap_bytes: int
+    fixed_overhead_bytes: int
+
+
+@dataclass(frozen=True)
+class LedgerConfig:
+    project_root: Path
+    ledger_path: Path
+    reserve_free_bytes: int
+    budgets: Mapping[str, Budget]
+    legacy_committed: tuple[Mapping[str, Any], ...]
+    endpoint: Mapping[str, Any]
+    allocation_quantum_bytes: int
+    per_artifact_allocation_margin_bytes: int
+
+    @classmethod
+    def load(cls, path: Path) -> "LedgerConfig":
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        if raw.get("schema") != "cross-stage-budget-config-v1":
+            raise ConfigRejected("unsupported config schema")
+        project_root = Path(raw["project_root"]).resolve()
+        ledger_path = _safe_resolve_under(project_root, raw["ledger_path"])
+        reserve = int(raw["reserve_free_bytes"])
+        if reserve != 4_000_000_000_000:
+            raise ConfigRejected("the production reserve must be exactly decimal 4 TB")
+        budgets: dict[str, Budget] = {}
+        for name, row in raw["budgets"].items():
+            cap = int(row["cap_bytes"])
+            fixed = int(row["fixed_overhead_bytes"])
+            if cap <= 0 or fixed < 0 or fixed >= cap:
+                raise ConfigRejected(f"invalid budget {name}")
+            budgets[name] = Budget(name, cap, fixed)
+        expected_caps = {
+            "scenes": 900_000_000_000,
+            "wayformer_h5": 2_250_000_000_000,
+            "autobot_h5": 1_100_000_000_000,
+        }
+        if {k: v.cap_bytes for k, v in budgets.items()} != expected_caps:
+            raise ConfigRejected("production stage caps differ from registered values")
+        legacy: list[Mapping[str, Any]] = []
+        for row in raw.get("legacy_committed", []):
+            stage = str(row["stage"])
+            if stage not in budgets:
+                raise ConfigRejected(f"legacy artifact has unknown stage {stage}")
+            actual = int(row["actual_allocated_bytes"])
+            if actual < 0:
+                raise ConfigRejected("negative legacy committed bytes")
+            legacy.append({**row, "stage": stage, "actual_allocated_bytes": actual})
+        quantum = int(raw.get("allocation_quantum_bytes", 4096))
+        margin = int(raw.get("per_artifact_allocation_margin_bytes", 65536))
+        if quantum <= 0 or margin < 0:
+            raise ConfigRejected("invalid allocation risk-control values")
+        endpoint = dict(raw["endpoint"])
+        if endpoint.get("kind") not in {"unix", "tcp"}:
+            raise ConfigRejected("endpoint kind must be unix or tcp")
+        if endpoint["kind"] == "unix":
+            _safe_resolve_under(project_root, endpoint["path"])
+        return cls(project_root, ledger_path, reserve, budgets, tuple(legacy), endpoint, quantum, margin)
+
+
+class LedgerScheduler:
+    """The only component allowed to open the ledger database."""
+
+    def __init__(self, config: LedgerConfig, disk_free: Callable[[Path], int] | None = None):
+        self.config = config
+        self._disk_free = disk_free or (lambda p: shutil.disk_usage(p).free)
+        config.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(config.ledger_path, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self._initialize()
+
+    def close(self) -> None:
+        self.db.close()
+
+    def _initialize(self) -> None:
+        self.db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS budgets(
+              stage TEXT PRIMARY KEY, cap_bytes INTEGER NOT NULL, fixed_overhead_bytes INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS reservations(
+              token TEXT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, stage TEXT NOT NULL,
+              component TEXT NOT NULL, output_root TEXT NOT NULL,
+              reserved_bytes INTEGER NOT NULL, actual_written_bytes INTEGER NOT NULL DEFAULT 0,
+              state TEXT NOT NULL, created_unix_ns INTEGER NOT NULL, updated_unix_ns INTEGER NOT NULL,
+              FOREIGN KEY(stage) REFERENCES budgets(stage));
+            CREATE TABLE IF NOT EXISTS artifacts(
+              artifact_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, stage TEXT NOT NULL,
+              component TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
+              actual_allocated_bytes INTEGER NOT NULL, sha256 TEXT,
+              committed_unix_ns INTEGER NOT NULL, source TEXT NOT NULL,
+              FOREIGN KEY(stage) REFERENCES budgets(stage));
+            CREATE TABLE IF NOT EXISTS events(
+              sequence INTEGER PRIMARY KEY AUTOINCREMENT, unix_ns INTEGER NOT NULL,
+              kind TEXT NOT NULL, task_id TEXT, stage TEXT, payload_json TEXT NOT NULL);
+            """
+        )
+        with self._tx():
+            existing = self.db.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()
+            if existing is None:
+                self.db.execute("INSERT INTO metadata VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
+                self.db.execute("INSERT INTO metadata VALUES('config_json', ?)", (self._config_identity(),))
+                for budget in self.config.budgets.values():
+                    self.db.execute(
+                        "INSERT INTO budgets VALUES(?,?,?)",
+                        (budget.name, budget.cap_bytes, budget.fixed_overhead_bytes),
+                    )
+                for row in self.config.legacy_committed:
+                    if bool(row.get("verify_existing_at_start", False)):
+                        observed = _tree_allocated_bytes(Path(str(row["path"])))
+                        if observed != int(row["actual_allocated_bytes"]):
+                            raise ConfigRejected(
+                                f"legacy occupancy changed for {row['path']}: "
+                                f"configured={row['actual_allocated_bytes']} observed={observed}"
+                            )
+                    self.db.execute(
+                        "INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?)",
+                        (
+                            str(row["artifact_id"]), str(row.get("task_id", "legacy-baseline")), row["stage"],
+                            str(row.get("component", "legacy_published")), str(row["path"]),
+                            int(row["actual_allocated_bytes"]), row.get("sha256"), _now_ns(), "LEGACY_BASELINE",
+                        ),
+                    )
+                self._event("ledger_initialized", payload={"legacy_entries": len(self.config.legacy_committed)})
+            else:
+                if int(existing["value"]) != SCHEMA_VERSION:
+                    raise ConfigRejected("ledger schema version mismatch")
+                saved = self.db.execute("SELECT value FROM metadata WHERE key='config_json'").fetchone()["value"]
+                if saved != self._config_identity():
+                    raise ConfigRejected("existing ledger is bound to a different config")
+
+    def _config_identity(self) -> str:
+        return _canonical_json({
+            "project_root": str(self.config.project_root),
+            "reserve_free_bytes": self.config.reserve_free_bytes,
+            "budgets": {k: {"cap_bytes": v.cap_bytes, "fixed_overhead_bytes": v.fixed_overhead_bytes}
+                        for k, v in sorted(self.config.budgets.items())},
+            "legacy_committed": list(self.config.legacy_committed),
+        })
+
+    class _Tx:
+        def __init__(self, outer: "LedgerScheduler"):
+            self.outer = outer
+        def __enter__(self):
+            self.outer.db.execute("BEGIN IMMEDIATE")
+        def __exit__(self, typ, value, tb):
+            self.outer.db.execute("ROLLBACK" if typ else "COMMIT")
+
+    def _tx(self) -> "LedgerScheduler._Tx":
+        return self._Tx(self)
+
+    def _event(self, kind: str, task_id: str | None = None, stage: str | None = None,
+               payload: Mapping[str, Any] | None = None) -> None:
+        self.db.execute(
+            "INSERT INTO events(unix_ns,kind,task_id,stage,payload_json) VALUES(?,?,?,?,?)",
+            (_now_ns(), kind, task_id, stage, _canonical_json(dict(payload or {}))),
+        )
+
+    def _budget_usage(self, stage: str) -> dict[str, int]:
+        budget = self.config.budgets.get(stage)
+        if budget is None:
+            raise StateRejected(f"unknown stage: {stage}")
+        committed = int(self.db.execute(
+            "SELECT COALESCE(SUM(actual_allocated_bytes),0) n FROM artifacts WHERE stage=?", (stage,)
+        ).fetchone()["n"])
+        reserved = int(self.db.execute(
+            "SELECT COALESCE(SUM(reserved_bytes),0) n FROM reservations WHERE stage=? AND state IN ('ACTIVE','HELD')",
+            (stage,),
+        ).fetchone()["n"])
+        return {"cap_bytes": budget.cap_bytes, "fixed_overhead_bytes": budget.fixed_overhead_bytes,
+                "committed_bytes": committed, "reserved_bytes": reserved}
+
+    def _inflight_unwritten(self) -> int:
+        return int(self.db.execute(
+            "SELECT COALESCE(SUM(MAX(reserved_bytes-actual_written_bytes,0)),0) n "
+            "FROM reservations WHERE state IN ('ACTIVE','HELD')"
+        ).fetchone()["n"])
+
+    def _read_free(self) -> int:
+        return int(self._disk_free(self.config.project_root))
+
+    def _check_project_gate(self, stage: str, additional: int) -> dict[str, int]:
+        usage = self._budget_usage(stage)
+        projected = usage["committed_bytes"] + usage["reserved_bytes"] + usage["fixed_overhead_bytes"] + additional
+        if projected > usage["cap_bytes"]:
+            raise BudgetRejected(
+                f"{stage}: committed={usage['committed_bytes']} + reserved={usage['reserved_bytes']} + "
+                f"fixed={usage['fixed_overhead_bytes']} + next={additional} > cap={usage['cap_bytes']}"
+            )
+        return {**usage, "next_bytes": additional, "projected_bytes": projected}
+
+    def _check_disk_gate(self, additional: int) -> dict[str, int]:
+        free = self._read_free()  # df is read for every dispatch/extension/checkpoint.
+        unwritten = self._inflight_unwritten()
+        projected = free - unwritten - additional
+        if projected < self.config.reserve_free_bytes:
+            raise DiskRejected(
+                f"free={free} - inflight_unwritten={unwritten} - next={additional} "
+                f"< reserve={self.config.reserve_free_bytes}"
+            )
+        return {"current_free_bytes": free, "inflight_unwritten_bytes": unwritten,
+                "next_bytes": additional, "projected_free_bytes": projected,
+                "reserve_free_bytes": self.config.reserve_free_bytes}
+
+    def reserve(self, *, task_id: str, stage: str, component: str, output_root: str,
+                bytes_requested: int) -> dict[str, Any]:
+        amount = int(bytes_requested)
+        if amount <= 0:
+            raise StateRejected("reservation must be positive")
+        output = _safe_resolve_under(self.config.project_root, output_root)
+        token = uuid.uuid4().hex
+        with self._tx():
+            project = self._check_project_gate(stage, amount)
+            disk = self._check_disk_gate(amount)
+            now = _now_ns()
+            self.db.execute(
+                "INSERT INTO reservations VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (token, task_id, stage, component, str(output), amount, 0, "ACTIVE", now, now),
+            )
+            self._event("reservation_created", task_id, stage, {"token": token, "bytes": amount, "disk": disk})
+        return {"token": token, "task_id": task_id, "stage": stage, "reserved_bytes": amount,
+                "project_gate": project, "disk_gate": disk}
+
+    def extend(self, *, token: str, additional_bytes: int) -> dict[str, Any]:
+        additional = int(additional_bytes)
+        if additional <= 0:
+            raise StateRejected("extension must be positive")
+        with self._tx():
+            row = self._reservation(token, active_only=True)
+            project = self._check_project_gate(row["stage"], additional)
+            disk = self._check_disk_gate(additional)
+            total = int(row["reserved_bytes"]) + additional
+            self.db.execute("UPDATE reservations SET reserved_bytes=?, updated_unix_ns=? WHERE token=?",
+                            (total, _now_ns(), token))
+            self._event("reservation_extended", row["task_id"], row["stage"],
+                        {"token": token, "additional_bytes": additional, "reserved_bytes": total, "disk": disk})
+        return {"token": token, "reserved_bytes": total, "project_gate": project, "disk_gate": disk}
+
+    def authorize_write(self, *, token: str, actual_written_bytes: int,
+                        next_write_bytes: int) -> dict[str, Any]:
+        actual = int(actual_written_bytes)
+        upcoming = int(next_write_bytes)
+        if actual < 0 or upcoming < 0:
+            raise StateRejected("write checkpoint bytes must be non-negative")
+        with self._tx():
+            row = self._reservation(token, active_only=True)
+            previous = int(row["actual_written_bytes"])
+            if actual < previous:
+                raise StateRejected("actual_written_bytes must be monotone")
+            reserved = int(row["reserved_bytes"])
+            if actual > reserved or actual + upcoming > reserved:
+                need = max(0, actual + upcoming - reserved)
+                raise ExtensionRequired(f"request at least {need} additional bytes before writing")
+            self.db.execute("UPDATE reservations SET actual_written_bytes=?, updated_unix_ns=? WHERE token=?",
+                            (actual, _now_ns(), token))
+            # Current df already includes actual bytes. Only not-yet-written reservation remains are subtracted.
+            disk = self._check_disk_gate(0)
+            self._event("write_authorized", row["task_id"], row["stage"],
+                        {"token": token, "actual_written_bytes": actual, "next_write_bytes": upcoming,
+                         "disk": disk})
+        return {"token": token, "authorized": True, "reserved_bytes": reserved,
+                "actual_written_bytes": actual, "next_write_bytes": upcoming, "disk_gate": disk}
+
+    def commit(self, *, token: str, actual_allocated_bytes: int, artifact_path: str,
+               sha256: str | None = None) -> dict[str, Any]:
+        actual = int(actual_allocated_bytes)
+        if actual < 0:
+            raise StateRejected("negative committed bytes")
+        path = _safe_resolve_under(self.config.project_root, artifact_path)
+        with self._tx():
+            row = self._reservation(token, active_only=True)
+            if actual > int(row["reserved_bytes"]):
+                raise ExtensionRequired(f"request {actual-int(row['reserved_bytes'])} additional bytes before commit")
+            if actual < int(row["actual_written_bytes"]):
+                raise StateRejected("commit cannot shrink below last observed bytes")
+            artifact_id = uuid.uuid4().hex
+            self.db.execute(
+                "INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?)",
+                (artifact_id, row["task_id"], row["stage"], row["component"], str(path), actual,
+                 sha256, _now_ns(), "PRODUCTION_COMMIT"),
+            )
+            self.db.execute("UPDATE reservations SET actual_written_bytes=?, state='COMMITTED', updated_unix_ns=? WHERE token=?",
+                            (actual, _now_ns(), token))
+            self._event("reservation_committed", row["task_id"], row["stage"],
+                        {"token": token, "artifact_id": artifact_id, "actual_allocated_bytes": actual})
+        return {"token": token, "artifact_id": artifact_id, "committed_bytes": actual, "path": str(path)}
+
+    def hold(self, *, token: str, actual_written_bytes: int, reason: str) -> dict[str, Any]:
+        actual = int(actual_written_bytes)
+        with self._tx():
+            row = self._reservation(token, active_only=True)
+            if actual < int(row["actual_written_bytes"]) or actual > int(row["reserved_bytes"]):
+                raise StateRejected("invalid held-byte checkpoint")
+            self.db.execute("UPDATE reservations SET actual_written_bytes=?, state='HELD', updated_unix_ns=? WHERE token=?",
+                            (actual, _now_ns(), token))
+            self._event("reservation_held", row["task_id"], row["stage"],
+                        {"token": token, "actual_written_bytes": actual, "reason": str(reason)})
+        return {"token": token, "state": "HELD", "actual_written_bytes": actual,
+                "reserved_bytes": int(row["reserved_bytes"])}
+
+    def status(self) -> dict[str, Any]:
+        stages = {name: self._budget_usage(name) for name in sorted(self.config.budgets)}
+        free = self._read_free()
+        reservations = [dict(r) for r in self.db.execute(
+            "SELECT token,task_id,stage,component,output_root,reserved_bytes,actual_written_bytes,state "
+            "FROM reservations ORDER BY created_unix_ns"
+        )]
+        return {"schema": "cross-stage-ledger-status-v1", "stages": stages,
+                "current_free_bytes": free, "inflight_unwritten_bytes": self._inflight_unwritten(),
+                "reserve_free_bytes": self.config.reserve_free_bytes, "reservations": reservations}
+
+    def _reservation(self, token: str, *, active_only: bool) -> sqlite3.Row:
+        row = self.db.execute("SELECT * FROM reservations WHERE token=?", (token,)).fetchone()
+        if row is None:
+            raise StateRejected("unknown reservation token")
+        if active_only and row["state"] != "ACTIVE":
+            raise StateRejected(f"reservation is not ACTIVE: {row['state']}")
+        return row
+
+
+class _RPCHandler(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        raw = self.rfile.readline(1024 * 1024)
+        try:
+            request = json.loads(raw.decode("utf-8"))
+            op = request.pop("op")
+            if op not in {"reserve", "extend", "authorize_write", "commit", "hold", "status"}:
+                raise StateRejected(f"unsupported operation: {op}")
+            result = getattr(self.server.scheduler, op)(**request)  # type: ignore[attr-defined]
+            response = {"ok": True, "result": result}
+        except LedgerError as exc:
+            response = {"ok": False, "error": {"code": exc.code, "message": str(exc)}}
+        except Exception as exc:
+            response = {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": str(exc)}}
+        self.wfile.write((_canonical_json(response) + "\n").encode("utf-8"))
+
+
+if hasattr(socketserver, "UnixStreamServer"):
+    class _UnixServer(socketserver.UnixStreamServer):  # type: ignore[attr-defined]
+        pass
+else:  # Windows test hosts before Python exposed UnixStreamServer.
+    _UnixServer = None
+
+
+class _TCPServer(socketserver.TCPServer):
+    allow_reuse_address = False
+
+
+def serve(config: LedgerConfig) -> None:
+    scheduler = LedgerScheduler(config)
+    endpoint = config.endpoint
+    if endpoint["kind"] == "unix":
+        if _UnixServer is None:
+            raise ConfigRejected("Unix-domain server is unavailable on this host")
+        sock = _safe_resolve_under(config.project_root, endpoint["path"])
+        sock.parent.mkdir(parents=True, exist_ok=True)
+        if sock.exists() or sock.is_symlink():
+            raise StateRejected(f"socket path already exists; inspect the previous scheduler: {sock}")
+        server = _UnixServer(str(sock), _RPCHandler)
+        os.chmod(sock, stat.S_IRUSR | stat.S_IWUSR)
+    else:
+        server = _TCPServer((str(endpoint.get("host", "127.0.0.1")), int(endpoint["port"])), _RPCHandler)
+    server.scheduler = scheduler  # type: ignore[attr-defined]
+    try:
+        server.serve_forever(poll_interval=0.25)
+    finally:
+        server.server_close()
+        scheduler.close()
+        if endpoint["kind"] == "unix":
+            sock.unlink(missing_ok=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path, required=True)
+    args = parser.parse_args()
+    serve(LedgerConfig.load(args.config))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

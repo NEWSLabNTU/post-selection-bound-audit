@@ -1,0 +1,45 @@
+set -u
+umask 077
+echo "241 clock: $(date '+%F %T %z')"
+nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv
+free -g | head -2
+df -Pk /home | tail -1
+W=/home/thsxw/cl999_ho7b_decision
+J=/home/thsxw/cl999_glue_rehearsal/join_build
+PY=/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python
+# CL999G supplement 02, g2_02: run the bound v_02 (0a0f3cca) unchanged, after nvidia-smi and free above.
+L="$J/launch_g2"
+if test ! -e "$L/v_02_end_restage_241.sh"; then
+    test -e "$L" || mkdir -m 0700 "$L"
+    base64 -d > "$L/v_02_end_restage_241.sh" <<'B64'
+c2V0IC11CnVtYXNrIDA3NwojIENMOTk5RyB2XzAyIChEUkFGVCBmb3Igc3VwcGxlbWVudCAwMiwg
+bm90IHJ1biBpbiBzdXBwbGVtZW50IDAxKTogYWZ0ZXIgdGhlIGV4aXQgZmlsZSBleGlzdHMsIHJl
+YWQgdGhlIGV4aXQgY29kZSBhbmQKIyBQVUJMSUMuanNvbiAoZm91ciBmaWVsZHMpLCBkaWdlc3Qg
+dGhlIG91dHB1dHMsIGNsYXNzaWZ5IHRoZSB0cmFjZSAoY2xhc3NpZnlfcmVzdGFnZV8wMS5weSku
+ICBOZXZlciBvcGVucyB2MF9MLm5weiwKIyBldmlkZW5jZS5qc29uIG9yIHRoZSBlcnJvciBmaWxl
+LgplY2hvICIyNDEgY2xvY2s6ICQoZGF0ZSAnKyVGICVUICV6JykiClc9L2hvbWUvdGhzeHcvY2w5
+OTlfaG83Yl9kZWNpc2lvbgpKPS9ob21lL3Roc3h3L2NsOTk5X2dsdWVfcmVoZWFyc2FsL2pvaW5f
+YnVpbGQKUD0iJFcvcHJpdmF0ZV9obzdiX3YwTF9hMSIKUFk9L21udC9ldm8vdGhzeHcvdW5pdHJh
+al9hdjJfdjEvZW52L21pbmlmb3JnZTMvZW52cy91bml0cmFqX2N1MTI4L2Jpbi9weXRob24KaWYg
+dGVzdCAhIC1lICIkVy9ydW5fdjBMX2ExLmV4aXQiOyB0aGVuIGVjaG8gImV4aXQgZmlsZSBhYnNl
+bnQ6IHN0aWxsIHJ1bm5pbmcgb3IgbmV2ZXIgc3RhcnRlZCI7IHBncmVwIC1mIHJlc3RhZ2VfdjBM
+LnB5IC1hIHwgaGVhZCAtMzsgZXhpdCAwOyBmaQplY2hvICJleGl0IGNvZGU6ICQoY2F0ICIkVy9y
+dW5fdjBMX2ExLmV4aXQiKSIKZWNobyAiUFVCTElDLmpzb246ICQoY2F0ICIkUC9QVUJMSUMuanNv
+biIpIgpscyAtbGEgIiRQIiB8IGF3ayAnTlI+MXtwcmludCAkMSwgJDUsICQ5fScKZm9yIGYgaW4g
+djBMX21hbmlmZXN0Lmpzb24gdjBfTC5ucHogZXZpZGVuY2UuanNvbiBQVUJMSUMuanNvbiByZWFk
+LnRyYWNlOyBkbwogICAgaWYgdGVzdCAtZSAiJFAvJGYiOyB0aGVuIHNoYTI1NnN1bSAtLSAiJFAv
+JGYiIHwgc2VkICJzIyRQLyMjIjsgZWxzZSBlY2hvICJhYnNlbnQgJGYiOyBmaQpkb25lCmlmIHRl
+c3QgLWUgIiRQL3Jlc3RhZ2VfZXJyb3IudHh0IjsgdGhlbiBlY2hvICJlcnJvciBmaWxlIHByZXNl
+bnQgKCQod2MgLWMgPCAiJFAvcmVzdGFnZV9lcnJvci50eHQiKSBieXRlcywgbm90IG9wZW5lZCki
+OyBmaQp0ZXN0ICIkKHNoYTI1NnN1bSAtLSAiJEovY29kZV9nMS9jbGFzc2lmeV9yZXN0YWdlXzAx
+LnB5IiB8IGN1dCAtZCIgIiAtZjEpIiA9IDg1NGM4ZDkwYmFjODQzYzZlODI2OWI3YWJmYTQ1MDU5
+ZWNmZTdkMDJjYzhhZTdlNjUwNmEyYTM2NzA0MTI4MjggfHwgeyBlY2hvICJjbGFzc2lmaWVyIGRp
+Z2VzdCBNSVNNQVRDSCI7IGV4aXQgNDsgfQoiJFBZIiAtSSAtQiAiJEovY29kZV9nMS9jbGFzc2lm
+eV9yZXN0YWdlXzAxLnB5IiAiJFAvcmVhZC50cmFjZSIgIiRXL2NvZGVfcjMiICIkVy9jb2RlX2cx
+IgplY2hvICJjbGFzc2lmaWVyIHJjICQ/Igo=
+B64
+fi
+test "$(sha256sum -- "$L/v_02_end_restage_241.sh" | cut -d" " -f1)" = 0a0f3ccaad3d955f0b5d2358c6d27df1b93524675556f9cb04862d21de2521ae || { echo "v_02 MISMATCH, stop"; exit 4; }
+echo "bound v_02 0a0f3cca MATCH"
+bash "$L/v_02_end_restage_241.sh" </dev/null
+echo "v_02 rc $?"

@@ -1,0 +1,5 @@
+- 补记（第 39 条）：时间 2026-11-18 10:50:49 – 11:12:14（+08:00，241 服务器时钟；用时 21:25），ssh_log #445 启动 `cl254_trainbias/real/run_real.sh`（代码为 `v2/`，冻结版），rc = 0。只运行了这一次。
+  - 每颗种子构造一次 `H5Truth` 并逐窗 `get` 一次（全部 2,915 个窗口），三颗读出的真值逐字节相同；`check_split` 返回 `{'split': 'dev', 'purpose': 'scoring', 'unlocked': True, 'registration_sha256': '9bc95cf8…'}`。解锁文件 SHA：`a9b85f65…` / `b41769c9…` / `861dbfbb…`。
+  - 运行内核对全部通过：G_dev10 与 CL244 的 `gain|C-med|P10` 三个系统逐位相同；重算的 v0 与特征表最大差 0.0；DEV-exempt 783、DEV-pass 2,132；6 格之和与总量之差 ≤ 3.6e-15 mm。
+  - 输出：`SUMMARY_DEV.json`（`bc9d6301…`，聚合量）、`RUN_CHECKS.json`（`ddcc0748…`）、`DEV_TABLE.json`（`ed36c633…`，dev 一次拟合的 P10 表：每层 30 × 2 个中位数、切点与条数）。`DEV_TABLE.json` 经本机传到 243 的 `cl254_trainbias/real/out/DEV_TABLE_IN.json`（ssh_log #448），用于把该表用到训练集（规格第 4 节"反向"）。没有逐窗文件。
+- **查看结果**（2026-11-18 约 11:15，本机时钟；ssh_log #447 取回文件并逐个核对 SHA 之后）：上述三个文件。由 `T5\cl254_training_split_bias\REPORT_CL254.md` 列出。

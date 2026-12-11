@@ -1,0 +1,5 @@
+# Reference resume preparation repair
+
+The first C invocation was refused with exit 4 before any training step because its stable binding differed from A. The read-only diagnostic prints exactly one differing field: `/mtr/replica/path`, A's `reference_smoke_a` directory versus the separately prepared `reference_smoke_c` directory. The entry's `binding_config_sha256` deliberately retains the replica path. Post-invocation GPU compute occupancy was empty.
+
+This is an own smoke-configuration preparation error, separate from the earlier supervisor CLI error. Preserve the failed C root, config, reason and traces. Prepare a new C config and output root, using A's unchanged, bound replica destination. The checkpoint filenames include the new branch identity and remain exclusive creates. Keep the planned epoch-1 boundary, end epoch 2, sample order, seed, batch, accumulation, reference backward, strict settings, expected comparisons and registered scientific identity unchanged. Assert stable binding equality before writing the new config. Retry C once, without changing the entry, its guard, any numerical expectation or the segment length.

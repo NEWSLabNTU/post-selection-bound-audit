@@ -1,0 +1,64 @@
+D v0.48 — 内存真实预处理对照：只读可行性补充 / 待审方案
+状态：STATIC_FEASIBILITY_ESTABLISHED_IMPLEMENTATION_NOT_STARTED
+本轮仅读取本机证据、部署源码/依赖版本。没有导入 SDK、预处理、模型前向、训练、场景读取重算、账本操作或服务器文件写入。未实现比较适配器。
+
+1. 六类顺序差异：静态消费路径，不是实测结论
+源码基准为本目录 sources/ 的实际服务器副本，完整路径/SHA 见 SOURCE_BINDINGS.json。
+
+$["tracks"]，151处：BaseDataset.preprocess:174按原items顺序构造object_id/type/trajs；:316按ID计算sdc索引；get_agent_data:624按距离argsort后取15/32 agents，且同距离时没有独立身份破平。因此可能影响slot/截断、mask、中心索引及postprocess（它以slot0计算难度/类别）。不得自行排序或修复。是否实际改变输出仍未测。
+$["metadata"]["object_summary"]，151处：preprocess:313透传metadata；当only_train_on_ego=false且tracks_to_predict为None时，:324-332调用trajectory_filter:993-1033，按summary.items的枚举idx读取trajs[idx]。这是条件性的资格/目标顺序消费，不能笼统说不消费。若场景已有tracks_to_predict则走:334-340，其中原生list(set(...))仍保留。v0.47没有单独登记151场景是否都有此字段，分支计数尚未知；执行时只记录实际原生分支，不注入A目标、不改变此分支。输出目标必须另与A精确核对。
+$["dynamic_map_states"]，76处：preprocess:156、289-306按原顺序构造dynamic_map_infos，:308-312返回；当前process:350-460并不读取dynamic_map_infos，get_map_data只读静态map_infos。静态可判该字段没有进入本版本最终ret_list的直接路径；仍纳入全体实际最终输入比较，不用静态结论替代实测。
+$["metadata"]["number_summary"]["num_objects_each_type"]，129处；
+$["metadata"]["number_summary"]["num_moving_objects_each_type"]，85处；
+$["metadata"]["number_summary"]["num_traffic_light_each_step"]，32处：三者随metadata进入internal_format，但当前process、agent/map函数及postprocess没有读取number_summary。当前比较链不使用load_data的summary挑选顺序，而以已冻结151身份取唯一场景，目标仍由原生函数产生，不能以此声称全数据加载/任意未来路径都不消费这些字段。
+合计624处，6类。v0.47已证结构内容相等，不等于上述函数输出相等。
+
+2. 精确配置及目标数量
+AutoBot config SHA256 c99862092c8ae3445968f6cdca3250eae4d524dc0efa6140584fb543fbdb4103
+Wayformer config SHA256 48b71851d765b871d8501a55a8fd345ae85f3013861add3c2dd0fda6e75d1a97
+分别max_num_agents=15/32，max_num_roads=256/384，max_points_per_lane=20/30；两者num_points_each_polyline均20，manually_split_lane=false。past21/future60/start0，only_train_on_ego=false，VEHICLE，remove_outliers=false，不走其CUDA分支。
+151场景，每模型每侧A预期1463目标（每场景2–25），其中125 ego训练目标。共604次场景处理、5852次目标处理；实际新旧目标比较对数为2926（每模型1463），不是5852对。151个场景级sdc身份另核，不要求每个成为训练目标。
+配置不变；A只用于独立验收和目标间配对，不覆盖native选择结果。配对为(model,recording_id,actual_anchor_timestamp_us,target_id)，先由record内部scenario_id映射冻结锚点，缺失/多义/重复/多出/不足均失败。不同模型分开，不相互比较15和32槽。
+
+3. 不落完整H5的最小接口适配（尚未实现/验证）
+推荐保留原生HDF5语义，但用有界BytesIO而非磁盘H5。不是拿预处理dict冒充__getitem__。
+实际调用链：scenarionet.common_utils.read_scenario:98-109 → metadrive.scenario.utils.read_scenario_data:351-368（pickle.load并包ScenarioDescription，centralize默认false）→ BaseDataset.process_data_chunk:111-152 → preprocess → process（get_interested_agents/get_agent_data/get_map_data）→ postprocess → 原生create_group/create_dataset字符串编码 → 原生__getitem__:502-513 → 原生collate_fn:472-493。
+AutoBotDataset与WayformerDataset均只是继承BaseDataset，没有模型专属读取override。v0.47所写collate_batch名称在此纠正：部署真实函数名是collate_fn。
+
+适配器只负责：
+a) 如既有E native_write，以实际Dataset.__new__设置原config、starting_frame、cache/file字段；不运行__init__/load_data，不生成整批Pool/cache。这样不覆盖load_data的混合目录合并/随机抽样性能，报告必须明确。
+b) 每次process_data_chunk(0)只给1个冻结场景；在base模块精确替换tmp/0.pkl这一只读传输口为内存pickle流，其他open不放宽；base.h5py.File只拦截这个场景唯一预期路径/mode=w，返回真实h5py.File(有界BytesIO,driver='fileobj')。原process_data_chunk、三段算法和create_dataset循环原样调用，不复制算法。
+c) 原生with退出后缓冲区仍存内存；用真实h5py.File(buffer,'r')打开，并填入该Dataset.file_cache的精确路径键；由原__getitem__读group、执行bytes→UTF8转换，逐项保留dtype/shape。_get_file的磁盘打开被内存transport替代，仅此处不执行原函数体；不能称整个load_data已跑。
+d) 新旧两侧都逐场景产生全部原生目标；以自身身份建立索引，禁止改agent/road/time槽。每个目标调用真实collate_fn([record])，batch_size=1是本次固定比较条件，覆盖所有input_dict项及batch_size/batch_sample_count，而不是只挑几个tensor。全部比较完释放两个内存缓冲，不落H5、不删任何历史文件。两个模型串行。
+这是可行性方案，不是对部署h5py内存fileobj兼容性已经PASS的声明；合成round-trip先检验，失败就停，不能自动改成磁盘H5或改算法。
+
+4. 捕获终点与未覆盖部分：不能混称最终输入
+终点一（建议必做）：真实__getitem__之后的record和真实collate_fn返回的完整batch/input_dict。这就是部署BaseModel.training_step:51-54交给model.forward的参数；该函数直接调用forward，无额外本类输入变换。未运行Lightning训练/设备搬运/模型计算。
+终点二（建议一并批准，非神经网络前向）：模型forward内部在调用self._forward之前还有纯输入组装，必须另外标记，不能拿终点一冒充：
+- AutoBotEgo.forward:353-369：按track_index gather中心，取xy、拼mask、transpose，形成ego_in/agents_in/roads。
+- Wayformer.forward:161-177：保留全部特征、拼mask、transpose，同样形成三项。
+两模型此处没有独立prepare_inputs API。最小方案是在完整文件SHA和函数AST结构一致后，原样提取上述前缀语句（止于self._forward之前），只加返回model_input；不手写等价算法，不实例化模型、不调用forward/_forward、不加载权重。冻结提取前缀SHA并核不存在参数/随机/网络调用；实际计算仍用原始语句及CPU torch。此提取属于待审适配器边界，当前未实施。
+若父会话不采用终点二，结论必须明确仅“model.forward入参一致”，model_input组装仅静态已核、未实测，不能称已测两模型内部全部输入。
+_forward内部process_observations、embedding/encoder、loss、训练增强、GPU/混精度/模型输出均不运行、不验收；这不是端到端训练等价证明。
+
+5. 比较规则（以用户本轮明确标准为准）
+最终字典完整key集合、字段类型、tensor/ndarray dtype和shape严格相同。非NaN浮点逐元素按位相等（含+0/-0）；NaN只有双方同位置才相等，明确忽略双方NaN payload/sign；单侧NaN必报差异；Inf符号一致。整数/布尔/字符串/目标/中心索引精确一致。无容差/舍入/类型强制统一/输入槽重排。CPU Tensor转无转换的同dtype只读视图作比较；不支持dtype/layout或未知类型直接停止，不降精度。
+目标之间允许依身份查对应记录；记录内部agent/map/时间轴绝不排序。报告每模型/场景/目标/窗口/字段路径、dtype/shape、不同元素总数与首批具体索引/原始位；详细输出触顶则标INCOMPLETE停止，不能截断后给PASS。
+任何差异进入分支3定位，阻止按一致放行，但不自动宣告数据或研究失败。不自动进行重复运行/非确定性试验。
+
+6. 合成自检（下一轮实现后先跑，本轮没有跑新测试）
+覆盖：float32/64单bit变化、+0/-0、同位置不同payload/sign的NaN应相等、NaN移位/单侧NaN应不等、Inf变号、dtype/shape/缺键/类型变化、mask一位、中心索引、agent/road/time槽置换、目标缺失/重复/身份改动。正例不能因为同shape全0而掩盖槽变化，反例用不同元素。
+真实h5py内存round-trip含字符串/scalar/数组/bool/非有限数，执行原__getitem__/collate_fn并断言真被调用；确保H5传输没有悄悄改变应比较的位。精确路径外的读写请求拒绝、内存buffer超限写前拒绝。两模型纯组装前缀的来源/边界/输出键也要自检；不得实际到达_forward。
+
+7. 隔离资源/预算候选（不是已批准额度，不是完成保证）
+单CPU进程，内部线程1，预处理worker1，无Pool/模型前向/GPU；PYTHONHASHSEED固定为0，python/numpy/torch seed固定0，old/new条件同一，不人为排序原生set/argsort。每侧每场景重新从源读取，因preprocess会原地改state和metadata.ts，不共享同一个可变对象。
+建议每个内存H5硬上限512MiB，最多同时保留old/new两个=1GiB；逐场景算法中间内存另占，不能把1GiB称进程RSS上限。候选进程级RLIMIT_AS=16GiB（只本进程、不改系统）；若库映射/合法场景不适配则停，不自动提高。尚无本151流程真实峰值或耗时，不给0.1s/目标承诺。
+持久输出仅小报告/差异/源码配置绑定与私有runtime。建议总逻辑硬限256MiB，细分报告日志≤64MiB、私有runtime/cache≤128MiB、代码配置身份记录≤64MiB；原生完整H5磁盘预算为0。新隔离namespace和独立测试账本/endpoint，生产账本不写、不借用原token；所有可能落盘先按C共享函数申请（256MiB逻辑对应268500992B预占，4096量子+65536余量），每次写还核实际allocated上限，目录/小文件开销不足就停止、不追加。这个计算不是逐文件空间绝对保证，硬闸拒绝优先。
+独立账本/endpoint/启动回执另列16MiB固定开销硬限，不能漏账或把它再次算入输出；本轮候选持久占用封顶为268500992+16777216=285278208B，超过即停。这仍须由实施阶段确认现有预算闸的真实字段接线，未创建账本/预占。
+新目录建议 /mnt/disk1/thsxw/unitraj_av2_v1/isolation/task_D_tensor151_v0_49_attempt1，执行前必须不存在；work/tmp/mpl/cache/home/runtime均在该计费域，四branch独立内存标识，报表本机取回。不改共享maps/source/旧H5。执行前现场nvidia-smi、df与既定四预算硬闸；本轮未实时验预算，不宣称已PASS。无自动删除/清理旧文件、关闭旧HELD或生产续跑。
+任何绑定变更、目标不闭合、未知类型、原生异常/跳过、接口外写、预算/内存/超时等停止，无自动重试或fallback；超时仍活只读查状态、不自动kill。
+
+8. 本轮证据和范围
+部署Source/Wayformer哈希缺口已补齐；环境unitraj_cu128：Python3.10.22、NumPy2.2.6、Torch2.11.0+cu128（只读版本，不使用GPU）、h5py3.16.0、SciPy1.15.3、OmegaConf2.3.1。不是上轮结构检查convert_nuplan环境的NumPy1.23.4，两侧下一轮使用同一unitraj环境。
+普通网络第一次SSH返回Permission denied（未读远程源）；随后标准沙箱提权审查允许同一只读动作，成功取源。一次PathFinder静态解析未覆盖editable安装，未导入/预处理；改用顶层find_spec获得实际源码路径，原错误保留。所有成功SSH都先nvidia-smi并已结束；仅源文件/版本读取，没有服务器产物。
+就绪结论：可提交上述有界内存transport+精确比较+明确双终点方案审批；不能称比较器或内存接口已经验收。下一步才实现/自检/真实151比较。两模型均一致也仅解除所测151对两条路径对照阻塞，后续index-only、历史重绑定、计费/预算仍独立必需。任何内容差异按分支3处理，不自动恢复生产。

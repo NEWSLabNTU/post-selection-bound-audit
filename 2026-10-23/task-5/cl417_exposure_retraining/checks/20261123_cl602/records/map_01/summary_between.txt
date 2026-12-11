@@ -1,0 +1,110 @@
+#### between
+## Q: Part 1: every statement executed in a formal 'train' run from the model build (train_entry.py:699) to the first optimizer step, in order, with file:line. Which ones consume random numbers, move the model to a device, wrap or copy it, and where Lightning's fit starts.
+State just before 699, for the RNG baseline. 688 enable_strict_determinism. 689 set_float32_matmul_precision. 690 seed_all: random.seed, np.random.seed, torch.manual_seed and pl.seed_everything(seed, workers=True) (entry_determinism.py:83-86). 692 apply_gpu_allocator_limit returns at 371-372 without a CUDA call, because gpu_allocator_limit_mib is null. 693 check_gpu_bus calls torch.cuda.get_device_properties(0) at 387; its docstring says this initializes CUDA and moves no random state. The CUDA runtime is touched even earlier, at 648-649 (import_report, entry_env.py:223-225). 695 resolve_model_config.
+
+From 699 on, in order:
+(1) 698 'if args.stop_after != 'trainer'' is true. The job passes no --stop-after (job_formal_local.py:927), and main refuses --stop-after outside the segment flow (952-953).
+(2) 699 model = rt.build_model(cfg) -> 186-188 only_autobot, then model_class(config=config), which is AutoBotEgo (175).
+  RNG: weight init draws from the global torch CPU RNG. Evidence: the 11-22 rebuild recorded the seeded torch state 38f702ea... and torch_state_after_model 5c768ec5... (A.stdout.txt:34). Whether the constructor also uses Python random or numpy is not found in the named files; autobot.py is not named.
+  Device: no named statement places it on a device.
+(3) 700 build_data.
+  548-549: np.random.seed(data_order_seed) is skipped, because data_order_seed == seed (job_payload.json:98,149; make_payload_cl417.py:81 sets data_order_seed=SEED for both arms).
+  552: a numpy state hash, read only.
+  553-554: the dataset is built under ShuffleTrace. RNG: the global numpy RNG is consumed by np.random.shuffle at base_dataset.py:528, one bound call per training root, checked in root order (entry_determinism.py:19-21, 123-136).
+  555-582: trace check, h5 path map, manifest, and SHA checks of the frozen manifest, roots and read binding. No RNG in the named code.
+(4) 703-707: manifest bytes and SHA, the 'dataset_built' event, the binding dict.
+(5) 709-712: short_flow is False, so sample_indices is None.
+(6) 713: records = [], because the flow is not resume.
+(7) 714-715: generator = rt.torch.Generator() and generator.manual_seed(seed). This is a separate CPU generator; no global RNG call in the named code.
+(8) 716-719: IdentityTrackingDataset(dataset) wraps the dataset, not the model (entry_samples.py:172-187). build_loader creates a DataLoader with batch=per_device_batch, num_workers=4, shuffle=train_shuffle=False, drop_last=False, the collate function, generator=g
+-- open: Changes to the other reader's answer: (a) the loader base-seed sentence no longer says the draw depends on there being 4 workers. The comment at 334 has no such condition. (b) 'The sampler is sequential' is now marked as torch/Lightning behaviour that is not in the named files, and entry_samples.py:297 is cited. (c) The stop-accepted check at entry_checkpoint.py:269-270 is added to the publisher's on_train_epoch_start. (d) Citations were added for drop_last (job_payload.json:100) and for guard.open (entry_budget.py:228-232, 485-487). Everything else checked out against the cited lines and is kept as written.
+Still not in the named files: Lightning 2.6.6 fit internals (model.to(device), configure_optimizers, loader re-instantiation, iterator creation, worker seeding), unitraj/models/autobot/autobot.py (constructor RNG and device use, dropout) and unitraj/datasets/base_dataset.py. M_X's payload is base64 at start_241.sh:4035-5031 and was not decoded. M_X's train_shuffle, gpu_allocator_limit_mib and data_order_seed are inferred from make_payload_cl417.py:80-88 (one template for both arms).
+Rule 13: every Read and Grep was on one named file. No folder was listed and no SEALED file was touched.
+## Q: Part 2: where exactly run_fit is defined and called, what arguments it receives, and whether the model object is the one built at 699, still on CPU and unmodified.
+Definition: train_entry.py:411-413. It is a module-level function whose body is the single statement trainer.fit(model=model, train_dataloaders=loader, ckpt_path=ckpt_path); it passes no val_dataloaders.
+
+Call: exactly once, at train_entry.py:853, inside try/finally. The finally runs record_gpu_peak (854-855); assert_strict follows at 856 and the formal end (_formal_end) at 857-858. A Grep for 'run_fit' in train_entry.py finds only lines 411 (the def) and 853 (the call). Line 413 is the body and does not contain the name.
+
+Arguments:
+- trainer: the pl.Trainer built at 837 with the callbacks [recorder, publisher] and the plugin (834).
+- model: the variable bound at 699, passed positionally from run_inner (728) into _reserved_run's 7th parameter (784). The argument lists at 728 and 784 match position by position.
+- loader: the DataLoader from 719, over IdentityTrackingDataset(dataset), with the generator seeded at 715.
+- ckpt_path: None. origin is None because load_parents runs only when flow == 'resume' (683-685), and 851 maps that to None.
+
+Same object: yes. In the train flow the name 'model' appears only at 696, 699, 728, 784, 848 (segment-only, guarded by 845) and 853. The other hits (202-230, 411, 413) are inside the optimizer_construction_check and run_fit definitions.
+
+Unmodified: no forward, optimizer or state change touches it before 853. The optimizer construction check at 702 is in the else branch and does not run. The segment-only state save at 846-850 does not run. The only earlier global change of note is entry_lr_adapter.install at 178, which replaces the name MultiStepLR in the autobot module before the build. That affects configure_optimizers inside fit, not the weights.
+
+On CPU: no named statement moves it. The first device reading by the entry is in on_train_start (493-495), inside fit, after Lightning has placed it. Whether AutoBotEgo's constructor puts anything on CUDA when a GPU is visible is not found in the named files. The 11-22 rebuild built the same model with no GPU visible and exited 0 (A.stdout.txt:32-34).
+
+Name lookup: run_fit is resolved at call time in the globals of the module that runs _reserved_run. In the registered chain that module is __main__:
+- the job starts '<interpreter> -B -I -S <DDIR>/entry_launcher.py --mode ... --config ... --config-sha256 ...' (job_formal_local.py:927);
+- the launcher execve's '<interpreter> -B <entry_dir>/train_entry.py <args>' (entry_launcher.py:22,123,126,133);
+- main() runs at 987-988, dir
+-- open: Changes to the other reader's answer: (a) the earlier text said a Grep for run_fit finds 411, 413 and 853. It finds only 411 and 853; 413 matched only the combined pattern, through 'model=model'. (b) query.stdout.txt:68 is the job process's own argv, started by start_241.sh:7664, not the launcher's argv. The launcher's argv comes from job_formal_local.py:927, and query.stdout.txt:160 is added as evidence that the launcher ran. (c) entry_launcher.py:123 (the fixed entry_script) is added, and assert_strict at 856 is now listed between the finally and _formal_end. The rest is kept.
+Open: whether AutoBotEgo's constructor ever allocates on CUDA when a GPU is visible (autobot.py is not named). The named code gives no in-entry interposition point between 411 and 853 for an outside hook. Part 3 (h) lists the launch-side facts that constrain one.
+## Q: Part 3: if a hook replaced the module-level run_fit with a function that first reads model.state_dict() (detach, CPU copy, bytes hashed, saved with torch.save to a new file) and then calls the original with the same arguments, could it change any number of the run (RNG state, device placement, memor
+Item by item, as far as the named files reach.
+
+(a) RNG state. The operations the question names are the ones diag_init.py:34,38-40 uses (state_dict, detach, cpu, contiguous, numpy, tobytes, hashlib, json.dumps) plus entry_budget.save_state_bounded (468-476), which is only torch.save into a BoundedWriter. No named line in these calls Python random, np.random, torch.manual_seed or rand*, torch.cuda RNG, or the loader generator. torch.save's own internals are not in the named files. The hook does not receive the generator except as an attribute of loader. At 853 every draw named before fit has already happened (parts 1-2). The named draws that come later happen inside trainer.fit, after the hook: the loader's base seed from the generator (comment at 334) and any dropout on CUDA. The earlier list also named Adam here; no named line shows Adam drawing random numbers, so it is removed.
+The epoch-1 checkpoint carries cl89_rng with the python, numpy and torch CPU states, the loader generator and, on CUDA, all CUDA RNG states (entry_checkpoint.py:45-51, saved at 248). So a draw by the hook from any of these sources would show in E5′ at epoch 1.
+The named code also offers read-only state digests a hook could record before and after its own work: entry_determinism.python_state_sha (73-74, random.getstate), numpy_state_sha (65-70, np.random.get_state) and torch_state_sha (77-78, torch.get_rng_state).
+
+(b) Device placement. At 853 no named statement has moved the model (part 2); the constructor is not named. On a CPU tensor .cpu() returns that tensor (torch semantics, not in the named files), so a CPU-only hook issues no host-device copy. Lightning places the model inside fit, after the hook, unchanged.
+
+(c) Memory layout.
+GPU side: a CPU-only hook makes no CUDA allocation, so the CUDA caching allocator is in the same state when fit begins.
+Host side: the hook allocates and frees host memory (bytes copies per tensor, copies from .contiguous() where a tensor is not contiguous, torch.save buffers) and grows RSS. The model's own storages are not touched. Whether any later CPU computation (dataset __getitem__ in the 4 forked workers, collate) or Python GC timing could depend on host addresses or allocation counts cannot be determined from the named files.
+The dispatch makes the comparison itself the test: E1-E4 and E5' equal (DISPATCH:41). The dispatch already discloses the real M_X process's starting memory as unmeasured (DISPATCH:25).
+
+(d) CUDA init. CUDA is already ini
+-- open: Changes to the other reader's answer:
+(a) Removed 'Adam' from the list of later random draws; no named line supports it. Added that cl89_rng in every checkpoint covers all five RNG sources (entry_checkpoint.py:45-51, 248), so E5′ would see a draw. Marked torch.save internals as not named.
+(e) The earlier text said 'a change could not pass silently'. That holds only for the four flags assert_strict reads (entry_determinism.py:55-62). The float32 matmul precision set at 689 is not re-read.
+(g) Added check_startup's flag and required-variable checks (entry_env.py:79-84, 92-100) and the job's run_tree listing of the output root (job_formal_local.py:753-761, 943). Pinned the budget rows to before_save, after_save and post_complete.
+(h) Added the facts that the registered job and launcher fix the script to entry_dir/train_entry.py and hash the launcher's own bytes. The dispatch's 'a launcher that wraps run_fit' therefore cannot be the registered launcher. This touches dispatch section 4 item 4; I do not decide it.
+(i) exp_name is only one of several fields outside BINDING_OUT that change with names and directories. Added the real v1-v2 evidence at mx.stdout.txt:146-148.
+Not provable from the named files: whether nn.Module.state_dict runs hooks with side effects (AutoBot and Lightning sources not named); whether the first torch.save in the process triggers lazy imports or other state earlier than the real run's first save at epoch 1 (entry_checkpoint.py:190-193); whether .cpu() or .contiguous() copy; host-heap and GC-timing effects on worker-side CPU numerics. The E1-E4 and E5′ comparison is the only stated test of these.
+## Q: Part 4: how the 11-22 rebuild (diag_init.py) computed param_bytes_sha256 and initial_model_state_sha256 (exact code), so the hook can reproduce the same format.
+Exact code (diag_init.py:29-43; the model is built after seed_all at line 25):
+
+  cfg = train_entry.resolve_model_config(rt, values)
+  model = rt.build_model(cfg)
+  out['torch_state_after_model'] = entry_determinism.torch_state_sha(torch)
+  os.makedirs(os.path.join(out_dir, variant), exist_ok=False)
+  path = os.path.join(out_dir, variant, 'initial_model_state.pt')
+  entry_budget.save_state_bounded(torch, model.state_dict(), path, values['budget_save_hard_limit_bytes'], None)
+  with open(path, 'rb') as handle:
+      out['initial_model_state_sha256'] = hashlib.sha256(handle.read()).hexdigest()
+  params = {}
+  for name, tensor in model.state_dict().items():
+      params[name] = hashlib.sha256(tensor.detach().cpu().contiguous().numpy().tobytes()).hexdigest()
+  out['param_bytes_sha256'] = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
+  with open(os.path.join(out_dir, variant, 'param_sha.json'), 'x', encoding='utf-8') as handle:
+      json.dump(params, handle, sort_keys=True, indent=0)
+  print('DIAG ' + json.dumps(out, sort_keys=True), flush=True)
+
+Format facts for reproducing it.
+
+(1) param_bytes_sha256 is the SHA-256 of json.dumps(params, sort_keys=True).encode(). That uses the default separators ', ' and ': ', ensure_ascii, and UTF-8. params maps each state_dict key (buffers included, not only parameters) to the hex SHA-256 of that tensor's raw bytes in C order (detach, cpu, contiguous, numpy, tobytes). Dtype and shape are not in the per-entry digest.
+
+(2) param_sha.json is a different serialization (json.dump with indent=0). Its file SHA 0906878a... (A.stdout.txt:57) is not param_bytes_sha256 b8b01e0d....
+
+(3) initial_model_state_sha256 is the SHA-256 of the whole file written by entry_budget.save_state_bounded:
+- the state is model.state_dict(), with the limit budget_save_hard_limit_bytes = 134217728 (job_payload.json:95) and recheck None;
+- BoundedWriter opens the path 'xb' (exclusive create), torch.save writes into that file object, and close does flush plus fsync (entry_budget.py:411-412, 454-458, 468-476);
+- the outer check read the file back and got the same SHA, 24bee786... (A.stdout.txt:56; verdict_AB.txt:15).
+This is the same function the entry's segment flow uses for its own initial_model_state.pt (train_entry.py:846-850, which passes the guard's recheck instead of None), and the one the checkpoint plugin uses (entry_checkpoint.py:193).
+
+(4) Values. Three inputs (seed2, mx_v2, my) gave identical results: param_bytes_sha256
+-- open: Changes to the other reader's answer:
+(a) In (4), the seeded-state equality with M_X v2 is now cited at verdict_AB.txt:14,17-19 (and 30,33-35, 46,49-51) and A.stdout.txt:4. Lines 52-57 only compare the three inputs with each other.
+(b) In (5), start_241_my_cl526.sh:162 was presented as how the 11-22 rebuild ran. It is M_Y's start-script pre-start re-run (step 6b, writing to my_r2/prestart, which query.stdout.txt:57 shows absent). The 11-22 environment is now cited from A.stdout.txt:25-32 and verdict_AB.txt:12. The exact 11-22 command line is not found in the named files.
+(c) In (6), 'at 853 the model is on CPU' now carries the part 2 qualifier: the constructor is not named.
+(d) entry_checkpoint.py:193 is added as a second user of save_state_bounded, and the diag_init code block now also shows lines 31-32.
+Still open:
+(1) I read the fixture copy at checks\20261123_cl534\records\rehearsal_02\fixtures\rebuild\bin\diag_init.py. With Read and Grep only I cannot hash it, so its byte equality with 76178c94... (the program bound and confirmed on 241) is unverified and needs a saved hash script.
+(2) Whether torch.save's archive bytes depend on getting a path versus a file object (the internal record prefix) is torch internals, not in the named files. Calling save_state_bounded with a BoundedWriter, as diag did, avoids the question rather than answering it.
+(3) diag's input JSONs (43fb388d..., 7127b59b...) were not opened.
+(4) The rebuild ran without CUDA, while the formal entry initializes CUDA before the build. A digest mismatch in the replay would point first at that difference, which the rebuild did not measure (its 'entry' variant was not run).
+-- opened: ['D:\\Codex\\2026-10-23\\task-5\\cl602_cl417_init_capture_replay\\DISPATCH_CL417_INIT_CAPTURE_REPLAY.md', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\train_entry.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_determinism.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_env.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_launcher.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_budget.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_checkpoint.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_lr_adapter.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_samples.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_stop.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_config.py (Grep only)', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\job_formal_local.py (Grep + lines 376-395, 760-1023)', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\job\\job_payload.json (lines 1-1157)', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\launch\\out_r2\\241\\00000000_04_00.0\\cl417-mx-s20261007-v2\\start_241.sh (Grep + lines 4033-4035)', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\package_my\\start_241_my_cl526.sh (lines 120-172)', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\launch\\make_payload_cl417.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\launch\\CONFIG_DIFF_restart_r2.json', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261122_cl526\\records\\rebuild_01\\verdict_AB.txt', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261122_cl526\\records\\rebuild_01\\A.stdout.txt', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl534\\records\\rehearsal_02\\fixtures\\rebuild\\bin\\diag_init.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl587\\records\\send_01\\mx.stdout.txt (Grep + lines 120-159)', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\send_01\\query.stdout.txt', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\REPORT_CL417_LAUNCH.md (Grep only, no matches)']

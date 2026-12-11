@@ -1,0 +1,260 @@
+        return output
+
+    def collate_fn(self, data_list):
+        batch_list = []
+        for batch in data_list:
+            batch_list.append(batch)
+
+        batch_size = len(batch_list)
+        key_to_list = {}
+        for key in batch_list[0].keys():
+            key_to_list[key] = [batch_list[bs_idx][key] for bs_idx in range(batch_size)]
+
+        input_dict = {}
+        for key, val_list in key_to_list.items():
+            # if val_list is str:
+            try:
+                input_dict[key] = torch.from_numpy(np.stack(val_list, axis=0))
+            except:
+                input_dict[key] = val_list
+
+        input_dict['center_objects_type'] = input_dict['center_objects_type'].numpy()
+
+        batch_dict = {'batch_size': batch_size, 'input_dict': input_dict, 'batch_sample_count': batch_size}
+        return batch_dict
+
+    def __len__(self):
+        return len(self.data_loaded_keys)
+
+    @lru_cache(maxsize=None)
+    def _get_file(self, file_path):
+        return h5py.File(file_path, 'r')
+
+    def __getitem__(self, idx):
+        file_key = self.data_loaded_keys[idx]
+        file_info = self.data_loaded[file_key]
+        file_path = file_info['h5_path']
+
+        if file_path not in self.file_cache:
+            self.file_cache[file_path] = self._get_file(file_path)
+
+        group = self.file_cache[file_path][file_key]
+        record = {k: group[k][()].decode('utf-8') if group[k].dtype.type == np.bytes_ else group[k][()] for k in group.keys()}
+
+        return record
+
+    def close_files(self):
+        for f in self.file_cache.values():
+            f.close()
+        self.file_cache.clear()
+
+    def get_data_list(self, data_usage):
+        file_list_path = os.path.join(self.cache_path, 'file_list.pkl')
+        if os.path.exists(file_list_path):
+            data_loaded = pickle.load(open(file_list_path, 'rb'))
+        else:
+            raise ValueError('Error: file_list.pkl not found')
+
+        data_list = list(data_loaded.items())
+        np.random.shuffle(data_list)
+
+        if not self.is_validation:
+            # randomly sample data_usage number of data
+            data_loaded = dict(data_list[:data_usage])
+        else:
+            data_loaded = dict(data_list)
+        return data_loaded
+
+===WF
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import optim
+
+from unitraj.models.base_model.base_model import BaseModel
+from .wayformer_utils import PerceiverEncoder, PerceiverDecoder, TrainableQueryProvider
+
+
+def init(module, weight_init, bias_init, gain=1):
+    '''
+    This function provides weight and bias initializations for linear layers.
+    '''
+    weight_init(module.weight.data, gain=gain)
+    bias_init(module.bias.data)
+    return module
+
+
+class Wayformer(BaseModel):
+    '''
+    Wayformer Class.
+    '''
+
+    def __init__(self, config):
+        super(Wayformer, self).__init__(config)
+        self.config = config
+        init_ = lambda m: init(m, nn.init.xavier_normal_, lambda x: nn.init.constant_(x, 0), np.sqrt(2))
+        self.fisher_information = None
+        self.map_attr = config['num_map_feature']
+        self.k_attr = config['num_agent_feature']
+        self.d_k = config['hidden_size']
+        self._M = config['max_num_agents']  # num agents without the ego-agent
+        self.c = config['num_modes']
+        self.T = config['future_len']
+        self.L_enc = config['num_encoder_layers']
+        self.dropout = config['dropout']
+        self.num_heads = config['tx_num_heads']
+        self.L_dec = config['num_decoder_layers']
+        self.tx_hidden_size = config['tx_hidden_size']
+
+        # return  [c, T, B, 5], [B, c]
+        output = {}
+        output['predicted_probability'] = mode_probs  # #[B, c]
+        output['predicted_trajectory'] = out_dists  # [B, c, T, 5] to be able to parallelize code
+        output['scene_emb'] = out_seq[:, :self.num_queries_dec].reshape(B, -1)
+        if len(np.argwhere(np.isnan(out_dists.detach().cpu().numpy()))) > 1:
+            breakpoint()
+        return output
+
+    def forward(self, batch):
+        model_input = {}
+        inputs = batch['input_dict']
+        agents_in, agents_mask, roads = inputs['obj_trajs'], inputs['obj_trajs_mask'], inputs['map_polylines']
+        ego_in = torch.gather(agents_in, 1, inputs['track_index_to_predict'].view(-1, 1, 1, 1).repeat(1, 1,
+                                                                                                      *agents_in.shape[
+                                                                                                       -2:])).squeeze(1)
+        ego_mask = torch.gather(agents_mask, 1, inputs['track_index_to_predict'].view(-1, 1, 1).repeat(1, 1,
+                                                                                                       agents_mask.shape[
+                                                                                                           -1])).squeeze(
+            1)
+        agents_in = torch.cat([agents_in, agents_mask.unsqueeze(-1)], dim=-1)
+        agents_in = agents_in.transpose(1, 2)
+        ego_in = torch.cat([ego_in, ego_mask.unsqueeze(-1)], dim=-1)
+        roads = torch.cat([inputs['map_polylines'], inputs['map_polylines_mask'].unsqueeze(-1)], dim=-1)
+        model_input['ego_in'] = ego_in
+        model_input['agents_in'] = agents_in
+        model_input['roads'] = roads
+        output = self._forward(model_input)
+
+        ground_truth = torch.cat([inputs['center_gt_trajs'][..., :2], inputs['center_gt_trajs_mask'].unsqueeze(-1)],
+                                 dim=-1)
+        loss = self.criterion(output, ground_truth, inputs['center_gt_final_valid_idx'])
+        output['dataset_name'] = inputs['dataset_name']
+        output['predicted_probability'] = F.softmax(output['predicted_probability'], dim=-1)
+        return output, loss
+
+    def configure_optimizers(self):
+        optimizer = optim.AdamW(self.parameters(), lr=self.config['learning_rate'], eps=0.0001)
+
+        scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=0.0002, steps_per_epoch=1, epochs=150,
+                                                        pct_start=0.02, div_factor=100.0, final_div_factor=10)
+
+        return [optimizer], [scheduler]
+
+
+class Criterion(nn.Module):
+    def __init__(self, config):
+        super(Criterion, self).__init__()
+        self.config = config
+        pass
+
+    def forward(self, out, gt, center_gt_final_valid_idx):
+        return self.nll_loss_gmm_direct(out['predicted_probability'], out['predicted_trajectory'], gt,
+                                        center_gt_final_valid_idx)
+
+    def nll_loss_gmm_direct(self, pred_scores, pred_trajs, gt_trajs, center_gt_final_valid_idx,
+                            pre_nearest_mode_idxs=None,
+                            timestamp_loss_weight=None, use_square_gmm=False, log_std_range=(-1.609, 5.0),
+                            rho_limit=0.5):
+        """
+        GMM Loss for Motion Transformer (MTR): https://arxiv.org/abs/2209.13508
+        Written by Shaoshuai Shi
+
+        Args:
+            pred_scores (batch_size, num_modes):
+            pred_trajs (batch_size, num_modes, num_timestamps, 5 or 3)
+            gt_trajs (batch_size, num_timestamps, 3):
+            timestamp_loss_weight (num_timestamps):
+        """
+        if use_square_gmm:
+            assert pred_trajs.shape[-1] == 3
+        else:
+            assert pred_trajs.shape[-1] == 5
+
+        batch_size = pred_trajs.shape[0]
+
+        gt_valid_mask = gt_trajs[..., -1]
+
+        if pre_nearest_mode_idxs is not None:
+            nearest_mode_idxs = pre_nearest_mode_idxs
+===BM
+14:    def __init__(self, config):
+23:    def init_nuscenes(self):
+39:    def forward(self, batch):
+51:    def training_step(self, batch, batch_idx):
+53:        self.log_info(batch, batch_idx, prediction, status='train')
+56:    def validation_step(self, batch, batch_idx):
+59:        self.log_info(batch, batch_idx, prediction, status='val')
+62:    def predict(self, batch):
+67:    def on_validation_epoch_end(self):
+85:    def configure_optimizers(self):
+88:    def compute_metrics_nuscenes(self, pred_dicts):
+93:    def compute_metrics_waymo(self, pred_dicts):
+111:    def compute_metrics_av2(self, pred_dicts):
+119:        self.log('val/av2_official_minADE6', metric_results['min_ADE'], prog_bar=True, on_step=False, on_epoch=True)
+120:        self.log('val/av2_official_minFDE6', metric_results['min_FDE'], prog_bar=True, on_step=False, on_epoch=True)
+121:        self.log('val/av2_official_brier_minADE', metric_results['brier_min_ADE'], prog_bar=True, on_step=False, on_epoch=True)
+122:        self.log('val/av2_official_brier_minFDE', metric_results['brier_min_FDE'], prog_bar=True, on_step=False, on_epoch=True)
+123:        self.log('val/av2_official_miss_rate', metric_results['miss_rate'], prog_bar=True, on_step=False, on_epoch=True)
+132:    def compute_official_evaluation(self, batch_dict, prediction):
+232:    def log_info(self, batch, batch_idx, prediction, status='train'):
+325:            self.log(status + "/" + k, v, on_step=False, on_epoch=True, sync_dist=True, batch_size=size_dict[k])
+329:        #     wandb.log({"prediction": [wandb.Image(img)]})
+333:    def convert_to_fmae_format(self, input):
+459:    def convert_to_qcnet_format(self, input):
+===UT
+import glob
+import os
+import random
+
+import numpy as np
+import pytorch_lightning as pl
+import torch
+
+
+def find_latest_checkpoint(search_pattern):
+
+    # List all files matching the pattern
+    list_of_files = glob.glob(search_pattern, recursive=True)
+    # Find the file with the latest modification time
+    if not list_of_files:
+        return None
+    latest_file = max(list_of_files, key=os.path.getmtime)
+    return latest_file
+
+
+def set_seed(seed_value=42):
+    """
+    Set seed for reproducibility in PyTorch Lightning based training.
+
+    Args:
+    seed_value (int): The seed value to be set for random number generators.
+    """
+    # Set the random seed for PyTorch
+    torch.manual_seed(seed_value)
+
+    # If using CUDA (PyTorch with GPU)
+    torch.cuda.manual_seed(seed_value)
+    torch.cuda.manual_seed_all(seed_value)  # if using multi-GPU
+
+    # Set the random seed for numpy (if using numpy in the project)
+    np.random.seed(seed_value)
+
+    # Set the random seed for Python's `random`
+    random.seed(seed_value)
+
+    # Set the seed for PyTorch Lightning's internal operations
+    pl.seed_everything(seed_value, workers=True)
+Downloading scikit_learn-1.7.2-cp310-cp310-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl (9.5 MB)
+   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 9.5/9.5 MB 3.6 MB/s  0:00:02
+Downloading scipy-1.15.3-cp310-cp310-manylinux_2_17_aarch64.manylinux2014_aarch64.whl (35.5 MB)

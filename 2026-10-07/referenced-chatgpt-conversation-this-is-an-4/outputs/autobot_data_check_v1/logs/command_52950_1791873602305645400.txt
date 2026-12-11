@@ -1,0 +1,160 @@
+/root/autodl-tmp/autobot_prepare_v1/cache/nuplan_mini_cert_las_vegas/cert/0.h5
+/root/autodl-tmp/autobot_prepare_v1/cache/nuplan_mini_cert_las_vegas/cert/file_list.pkl
+/root/autodl-tmp/autobot_prepare_v1/cache/nuplan_mini_cert_sg_one_north/cert/0.h5
+/root/autodl-tmp/autobot_prepare_v1/cache/nuplan_mini_cert_sg_one_north/cert/file_list.pkl
+/root/autodl-tmp/autobot_prepare_v1/cache/nuplan_mini_cert_us_ma_boston/cert/0.h5
+/root/autodl-tmp/autobot_prepare_v1/cache/nuplan_mini_cert_us_ma_boston/cert/file_list.pkl
+/root/autodl-tmp/autobot_prepare_v1/cache/nuplan_mini_cert_us_pa_pittsburgh_hazelwood/cert/0.h5
+/root/autodl-tmp/autobot_prepare_v1/cache/nuplan_mini_cert_us_pa_pittsburgh_hazelwood/cert/file_list.pkl
+/root/autodl-tmp/autobot_prepare_v1/cache/mini_20210607_26/validation/0.h5
+/root/autodl-tmp/autobot_prepare_v1/cache/mini_20210607_26/validation/file_list.pkl
+/root/autodl-tmp/autobot_prepare_v1/cache/mini_20210608_38/validation/0.h5
+/root/autodl-tmp/autobot_prepare_v1/cache/mini_20210608_38/validation/file_list.pkl
+FILES.csv
+FILES.json
+FINAL_TRAIN_WINDOWS.json
+FINAL_VALIDATION_WINDOWS.json
+LOCAL_STATUS.json
+MINI_CERT_WINDOWS.json
+TRAIN_CANDIDATES.json
+TRAIN_TENTATIVE_CAP500.json
+TRANSFER_PATHS.txt
+VALIDATION_WINDOWS.json
+AutoBot训练与质量检查注册_冻结副本.md
+ENV_EXPECTED.json
+OFFICIAL_MINI_CATALOG.json
+autobot_dataset.py
+base_dataset.py
+cert_autobot.py
+config_diff.json
+config_used.yaml
+frozen_lists
+frozen_lists.py
+id_lists.json
+known_hosts
+report.md
+scenarionet_writer.py
+sfwf_frames.py
+
+        for cnt, data_path in enumerate(self.data_path):
+            phase, dataset_name = data_path.split('/')[-2],data_path.split('/')[-1]
+            self.cache_path = os.path.join(self.config['cache_path'], dataset_name, phase)
+
+            data_usage_this_dataset = self.config['max_data_num'][cnt]
+            self.starting_frame = self.config['starting_frame'][cnt]
+            if self.config['use_cache'] or is_ddp():
+                file_list = self.get_data_list(data_usage_this_dataset)
+            else:
+                if os.path.exists(self.cache_path) and self.config.get('overwrite_cache', False) is False:
+                    print('Warning: cache path {} already exists, skip '.format(self.cache_path))
+                    file_list = self.get_data_list(data_usage_this_dataset)
+                else:
+
+                    _, summary_list, mapping = read_dataset_summary(data_path)
+
+                    if os.path.exists(self.cache_path):
+                        shutil.rmtree(self.cache_path)
+                    os.makedirs(self.cache_path, exist_ok=True)
+                    process_num = os.cpu_count()//2
+                    print('Using {} processes to load data...'.format(process_num))
+
+                    data_splits = np.array_split(summary_list, process_num)
+
+                    data_splits = [(data_path, mapping, list(data_splits[i]), dataset_name) for i in range(process_num)]
+                    # save the data_splits in a tmp directory
+                    os.makedirs('tmp', exist_ok=True)
+                    for i in range(process_num):
+                        with open(os.path.join('tmp', '{}.pkl'.format(i)), 'wb') as f:
+                            pickle.dump(data_splits[i], f)
+
+                    # results = self.process_data_chunk(0)
+                    with Pool(processes=process_num) as pool:
+                        results = pool.map(self.process_data_chunk, list(range(process_num)))
+
+                    # concatenate the results
+                    file_list = {}
+                    for result in results:
+                        file_list.update(result)
+
+                    with open(os.path.join(self.cache_path, 'file_list.pkl'), 'wb') as f:
+                        pickle.dump(file_list, f)
+
+                    data_list = list(file_list.items())
+                    np.random.shuffle(data_list)
+                    if not self.is_validation:
+                        # randomly sample data_usage number of data
+                        file_list = dict(data_list[:data_usage_this_dataset])
+
+            print('Loaded {} samples from {}'.format(len(file_list), data_path))
+            self.data_loaded.update(file_list)
+
+            if self.config['store_data_in_memory']:
+                print('Loading data into memory...')
+                for data_path in file_list.keys():
+                    with open(data_path, 'rb') as f:
+                        data = pickle.load(f)
+                    self.data_loaded_memory.append(data)
+                print('Loaded {} data into memory'.format(len(self.data_loaded_memory)))
+
+        self.data_loaded_keys = list(self.data_loaded.keys())
+        print('Data loaded')
+
+    def process_data_chunk(self, worker_index):
+        with open(os.path.join('tmp', '{}.pkl'.format(worker_index)), 'rb') as f:
+            data_chunk = pickle.load(f)
+        file_list = {}
+        data_path, mapping, data_list, dataset_name = data_chunk
+        hdf5_path = os.path.join(self.cache_path, f'{worker_index}.h5')
+
+        with h5py.File(hdf5_path, 'w') as f:
+            for cnt, file_name in enumerate(data_list):
+                if worker_index == 0 and cnt % max(int(len(data_list) / 10), 1) == 0:
+                    print(f'{cnt}/{len(data_list)} data processed', flush=True)
+                scenario = read_scenario(data_path, mapping, file_name)
+
+                try:
+                    output = self.preprocess(scenario)
+
+                    output = self.process(output)
+
+                    output = self.postprocess(output)
+
+                except Exception as e:
+                    print('Warning: {} in {}'.format(e, file_name))
+                    output = None
+
+                if output is None: continue
+
+                for i, record in enumerate(output):
+                    grp_name = dataset_name + '-' + str(worker_index) + '-' + str(cnt) + '-' + str(i)
+                    grp = f.create_group(grp_name)
+                    for key, value in record.items():
+                        if isinstance(value, str):
+                            value = np.bytes_(value)
+                        grp.create_dataset(key, data=value)
+                    file_info = {}
+                    kalman_difficulty = np.stack([x['kalman_difficulty'] for x in output])
+                    file_info['kalman_difficulty'] = kalman_difficulty
+                    file_info['h5_path'] = hdf5_path
+                    file_list[grp_name] = file_info
+                del scenario
+                del output
+
+        return file_list
+
+    def preprocess(self, scenario):
+
+        traffic_lights = scenario['dynamic_map_states']
+        tracks = scenario['tracks']
+        map_feat = scenario['map_features']
+
+        past_length = self.config['past_len']
+        future_length = self.config['future_len']
+        total_steps = past_length + future_length
+        starting_fame = self.starting_frame
+        ending_fame = starting_fame + total_steps
+        trajectory_sample_interval = self.config['trajectory_sample_interval']
+        frequency_mask = generate_mask(past_length - 1, total_steps, trajectory_sample_interval)
+
+
+STDERR

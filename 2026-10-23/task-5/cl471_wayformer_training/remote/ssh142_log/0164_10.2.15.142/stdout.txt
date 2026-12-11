@@ -1,0 +1,319 @@
+2026-11-30T02:12:22+08:00
+FILE /home/thsxw/cl464/src/UniTraj_dea7c744_worker_patch/unitraj/models/wayformer/wayformer.py SHA256 98c0ea8b7ce3e047e4cc6bfe225947e2e435fa9a3dbc4886e03eb0cdaf46f873 LINES 273
+1: import numpy as np
+2: import torch
+3: import torch.nn as nn
+4: import torch.nn.functional as F
+5: from torch import optim
+6: 
+7: from unitraj.models.base_model.base_model import BaseModel
+8: from .wayformer_utils import PerceiverEncoder, PerceiverDecoder, TrainableQueryProvider
+9: 
+10: 
+11: def init(module, weight_init, bias_init, gain=1):
+12:     '''
+13:     This function provides weight and bias initializations for linear layers.
+14:     '''
+15:     weight_init(module.weight.data, gain=gain)
+16:     bias_init(module.bias.data)
+17:     return module
+18: 
+19: 
+20: class Wayformer(BaseModel):
+21:     '''
+22:     Wayformer Class.
+23:     '''
+24: 
+25:     def __init__(self, config):
+26:         super(Wayformer, self).__init__(config)
+27:         self.config = config
+28:         init_ = lambda m: init(m, nn.init.xavier_normal_, lambda x: nn.init.constant_(x, 0), np.sqrt(2))
+29:         self.fisher_information = None
+30:         self.map_attr = config['num_map_feature']
+31:         self.k_attr = config['num_agent_feature']
+32:         self.d_k = config['hidden_size']
+33:         self._M = config['max_num_agents']  # num agents without the ego-agent
+34:         self.c = config['num_modes']
+35:         self.T = config['future_len']
+36:         self.L_enc = config['num_encoder_layers']
+37:         self.dropout = config['dropout']
+38:         self.num_heads = config['tx_num_heads']
+39:         self.L_dec = config['num_decoder_layers']
+40:         self.tx_hidden_size = config['tx_hidden_size']
+41:         self.use_map_img = config['use_map_image']
+42:         self.use_map_lanes = config['use_map_lanes']
+43:         self.past_T = config['past_len']
+44:         self.max_points_per_lane = config['max_points_per_lane']
+45:         self.max_num_roads = config['max_num_roads']
+46:         self.num_queries_enc = config['num_queries_enc']
+47:         self.num_queries_dec = config['num_queries_dec']
+48: 
+49:         self.road_pts_lin = nn.Sequential(init_(nn.Linear(self.map_attr, self.d_k)))
+50:         # INPUT ENCODERS
+51:         self.agents_dynamic_encoder = nn.Sequential(init_(nn.Linear(self.k_attr, self.d_k)))
+52:         self.perceiver_encoder = PerceiverEncoder(self.num_queries_enc, self.d_k,
+53:                                                   num_cross_attention_qk_channels=self.d_k,
+54:                                                   num_cross_attention_v_channels=self.d_k,
+55:                                                   num_self_attention_qk_channels=self.d_k,
+56:                                                   num_self_attention_v_channels=self.d_k)
+57: 
+58:         output_query_provider = TrainableQueryProvider(
+59:             num_queries=config['num_queries_dec'],
+60:             num_query_channels=self.d_k,
+61:             init_scale=0.1,
+62:         )
+63: 
+64:         self.agents_positional_embedding = nn.parameter.Parameter(
+65:             torch.zeros((1, 1, (self._M + 1), self.d_k)),
+66:             requires_grad=True
+67:         )
+68: 
+69:         self.temporal_positional_embedding = nn.parameter.Parameter(
+70:             torch.zeros((1, self.past_T, 1, self.d_k)),
+71:             requires_grad=True
+72:         )
+73: 
+74:         # self.map_positional_embedding = nn.parameter.Parameter(
+75:         #     torch.zeros((1, self.max_points_per_lane * self.max_num_roads, self.d_k)), requires_grad=True
+76:         # )
+77: 
+78:         self.perceiver_decoder = PerceiverDecoder(output_query_provider, self.d_k)
+79: 
+80:         self.prob_predictor = nn.Sequential(init_(nn.Linear(self.d_k, 1)))
+81: 
+82:         self.output_model = nn.Sequential(init_(nn.Linear(self.d_k, 5 * self.T)))
+83: 
+84:         self.selu = nn.SELU(inplace=True)
+85: 
+86:         self.criterion = Criterion(self.config)
+87: 
+88:         self.fisher_information = None
+89:         self.optimal_params = None
+90: 
+91:     def process_observations(self, ego, agents):
+92:         '''
+93:         :param observations: (B, T, N+2, A+1) where N+2 is [ego, other_agents, env]
+94:         :return: a tensor of only the agent dynamic states, active_agent masks and env masks.
+95:         '''
+96:         # ego stuff
+97:         ego_tensor = ego[:, :, :self.k_attr]
+98:         env_masks_orig = ego[:, :, -1]
+99:         env_masks = (1.0 - env_masks_orig).to(torch.bool)
+100:         env_masks = env_masks.unsqueeze(1).repeat(1, self.num_queries_dec, 1).view(ego.shape[0] * self.num_queries_dec,
+101:                                                                                    -1)
+102: 
+103:         # Agents stuff
+104:         temp_masks = torch.cat((torch.ones_like(env_masks_orig.unsqueeze(-1)), agents[:, :, :, -1]), dim=-1)
+105:         opps_masks = (1.0 - temp_masks).to(torch.bool)  # only for agents.
+106:         opps_tensor = agents[:, :, :, :self.k_attr]  # only opponent states
+107: 
+108:         return ego_tensor, opps_tensor, opps_masks, env_masks
+109: 
+110:     def _forward(self, inputs):
+111:         '''
+112:         :param ego_in: [B, T_obs, k_attr+1] with last values being the existence mask.
+113:         :param agents_in: [B, T_obs, M-1, k_attr+1] with last values being the existence mask.
+114:         :param roads: [B, S, P, map_attr+1] representing the road network if self.use_map_lanes or
+115:                       [B, 3, 128, 128] image representing the road network if self.use_map_img or
+116:                       [B, 1, 1] if self.use_map_lanes and self.use_map_img are False.
+117:         :return:
+118:             pred_obs: shape [c, T, B, 5] c trajectories for the ego agents with every point being the params of
+119:                                         Bivariate Gaussian distribution.
+120:             mode_probs: shape [B, c] mode probability predictions P(z|X_{1:T_obs})
+121:         '''
+122:         ego_in, agents_in, roads = inputs['ego_in'], inputs['agents_in'], inputs['roads']
+123: 
+124:         B = ego_in.size(0)
+125:         num_agents = agents_in.shape[2] + 1
+126:         # Encode all input observations (k_attr --> d_k)
+127:         ego_tensor, _agents_tensor, opps_masks_agents, env_masks = self.process_observations(ego_in, agents_in)
+128:         agents_tensor = torch.cat((ego_tensor.unsqueeze(2), _agents_tensor), dim=2)
+129:         agents_emb = self.selu(self.agents_dynamic_encoder(agents_tensor))
+130:         agents_emb = (agents_emb + self.agents_positional_embedding[:, :,
+131:                                    :num_agents] + self.temporal_positional_embedding).view(B, -1, self.d_k)
+132:         road_pts_feats = self.selu(self.road_pts_lin(roads[:, :self.max_num_roads, :, :self.map_attr]).view(B, -1,
+133:                                                                                                             self.d_k))# + self.map_positional_embedding
+134:         mixed_input_features = torch.concat([agents_emb, road_pts_feats], dim=1)
+135:         opps_masks_roads = (1.0 - roads[:, :self.max_num_roads, :, -1]).to(torch.bool)
+136:         mixed_input_masks = torch.concat([opps_masks_agents.view(B, -1), opps_masks_roads.view(B, -1)], dim=1)
+137:         # Process through Wayformer's encoder
+138: 
+139:         context = self.perceiver_encoder(mixed_input_features, mixed_input_masks)
+140: 
+141:         # Wazformer-Ego Decoding
+142: 
+143:         out_seq = self.perceiver_decoder(context)
+144: 
+145:         out_dists = self.output_model(out_seq[:, :self.c]).reshape(B, self.c, self.T, -1)
+146: 
+147:         # Mode prediction
+148: 
+149:         mode_probs = self.prob_predictor(out_seq[:, :self.c]).reshape(B, self.c)
+150: 
+151:         # return  [c, T, B, 5], [B, c]
+152:         output = {}
+153:         output['predicted_probability'] = mode_probs  # #[B, c]
+154:         output['predicted_trajectory'] = out_dists  # [B, c, T, 5] to be able to parallelize code
+155:         output['scene_emb'] = out_seq[:, :self.num_queries_dec].reshape(B, -1)
+156:         if len(np.argwhere(np.isnan(out_dists.detach().cpu().numpy()))) > 1:
+157:             breakpoint()
+158:         return output
+159: 
+160:     def forward(self, batch):
+161:         model_input = {}
+162:         inputs = batch['input_dict']
+163:         agents_in, agents_mask, roads = inputs['obj_trajs'], inputs['obj_trajs_mask'], inputs['map_polylines']
+164:         ego_in = torch.gather(agents_in, 1, inputs['track_index_to_predict'].view(-1, 1, 1, 1).repeat(1, 1,
+165:                                                                                                       *agents_in.shape[
+166:                                                                                                        -2:])).squeeze(1)
+167:         ego_mask = torch.gather(agents_mask, 1, inputs['track_index_to_predict'].view(-1, 1, 1).repeat(1, 1,
+168:                                                                                                        agents_mask.shape[
+169:                                                                                                            -1])).squeeze(
+170:             1)
+171:         agents_in = torch.cat([agents_in, agents_mask.unsqueeze(-1)], dim=-1)
+172:         agents_in = agents_in.transpose(1, 2)
+173:         ego_in = torch.cat([ego_in, ego_mask.unsqueeze(-1)], dim=-1)
+174:         roads = torch.cat([inputs['map_polylines'], inputs['map_polylines_mask'].unsqueeze(-1)], dim=-1)
+175:         model_input['ego_in'] = ego_in
+176:         model_input['agents_in'] = agents_in
+177:         model_input['roads'] = roads
+178:         output = self._forward(model_input)
+179: 
+180:         ground_truth = torch.cat([inputs['center_gt_trajs'][..., :2], inputs['center_gt_trajs_mask'].unsqueeze(-1)],
+181:                                  dim=-1)
+182:         loss = self.criterion(output, ground_truth, inputs['center_gt_final_valid_idx'])
+183:         output['dataset_name'] = inputs['dataset_name']
+184:         output['predicted_probability'] = F.softmax(output['predicted_probability'], dim=-1)
+185:         return output, loss
+186: 
+187:     def configure_optimizers(self):
+188:         optimizer = optim.AdamW(self.parameters(), lr=self.config['learning_rate'], eps=0.0001)
+189: 
+190:         scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=0.0002, steps_per_epoch=1, epochs=150,
+191:                                                         pct_start=0.02, div_factor=100.0, final_div_factor=10)
+192: 
+193:         return [optimizer], [scheduler]
+194: 
+195: 
+196: class Criterion(nn.Module):
+197:     def __init__(self, config):
+198:         super(Criterion, self).__init__()
+199:         self.config = config
+200:         pass
+201: 
+202:     def forward(self, out, gt, center_gt_final_valid_idx):
+203:         return self.nll_loss_gmm_direct(out['predicted_probability'], out['predicted_trajectory'], gt,
+204:                                         center_gt_final_valid_idx)
+205: 
+206:     def nll_loss_gmm_direct(self, pred_scores, pred_trajs, gt_trajs, center_gt_final_valid_idx,
+207:                             pre_nearest_mode_idxs=None,
+208:                             timestamp_loss_weight=None, use_square_gmm=False, log_std_range=(-1.609, 5.0),
+209:                             rho_limit=0.5):
+210:         """
+211:         GMM Loss for Motion Transformer (MTR): https://arxiv.org/abs/2209.13508
+212:         Written by Shaoshuai Shi
+213: 
+214:         Args:
+215:             pred_scores (batch_size, num_modes):
+216:             pred_trajs (batch_size, num_modes, num_timestamps, 5 or 3)
+217:             gt_trajs (batch_size, num_timestamps, 3):
+218:             timestamp_loss_weight (num_timestamps):
+219:         """
+220:         if use_square_gmm:
+221:             assert pred_trajs.shape[-1] == 3
+222:         else:
+223:             assert pred_trajs.shape[-1] == 5
+224: 
+225:         batch_size = pred_trajs.shape[0]
+226: 
+227:         gt_valid_mask = gt_trajs[..., -1]
+228: 
+229:         if pre_nearest_mode_idxs is not None:
+230:             nearest_mode_idxs = pre_nearest_mode_idxs
+231:         else:
+232:             distance = (pred_trajs[:, :, :, 0:2] - gt_trajs[:, None, :, :2]).norm(dim=-1)
+233:             distance = (distance * gt_valid_mask[:, None, :]).sum(dim=-1)
+234: 
+235:             nearest_mode_idxs = distance.argmin(dim=-1)
+236:         nearest_mode_bs_idxs = torch.arange(batch_size).type_as(nearest_mode_idxs)  # (batch_size, 2)
+237: 
+238:         nearest_trajs = pred_trajs[nearest_mode_bs_idxs, nearest_mode_idxs]  # (batch_size, num_timestamps, 5)
+239:         res_trajs = gt_trajs[..., :2] - nearest_trajs[:, :, 0:2]  # (batch_size, num_timestamps, 2)
+240:         dx = res_trajs[:, :, 0]
+241:         dy = res_trajs[:, :, 1]
+242: 
+243:         if use_square_gmm:
+244:             log_std1 = log_std2 = torch.clip(nearest_trajs[:, :, 2], min=log_std_range[0], max=log_std_range[1])
+245:             std1 = std2 = torch.exp(log_std1)  # (0.2m to 150m)
+246:             rho = torch.zeros_like(log_std1)
+247:         else:
+248:             log_std1 = torch.clip(nearest_trajs[:, :, 2], min=log_std_range[0], max=log_std_range[1])
+249:             log_std2 = torch.clip(nearest_trajs[:, :, 3], min=log_std_range[0], max=log_std_range[1])
+250:             std1 = torch.exp(log_std1)  # (0.2m to 150m)
+251:             std2 = torch.exp(log_std2)  # (0.2m to 150m)
+252:             rho = torch.clip(nearest_trajs[:, :, 4], min=-rho_limit, max=rho_limit)
+253: 
+254:         gt_valid_mask = gt_valid_mask.type_as(pred_scores)
+255:         if timestamp_loss_weight is not None:
+256:             gt_valid_mask = gt_valid_mask * timestamp_loss_weight[None, :]
+257: 
+258:         # -log(a^-1 * e^b) = log(a) - b
+259:         reg_gmm_log_coefficient = log_std1 + log_std2 + 0.5 * torch.log(1 - rho ** 2)  # (batch_size, num_timestamps)
+260:         reg_gmm_exp = (0.5 * 1 / (1 - rho ** 2)) * (
+261:                 (dx ** 2) / (std1 ** 2) + (dy ** 2) / (std2 ** 2) - 2 * rho * dx * dy / (
+262:                 std1 * std2))  # (batch_size, num_timestamps)
+263: 
+264:         reg_loss = ((reg_gmm_log_coefficient + reg_gmm_exp) * gt_valid_mask).sum(dim=-1)
+265: 
+FILE /home/thsxw/cl464/src/UniTraj_dea7c744_worker_patch/unitraj/configs/method/wayformer.yaml SHA256 eecbb0074d3f350124cc1a65ef099a9e240811d51b2cde0ca6538dd49d214392 LINES 43
+1: # common
+2: model_name: wayformer
+3: 
+4: # model
+5: use_map_image: False
+6: use_map_lanes: True
+7: num_modes: 6
+8: num_agent_feature: 39
+9: num_map_feature: 29
+10: hidden_size: 256
+11: num_encoder_layers: 2
+12: num_decoder_layers: 8
+13: tx_hidden_size: 1024
+14: tx_num_heads: 4
+15: dropout: 0.1
+16: entropy_weight: 40.0
+17: kl_weight: 20.0
+18: use_FDEADE_aux_loss: True
+19: num_queries_dec: 64
+20: num_queries_enc: 192
+21: 
+22: # train
+23: max_epochs: 150 #150 #40
+24: learning_rate: 0.0001 # 0.00075 # 1e-3 for lanegcn
+25: learning_rate_sched: [ 10, 20, 30, 40, 50 ]
+26: optimizer: AdamW #According to PyTorch naming
+27: scheduler: multistep # plateau, multistep
+28: ewc_lambda: 2000
+29: grad_clip_norm: 5
+30: train_batch_size: 128 #32 #128
+31: eval_batch_size: 512 #32 #128
+32: 
+33: # data related
+34: max_num_agents: 32
+35: map_range: 100
+36: max_num_roads: 384
+37: max_points_per_lane: 30 # will be overwritten if manually_split_lane is True
+38: manually_split_lane: False
+39: # lane split related params
+40: point_sampled_interval: 1
+41: num_points_each_polyline: 20
+42: vector_break_dist_thresh: 1.0
+43: 
+FILE /home/thsxw/cl464/src/UniTraj_dea7c744_worker_patch/unitraj/datasets/wayformer_dataset.py SHA256 d2bb739f1d9f9a3cb99b9590639816bc785ce0f294eb5e41ab52c192a7a34490 LINES 7
+1: from .base_dataset import BaseDataset
+2: 
+3: 
+4: class WayformerDataset(BaseDataset):
+5: 
+6:     def __init__(self, config=None, is_validation=False):
+7:         super().__init__(config, is_validation)

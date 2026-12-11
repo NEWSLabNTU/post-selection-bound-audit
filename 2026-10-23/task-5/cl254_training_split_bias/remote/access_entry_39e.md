@@ -1,0 +1,1 @@
+- 补记四（第 39 条，2026-11-18 11:28，本机时钟）：按用户指示处理补记三所列的那份副本。`phase_b\ssh_log\0447_10.4.42.241\stdout.txt` 中未删版本 `SUMMARY_DEV.json` 的 gzip + base64 一行已替换为一行说明（`d3810131…` → `8dabdaf1…`）；同目录 `meta.json` 保留原 `stdout_sha256`，另加 `stdout_redaction`（新 SHA、修改时间、原因）；`index.jsonl` 未改。工具 `T5\cl254_training_split_bias\redact_ssh_log_0447.py`。至此已知的未删副本都已处理。

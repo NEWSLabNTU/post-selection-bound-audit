@@ -1,0 +1,158 @@
+### QUESTION | YES, a seed can be stopped after the read by code. A stand-in peak can only partly decide whether it will be.
+The frozen 12 GiB check is unconditional inside arms.run. If it raises, the seed is recorded as stopped (category unexpected_ResourceStop). Relaunch is refused and later seeds and the joint are blocked.
+
+WHAT THE STAND-IN CAN DECIDE
+1. rc 0 for a seed with a completed arms stage means no checkpoint of that run saw VmRSS above 12 GiB (12,884,901,888 bytes). The only exception would be an unreadable /proc, where the check is silently skipped. The stored marks show it was readable after establish.
+2. arms.run peak_upper at or below 12 GiB gives a lower bound on that run's slack at every checkpoint, up to instrument error. The stored pre-run shows about 2.3 MB of error: joint sampled_peak 766042112 against maxrss 763723776.
+3. A non-zero rc, with run/STOP.json = {stage: arms, category: unexpected_ResourceStop}, proves the guard fired in stand-in.
+
+WHAT IT CANNOT DECIDE
+1. That a real seed stays below 12 GiB. The release, RealProvider, native imports and their allocator residue are absent (R2), and some input shapes are unconstrained (R3).
+2. The RSS at each checkpoint, or which checkpoint was closest. res.checks['rss_gb'] is dropped before writing and the 20 ms series is not persisted. A peak above 12 GiB with rc 0 is possible, because checks run between transients.
+3. Anything from the small pre-run about the pass-2 periodic check. That check runs every 500 replaceable windows and the pre-run has 120 scenes.
+4. The other stops: host MemAvailable, disk and swap at the start of seeds 2, 3 and the joint, free disk at each write, allocation failure, external kill, and limits set by a real launcher.
+[inference] The usable decision is a margin test: 12,884,901,888 minus max(arms.run peak_upper, any larger sampled figure) must exceed an independently justified bound on the R2 and R3 additions. The audited artifacts contain no such bound. I did not find evidence that the real run will exceed the limit, and it is not shown that it cannot.
+  - \s12\stage\dev33\cl298\cl298_core.py:64-65 | if g is not None and g > RSS_LIMIT_GB:
+  - \s12\stage\dev33\womdr\writers.py:229-230 | cat = 'unexpected_' + name if re.fullmatch(
+  - \s12\stage\dev33\womdr\seed_main.py:63-64 | raise Stop('attempt_consumed', 'this seed already has a recorded attempt or state')
+  - \s12\stage\dev33\womdr\seed_main.py:72-74 | if (st.get(str(s)) or {}).get('state') != 'complete':
+  - \s12\stage\dev33\womdr\arms.py:151 | 'checks': {k: v for k, v in res.checks.items() if k != 'rss_gb'},
+  - \s11\tests\m_run.py:54-62 | 'sampled_peak': int(max(rss)) if len(rss) else None
+  - \s11\tests\lib11.py:119-121 | 'peak_lower': m['hwm'] if exact else low, 'peak_upper': m['hwm'], 'exact': exact,
+  - \s12\records\SSH_r11_memory_state.txt:310, 332 | "maxrss": 763723776, ... "sampled_peak": 766042112,
+  - \s12\stage\dev33\cl298\cl298_core.py:265-269 | if (cnt + 1) % 500 == 0:
+
+### R1 | REACHABLE: cl298_core RSS check, Writer free-disk check, per-process environment checks, unguarded allocation failure. NOT REACHABLE from package call sites: cl290_run, prepare_womd.require_space, cl131 check_volume.
+REACHABLE IN A SEED AFTER ITS READ
+A. cl298_core.rss_check, 12 GiB of whole-process VmRSS. Path: entry:62-66 > hooks:33-35 > arms.run > arms:113 X8.score_ext. Call sites are :177, :233, :269 (every 500), :271, :304, :378 (30 times) and :441. Line :263 is the pool branch, unreachable because arms passes workers=1. The exception is not caught in arms, so seed_main:326-337 stops the seed.
+B. Writer._capacity, free disk less the write must be at least the reserve (70e9 on the /mnt/evo filesystem, else 1e9). It runs at every _put and replace_json: census, shared matrix, S1, ARM_GAINS inside arms (arms:133), noise, final products, status. An OSError on writing becomes write_failed. Inside S1 it is contained. Elsewhere it stops the seed.
+C. Allocation failure. I found no explicit guard. MemoryError propagates to seed_main's except. S1 catches it and records only its own failure. A SIGKILL cannot be caught.
+
+REACHABLE AFTER AN EARLIER SEED'S READ
+D. environment.establish at the start of every seed and the joint: swap, disk_bytes plus reserve, 70e9 on /mnt/evo, MemAvailable at least ram_bytes. It never re-runs mid-process. A refusal in seed 2 or 3 is recorded as 'stopped' before that seed's own read. check_existing then refuses relaunch, seed order blocks the rest and the joint requires three complete seeds. A transient RAM shortage can therefore end the run after seed 1's read.
+
+JOINT
+Only D, B and C. run_joint imports no cl298_core, so it has no 12 GiB check. The projection-sign reading is isolated by a catch.
+
+NOT REACHABLE
+E. cl290_run.rss_check (RSS plus /mnt/evo 70 GiB): its call sites are inside cl290_run, and no package file imports that module. The two dynamic imports on the womdr path load fixed files, statistics_core and ego_scorer.
+F. prepare_womd.require_space: imported through arms > stand_in, but called only in stand_in.save_json, stand_in.attempt and prepare_womd.main. arms uses only SI.scenario_agg.
+G. cl131.ledger.check_volume: the module is imported, but its only caller is run_ledger, whose only caller is that module's main.
+H. receipts_real/cl308_common disk_usage: womdr parses that kind of file with ast and does not import it.
+
+TIME AND ADDRESS SPACE
+I found no time limit in the package, only reported elapsed times. m_run has no timeout. The 48 GiB RLIMIT_AS belongs to m_run. The package itself sets only RLIMIT_CORE.
+
+NOT AUDITABLE HERE
+cl162 (V12 tree outside the package), the CL196/UniTraj native code called during the real scan, numpy/BLAS, and launcher, cgroup or OOM policy.
+[inference] 'Not reachable' rests on static imports and call sites in dev33. In real mode the provider prepends two external directories to sys.path before arms first imports cl298_core, and after match_manifest has run. The proof that the module reached is the packaged one therefore assumes neither directory shadows those module names. I could not check those directories. A joint refused in establish has no consumed-attempt check, so it looks relaunchable.
+  - \s12\stage\dev33\womdr\hooks.py:33-35 | if 'arms' in stages:
+  - \s12\stage\dev33\womdr\arms.py:113-115 | res = X8.score_ext(dev, X, Y0, E, acts, donor, PC, SI.scenario_agg, keep_of, strict_tables=True,
+  - \s12\stage\dev33\womdr\arms.py:114 | external=external, n6_1se_units=X8.scenario_units, workers=1,
+  - \s12\stage\dev33\cl298\cl298_core.py:36, 55, 65 | RSS_LIMIT_GB = 12.0
+  - \s12\stage\dev33\cl298\cl298_core.py:177, 233, 269, 271, 304, 378, 441 | rss_check('after_tables', chk)
+  - \s12\stage\dev33\womdr\seed_main.py:326-337 | except BaseException as e:
+  - \s12\stage\dev33\womdr\writers.py:112-113, 130, 156 | raise Stop('capacity', 'free disk would fall below the reserve')
+  - \s12\stage\dev33\womdr\arms.py:133 | ctx['W'].csv('seed/%d/ARM_GAINS.csv' % seed, cols, rows, 'KJ')
+  - \s12\stage\dev33\womdr\projection_sign.py:239-240 | except Exception as e:
+  - \s12\stage\dev33\womdr\environment.py:64, 95-100 | if mem_available() < ram:
+  - \s12\stage\dev33\womdr\seed_main.py:100-102, 333 | W.seed_state(seed, 'stopped')
+  - \s12\stage\dev33\womdr\joint_main.py:53-54, 173 | if e.get('state') != 'complete' or not e.get('products_sha256'):
+  - \s12\stage\dev33\womdr\joint_main.py:236, 274, 285, 289, 308 | import cl172_analysis as A172
+  - \s12\stage\dev33\cl298\cl290_run.py:87-96 (calls at 324, 334, 486, 526, 544, 547, 718) | raise ResourceStop('%s has %.1f GB free (< %.0f GB) at %s' % (DISK_PATH, fg, DISK_MIN_GB, where))
+  - \s12\stage\dev33\womdr\seed_main.py:45 | spec = importlib.util.spec_from_file_location('statistics_core', os.path.join(cfg['frozen_dir'], 'statistics_core.py'))
+  - \s12\stage\dev33\cl131\scoring.py:38 | spec = importlib.util.spec_from_file_location('cl131_ego_scorer', os.path.join(directory, 'ego_scorer.py'))
+  - \s12\stage\dev33\cl298\stand_in.py:25, 39, 175, 181 | from prepare_womd import require_space
+  - \s12\stage\dev33\cl298\prepare_womd.py:57, 64 | if shutil.disk_usage("/mnt/evo").free < 70_000_000_000:
+  - \s12\stage\dev33\cl131\ledger.py:134, 220 | vol = check_volume(out_dir, est, free_bytes)
+  - \s12\stage\dev33\womdr\receipts.py:116-117 | tree = ast.parse(text)
+  - \s11\tests\m_run.py:26-27, 39-52 | resource.setrlimit(resource.RLIMIT_AS, (E.AS_LIMIT, E.AS_LIMIT))
+  - \s12\stage\dev33\womdr\environment.py:61 | resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+  - \s12\stage\dev33\womdr\provider.py:251, 268 | sys.path.insert(0, code)
+
+### R2 | NOT PROTECTED: real mode holds additional memory, and neither ram_bytes nor the budget formula enforces or tests the 12 GiB limit.
+HELD AT arms.run IN REAL MODE, ABSENT FROM THE FORMAL STAND-IN
+1. VerifiedRelease, in run_seed's local `verified` until return. It holds summary, root30, code_manifest, _locators (every pre-native scene) and _annotations with track_id_counts (every track ID of every pre-native scene). root30 is also referenced by each hook. m_run passes no --release, so verified is None in stand-in.
+2. RealProvider, in `prov` until the finally block. It holds verified, cfg, the Stage0Dataset with whatever state it keeps after process/preprocess on every eligible cached scene, and the CausalLabels class.
+3. Native imports kept in sys.modules: window_candidates_stage0_v2 with its UniTraj dependencies, OmegaConf, the generated proto and protobuf, and any module needed to unpickle scenes.
+4. Residue of allocations freed before arms but possibly still resident: release JSON parse, manifest hashing, per-scene pickles and native outputs, the whole annotation file and its parsed records.
+5. Small items: the RELEASE entry in W.written, aggregates['release'], and the real configuration.
+In the other direction, only stand-in holds SyntheticProvider's ids, valid, gt, has_gt, pos and _ann. The truth dict and the returned annotations exist in both modes.
+
+DOES budget.ram_bytes PROTECT? No.
+- It is compared once with host MemAvailable, at process start and before the provider exists. It does not reserve or cap memory and is never passed to cl298_core, whose limit is a constant.
+- The measured runs carry 4e9 whatever their real peak.
+- A larger value makes the pre-access refusal in R1-D more likely and leaves the 12 GiB stop unchanged.
+
+DOES THE lib11 FORMULA PROTECT? No.
+- It only writes BUDGET.json = ceil(1.25 x max(seed peak + provider_peak + release_bytes, joint peak)) in GiB. Nothing compares it with 12 GiB, and it can exceed 12.
+- The seed peak is the whole-process maximum, including noise and write after arms, so it is not the arms-checkpoint figure.
+- provider_peak is the whole-process RSS of rehearse_real on 30 scenes per shard from two shards plus a few invalid ones. It runs no stage, so it does not measure retention that grows to the full census or its interaction with arms.
+- release_bytes is a separate process's peak_increase. The checker tests only that its scene count is formal scale.
+[inference] Items 3 and 4 depend on external code and the allocator, so their size is unknown here, as is whether Stage0Dataset caches per scene. VmRSS also counts mapped library pages. provider_peak double-counts the interpreter and numpy, which is conservative, but it can miss retention that scales with N, so the sum is not a proven upper bound. I did not open m_release.py, so how peak_increase is measured was not checked.
+  - \s11\tests\m_run.py:32-33 | 'standin', '--root', run] + (['joint'] if step == 'joint' else ['seed', step])
+  - \s12\stage\dev33\womdr\seed_main.py:104-108, 135 | if release[0] or mode == 'real':
+  - \s12\stage\dev33\womdr\release.py:61-62 | self._locators, self._annotations = locators, annotations
+  - \s12\stage\dev33\womdr\provider.py:101-103 | if set(counts) != set(loc):
+  - \s12\stage\dev33\womdr\provider.py:227-229 | self._dataset, self._labels_cls = self._prepare()
+  - \s12\stage\dev33\womdr\provider.py:252, 266, 269 | import window_candidates_stage0_v2 as ST
+  - \s12\stage\dev33\womdr\provider.py:292, 309, 324-325 | out = self._dataset.process(self._dataset.preprocess(scene))
+  - \s12\stage\dev33\womdr\provider.py:337-338, 359 | data = f.read()                                          # one open: hash and parse the same bytes
+  - \s12\stage\dev33\womdr\provider.py:126-136 | self.gt = np.asarray(z['gt'], dtype=np.float64)
+  - \s12\stage\dev33\womdr\seed_main.py:338-340 | prov.__dict__.clear()
+  - \s12\stage\dev33\womdr\environment.py:99-100 | raise Stop('capacity', 'available RAM below budget')
+  - \s12\stage\dev33\cl298\cl298_core.py:64 | if g is not None and g > RSS_LIMIT_GB:
+  - \s11\tests\t11_cohort.py:778 | 'budget': {'disk_bytes': 2 * 10 ** 9, 'ram_bytes': 4 * 10 ** 9}}
+  - \s11\tests\lib11.py:131-135 | seed = max(seed_peaks) + provider_peak + release_bytes
+  - \s12\tests\t33_check11.py:268-275 | out = lib11.budget([peak(str(s)) for s in L.SEEDS], peak('joint'), time_file()['peak'], rel['peak_increase'])
+  - \s11\tests\expect11.py:15 | rehearse_real runs no stage, no seed process and no joint
+  - \s12\remote\master33.sh:43-46 | "$S11_T/t1/rehearsal_real" "$S11_D" 30 < /dev/null
+
+### R3 | DIFFERENCES FOUND: the main arms arrays are matched or over-sized by construction, while several other inputs are not matched.
+MATCHED OR AT LEAST AS LARGE IN STAND-IN
+1. Actions: each row copies the real L and occupied-slot count, so A = 1+n+n*L matches. The checker asserts 'no smaller' by position. The actions ledger's acts['Y'] is float64 (A,30,2) whatever the stored dtype.
+2. Final n and replaceable count: invalid_cached=() makes every cached scene final. Real eligibility can only remove scenes. The n-sized and n_rep-sized core arrays (tables, R_of, BASEB, SS, fcache) and M (20000,n) are then no smaller in stand-in.
+3. ID strings: total character counts are required to be no smaller.
+4. C-train tables: fixed shape, enforced in both modes.
+
+DIFFERENT, COULD MOVE THE ARMS-STAGE PEAK
+a. chunk: the stand-in fixes 64 and arms takes cfg['chunk']. The pass-2 transient is proportional to chunk x A, so a different real value invalidates the peak.
+b. v0 is uniform on 0-12 from seed 23, not the real speeds. This changes P3 tiers (donor_pools' per-tier temporary lists, donor choice and so which donor menu is scored) and P10 layer sizes (SVD inputs).
+c. Folds follow synthetic IDs, so per-fold training sizes (X[m], Rtr, tr) differ.
+d. Retained JSON: stage-0 rows, cache metas and index rows, identity-map rows and manifest lines are kept whole through arms. The validators require fields but do not forbid extra ones, and the cohort writes a minimal set. Object types and file names are synthetic.
+e. Map arrays: the cohort uses (4,20,29). Preflight loads every key and does not constrain map shape. These are pre-access transients that may leave residue.
+f. Ledger and noise bytes: stand-in trajectories are rounded to 1/16 and N1/N1b rows repeat with period 16, so compressed shards are smaller. Decoded ledger arrays keep their shape. Noise prepare reads whole compressed shards before access, so its residue can differ.
+g. Stored dtypes: the cohort writes float32 traj and probs. Ledger preflight checks shapes and integer kinds, not float width or full_s0's full shape, so per-window load transients could differ.
+h. Predictions and truth are synthetic. The main array shapes do not depend on values, but donor-independent retained records do: WINNERS (abstain or swap), rows18 label fields, and acted masks.
+i. Annotations: every stand-in scene with L >= 2 gets a random selection. Real coverage and set sizes differ, and they affect `annotations` and rows18, both held during arms.
+j. Census: the stand-in has two native failures. The package documents 5,867 pre-native rows against 5,858 cached, so pre-native structures differ slightly.
+
+A stand-in peak therefore supports the action and n-driven part of the arms peak on this host. It does not bound a, d, e, f, g or the R2 additions.
+[inference] Whether the real files have extra fields, larger maps, another float width or another chunk is not known from the permitted files. These are possibilities the code admits, not findings about the real inputs. The direction and size of allocator residue is unknown. Effects b, c, h and j look small next to the action-sized arrays, judged from the shapes only and not measured. In h, 'donor-independent retained records' means per-scene records outside the core arrays whose size depends on values.
+  - \s11\tests\m_cohort.py:20-21 | layout = [{'L': r[0], 'n_occ': r[1], 'v0': float(v)} for r, v in zip(rows, speeds)]
+  - \s11\tests\m_cohort.py:24 | cfg = t11_cohort.make_cohort(os.path.join(cdir, 'cohort'), layout, invalid_cached=())
+  - \s11\tests\lib11.py:52-59 | bad = [i for i, (a, b) in enumerate(zip(have, need)) if a[j] < b[j]]
+  - \s12\stage\dev33\womdr\census.py:3, 106 | final = [w for w, i in sorted(zip(cache.ids, cache.indices), key=lambda t: t[1]) if validity[w]]
+  - \s12\stage\dev33\cl298\cl240_core.py:45 | Y = t[np.arange(len(k)), k, :SCORE_FRAMES, :2].astype(np.float64)
+  - \s12\stage\dev33\cl298\cl298_core.py:171, 192, 245, 328 | BASEB[alpha] = {a: np.zeros((n, 30, 2)) for a in range(N_FOLDS)}
+  - \s11\tests\t11_cohort.py:771 | 'workers': 1, 'chunk': 64
+  - \s12\stage\dev33\womdr\arms.py:115 | chunk=int(cfg.get('chunk', 64)), log=lambda m: None)
+  - \s12\stage\dev33\cl298\cl259_core.py:94, 162-163 | dh = P.dhat(Y, s0, pri[c0:c0 + chunk])
+  - \s11\tests\m_cohort.py:20 | speeds = np.random.Generator(np.random.PCG64(23)).uniform(0.0, 12.0, size=len(rows))
+  - \s12\stage\dev33\cl298\cl240_core.py:111-116 | elig = [c for c in members if c != w and days[c] != days[w] and J0[c] > 0]
+  - \s11\tests\t11_cohort.py:559, 672 | raw = [hx('scale-id|%d' % j)[:16] for j in range(n_pre)]
+  - \s12\stage\dev33\womdr\census.py:25-28 | if not isinstance(v, bool) or d == 'absent' or not isinstance(o.get('track_id'), str) or
+  - \s12\stage\dev33\womdr\seed_main.py:115, 123 | metas[w], _ = cache.load(i, arrays=False)
+  - \s12\stage\dev33\womdr\noise.py:136, 152 | self.by_part.setdefault((l['method'], l['a']), []).append(l)
+  - \s11\tests\t11_cohort.py:650 | 'w_map_polylines': rng.standard_normal((4, 20, 29)).astype(np.float32),
+  - \s12\stage\dev33\womdr\preflight.py:73-83 | a = {x: z[x] for x in z.files}
+  - \s11\tests\t11_cohort.py:54-60 | out[key] = (np.round(out[key] * 16) / 16).astype(out[key].dtype)
+  - \s12\stage\dev33\womdr\noise.py:170-171, 244 | data = f.read()
+  - \s11\tests\t11_cohort.py:693-695, 715 | traj = np.empty((A, 6, 30, 2), dtype=np.float32)
+  - \s12\stage\dev33\womdr\preflight.py:120-126 | if arrays['traj'].shape != (n, 6, 30, 2) or arrays['probs'].shape != (n, 6) or arrays['top1'].shape != (n,) or
+  - \s12\stage\dev33\womdr\seed_main.py:351-358 | rec.update(kind='abstain')
+  - \s11\tests\t11_cohort.py:748-754 | if s['L'] >= annotate_min_L:
+  - \s11\tests\t11_cohort.py:544 | native_failures=2, invalid_cached=(5, 12),
+  - \s12\stage\dev33\womdr\common.py:36 | SUPERSET_N = 5858                               # cached scenes (B:49-52; formal only)
+
+[problems] ['No tool refused. Only Read and Grep were used before this structured return. Nothing was run, written or contacted. All Grep calls were on files or directories inside the named dev33 package.', 'Two Grep results were too large and were saved by the harness to tool-result files outside the named scope. I did not open those files and re-ran narrower Greps inside the package instead.', 'The first Read of t11_cohort.py was truncated at line 677. Lines 677-1028 were then read.', "The ruling file named in the relayed user request is not among this audit's named files, so I did not open it or verify its SHA-256. The audit follows the computed task's question only.", 'Not auditable within scope: cl162 (imported from the external V12 tree), CL196 Stage0 and UniTraj native code, the generated proto, numpy and BLAS, the real configuration and input files, the real launcher and host limits, and tests files m_release.py and m_layout.py.', "dev32 and the deployed tests_s11/tests_s12 copies were not audited. Their identity with the named files and dev33 cores is taken from the task's statement. No digest was verified, because hashing needs a forbidden tool.", 'The formal-scale results were not available. The only measured numbers used come from the stored 120-scene pre-run, and they were not extrapolated.', "The 'not reachable' findings are static: no importer or caller was found in dev33. External modules and sys.path shadowing in real mode could not be excluded."]

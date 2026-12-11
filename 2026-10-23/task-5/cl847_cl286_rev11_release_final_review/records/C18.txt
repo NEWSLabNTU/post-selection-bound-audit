@@ -1,0 +1,122 @@
+   1 --- revision10/cl286_truth.py
+   2 +++ revision11/cl286_truth.py
+   3 @@ -1024,6 +1024,9 @@
+   4                      raise ValueError('existing role evidence forbids an automatic reopen: ' + role)
+   5                  sys.path[:] = sys_path_baseline
+   6                  receipt, result = worker(auth_args, create_roles, role, seed, eps, run_dir)
+   7 +                if receipt['status'] == 'completed' and receipt.get('child_exitcode'):
+   8 +                    # Recovery reads actual before exchanging the previously published payload.
+   9 +                    atomic_record(actual, receipt, replace=True)
+  10              receipts.append(receipt)
+  11              if receipt.get('access_uncertain'):
+  12                  receipt.setdefault('freeze_sha256', auth_args[1])
+  13 --- revision10/tests/test_exit_evidence_revision11.py
+  14 +++ revision11/tests/test_exit_evidence_revision11.py
+  15 @@ -0,0 +1,107 @@
+  16 +"""Exercise both generations of the production nested run() and FileJournal directly."""
+  17 +import ast
+  18 +import datetime
+  19 +import hashlib
+  20 +import json
+  21 +import os
+  22 +from pathlib import Path
+  23 +import re
+  24 +import shutil
+  25 +import sys
+  26 +import time
+  27 +from types import SimpleNamespace
+  28 +import uuid
+  29 +
+  30 +def production(source):
+  31 +    namespace = dict(globals(), datetime=datetime.datetime)
+  32 +    for file, names in {
+  33 +        'cl286_runtime.py': {'load', 'checked', 'digest', 'now'},
+  34 +        'cl286_truth.py': {'document_bytes', 'atomic_record', 'atomic_bytes', 'FileJournal',
+  35 +                           'recover_role_result', 'validate_ack', 'verify_products'},
+  36 +    }.items():
+  37 +        tree = ast.parse((source / file).read_bytes())
+  38 +        keep = [f for f in tree.body if getattr(f, 'name', '') in names]
+  39 +        assert {f.name for f in keep} == names
+  40 +        if file == 'cl286_truth.py':
+  41 +            run, = [f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name == 'run'
+  42 +                    and any(isinstance(n, ast.Nonlocal) and 'stage' in n.names for n in f.body)]
+  43 +            factory = ast.parse('def make_run():\n    stage = None\n    return run\n').body[0]
+  44 +            factory.body.insert(1, run)
+  45 +            keep.append(factory)
+  46 +        tree.body = keep
+  47 +        exec(compile(ast.fix_missing_locations(tree), str(source / file), 'exec'), namespace)
+  48 +    return namespace
+  49 +
+  50 +def observe(label, actual, expected):
+  51 +    print(json.dumps(dict(check=label, observed=actual, expected=expected)),flush=True)
+  52 +    assert actual == expected, label
+  53 +
+  54 +def verify_exit_evidence(ns, root, code):
+  55 +    receipt=ns['load'](root/'A1.actual.json')
+  56 +    if (receipt['role'],receipt['status'],receipt.get('child_exitcode')) != ('A1','completed',code):
+  57 +        raise ValueError('missing or wrong durable A1 exit evidence')
+  58 +
+  59 +def exercise(source, root, revision, code):
+  60 +    root.mkdir()
+  61 +    root=root.resolve()
+  62 +    ns=production(source)
+  63 +    atomic,docs=ns['atomic_record'],ns['document_bytes']
+  64 +    auth=('freeze','1'*64,'binding','2'*64)
+  65 +    identity=dict(run_id='fixture',freeze_sha256=auth[1],bindings_sha256=auth[3],mode='truth')
+  66 +    token=hashlib.sha256(docs(dict(directory=str(root),freeze=auth[1],binding=auth[3]))).hexdigest()
+  67 +    data=root/'data'
+  68 +    result_file=data/'continuation'/token/'A1.result.json'
+  69 +    h=atomic(result_file,dict(schema=1,role='A1',is_none=True,rows=[]))
+  70 +    atomic(root/'A1.result.json',dict(path=str(result_file),sha256=h,role='A1',freeze_sha256=auth[1],bindings_sha256=auth[3]))
+  71 +    receipt=dict(role='A1',seed=7,epsilon=None,status='completed',opens=1,freeze_sha256=auth[1],source_sha256=auth[3],resume_result_sha256=h)
+  72 +    published=dict(receipt)
+  73 +    if code: published['child_exitcode']=code
+  74 +    calls=[]
+  75 +    def worker(*args):
+  76 +        calls.append(args[2])
+  77 +        atomic(root/'A1.actual.json',receipt)
+  78 +        return dict(published),None
+  79 +    def journal():
+  80 +        return ns['FileJournal'](SimpleNamespace(directory=root,identity=identity,
+  81 +             transport=dict(ack_wait_hours=1,poll_seconds=0.01),error=None))
+  82 +    first=journal()
+  83 +    sequence = first.sequence('A1')
+  84 +    stem = '%03d_A1' % sequence
+  85 +    fixture_ack=dict(role='A1',after_sha256='4'*64)
+  86 +    atomic(first.directory/(stem+'.ack.json'),dict(identity,sequence=sequence,role='A1',
+  87 +           payload_sha256=hashlib.sha256(docs(published)).hexdigest(),acknowledgement=fixture_ack))
+  88 +    ns.update(cfg=dict(free_bytes=0,paths=dict(data=str(data))),identity=identity,auth_args=auth,
+  89 +        create_roles=None,run_dir=root,sys_path_baseline=list(sys.path),worker=worker,
+  90 +        receipts=[],by_role={},journal=first,continuing=False)
+  91 +    ns['make_run']()('A1',7)
+  92 +    envelope=first.directory/(stem+'.receipt.json')
+  93 +    before=envelope.read_bytes()
+  94 +    observe('first publication',ns['load'](envelope)['payload'],published)
+  95 +    ns.update(continuing=True,journal=journal(),by_role={},receipts=[])
+  96 +    message=None
+  97 +    try:
+  98 +        ns['make_run']()('A1',7)
+  99 +    except ValueError as error:
+ 100 +        message=str(error)
+ 101 +    observe('second exchange disposition',message,'receipt differs from persisted receipt' if revision==10 and code else None)
+ 102 +    observe('worker calls across generations',calls,['A1'])
+ 103 +    observe('durable envelope byte-identical',envelope.read_bytes()==before,True)
+ 104 +    actual=root/'A1.actual.json'
+ 105 +    if code==0: observe('normal exit actual bytes identical to child output',actual.read_bytes()==docs(receipt),True)
+ 106 +    if revision==11 and code:
+ 107 +        verify_exit_evidence(ns,root,code)
+ 108 +        clean=ns['load'](actual);del clean['child_exitcode'];atomic(actual,clean,replace=True)
+ 109 +        try:
+ 110 +            verify_exit_evidence(ns,root,code)
+ 111 +        except ValueError as error:
+ 112 +            observed=str(error)
+ 113 +        else:
+ 114 +            observed='incorrectly accepted'
+ 115 +        observe('removed evidence negative',observed,'missing or wrong durable A1 exit evidence')
+ 116 +
+ 117 +if __name__=='__main__':
+ 118 +    old,new,out=map(Path,sys.argv[1:])
+ 119 +    for rev,root in ((10,old),(11,new)):
+ 120 +        for rc in (1,0):
+ 121 +            print('revision',rev,'exit',rc,flush=True)
+ 122 +            exercise(root,out/('rev%d_exit%d'%(rev,rc)),rev,rc)

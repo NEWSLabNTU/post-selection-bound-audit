@@ -1,0 +1,545 @@
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\h5_budget.py
+SHA256 cb1480b41c05274aaf4beb4b73af9a7bcbd0b8a680af7d912dcf8a9306249a4f
+11: class Budget:
+12:     def __init__(self, plan, count):
+13:         self.plan=plan;self.cfg=load(plan['scheduler_config']);self.count=count
+14:         self.pending=[{'publication':plan['limits']['publication_reserved_bytes'],
+15:                        'runtime':plan['limits']['runtime_reserved_bytes']} for _ in range(count)]
+16:         self.control_left=plan['control']['maximum_files'];self.dirs_created=False
+17:         self.control_size=reservation_for_logical_limit(logical_limit_bytes=plan['control']['file_bytes'],
+18:               allocation_quantum_bytes=plan['limits']['allocation_quantum'],
+19:               artifact_margin_bytes=plan['limits']['artifact_margin']).reservation_bytes
+20:         if self.cfg['budgets']['autobot_h5']['fixed_overhead_bytes'] < plan['control']['directory_allowance_bytes']:
+21:             raise Rejected('directory metadata not included in stage fixed allowance')
+22: 
+23:     def check(self, next_bytes=0):
+24:         inv=self.plan['inventory'];path=bound(inv);raw=path.read_bytes();doc=json.loads(raw)
+25:         reg=registration_from_bytes(raw,inv['sha256'])
+26:         project=Path(self.plan['project_root'])
+27:         # Same finite observation scope used by the deployed shared preflight.
+28:         # Unknown .sqlite3 paths under isolation reject, never auto-classified.
+29:         observed=[self.cfg['ledger_path']]+[str(p) for p in sorted((project/'isolation').glob('**/*.sqlite3'))]
+30:         sums=collect(doc['entries'],observed,registration=reg)
+31:         future=sum(sum(r.values()) for r in self.pending)+self.control_left*self.control_size
+32:         dirs=0 if self.dirs_created else self.plan['control']['directory_allowance_bytes']
+33:         result=require(evaluate(sums,self.cfg,shutil.disk_usage(project).free,
+34:                                 {'autobot_h5':future+dirs},{'autobot_h5':next_bytes}))
+35:         result.update(observed_unix_ns=time.time_ns(),future_unreserved_recordings=self.pending,
+36:                       control_slots_remaining=self.control_left,directory_future_bytes=dirs)
+37:         return result
+38: 
+39:     def reserved(self,index,kind): self.pending[index][kind]=0
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\h5_budget.py
+SHA256 cb1480b41c05274aaf4beb4b73af9a7bcbd0b8a680af7d912dcf8a9306249a4f
+41: class AccountedControl:
+42:     """D AccountedFiles pattern with explicit H5 stage; no log writes in publication.
+43:     Only immutable per-file reservations; unknown commit outcomes never retried."""
+44:     def __init__(self,client,plan,plan_sha,budget):
+45:         self.client,self.plan,self.plan_sha,self.budget=client,plan,plan_sha,budget
+46:         self.root=Path(plan['control_root']);self.receipts=[]
+47: 
+48:     def store(self,name,value):
+49:         import hashlib,os
+50:         from h5_contract import encoded
+51:         data=value if isinstance(value,bytes) else encoded(value)
+52:         if Path(name).name!=name or not name or len(data)>self.plan['control']['file_bytes']:
+53:             raise Rejected('control filename/byte cap')
+54:         path=self.root/name
+55:         if path.exists() or path.is_symlink() or self.budget.control_left<=0:raise Rejected('control slots/existing output')
+56:         size=reservation_for_logical_limit(logical_limit_bytes=len(data),
+57:               allocation_quantum_bytes=self.plan['limits']['allocation_quantum'],
+58:               artifact_margin_bytes=self.plan['limits']['artifact_margin']).reservation_bytes
+59:         self.budget.check(size)
+60:         r=self.client.reserve(task_id='h5-control-'+self.plan_sha[:12]+'-'+hashlib.sha256(name.encode()).hexdigest()[:20],
+61:                               stage='autobot_h5',component='h5_control_evidence_file',output_root=str(path),bytes_requested=size)
+62:         self.budget.control_left-=1;attempted=False
+63:         try:
+64:             self.client.authorize_write(token=r['token'],actual_written_bytes=0,next_write_bytes=size)
+65:             with path.open('xb') as f:f.write(data);f.flush();os.fsync(f.fileno())
+66:             st=path.stat();actual=st.st_blocks*512
+67:             if actual>size:raise Rejected('control actual allocation over reservation')
+68:             attempted=True
+69:             result=self.client.commit(token=r['token'],actual_allocated_bytes=actual,artifact_path=str(path),sha256=hashlib.sha256(data).hexdigest())
+70:             self.receipts.append(result);return result
+71:         except BaseException:
+72:             if not attempted:
+73:                 rows=[x for x in self.client.status()['reservations'] if x['token']==r['token']]
+74:                 if len(rows)==1 and rows[0]['state']=='ACTIVE':
+75:                     actual=path.stat().st_blocks*512 if path.exists() else 0
+76:                     self.client.hold(token=r['token'],actual_written_bytes=actual,reason='H5 control write failure; preserve/no retry')
+77:             raise
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\h5_cli.py
+SHA256 2eed05ca022f029f734388cc1c510b8a267d58c8fd14d2aecda202ec0650b2be
+13: def dispatch(plan,registry,plan_binding,manifest_sha):
+14:     # Called only after full authorization and compatibility preconditions.
+15:     from runtime_contract import require_linux
+16:     require_linux()
+17:     from ledger_client import LedgerClient
+18:     from h5_budget import Budget,AccountedControl
+19:     from h5_parent import run_recording
+20:     cfg=load(plan['scheduler_config']);client=LedgerClient(cfg['endpoint'])
+21:     budget=Budget(plan,len(registry['recordings']));initial=budget.check()
+22:     for key in ('publication_root','runtime_root','control_root'):Path(plan[key]).mkdir(exist_ok=False)
+23:     budget.dirs_created=True
+24:     store=AccountedControl(client,plan,plan_binding['sha256'],budget)
+25:     store.store('preflight.json',initial)
+26:     native=load(plan['native_bindings']);accepted=[];accepted_files=[]
+27:     for i,rec in enumerate(registry['recordings']):
+28:         paths={'publication':str(Path(plan['publication_root'])/('%06d'%i)),
+29:                'runtime':str(Path(plan['runtime_root'])/('%06d'%i))}
+30:         tokens={}
+31:         for kind in ('publication','runtime'):
+32:             if Path(paths[kind]).exists():raise Rejected('recording attempt exists; no resume')
+33:             amount=plan['limits'][kind+'_reserved_bytes']
+34:             gate=budget.check(amount)
+35:             store.store('%06d.before_%s.json'%(i,kind),gate)
+36:             # The gate is refreshed immediately before the actual reservation,
+37:             # including any control evidence just committed above.
+38:             budget.check(amount)
+39:             tokens[kind]=client.reserve(task_id='h5-'+plan_binding['sha256'][:16]+'-'+str(i)+'-'+kind,
+40:                 stage='autobot_h5',component='autobot_h5_'+kind,output_root=paths[kind],bytes_requested=amount)
+41:             budget.reserved(i,kind)
+42:             store.store('%06d.reserved_%s.json'%(i,kind),tokens[kind])
+43:         input_binding={'plan_sha256':plan_binding['sha256'],'manifest_sha256':manifest_sha,
+44:                        'registry_sha256':plan['registry']['sha256'],'config_sha256':plan['read_config']['sha256'],
+45:                        'native_bindings_sha256':plan['native_bindings']['sha256'],
+46:                        'a_targets_sha256':plan['a_targets']['sha256'],'recording_index':i}
+47:         req={'plan':plan,'plan_binding':plan_binding,'recording':rec,'recording_index':i,
+48:              'publish':tokens['publication'],'runtime':tokens['runtime'],'endpoint':cfg['endpoint'],
+49:              'native':native,'input_binding':input_binding}
+50:         def save(label,value):return store.store('%06d.%s'%(i,label),value)
+51:         accepted.append(run_recording(client,req,save))
+52:         accepted_files.append(binding(Path(plan['control_root'])/('%06d.accepted'%i)))
+53:         # run_recording requires both terminal tokens before returning; no retry.
+54:     counts={'scenes':sum(x['scenes'] for x in accepted),'targets':sum(x['targets'] for x in accepted),
+55:             'recordings':len(accepted)}
+56:     if counts!=plan['expected'][plan['split']]:raise Rejected('final full-split counts')
+57:     store.store('FINAL.json',{'status':'ACCEPTED_AUTOBOT_H5_SPLIT','split':plan['split'],
+58:          'counts':counts,'plan':plan_binding,'manifest_sha256':manifest_sha,
+59:          'accepted_recordings':accepted_files,'registry':plan['registry'],
+60:          'training_authorized':False,'s0_or_swap_tested':False})
+61:     return counts
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\h5_parent.py
+SHA256 485f779ec55d75f1b5ccc8a700a1f62df85b55574c7d4493e93ca7fc4e42a4ba
+54: def run_recording(client, req, store):
+55:     """store writes bounded, ledger-accounted parent control outside publication."""
+56:     plan=req['plan'];limits=plan['limits'];runtime=Path(req['runtime']['output_root'])
+57:     env=dict(os.environ)
+58:     env.update({'CUDA_VISIBLE_DEVICES':'','PYTHONDONTWRITEBYTECODE':'1','OMP_NUM_THREADS':'1',
+59:                 'MKL_NUM_THREADS':'1','OPENBLAS_NUM_THREADS':'1','NUMEXPR_NUM_THREADS':'1'})
+60:     for key,name in (('TMPDIR','tmp'),('TMP','tmp'),('TEMP','tmp'),('XDG_CACHE_HOME','cache'),
+61:                      ('MPLCONFIGDIR','mpl'),('NUMBA_CACHE_DIR','numba')):env[key]=str(runtime/name)
+62:     argv=[plan['python'],'-B','-S',str(Path(__file__).with_name('h5_worker.py'))]
+63:     p=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+64:                        start_new_session=True,env=env)
+65:     try:
+66:         who=proc_identity(p.pid)
+67:         if who['session_id']!=p.pid or who['process_group_id']!=p.pid or who['parent_pid']!=os.getpid():
+68:             raise Rejected('H5 worker not exact independent child session')
+69:         req=dict(req,worker_identity=who)
+70:         store('launch',{'argv':argv,'worker':who,'input_binding':req['input_binding'],'started_unix_ns':time.time_ns()})
+71:         out,err=p.communicate(encoded(req),timeout=limits['worker_timeout_seconds'])
+72:     except BaseException as exc:
+73:         if p.stdin and not p.stdin.closed:p.stdin.close()  # do not start an unsent request
+74:         store('launch_failure',{'type':type(exc).__name__,'error':str(exc)[:2048],'pid':p.pid,
+75:              'observed_returncode':p.poll(),'outcome':'UNKNOWN_UNLESS_WAIT_RETURNED','signal_sent':False,
+76:              'partial_stdout':getattr(exc,'output',b'').decode('utf-8','replace')[:4096] if getattr(exc,'output',None) else None})
+77:         raise  # no terminate/kill/retry/close
+78:     wait={'worker':who,'mechanism':'Popen.communicate_wait_returned','returncode':p.returncode,
+79:           'wait_return_unix_ns':time.time_ns()}
+80:     store('process',{'wait':wait,'stdout_bytes':len(out),'stdout_sha256':hashlib.sha256(out).hexdigest(),
+81:                     'stderr_bytes':len(err),'stderr_sha256':hashlib.sha256(err).hexdigest()})
+82:     store('stdout',out);store('stderr',err)
+83:     if len(out)>limits['parent_log_bytes']+limits['worker_result_bytes'] or len(err)>limits['parent_log_bytes']:
+84:         raise Rejected('parent pipe log bound exceeded; no acceptance')
+85:     rows=[json.loads(line[len(MARKER):]) for line in out.decode('utf-8').splitlines() if line.startswith(MARKER)]
+86:     if len(rows)!=1:raise Rejected('missing/ambiguous H5 PREPARED marker')
+87:     result=rows[0];store('prepared',result)
+88:     prepared=check_prepared(req,result,who,p.returncode)
+89:     pub=req['publish'];run=req['runtime'];roots=[pub['output_root'],run['output_root']]
+90:     fence=no_writers(who,roots,wait)
+91:     if tree_snapshot(pub['output_root'])!=prepared['publish_snapshot']:raise Rejected('publication changed after worker exit')
+92:     reservation_row(client,pub,'ACTIVE');r=reservation_row(client,run,'HELD')
+93:     if r['actual_written_bytes']!=result['runtime_hold']['measured_actual_bytes']:raise Rejected('PREEXIT runtime amount changed')
+94:     closed=client.close_held(token=run['token'],expected_task_id=run['task_id'],expected_output_root=run['output_root'],
+95:                              worker_pid=who['pid'],worker_start_ticks=who['start_ticks'])
+96:     if closed['state']!='CLOSED_RESIDUAL':raise Rejected('runtime close not terminal')
+97:     second=no_writers(who,roots,wait)
+98:     if tree_snapshot(pub['output_root'])!=prepared['publish_snapshot']:raise Rejected('publication changed before commit')
+99:     session=LedgerBackedWriterSession(client,pub['token'],Path(pub['output_root']),
+100:               limits['allocation_quantum'],limits['artifact_margin'])
+101:     committed=session.commit()
+102:     if tree_snapshot(pub['output_root'])!=prepared['publish_snapshot']:raise Rejected('publication changed on commit')
+103:     reservation_row(client,pub,'COMMITTED');reservation_row(client,run,'CLOSED_RESIDUAL')
+104:     accepted={'status':'ACCEPTED_H5_RECORDING','manifest':prepared['manifest'],'input_binding':req['input_binding'],
+105:               'publish_token':pub['token'],'runtime_token':run['token'],'worker':who,'wait':wait,
+106:               'exit_fence':fence,'second_exit_fence':second,'runtime_close':closed,'publication_commit':committed,
+107:               'publish_snapshot':prepared['publish_snapshot'],'scenes':prepared['scenes'],'targets':prepared['targets']}
+108:     store('accepted',accepted)
+109:     return accepted
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\runtime_contract.py
+SHA256 389092d59536e8c5490dd9440520f65d697afba04f865012ec4eca3dacdac122
+118: def no_writers(worker, roots, wait_evidence):
+119:     """Primary proof: exact parent's wait + controlled session identity closure.
+120: 
+121:     Not an all-UID open-file proof. v1.2 still does its independent best-effort
+122:     path-reference scan. No PID/name whitelist or PermissionError bypass.
+123:     """
+124:     require_linux()
+125:     required = {"pid", "start_ticks", "session_id", "process_group_id", "parent_pid"}
+126:     if set(worker) != required or any(type(worker[k]) is not int for k in required):
+127:         raise RuntimeError("complete integer worker identity required")
+128:     if (worker["parent_pid"] != os.getpid() or worker["pid"] <= 0 or worker["start_ticks"] < 0
+129:         or worker["session_id"] != worker["pid"] or worker["process_group_id"] != worker["pid"]):
+130:         raise RuntimeError("worker is not this parent's independent session/group")
+131:     if (wait_evidence.get("worker") != worker or wait_evidence.get("mechanism") != "Popen.communicate_wait_returned"
+132:         or type(wait_evidence.get("returncode")) is not int or wait_evidence["returncode"] != 0
+133:         or type(wait_evidence.get("wait_return_unix_ns")) is not int):
+134:         raise RuntimeError("actual successful parent wait evidence required")
+135:     observed = _same_uid_identities()
+136:     found, older = _domain_members(worker, observed)
+137:     if found:
+138:         raise RuntimeError("controlled writer domain not exited: " + json.dumps(found, sort_keys=True))
+139:     return {"status": "PASS", "proof_scope": "CONTROLLED_WRITER_DOMAIN_ONLY", "worker": worker,
+140:         "wait_evidence": wait_evidence, "identity_records_checked": len(observed),
+141:         "older_unrelated_identities_excluded": older, "unrelated_cwd_fd_reads": 0,
+142:         "observed_unix_ns": time.time_ns(), "absolute_external_writer_proof": False,
+143:         "native_detached_process_proof": False}
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\h5_native.py
+SHA256 c265e0f4159fee0ae8ace27d4269f455541d679b99a905d72aff82df3bdc3173
+64: def checker_rows(a_binding, scenes, runtime, guard, limits):
+65:     """Read frozen A once per recording, preserve exact CSV row values in bounded
+66:     per-anchor checker views. Hash provenance links each derived view to full A.
+67:     These views select no new targets and are NOT production approvals."""
+68:     keys = {(s['recording_id'],s['actual_anchor_timestamp_us']):s for s in scenes}
+69:     found = {}; result = {}
+70:     with gzip.open(bound(a_binding),'rt',encoding='utf-8-sig',newline='') as f:
+71:         reader = csv.DictReader(f); fields = reader.fieldnames
+72:         for row in reader:
+73:             key = (row['recording_id'],int(row['actual_anchor_timestamp_us']))
+74:             if key not in keys: continue
+75:             if key in found: raise Rejected('duplicate anchor in full frozen A')
+76:             ids = json.loads(row['eligible_vehicle_track_ids_json'])
+77:             if ids != keys[key]['target_ids'] or len(ids) != int(row['eligible_vehicle_target_count']):
+78:                 raise Rejected('registry/full A target mismatch')
+79:             found[key] = row
+80:     if set(found) != set(keys): raise Rejected('registry anchor absent from full A')
+81:     for i,s in enumerate(scenes):
+82:         row = found[(s['recording_id'],s['actual_anchor_timestamp_us'])]
+83:         text = io.StringIO(newline=''); writer = csv.DictWriter(text,fieldnames=fields)
+84:         writer.writeheader();writer.writerow(row)
+85:         path = runtime/('a-%06d.csv.gz'%i)
+86:         runtime_write(path,gzip.compress(text.getvalue().encode('utf-8'),mtime=0),guard,limits)
+87:         result[i] = {'binding':binding(path),'source_full_A':a_binding,
+88:                      'source_row_sha256':hashlib.sha256(encoded(row)).hexdigest()}
+89:     return result
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\h5_native.py
+SHA256 c265e0f4159fee0ae8ace27d4269f455541d679b99a905d72aff82df3bdc3173
+91: def build_recording(request, guard, quota):
+92:     from corrected_target_gate import evaluate
+93:     from h5_reader import native_readback
+94:     limits = request['plan']['limits']; runtime = guard.task_root
+95:     rec = request['recording']; pub = quota.root; config = load(request['plan']['read_config'])
+96:     if config['max_num_agents'] != 15 or config['remove_outliers'] is not False:
+97:         raise Rejected('fixed CPU AutoBot config required')
+98:     base, cls, omega, h5py, imports = selected_dataset_packages(request['native'])
+99:     cfg = omega.create(config)
+100:     views = checker_rows(request['plan']['a_targets'],rec['scenes'],runtime,guard,limits)
+101:     artifacts = []; total = 0; expected_ids = set(); actual_ids = set()
+102:     for i,scene in enumerate(rec['scenes']):
+103:         source = bound(scene['source']); ds = new_dataset(cls,cfg,pub)
+104:         # Baseline invocation uses the same approved source and unchanged methods;
+105:         # no observer, no load_data, no model. One scene's records at a time.
+106:         with source.open('rb') as f: original = pickle.load(f)
+107:         baseline = ds.postprocess(ds.process(ds.preprocess(original)))
+108:         if baseline is None: raise Rejected('native baseline skipped scene')
+109:         baseline_records = {str(r['center_objects_id']):fingerprint(r) for r in baseline}
+110:         baseline_collate = {str(r['center_objects_id']):fingerprint(ds.collate_fn([r])) for r in baseline}
+111:         if len(baseline_records)!=len(baseline) or set(baseline_records)!=set(scene['target_ids']):
+112:             raise Rejected('baseline target closure')
+113:         del baseline, original
+114:         # The native read_scenario receives only this registered basename under
+115:         # its exact parent; no directory scanning or default cache loader.
+116:         tuple_data = (str(source.parent),{source.name:''},[source.name],rec['recording_id'])
+117:         runtime_write(runtime/'tmp'/('%d.pkl'%i),pickle.dumps(tuple_data),guard,limits)
+118:         target = pub/('%d.h5'%i); opened = []; old_h5 = base.h5py
+119:         def fileobj(path, mode, *args, **kwargs):
+120:             if Path(path) != target or mode != 'w' or args or kwargs or opened:
+121:                 raise Rejected('unexpected native H5 write call')
+122:             bf = BoundedFile(quota,target); opened.append(bf)
+123:             return h5py.File(bf,'w',driver='fileobj')
+124:         observer = NativeIdentity(base.BaseDataset,base.__file__,scene,limits)
+125:         old_cwd = os.getcwd(); base.h5py = types.SimpleNamespace(File=fileobj)
+126:         try:
+127:             bound(scene['source'])
+128:             os.chdir(runtime)
+129:             with observer: index = ds.process_data_chunk(i)
+130:         finally:
+131:             os.chdir(old_cwd); base.h5py = old_h5
+132:             for f in opened:
+133:                 try: f.flush(); os.fsync(f.fileno())
+134:                 finally: f.close()
+135:         quota.check()
+136:         if len(opened)!=1 or observer.post_records != baseline_records:
+137:             raise Rejected('identity observation changed native numeric output')
+138:         groups = {}
+139:         with h5py.File(target,'r') as h:
+140:             if set(h) != set(index): raise Rejected('native returned H5 group inventory')
+141:             for group in h:
+142:                 tid = h[group]['center_objects_id'][()]
+143:                 tid = tid.decode('utf-8') if isinstance(tid,bytes) else str(tid)
+144:                 if tid in groups: raise Rejected('duplicate H5 target')
+145:                 groups[tid] = group
+146:         if set(groups) != set(scene['target_ids']): raise Rejected('native skipped/missing/extra targets')
+147:         sidecar = observer.sidecar(binding(target),groups,request['input_binding'])
+148:         side_name = '%d.identity.json'%i; quota.write_json(side_name,sidecar)
+149:         readback = native_readback(cls,cfg,binding(pub/side_name),baseline_collate)
+150:         batch_id = 'h5-recording-%s-shard-%d'%(rec['recording_id'],i)
+151:         docs = {'sample':{'batch_id':batch_id,'anchors':[scene['anchor']]},
+152:                 'identities':[[scene['recording_id'],scene['actual_anchor_timestamp_us']]],
+153:                 'scene_manifest':{'batch_id':batch_id,'scenes':[dict(scene['source'],
+154:                     recording_id=scene['recording_id'],actual_anchor_timestamp_us=scene['actual_anchor_timestamp_us'])]}}
+155:         batch = {'batch_id':batch_id,'a_targets':views[i]['binding'],'model_window_frames':81,
+156:                  'target_artifact':dict(binding(target),format='native_h5')}
+157:         for key,value in docs.items():
+158:             path = runtime/('%d.%s.json'%(i,key)); runtime_write(path,encoded(value),guard,limits)
+159:             batch[key] = binding(path)
+160:         result = evaluate(batch=batch,synthetic=False)
+161:         bound(scene['source'])
+162:         if (result['status']!='PASS' or result['targets_expected']!=len(scene['target_ids']) or
+163:             result['targets_actual']!=len(scene['target_ids']) or
+164:             any(result[k] for k in ('missing_count','unexpected_count','duplicate_identity_count','unmapped_count'))):
+165:             raise Rejected('native in-process checker rejected recording shard')
+166:         receipt = {'invoke_mode':'in_process','checker_source_sha':sha(Path(__file__).with_name('corrected_target_gate.py')),
+167:                    'input_binding':request['input_binding'],'checker_batch':batch,'frozen_A_projection':views[i],
+168:                    'result':result,'native_readback':readback,
+169:                    'ledger_committed':False,'legacy_outputs_committed_literal_not_authority':True}
+170:         check_name = '%d.checker.json'%i; quota.write_json(check_name,receipt)
+171:         artifacts.append({'h5':binding(target),'sidecar':binding(pub/side_name),'checker':binding(pub/check_name),
+172:                           'targets':len(groups),'scene_source':scene['source']})
+173:         for tid in scene['target_ids']:
+174:             key=(scene['recording_id'],scene['actual_anchor_timestamp_us'],tid)
+175:             if key in expected_ids: raise Rejected('duplicate recording target')
+176:             expected_ids.add(key)
+177:         for tid in groups: actual_ids.add((scene['recording_id'],scene['actual_anchor_timestamp_us'],tid))
+178:         total += len(groups); guard.authorize_remaining()
+179:         ds.close_files(); ds._get_file.cache_clear()
+180:     if expected_ids!=actual_ids or total!=len(expected_ids): raise Rejected('complete recording multiset mismatch')
+181:     manifest={'schema':'autobot-h5-recording-v1','status':'PREPARED_NOT_COMMITTED',
+182:               'recording_id':rec['recording_id'],'scenes':len(rec['scenes']),'targets':total,
+183:               'input_binding':request['input_binding'],'artifacts':artifacts,'native_imports':imports,
+184:               'identity_sha256':hashlib.sha256(encoded(sorted(expected_ids))).hexdigest(),
+185:               'reader':'h5_reader.accepted_dataset; native getitem/collate; no load_data',
+186:               's0_swap':'NOT_IMPLEMENTED; preserve frozen slot order on future consumers'}
+187:     quota.write_json('recording.json',manifest)
+188:     return {'manifest':binding(pub/'recording.json'),'scenes':manifest['scenes'],'targets':total,
+189:             'identity_sha256':manifest['identity_sha256'],'checker_status':'PASS',
+190:             'native_readback_status':'PASS','source_code_config':request['input_binding']}
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\shared_budget.py
+SHA256 69d650f2bc327bb638a092f662dfe29052483f15addf8ccb8d01ba40d3d973b4
+12: def evaluate(sums, cfg, free, future_by_stage, next_by_stage):
+13:     integer(free, 'free')
+14:     if cfg['reserve_free_bytes'] != FLOOR:
+15:         raise BudgetRejected('4 TB floor changed')
+16:     budgets = cfg['budgets']
+17:     if (set(future_by_stage) | set(next_by_stage)) - set(budgets):
+18:         raise BudgetRejected('unknown forecast stage')
+19:     for k,v in list(future_by_stage.items())+list(next_by_stage.items()): integer(v,k)
+20:     inflight = integer(sums['unwritten'], 'unwritten')
+21:     future, nxt = sum(future_by_stage.values()), sum(next_by_stage.values())
+22:     gates = {'realtime': free-inflight-nxt >= FLOOR,
+23:              'completion': free-inflight-future >= FLOOR}
+24:     stages = {}
+25:     for stage,b in budgets.items():
+26:         committed = sum(integer(a['actual_allocated_bytes'], 'artifact') for a in sums['artifacts'] if a['stage']==stage)
+27:         reserved = sum(integer(r['reserved_bytes'], 'reservation') for r in sums['reservations'] if r['stage']==stage and r['state'] in ('ACTIVE','HELD'))
+28:         fixed, cap = integer(b['fixed_overhead_bytes'],'fixed'),integer(b['cap_bytes'],'cap')
+29:         base = committed+reserved+fixed
+30:         stages[stage] = {'committed':committed,'reserved':reserved,'fixed':fixed,'cap':cap,
+31:           'future':future_by_stage.get(stage,0),'next':next_by_stage.get(stage,0),
+32:           'completion_pass':base+future_by_stage.get(stage,0)<=cap,
+33:           'next_pass':base+next_by_stage.get(stage,0)<=cap}
+34:     passed = all(gates.values()) and all(s['completion_pass'] and s['next_pass'] for s in stages.values())
+35:     return {'passed':passed,'free':free,'all_unique_unwritten':inflight,'future':future,'next':nxt,
+36:       'projected_realtime_free':free-inflight-nxt,'projected_completion_free':free-inflight-future,
+37:       'gates':gates,'stages':stages,'ledgers':sums.get('inventory',[])}
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\h5_contract.py
+SHA256 4a8b663ef11efc4dde271729847e6cd621a812f8d54fb1456e925188da44ab42
+111: def validate_candidate(plan, registry):
+112:     if plan.get('schema') != SCHEMA or plan.get('model_scope') != ['autobot']:
+113:         raise Rejected('fixed AutoBot scope required')
+114:     if any(plan['permissions'].values()): raise Rejected('plan cannot self-authorize')
+115:     split = plan['split']
+116:     if split not in ('train', 'dev'): raise Rejected('split')
+117:     expected = plan['expected'][split]
+118:     if expected['scenes'] != (69149 if split == 'train' else 2915): raise Rejected('formal scene count')
+119:     if split == 'train' and expected['targets'] != 705826: raise Rejected('formal train target count')
+120:     if any(type(v) is not int or v <= 0 for v in expected.values()): raise Rejected('unbound expected counts')
+121:     validate_registry(registry, split, expected)
+122:     if sha(bound(plan['read_config'])) != CONFIG_SHA: raise Rejected('native config changed')
+123:     if plan['native_root'] != UNITRAJ or plan['python'] != PYTHON: raise Rejected('native source/interpreter')
+124:     roots = [plain_path(plan[k]) for k in ('publication_root', 'runtime_root', 'control_root')]
+125:     if any(a == b or a in b.parents or b in a.parents for i,a in enumerate(roots) for b in roots[i+1:]):
+126:         raise Rejected('publication/runtime/control scopes overlap')
+127:     if any(p.exists() for p in roots): raise Rejected('new attempt paths must not exist')
+128:     if any(not p.parent.is_dir() for p in roots): raise Rejected('pre-existing bound parent directories required')
+129:     for rec in registry['recordings']: validate_limits(plan['limits'], len(rec['scenes']))
+130:     for k in ('scheduler_config','inventory','native_bindings','a_targets'):bound(plan[k])
+131:     native=load(plan['native_bindings'])
+132:     if native['root']!=UNITRAJ:raise Rejected('native binding root')
+133:     for item in native['files']:bound(item)
+134:     control=plan['control']
+135:     if set(control)!={'maximum_files','file_bytes','directory_allowance_bytes'} or any(type(v) is not int or v<=0 for v in control.values()):
+136:         raise Rejected('unbound control envelope')
+137:     if control['maximum_files']<len(registry['recordings'])*11+2:raise Rejected('parent control file slots incomplete')
+138:     if control['file_bytes']<plan['limits']['parent_log_bytes']+plan['limits']['worker_result_bytes']:
+139:         raise Rejected('parent raw log/result capacity not funded')
+140:     if control['directory_allowance_bytes']<3*plan['limits']['allocation_quantum']:
+141:         raise Rejected('attempt container directories not funded')
+142:     if plan['sync_font_discovery'] is not None:bound(plan['sync_font_discovery'])
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\ledger_client.py
+SHA256 b048aabe884bdafe7c627fd6a7977b5b8f7bd74296b0bc255b14cc11296b2805
+26:     def call(self, op: str, **payload: Any) -> dict[str, Any]:
+27:         kind = self.endpoint["kind"]
+28:         sock = socket.socket(socket.AF_UNIX if kind == "unix" else socket.AF_INET, socket.SOCK_STREAM)
+29:         try:
+30:             if kind == "unix":
+31:                 sock.connect(str(self.endpoint["path"]))
+32:             else:
+33:                 sock.connect((str(self.endpoint.get("host", "127.0.0.1")), int(self.endpoint["port"])))
+34:             sock.sendall((json.dumps({"op": op, **payload}, sort_keys=True) + "\n").encode("utf-8"))
+35:             with sock.makefile("rb") as handle:
+36:                 response = json.loads(handle.readline(1024 * 1024).decode("utf-8"))
+37:         finally:
+38:             sock.close()
+39:         if not response.get("ok"):
+40:             error = response.get("error", {})
+41:             raise LedgerClientError(str(error.get("code", "UNKNOWN")), str(error.get("message", "")))
+42:         return dict(response["result"])
+
+D:\Codex\2026-10-23\task-5\autobot_native_baseline_h5_candidate_v0_2\ledger_client.py
+SHA256 b048aabe884bdafe7c627fd6a7977b5b8f7bd74296b0bc255b14cc11296b2805
+44:     def reserve(self, **kwargs: Any) -> dict[str, Any]:
+45:         return self.call("reserve", **kwargs)
+
+D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\task_C_v1_2\code\cross_stage_ledger.py
+SHA256 81af76204a029a9087e50259e3514367269a92a02352af6714000d22322e0d8f
+393:     def reserve(self, *, task_id: str, stage: str, component: str, output_root: str,
+394:                 bytes_requested: int) -> dict[str, Any]:
+395:         amount = int(bytes_requested)
+396:         if amount <= 0:
+397:             raise StateRejected("reservation must be positive")
+398:         output = _safe_resolve_under(self.config.project_root, output_root)
+399:         token = uuid.uuid4().hex
+400:         with self._tx():
+401:             project = self._check_project_gate(stage, amount)
+402:             disk = self._check_disk_gate(amount)
+403:             now = _now_ns()
+404:             self.db.execute(
+405:                 "INSERT INTO reservations VALUES(?,?,?,?,?,?,?,?,?,?)",
+406:                 (token, task_id, stage, component, str(output), amount, 0, "ACTIVE", now, now),
+407:             )
+408:             self._event("reservation_created", task_id, stage, {"token": token, "bytes": amount, "disk": disk})
+409:         return {"token": token, "task_id": task_id, "stage": stage, "reserved_bytes": amount,
+410:                 "project_gate": project, "disk_gate": disk}
+
+D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\task_C_v1_2\code\cross_stage_ledger.py
+SHA256 81af76204a029a9087e50259e3514367269a92a02352af6714000d22322e0d8f
+489:     def close_held(self, *, token: str, expected_task_id: str, expected_output_root: str,
+490:                    worker_pid: int | None = None, worker_start_ticks: int | None = None,
+491:                    _requester_pid: int | None = None) -> dict[str, Any]:
+492:         """Account retained residue and release only the unused part of a HELD cap.
+493: 
+494:         No file is removed, truncated, renamed, or rewritten.  The residual tree is
+495:         observed twice after confirming no process references it.  The actual tree
+496:         allocation becomes a committed artifact; only reserved-actual is released.
+497:         """
+498:         row = self._reservation(token, active_only=False)
+499:         if row["state"] != "HELD":
+500:             raise StateRejected(f"reservation is not HELD: {row['state']}")
+501:         if str(row["task_id"]) != str(expected_task_id):
+502:             raise StateRejected("expected task id does not match the HELD reservation")
+503:         output = _safe_resolve_under(self.config.project_root, expected_output_root)
+504:         if output != Path(str(row["output_root"])).resolve():
+505:             raise StateRejected("expected output root does not match the HELD reservation")
+506:         if (worker_pid is None) != (worker_start_ticks is None):
+507:             raise StateRejected("worker_pid and worker_start_ticks must be supplied together")
+508:         worker_proof: dict[str, Any]
+509:         if worker_pid is not None:
+510:             if int(worker_pid) <= 0 or int(worker_start_ticks) < 0:
+511:                 raise StateRejected("invalid worker identity")
+512:             observed_start = _proc_start_ticks(int(worker_pid))
+513:             if observed_start == int(worker_start_ticks):
+514:                 raise StateRejected("corresponding worker is still running")
+515:             worker_proof = {
+516:                 "mode": "PID_START_IDENTITY_EXITED",
+517:                 "worker_pid": int(worker_pid),
+518:                 "worker_start_ticks": int(worker_start_ticks),
+519:                 "current_pid_start_ticks": observed_start,
+520:             }
+521:         else:
+522:             worker_proof = {"mode": "LEGACY_UNBOUND_PATH_QUIESCENCE"}
+523:         ignore = {os.getpid()}
+524:         if _requester_pid is not None:
+525:             ignore.add(int(_requester_pid))
+526:         refs_before = self._process_refs(output, ignore)
+527:         if refs_before:
+528:             raise StateRejected(f"process still references HELD output root: {refs_before}")
+529:         first = _tree_state(output)
+530:         self._sleep(2.0)
+531:         refs_after = self._process_refs(output, ignore)
+532:         if refs_after:
+533:             raise StateRejected(f"process began referencing HELD output root: {refs_after}")
+534:         second = _tree_state(output)
+535:         if first != second:
+536:             raise StateRejected("HELD residual tree changed during the 2-second quiescence interval")
+537:         actual = int(second["actual_allocated_bytes"])
+538:         reserved = int(row["reserved_bytes"])
+539:         if actual > reserved:
+540:             raise ExtensionRequired(f"residual exceeds reservation by {actual-reserved} bytes")
+541:         with self._tx():
+542:             current = self._reservation(token, active_only=False)
+543:             if current["state"] != "HELD" or int(current["updated_unix_ns"]) != int(row["updated_unix_ns"]):
+544:                 raise StateRejected("HELD reservation changed during close verification")
+545:             artifact_id = uuid.uuid4().hex
+546:             self.db.execute(
+547:                 "INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?)",
+548:                 (artifact_id, current["task_id"], current["stage"], current["component"], str(output),
+549:                  actual, None, _now_ns(), "HELD_RESIDUAL_COMMIT"),
+550:             )
+551:             self.db.execute(
+552:                 "UPDATE reservations SET actual_written_bytes=?, state='CLOSED_RESIDUAL', updated_unix_ns=? WHERE token=?",
+553:                 (actual, _now_ns(), token),
+554:             )
+555:             payload = {
+556:                 "token": token,
+557:                 "artifact_id": artifact_id,
+558:                 "previous_actual_written_bytes": int(current["actual_written_bytes"]),
+559:                 "residual": second,
+560:                 "released_unused_bytes": reserved - actual,
+561:                 "post_exit_reconciled_delta_bytes": int(current["actual_written_bytes"]) - actual,
+562:                 "worker_exit_proof": worker_proof,
+563:                 "process_reference_checks": 2,
+564:                 "quiescence_seconds": 2.0,
+565:                 "files_modified_or_deleted": False,
+566:             }
+567:             self._event("held_reservation_closed", current["task_id"], current["stage"], payload)
+568:         return {
+569:             "token": token,
+570:             "state": "CLOSED_RESIDUAL",
+571:             "artifact_id": artifact_id,
+572:             "committed_residual_bytes": actual,
+573:             "released_unused_bytes": reserved - actual,
+574:             "residual": second,
+575:             "worker_exit_proof": worker_proof,
+576:             "files_modified_or_deleted": False,
+577:         }

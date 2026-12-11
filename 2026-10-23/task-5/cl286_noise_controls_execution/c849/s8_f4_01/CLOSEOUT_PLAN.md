@@ -1,0 +1,10 @@
+# S8 local closeout
+
+Run `closeout.py` once after the attended S8 process has returned. Save its own interpreter exit, stdout and stderr separately. The script reads only the two prior synthetic trees, the 41 pinned candidate files, S8, and the named local S8 case directories. Its only write is an exclusive creation of `records/CLOSEOUT.json`.
+
+1. Compare the complete S7 tree and old F4a desktop with the S8 STEP0 snapshot, including added/removed names, directories, file lengths and file SHA-256. Recompute the 41 candidate pins and all local-continuation pins. Verify the original S7 remote approval and its saved preparation output, plus the independently pinned local authorization.
+2. Retain the before/after/exit evidence for the GPU/resource probes, per-case wrappers, native connection actions and witnesses. Report the interval covered by each generation; the most recent witness describes the condition at its readback. Missing current remote observations remain unknown.
+3. For each of the seven cases record its S7 preparation and S8 prepared-state readback, local wrapper status, evidence of remote start, per-generation terminal/spawn/role/exit records, positive and negative control receipts, final comparison and acceptance. A scheduled generation refusal with two completed roles cannot complete the F4a case. A predicate exception leaves behavioral acceptance unknown. Preserve the exact exception and the actual shape and contents of each durable acknowledged record, including its nested keys and whether it has a top-level run_id.
+4. Distinguish absence of a later command in the stopped S8 control flow from an independently observed current remote state. The latter remains unknown after the latest witness. No new SSH or candidate execution is part of this closeout.
+
+The closeout process exit describes local audit completion and byte preservation. The behavioral conclusion is reported separately under `all_cases_accepted`. A missing end-to-end result never authorizes release.

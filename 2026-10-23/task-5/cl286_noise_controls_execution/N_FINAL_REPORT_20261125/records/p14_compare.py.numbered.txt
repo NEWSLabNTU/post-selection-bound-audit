@@ -1,0 +1,80 @@
+1: """DRAFT exact raw/reduced comparisons and completed production-loop inventory."""
+2: from pathlib import Path
+3: import csv,hashlib,json,sys
+4: import numpy as np
+5: ROOT=Path(__file__).resolve().parent;sys.path.insert(0,str(ROOT/'amendment04'))
+6: import cl286_analysis as AN
+7: from p14_common import approval,install_io_guard,load,digest,write_new
+8: def report(path):return json.loads(Path(path).read_text(encoding='utf-8').split('\n```json\n')[1].rsplit('\n```',1)[0])
+9: def main():
+10:     approval();install_io_guard(ROOT);cfg=load(ROOT/'amendment04/config.json');binding=load(ROOT/'fixture_bindings.json');run=ROOT/'truth_run_01';case=cfg['p14']['case']
+11:     assert case=='N'
+12:     expected_sizes=[]
+13:     if any((ROOT/n).exists() for n in ('N_EXPECTATIONS.json','P14_COMPARISON.json','COMPARE_STARTED.json')):raise FileExistsError('comparison evidence already exists; no retry or overwrite')
+14:     write_new(ROOT/'COMPARE_STARTED.json',dict(case=case))
+15:     order=['A1','A2','A3']+[p+str(i) for i in range(1,7) for p in ('B','C')]
+16:     receipts=[load(run/(role+'.actual.json')) for role in order]
+17:     assert all(r['role']==role and r['status']=='completed' and r['opens']==r['closes']==1 for role,r in zip(order,receipts))
+18:     assert all(r['gets']==r['unique_windows']==(cfg['replaceable'] if role.startswith('A') else cfg['windows']) for role,r in zip(order,receipts))
+19:     assert [r['role'] for r in (json.loads(l) for l in (ROOT/'ROLE_SPAWNS.jsonl').read_text().splitlines())]==order
+20:     assert len(list(run.glob('cross_*.completed.json')))==6
+21:     assert load(run/'terminal.json')['status']=='completed'
+22:     evidence=[];faults={('F1','A1'):'partial_ENOSPC',('F1','A2'):'MemoryError',('F1','A3'):'rename',('F2','A1'):'capacity'}
+23:     for i,seed in enumerate(AN.SEEDS,1):
+24:         role='A'+str(i);receipt=receipts[i-1];reference=load(run/(role+'.result.json'));assert digest(reference['path'])==reference['sha256']==receipt['resume_result_sha256']
+25:         reduced=load(reference['path']);groups={(x['method'],x['index']):x['values'] for x in reduced['rows']}
+26:         with Path(binding['seeds'][seed]['windows']).open(encoding='utf-8',newline='') as f:windows={w['window_id']:w for w in csv.DictReader(f)}
+27:         ordered=sorted(windows,key=AN.utf8);positive=[w for w in ordered if int(windows[w]['L_w'])>0]
+28:         assert len(windows)==cfg['windows'] and len(positive)==cfg['replaceable']
+29:         assert set(groups)=={(m,j) for m in AN.METHODS for j in range(len(cfg['p14']['amplitudes'][m]))}
+30:         resources=load(run/(role+'.raw_resources.json'));assert not resources['sampling_errors']
+31:         wanted=cfg['p14']['raw_expectations'][seed]
+32:         raw=receipt['raw_gains'];fault=faults.get((case,role));assert resources['fault']==fault
+33:         # Directory token is identical to the unchanged writer algorithm.
+34:         from cl286_truth import document_bytes
+35:         token=hashlib.sha256(document_bytes(dict(directory=str(run.resolve()),freeze=receipt['freeze_sha256'],binding=receipt['source_sha256']))).hexdigest()
+36:         target=Path(cfg['paths']['data'])/'raw_gains'/token/(role+'.npz')
+37:         assert not list(target.parent.glob('.'+role+'.npz.*.tmp'))
+38:         if fault:
+39:             assert raw['status']=='not_written' and not target.exists()
+40:             expected={'partial_ENOSPC':'OSError:','MemoryError':'MemoryError:','rename':'OSError:','capacity':'insufficient free space'}[fault]
+41:             assert expected in raw['reason'] and 'cleanup failed' not in raw['reason']
+42:             if fault=='partial_ENOSPC':assert any(0<e['actual_bytes']<e['requested_bytes'] for e in resources['stream_writes'])
+43:             if fault in ('MemoryError','capacity'):assert resources['actual_stream_bytes']==0
+44:             evidence.append(dict(role=role,fault=fault,status=raw['status'],partial_bytes=resources['actual_stream_bytes'],no_residual=True,resources=resources))
+45:         else:
+46:             assert raw['status']=='written' and Path(raw['path'])==target and digest(target)==raw['sha256'] and target.stat().st_size==raw['bytes']
+47:             assert resources['actual_stream_bytes']==raw['bytes']
+48:             with np.load(target,allow_pickle=False) as z:
+49:                 ids=json.loads(z['window_ids_utf8'].tobytes());meta=json.loads(z['metadata_utf8'].tobytes());assert ids==positive
+50:                 assert (meta['role'],meta['seed'],meta['freeze_sha256'],meta['bindings_sha256'])==(role,seed,receipt['freeze_sha256'],receipt['source_sha256'])
+51:                 assert (meta['schema'],meta['metric'],meta['units'])==(1,'Top-1 ADE gain','mm')
+52:                 assert meta['window_order']=='positive-L_w windows in UTF-8 window_id order'
+53:                 assert meta['draw_order']=='score_draws score[1] in original ascending q order; values are not sorted'
+54:                 shares={(s['method'],s['amplitude_index']):s for s in meta['shares']};assert set(shares)==set(groups)
+55:                 expected_keys={'window_ids_utf8','metadata_utf8'};slices=0;p32=0
+56:                 for (method,index),values in groups.items():
+57:                     item=shares[method,index];assert item['amplitude']==cfg['p14']['amplitudes'][method][index]
+58:                     g=z[item['gains_key']];offset=z[item['offsets_key']];expected_keys.update((item['gains_key'],item['offsets_key']))
+59:                     assert g.dtype==np.dtype('float64') and g.ndim==1 and np.isfinite(g).all()
+60:                     assert offset.dtype==np.dtype('int64') and offset.shape==(len(positive)+1,) and offset[0]==0 and offset[-1]==len(g) and np.all(offset[1:]>=offset[:-1])
+61:                     print('P14_DRAWS '+json.dumps(dict(role=role,method=method,index=index,observed=len(g),expected=wanted['draws_per_share'])),flush=True)
+62:                     assert len(g)==wanted['draws_per_share']
+63:                     assert item['draws']==len(g);by_id={v['window_id']:v for v in values};assert list(by_id)==ordered
+64:                     for j,wid in enumerate(positive):
+65:                         w=windows[wid];L=int(w['L_w']);k=int(w['n_occ']);part=g[offset[j]:offset[j+1]];assert len(part)==k*L
+66:                         expected=AN.reduce_draws(part,method,k,L)
+67:                         assert all(by_id[wid][key]==value for key,value in expected.items()),(role,method,index,wid)
+68:                         slices+=1;p32+=int(expected['P32'] is not None)
+69:                     for wid in set(ordered)-set(positive):
+70:                         assert all(by_id[wid][key]==value for key,value in AN.reduce_draws([],method,int(windows[wid]['n_occ']),0).items())
+71:                 assert set(z.files)==expected_keys
+72:                 if case=='N':assert p32>0
+73:             expected_sizes.append(dict(role=role,observed=raw['bytes'],expected=wanted['npz_bytes'],all_slices_passed=True))
+74:             print('P14_EXPECTED_BYTES '+json.dumps(expected_sizes[-1]),flush=True)
+75:             evidence.append(dict(role=role,fault=None,status='written',sha256=raw['sha256'],bytes=raw['bytes'],positive_slices=slices,nonempty_P32_slices=p32,resources=resources))
+76:     write_new(ROOT/'N_EXPECTATIONS.json',dict(expected_sizes=expected_sizes,all_slices_passed=True,evidence=evidence))
+77:     assert all(r['observed']==r['expected'] for r in expected_sizes),'NPZ byte-model mismatch; preserve outputs for review'
+78:     result=dict(passed=True,case=case,roles=15,crosses=6,real_HDF5_opens=0,raw_checks=evidence,report_sha256=digest(run/'REPORT_CL286.md'),normalization='N: all raw slices equal reduced scalars; exact draws and NPZ bytes from accepted query',limits=['large partial temporary cleanup not measured','real OOM process termination not simulated'])
+79:     write_new(ROOT/'P14_COMPARISON.json',result);print('P14_COMPARISON '+json.dumps(result),flush=True)
+80: if __name__=='__main__':main()

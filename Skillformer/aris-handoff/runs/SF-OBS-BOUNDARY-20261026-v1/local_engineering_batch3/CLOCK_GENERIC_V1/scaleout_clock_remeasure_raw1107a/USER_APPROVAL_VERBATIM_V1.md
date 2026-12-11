@@ -1,0 +1,1 @@
+I approve one clock measurement using the reviewed clock chain, as a single SSH connection that runs only `/usr/bin/date -u +%s.%N` on the server, with no other remote reads or writes. No retry, no cleanup, no automatic reconnect. Keep `read2-final-20261105-hold` in effect. The read-only `ps -u thsxw` I ran before the upload approval still supports R1.

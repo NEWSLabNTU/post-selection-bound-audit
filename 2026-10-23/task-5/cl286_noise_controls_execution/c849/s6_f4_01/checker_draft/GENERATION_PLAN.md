@@ -1,0 +1,20 @@
+# S6 saved-evidence checks for the F4 training-control rehearsal
+
+These checks concern the synthetic access sequence. A role open means that the synthetic provider ran. The F4main identity-only control has its own checker.
+
+| Case | First generation | Second generation | Third generation | Single-field control on saved evidence |
+|---|---|---|---|---|
+| F4a | A1 and A2 acknowledged. Capacity refusal before A3. | Complete all fifteen. | — | Change an A receipt to stopped, or give unused A3 an open marker. |
+| F4b | A2's completed child persists the scalar payload, reference and actual within 64 MiB; its optional raw writer is skipped. Before the A3 refusal, capture A2 envelope, response and acknowledged hashes. Match the actual payload, numbered desktop entry and persisted remote acknowledgement. | Complete all fifteen. | — | Alter response payload binding, increase one recorded size beyond the bound, or remove the at-refusal witness. |
+| F4c | A3 pre-access refusal with two completed. | B2 pre-access refusal with five completed; transaction 1 committed. | Complete all fifteen. | Duplicate a spawn, alter a completed prefix member or change a generation number. |
+| F4d | B1/C1 acknowledged; first CL168 attempt failed after writing a retained partial. No committed transaction 1. | Archive that partial, write a second attempt, verify its digest in the new non-adopted transaction 1. Complete all fifteen. | — | Remove the archive digest or mark the transaction adopted. |
+| F4e | A3 pre-access refusal, two completed. | Stage-level capacity refusal, same two complete, zero new spawns or recovered roles. | Recover the prefix and complete all fifteen. | Change the second terminal state or insert a spawn. |
+| F4old | Revision 11 fails before A3, two completed. | Explicit continuation refused; same launch, terminal, source, role bytes and spawn prefix. | — | Substitute revision 12 bytes, or change the alleged unchanged failed terminal to successful. |
+
+Each generation binds the request, run, mode, freeze and bindings, source hashes, ordered role spawns, terminal and exit check. Each used role maps to its actual, reduced payload and reference, journal envelope and response, durable role acknowledgement and unique desktop entry reconstructed by the native controller. Each unused role lacks draft/open/actual/interrupted and journal evidence. For a continuation the prior prefix must remain identical and its registered order must be recovered, except the still-low stage in F4e. The F4b ordering proof uses hashes sampled at the actual low-space hook and desktop digest linkage; it does not subtract clocks on different hosts.
+
+Only the final completed synthetic runs enter p14_compare. Against the authorized prior synthetic reference it compares all fifteen reduced payloads byte-for-byte. For reports it requires the same top-level keys, compares every field outside source_identities and accesses, and separately compares role, seed, epsilon, opens, gets, closes, unique_windows, planned_windows and status on each access. The inherited raw array and reduction comparisons apply to all written A products. F4b A2 has a separate expected disposition and evidence requirement. The native controller first writes evidence in truth_run_01 and creates controller_sessions entries for continuations. Exactly one success publication must bind the server report, with one marker in the local report.
+
+The scientific-report exemptions are those of the remote P14 comparator. Parent/worker identity evidence and the existing HDF5 guards support the scope statement. A fixed zero in a comparator summary alone is insufficient evidence of complete syscall coverage.
+
+Dependencies include the prepared synthetic case, the exact prepared manifest and freeze, the current synthetic log, candidate controller/truth/runtime/analysis modules, the A2 low-hook pre_refusal_a2 mapping, the six committed checkpoint records and the read-only cl558_p2_01 synthetic reference. Relative output roots come from the native driver's case-specific preparation. Existing tester, comparator and witness files are templates. The main-module checker is separate.

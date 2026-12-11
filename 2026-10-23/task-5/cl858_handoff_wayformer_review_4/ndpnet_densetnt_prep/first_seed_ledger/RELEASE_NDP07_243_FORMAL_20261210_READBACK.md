@@ -1,0 +1,5 @@
+# NDPNet WOMD 07 formal ledger — owner release and submission
+Tier 2. Owner message Sentinel_de0ce9f64e2c8191a99241b266264e5d authorized the formal start on 243 while NDPNet 06 remains active.
+Action: submitted exactly once on 243, local Taipei 23:16:42 approximately (server 23:13:25), SSH #6732. Original launch script SHA 3e33a2a7a8524823e9d9e0736fb418a1494aec14c996f9246839f14e6eec36a9.
+Runtime on /home NVMe: ndpnet_densetnt_evalprep_20261203_s07_20261210/runtime_s07_formal_20261210; supervisor 4190743, bash child 4190746. Output distinct ledger_ndpnet_20261007, no access or changes to 06 outputs. 06 writer PID 2166145 alive in readback.
+All six input/config/code hashes passed: exact epoch32 weight 6bfadb03, config 0acf72e2, index 7ebad77d, progress-only adapter c223049d, shared action table and original verifier. Free bytes 375893471232. No new receipt yet at 43 s; initialized plotting cache. First successful transaction requires the existing progress log. No GPU certificate, 08, protected reference, restart or rerun.

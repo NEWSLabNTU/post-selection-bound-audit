@@ -1,0 +1,118 @@
+== filter self-test on this server's awk (synthetic token, not a real recording); abort unless masked
+x/<REC>_00001_00002.db
+plain line
+   [filter: dropped 1 protected-word lines; masked recording ids on 1 lines]
+SELFTEST PASS
+== 1 tree_allocated_bytes
+c70d0df0879d7b7d90347f4d670fb773a33d8f13e884fe31b1f772f0233a0031  native_h5_ledger_adapter.py
+74afc0e0ab19a556c31a64ed2f104ad7385ad2f24884650aa6542d7e48779e9c  run_dynamic_autobot_sample.py
+12: def tree_allocated_bytes(root: Path) -> int:
+13:     total = 0
+14:     if not root.exists():
+15:         return 0
+16:     for path in [root, *root.rglob("*")]:
+17:         if path.is_symlink():
+18:             raise RuntimeError(f"symlink forbidden in controlled task root: {path}")
+19:         stat = path.stat()
+20:         blocks = getattr(stat, "st_blocks", None)
+21:         total += int(blocks * 512 if blocks is not None else stat.st_size)
+22:     return total
+23: 
+24: 
+   [filter: dropped 0 protected-word lines; masked recording ids on 0 lines]
+== 2 run_dynamic_autobot_sample.py 378-470
+378: 
+379: class BoundedFile:
+380:     """HDF5 fileobj driver boundary; native preprocessing/record writer stays unchanged."""
+381:     def __init__(self, path, quota):
+382:         self.path, self.quota = Path(path), quota
+383:         quota.check(self.path, 0)
+384:         self.handle = self.path.open('x+b', buffering=0)
+385: 
+386:     def write(self, data):
+387:         size = max(self.path.stat().st_size, self.handle.tell() + len(data))
+388:         self.quota.check(self.path, size)
+389:         return self.handle.write(data)
+390: 
+391:     def truncate(self, size=None):
+392:         size = self.handle.tell() if size is None else size
+393:         self.quota.check(self.path, size)
+394:         return self.handle.truncate(size)
+395: 
+396:     def __getattr__(self, name):
+397:         return getattr(self.handle, name)
+398: 
+399: 
+400: def native_write(unitraj_root, output, work, scenario_root, mapping, names, batch_id, quota):
+401:     # This is the same deployed process_data_chunk/preprocess/process/postprocess path as D v0.12.
+402:     sys.path.insert(0, str(unitraj_root))
+403:     for name, path in (('unitraj', unitraj_root / 'unitraj'), ('unitraj.datasets', unitraj_root / 'unitraj/datasets')):
+404:         module = types.ModuleType(name)
+405:         module.__path__, module.__package__ = [str(path)], name
+406:         sys.modules[name] = module
+407:     import unitraj.datasets.base_dataset as base
+408:     from unitraj.datasets.autobot_dataset import AutoBotDataset
+409:     from omegaconf import OmegaConf
+410:     import h5py
+411:     ds = AutoBotDataset.__new__(AutoBotDataset)
+412:     ds.config, ds.is_validation, ds.starting_frame = OmegaConf.create(CONFIG), False, 0
+413:     ds.cache_path, ds.data_loaded_memory, ds.file_cache = str(output), [], {}
+414:     quota.write_new(work / 'tmp/0.pkl', pickle.dumps((str(scenario_root), mapping, names, batch_id + '_sample'), protocol=pickle.HIGHEST_PROTOCOL))
+415:     quota.check()
+416:     native_h5py, original_cwd = base.h5py, Path.cwd()
+417:     bounded = None
+418:     def guarded_file(path, mode, **kwargs):
+419:         nonlocal bounded
+420:         if Path(path).resolve() != output / '0.h5' or mode != 'w' or bounded is not None or kwargs:
+421:             raise RuntimeError('unexpected native H5 file invocation')
+422:         bounded = BoundedFile(output / '0.h5', quota)
+423:         return h5py.File(bounded, 'w', driver='fileobj')
+424:     try:
+425:         base.h5py = types.SimpleNamespace(File=guarded_file)
+426:         os.chdir(work)
+427:         return ds.process_data_chunk(0)
+428:     finally:
+429:         os.chdir(original_cwd)
+430:         base.h5py = native_h5py
+431:         if bounded is not None:
+432:             bounded.close()
+433: 
+434: 
+435: def validate_gate(result, expected):
+436:     if result.get('status') != 'PASS' or any(result.get(k) != 0 for k in
+437:             ('missing_count', 'unexpected_count', 'duplicate_identity_count', 'unmapped_count')):
+438:         raise ValueError('corrected checker identity failure')
+439:     if (result['targets_expected'] != expected['target_count'] or result['targets_actual'] != expected['target_count']
+440:         or result['expected_ego_training_targets'] != expected['expected_ego_training_targets']
+441:         or result['expected_ego_training_targets_present'] != expected['expected_ego_training_targets']
+442:         or result['scene_sdc_status'] != 'PASS'
+443:         or result['scene_sdc_mappings_expected'] != expected['anchor_count']
+444:         or result['scene_sdc_mappings_passed'] != expected['anchor_count']):
+445:         raise ValueError('dynamic target/SDC counts differ from A')
+446:     rows = result['identity_count_table']
+447:     if len(rows) != expected['target_count'] or any(r['expected'] != 1 or r['actual'] != 1 for r in rows):
+448:         raise ValueError('incomplete exact target count evidence')
+449:     if len(result['scene_sdc_evidence']) != expected['anchor_count'] or not all(r['pass'] for r in result['scene_sdc_evidence']):
+450:         raise ValueError('incomplete independent SDC evidence')
+451: 
+452: 
+453: def execute(plan, batch, token, plan_sha, approval=None, approval_sha=None):
+454:     if plan['mode'] not in ('REAL_SNAPSHOT_ISOLATION', 'PRODUCTION') or plan.get('replace_before_run'):
+455:         raise ValueError('only concrete isolation or externally approved production is enabled')
+456:     if any(plan['authorization'].get(k) is not False for k in ('production', 'continuation', 'wayformer', 'full_h5', 'training')):
+457:         raise ValueError('runtime must not assert its own authorization')
+458:     if plan['mode'] == 'PRODUCTION':
+459:         approval_evidence = validate_production(plan, batch, approval, approval_sha, Path(__file__))
+460:     else:
+461:         if approval is not None or approval_sha is not None:
+462:             raise ValueError('isolation does not consume production approval')
+463:         approval_evidence = {'mode': 'REAL_SNAPSHOT_ISOLATION', 'production_authorized': False}
+464:     if batch.get('model_window_frames') != 81:
+465:         raise ValueError('registered sample model window must be 81 frames')
+466:     cohort_evidence = validate_cohort(plan, batch)
+467:     if Path(sys.prefix).name != 'unitraj_cu128' or Path(sys.executable).resolve() != Path(plan['python']).resolve():
+468:         raise ValueError('must run under explicitly bound unitraj_cu128 Python')
+469:     for name, digest in plan['code_sha256'].items():
+470:         if Path(name).name != name or file_sha256(Path(__file__).parent / name) != digest:
+   [filter: dropped 0 protected-word lines; masked recording ids on 0 lines]
+== end 2026-12-07 12:51:15 +0800

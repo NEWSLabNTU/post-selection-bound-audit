@@ -1,0 +1,252 @@
+import os
+import pickle
+import shutil
+from collections import defaultdict
+from multiprocessing import Pool
+import h5py
+import numpy as np
+import torch
+from metadrive.scenario.scenario_description import MetaDriveType
+from scenarionet.common_utils import read_scenario, read_dataset_summary
+from torch.utils.data import Dataset
+from tqdm import tqdm
+
+from unitraj.datasets import common_utils
+from unitraj.datasets.common_utils import get_polyline_dir, find_true_segments, generate_mask, is_ddp, \
+    get_kalman_difficulty, get_trajectory_type, interpolate_polyline
+from unitraj.datasets.types import object_type, polyline_type
+from unitraj.utils.visualization import check_loaded_data
+from functools import lru_cache
+
+default_value = 0
+object_type = defaultdict(lambda: default_value, object_type)
+polyline_type = defaultdict(lambda: default_value, polyline_type)
+
+
+class BaseDataset(Dataset):
+
+    def __init__(self, config=None, is_validation=False):
+        if is_validation:
+            self.data_path = config['val_data_path']
+        else:
+            self.data_path = config['train_data_path']
+        self.is_validation = is_validation
+        self.config = config
+        self.data_loaded_memory = []
+        self.file_cache = {}
+        self.load_data()
+
+    def load_data(self):
+        self.data_loaded = {}
+        if self.is_validation:
+            print('Loading validation data...')
+        else:
+            print('Loading training data...')
+
+        for cnt, data_path in enumerate(self.data_path):
+            phase, dataset_name = data_path.split('/')[-2],data_path.split('/')[-1]
+            self.cache_path = os.path.join(self.config['cache_path'], dataset_name, phase)
+
+            data_usage_this_dataset = self.config['max_data_num'][cnt]
+            self.starting_frame = self.config['starting_frame'][cnt]
+            if self.config['use_cache'] or is_ddp():
+                file_list = self.get_data_list(data_usage_this_dataset)
+            else:
+                if os.path.exists(self.cache_path) and self.config.get('overwrite_cache', False) is False:
+                    print('Warning: cache path {} already exists, skip '.format(self.cache_path))
+                    file_list = self.get_data_list(data_usage_this_dataset)
+                else:
+
+                    _, summary_list, mapping = read_dataset_summary(data_path)
+
+                    if os.path.exists(self.cache_path):
+                        shutil.rmtree(self.cache_path)
+                    os.makedirs(self.cache_path, exist_ok=True)
+                    process_num = int(self.config.get('load_data_workers', 0))
+                    if process_num < 1:
+                        raise ValueError('load_data_workers must be an explicit positive integer')
+                    print('Using {} processes to load data...'.format(process_num))
+
+                    data_splits = np.array_split(summary_list, process_num)
+
+                    data_splits = [(data_path, mapping, list(data_splits[i]), dataset_name) for i in range(process_num)]
+                    # save the data_splits in a tmp directory
+                    os.makedirs('tmp', exist_ok=True)
+                    for i in range(process_num):
+                        with open(os.path.join('tmp', '{}.pkl'.format(i)), 'wb') as f:
+                            pickle.dump(data_splits[i], f)
+
+                    # results = self.process_data_chunk(0)
+                    with Pool(processes=process_num) as pool:
+                        results = pool.map(self.process_data_chunk, list(range(process_num)))
+
+                    # concatenate the results
+                    file_list = {}
+                    for result in results:
+                        file_list.update(result)
+
+                    with open(os.path.join(self.cache_path, 'file_list.pkl'), 'wb') as f:
+                        pickle.dump(file_list, f)
+
+                    data_list = list(file_list.items())
+                    np.random.shuffle(data_list)
+                    if not self.is_validation:
+                        # randomly sample data_usage number of data
+                        file_list = dict(data_list[:data_usage_this_dataset])
+
+            print('Loaded {} samples from {}'.format(len(file_list), data_path))
+            self.data_loaded.update(file_list)
+
+            if self.config['store_data_in_memory']:
+                print('Loading data into memory...')
+                for data_path in file_list.keys():
+                    with open(data_path, 'rb') as f:
+                        data = pickle.load(f)
+                    self.data_loaded_memory.append(data)
+                print('Loaded {} data into memory'.format(len(self.data_loaded_memory)))
+
+        self.data_loaded_keys = list(self.data_loaded.keys())
+        print('Data loaded')
+
+    def process_data_chunk(self, worker_index):
+        with open(os.path.join('tmp', '{}.pkl'.format(worker_index)), 'rb') as f:
+            data_chunk = pickle.load(f)
+        file_list = {}
+        data_path, mapping, data_list, dataset_name = data_chunk
+        hdf5_path = os.path.join(self.cache_path, f'{worker_index}.h5')
+
+        with h5py.File(hdf5_path, 'w') as f:
+            for cnt, file_name in enumerate(data_list):
+                if worker_index == 0 and cnt % max(int(len(data_list) / 10), 1) == 0:
+                    print(f'{cnt}/{len(data_list)} data processed', flush=True)
+                scenario = read_scenario(data_path, mapping, file_name)
+
+                try:
+                    output = self.preprocess(scenario)
+
+                    output = self.process(output)
+
+                    output = self.postprocess(output)
+
+                except Exception as e:
+                    print('Warning: {} in {}'.format(e, file_name))
+                    output = None
+
+                if output is None: continue
+
+                for i, record in enumerate(output):
+                    grp_name = dataset_name + '-' + str(worker_index) + '-' + str(cnt) + '-' + str(i)
+                    grp = f.create_group(grp_name)
+                    for key, value in record.items():
+====
+6:import h5py
+19:from functools import lru_cache
+28:    def __init__(self, config=None, is_validation=False):
+36:        self.file_cache = {}
+39:    def load_data(self):
+48:            self.cache_path = os.path.join(self.config['cache_path'], dataset_name, phase)
+52:            if self.config['use_cache'] or is_ddp():
+53:                file_list = self.get_data_list(data_usage_this_dataset)
+55:                if os.path.exists(self.cache_path) and self.config.get('overwrite_cache', False) is False:
+56:                    print('Warning: cache path {} already exists, skip '.format(self.cache_path))
+57:                    file_list = self.get_data_list(data_usage_this_dataset)
+62:                    if os.path.exists(self.cache_path):
+63:                        shutil.rmtree(self.cache_path)
+64:                    os.makedirs(self.cache_path, exist_ok=True)
+84:                    file_list = {}
+86:                        file_list.update(result)
+88:                    with open(os.path.join(self.cache_path, 'file_list.pkl'), 'wb') as f:
+89:                        pickle.dump(file_list, f)
+91:                    data_list = list(file_list.items())
+95:                        file_list = dict(data_list[:data_usage_this_dataset])
+97:            print('Loaded {} samples from {}'.format(len(file_list), data_path))
+98:            self.data_loaded.update(file_list)
+102:                for data_path in file_list.keys():
+111:    def process_data_chunk(self, worker_index):
+114:        file_list = {}
+116:        hdf5_path = os.path.join(self.cache_path, f'{worker_index}.h5')
+118:        with h5py.File(hdf5_path, 'w') as f:
+148:                    file_list[grp_name] = file_info
+152:        return file_list
+154:    def preprocess(self, scenario):
+350:    def process(self, internal_format):
+462:    def postprocess(self, output):
+472:    def collate_fn(self, data_list):
+495:    def __len__(self):
+498:    @lru_cache(maxsize=None)
+499:    def _get_file(self, file_path):
+500:        return h5py.File(file_path, 'r')
+502:    def __getitem__(self, idx):
+507:        if file_path not in self.file_cache:
+508:            self.file_cache[file_path] = self._get_file(file_path)
+510:        group = self.file_cache[file_path][file_key]
+515:    def close_files(self):
+516:        for f in self.file_cache.values():
+518:        self.file_cache.clear()
+520:    def get_data_list(self, data_usage):
+521:        file_list_path = os.path.join(self.cache_path, 'file_list.pkl')
+522:        if os.path.exists(file_list_path):
+523:            data_loaded = pickle.load(open(file_list_path, 'rb'))
+525:            raise ValueError('Error: file_list.pkl not found')
+537:    def get_agent_data(
+652:    def get_interested_agents(self, track_index_to_predict, obj_trajs_full, current_time_index, obj_types, scene_id):
+676:    def transform_trajs_to_center_coords(self, obj_trajs, center_xyz, center_heading, heading_index,
+710:    def get_map_data(self, center_objects, map_infos):
+714:        def transform_to_center_coordinates(neighboring_polylines):
+821:    def get_manually_split_map_data(self, center_objects, map_infos):
+836:        def transform_to_center_coordinates(neighboring_polylines, neighboring_polyline_valid_mask):
+879:        def append_single_polyline(new_polyline):
+951:    def sample_from_distribution(self, original_array, m=100):
+993:    def trajectory_filter(self, data):
+1042:def draw_figures(cfg):
+1089:def split_data(cfg):
+===INIT
+from .MTR_dataset import MTRDataset
+from .autobot_dataset import AutoBotDataset
+from .wayformer_dataset import WayformerDataset
+from .fmae_dataset import FMAEDataset
+from .EMP_dataset import EMPDataset
+from .SMART_dataset import SMARTDataset
+
+__all__ = {
+    'autobot': AutoBotDataset,
+    'wayformer': WayformerDataset,
+    'MTR': MTRDataset,
+    'forecast': FMAEDataset,
+    'MAE': FMAEDataset,
+    'EMP': EMPDataset,
+    'SMART': SMARTDataset,
+}
+
+
+def build_dataset(config, val=False):
+    dataset = __all__[config.method.model_name](
+        config=config, is_validation=val
+    )
+    return dataset
+===MINIT
+from unitraj.models.autobot.autobot import AutoBotEgo
+from unitraj.models.mtr.MTR import MotionTransformer
+from unitraj.models.wayformer.wayformer import Wayformer
+from unitraj.models.fmae.trainer_mae import TrainerMAE
+from unitraj.models.fmae.trainer_forecast import TrainerForecast
+from unitraj.models.emp.trainer_forecast import TrainerEMP
+from unitraj.models.smart.smart import SMART
+
+__all__ = {
+    'autobot': AutoBotEgo,
+    'wayformer': Wayformer,
+    'MTR': MotionTransformer,
+    'MAE': TrainerMAE,
+    'forecast': TrainerForecast,
+    'EMP': TrainerEMP,
+    'SMART': SMART,
+}
+
+
+def build_model(config):
+    model = __all__[config.method.model_name](
+        config=config
+    )
+
+    return model

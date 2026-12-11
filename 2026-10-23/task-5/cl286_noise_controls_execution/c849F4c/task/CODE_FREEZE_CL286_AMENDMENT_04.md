@@ -1,0 +1,4 @@
+SYNTHETIC FIXTURE ONLY
+```json
+{"manifest_sha256": "6451b4de0c8599381a73bbfc085c9a5bba109ffef24e435ac2d1c5d259305229", "package_sha256": "a0b97a9fbfa76c4d48f3a6003e7fc415819a28db33b77e237352c54af5b92d8c"}
+```

@@ -1,0 +1,3 @@
+# Minimum §2.5 scope erratum draft — not approved
+
+The approximately 0.779 TB ScenarioNet prior in §2.5 applies to the legacy recording-level train+development conversion object and must not be treated as the occupancy estimate for the new 81-frame anchor-scene layer. The new layer shall use its own stratified per-anchor scene-cost pilot plus the complete development output actual. The 0.90 TB hard cap and 4 TB free-space floor are unchanged. The retained 120-recording legacy tree remains a separate committed charge within the same `scenes` ledger unless a later approved lifecycle decision authorizes reuse or deletion.

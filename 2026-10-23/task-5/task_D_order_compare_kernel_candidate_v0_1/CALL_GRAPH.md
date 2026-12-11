@@ -1,0 +1,17 @@
+# Actual candidate call graph / boundary
+
+Function line ranges, complete file SHA and source hashes are generated in CALL_GRAPH.json / SOURCE_BINDINGS.json. This is an implementation map, not an execution assertion.
+
+1. validation_entry.main reads independent approval + final FILES, verifies all candidate bytes, then reads registered transport references. Default pending approval rejects. It does not discover new hosts or credentials.
+2. For each fixed case: prepare_stdin.payload binds six source modules by SHA, embedding their exact UTF-8 bytes, then ssh_argv pins endpoint/public host key and builds the single stdin command. During this turn, only generated text was compiled; network boundary was a local test stub.
+3. Remote stdin loader -> remote.remote_case -> preflight (nvidia-smi first; metadata; VERSION only; exact scope absent; parent affinity) -> contract.scope_argv -> bounded_child systemd-run. This whole server segment NOT RUN.
+4. Fixed in-memory bootstrap -> remote.scope_stage: actual cgroup/lifetime/mask -> unshare user/mount/PID + private proc -> same bootstrap -> linux_kernel.run_namespace PID1.
+5. PID1 mounts tmpfs, closes inherited fds, writes SHA-checked source ONLY into tmpfs, sets limits, enables actual Landlock and forks the one stimulus worker. cases.run_case selects only the given fixed V1–V8 category. No ledger/C/E/SDK/model is called by validation.
+6. PID1 -> own namespace lifecycle -> stable_reports -> protocol.frames -> bounded stdout. scope_stage and remote_case validate/relay complete file frames and retain their own observations. V7 readiness frames are forwarded before waiting for exit; this is required for the abnormal/disconnect stimulus to count as actually reached.
+7. Local Receiver counts bytes, checks SHA and final inventory -> validation_entry.validate_result. Only then can next validation case run. V7b has one exact-unit read after the transport fault instead of assuming disconnection killed anything. No validation success invokes real_comparison_entry.
+
+Comparison prepared chain: frozen pairs/configs -> native_memory.SceneView -> single_directory.starting_frame scalar contract -> unchanged native process_data_chunk -> real h5py fileobj (512MiB capped) -> original native HDF5 keys/__getitem__ -> native collate_fn([record]) -> unchanged exact_inputs.compare. dataset_capture preserves A target batches of one, original tensor slot order, current-scene-both-model difference stop. Its output is explicitly DATASET_BOUNDARY_ONLY. It is not called by validation or the blocked real entry.
+
+Missing consumer link: bound BaseModel.training_step/validation_step/predict_step immediately call self.forward(batch), but the bound folder does not contain actual Trainer/DataLoader construction nor deployed Lightning loop/strategy/precision/transfer code/config. Therefore collate -> actual model.forward input cannot be asserted. No upstream replacement, no model-internal assembly copy, no forward execution. real_comparison_entry is a visible exit2 blocker, not a pretend completed comparison launcher. 3600/4500s real lifecycle is not borrowed from the short validation lifecycle.
+
+Local tests: real parser/functions/CLI sequencing use stdlib synthetic objects; syscalls, host lookup, transport, systemctl and Linux stages are mocked or only parsed. No tests import native_memory, torch, numpy or h5py. Mock entry trace lists all9 requests and the rejection test lists onlyV1. Scope/effectiveness, mount, Landlock enforcement, OOM/task limits and real report transport remain native untested.

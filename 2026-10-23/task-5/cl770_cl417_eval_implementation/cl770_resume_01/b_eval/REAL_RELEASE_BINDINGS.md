@@ -1,0 +1,9 @@
+# CL770 pending bindings for the real evaluation
+
+The B7 synthetic reconciliation binds each original ledger's checkpoint identity, projected-cache index, original ledger index, CL131 scoring outputs and the extracted per-window J/H/Hdel slice. It exercises key order, support, structural zeros and the original three T6 identities against generated truth.
+
+For future real review, bind each native last-checkpoint lineage and the corresponding verified cache, ledger, `windows.csv`, `actions.csv`, CL169 store and feature manifest. The new arm slice must declare its own native arm ID and exact source SHA-256 values. `cl173.convert` currently accepts systems 20261006, 20261007 and 20261008. `cl173.assemble` enforces the three registered original slices. A new pair must be reviewed at its own single-arm extraction entry. The real downstream CL169 store and the new-arm CL173-compatible row mapping still require independently reviewed identities and receipts.
+
+B3 draws its deletion eligibility from frozen design line 50 and CL173's `convert.py` lines 174–223. Replacements use each window's exact S0 slot × cache-candidate keys. When `N_w > 14` the policy deletion support is the fourteen occupied non-ego S0 slots, taking the non-negative maximum. When `N_w ≤ 14`, retain a structural zero for both H and Hdel. `REPORT_CL173.md` lines 95–124 gives historical zero differences for the old seed-07/08 conversion cross-check. The requested independent recheck against all three official seeds requires access to the existing derived dev-label arrays, or an approved blinded comparator that returns only counts and maximum differences. No such files or protected results were opened in this task.
+
+The proposed real unlock templates are dormant. The synthetic launcher has no mode that reads a real scene pickle or a real dev H5. The original CL149 F3 dev CLI lines 259–270 and original scene reader/verification path have not been exercised during B7.

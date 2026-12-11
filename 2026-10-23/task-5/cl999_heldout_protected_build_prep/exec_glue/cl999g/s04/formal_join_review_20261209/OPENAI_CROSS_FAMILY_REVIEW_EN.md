@@ -1,0 +1,19 @@
+**Decision: launch-after-listed-preconditions.** On the supplied evidence, I find no unconditional blocker in the corrected candidate. The protected procedure remains on hold until the production gates below are verified. This is a desk review, not launch authorization.
+
+**Outstanding gates.** A failed or unverified gate means stop before protected access; do not use a label read to resolve it.
+
+| Required invariant | Failure mode it prevents |
+|---|---|
+| Push and independently verify the external a1 timestamp. Verify the digests **and contents** of a1 and v0/L against their manifests, including v0/L’s binding to a1, ordered keys and per-system L bands. | The earlier supplementary-plan timestamp does not attest a1; a mismatched package could apply different choices or bands at scoring. |
+| Bind the exact corrected entry, dependencies and production configuration. Verify identity and common inputs for all three systems. Reconcile the requested ordered keys and count to the 4,817 sealed windows; preserve one-based actor slots and zero-based candidate indices. | A stale entry could misreport access; a permutation or index shift could score the wrong action even with the right count. The local 16/16 binding check is not this live check. |
+| Verify the exact signed release, independent final-run authorization and audit destinations. Select a fresh private run directory and serialize launch ownership. Record access intent before hashing the specified H5; verify its identity before extraction. | A wrong source, competing launch or unattributed access would defeat the one-join guarantee. The integrity hash is not a second extraction. |
+
+**Smallest correction and failure semantics.** Keep the candidate’s `finally` assignment and let the read exception propagate. The old assignment was skipped on a throw. In the targeted synthetic test, both entries exited 3 after one completed pair, but only the candidate reported **1/1** in the public summary and access record; two-window success remained **2/2**, exit 0. That addresses the reporting defect B3b’s short return did not exercise. It is not a fresh full rehearsal or proof of production binding.
+
+The walk is fail-closed **because retry is barred by actual or ambiguous access, not by the counter or exit code**. Use one reader lifetime for the 30 scoring frames per eligible window. On failure, close the reader and record completed pairs and exit; zero pairs does not prove zero access. Reconcile masks at the frozen keys. Do not reread, replace windows or analyze a partial prefix as the cohort. Mark affected comparisons and dependent summaries NA with reasons; retain independent valid outputs.
+
+Seal registered results before any supplement. Use only the already-read data in the same process, store supplements separately, and skip only the failed item on a supplementary exception. No new forwards or repeated writes of earlier results. Expose only permitted status, counts and digests pending read-after review; exit 0 does not mean every endpoint was estimable.
+
+**Scientific limits.** Both strata are descriptive. Build the vehicle/date components on **all 243 pre-filter vehicle-days**, counting vehicle-day edges; unless sizes are exactly 150, 92 and 1, report that stratification NA. Label date-seen as the development-date OR same-city-training-date field, preserving unknowns—not as all-training-date coverage. Neither limitation changes the primary cohort.
+
+The three systems share windows; they are not three independent sets of recordings. Interpret S versus C-med and the paired S versus N6 contrast separately under the frozen thresholds and order/vehicle-day uncertainty. The development gains motivate those tests but establish neither held-out gain nor realization of oracle headroom. Any confirmation is limited to the qualified nuPlan population; WOMD replication remains separate.

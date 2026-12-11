@@ -1,0 +1,1919 @@
+Review the following experiment implementation for correctness.
+
+## Experiment Plan
+===== FILE AMENDMENT_V63_E_RUNCAP_DRAFT_V2.md (sha256 092461d79bdca9bed85d44cc26a9422186fd16365e3191d1d9ffab27abf2099f) =====
+# Amendment v6.3 (draft V2, 2026-11-16): uniform 10 h per-run cap for the U-length rows of batch E
+
+中文摘要：
+- **V2 说明：** V1 经 Codex 方法复审 PASS（CODEX_REVIEW_ATTEMPT38）。V2 只按非阻断意见改写措辞，规则没有任何放宽：
+  - "不依赖结果"是指选上限的依据只有计时和覆盖范围，不是说决定时没看过结果；
+  - 6.0 小时是按训练速度外推的训练时间，不是整条运行的墙钟保证；GPU 共用情况只是背景观察；
+  - 更正"GPU 时间不变"：本来会超时的运行现在可能多用 GPU 并跑完，上限提高的是允许的资源上界；
+  - 窗口公式是保守的规划包络；"一批约 16 条"是上限估计，不是保证；Q2b 分两批是在这个包络下的结论，分批时登记顺序、头的配对、参考依赖和锁定都保持；
+  - 不因上限提高而放宽 W 的边界；测试里"低于 36,000 秒拒绝"本来就是规则的一部分。
+- **问题：** U 已确认为 38,400。批次 E 的执行链 s2e 规定单条最多 6 小时，来自用户 2026-11-09 的规定。修订 v6.2 写明，U = 38,400 时 output_only 行会遇到同样的速度问题，单条上限要在 E 之前单独决定。
+  - 实测：output_only 最慢的一次（批次 1 的 1001），按速度推算跑满约 6.0 小时，正好顶到 6 小时上限；
+  - joint 头在 38,400 步上从没测过。
+- **用户决定（原话）：** "C: uniform 10 h"（2026-11-16，选项文件 E_RUN_CAP_OPTIONS_V1.md 的选项 C）。
+- **本修订只做一件事：** 批次 E 里所有训练 U = 38,400 步的行，单条上限统一为 36,000 秒（10 小时），所有头一视同仁。E-det（960 步）和其他一切不变。
+- **不变：**
+  - 门槛、指标、学习率选择与锁定规则；
+  - 登记的重试与两层 OOM 定义；
+  - 时限失败的处理：在 10 小时上限下仍然撞线，照旧停下报告，需要用户另作决定。
+- **需要披露：** 这是看过校准结果（包括各条的训练时长和 U）之后做的资源决定，但 E 的任何一条都还没跑过，上限也不依赖任何 E 结果。
+- **正式网格：** 用户选 C 时，选项文件写明正式网格沿用同一个常数。正式网格的协议参数登记时，本常数一并写入；这里不改正式网格的任何东西。
+- **实现要改代码：** 冻结的 common v26 里的 RUN_SECONDS_MAX 要改。另做一个 s2e 派生链，单独设计、单独复审。
+
+## 1. Facts this amendment rests on
+- **U:** confirmed 38,400 (U_SELECTED_UMAX) on 2026-11-16 by the user's words "确认 U=38400 851bea4e5801". Record: CAL_B2/U_RUN_20261116/U_CONFIRMATION.json, checked by u_approval_check_v2. Every batch E row trains U = 38,400 updates except E-det (960; e_roster_v2.EDET_UPDATES).
+- **Current cap.** The only per-run cap in the frozen batch-E chain is CHAIN_S2E/a4_action_common_v26.py RUN_SECONDS_MAX = 6 × 3600 (line 108, enforced at line 328), from the user's 2026-11-09 rule "a run's hard cap at most 6 h". A local search of the batch-E closure found no other per-run cap; the implementation design re-verifies this.
+- **Measured speed for 38,400 updates** (training seconds from the accepted provenance files and the batch-1 failure record; read-only):
+
+  | head | run | training s | h | GPU |
+  |---|---|---|---|---|
+  | raw | ucal_raw_1001 / 1002 / 1003 (b1) | 9,523 / 6,496 / 7,986 | 2.6 / 1.8 / 2.2 | not recorded |
+  | output_only | ucal_out_1001 / 1002 / 1003 (b2) | 9,875 / 11,213 / 15,243 | 2.7 / 3.1 / 4.2 | mostly free / shared 3-way late / shared 4-way |
+  | output_only | ucal_out_1001 original (b1) | 30,320 updates in 17,018 s | pace → ≈ 21,550 s ≈ 6.0 h | not recorded |
+
+  - joint_original has never been timed at 38,400 updates. Neither have q ego_only and ego_map.
+  - The 6.0 h figure is a training-time extrapolation (30,320 updates in 17,018 training s → about 21,553 training s at 38,400). It is not a whole-run wall-time figure: startup, finalization and the worker's reserved time come on top.
+  - The GPU-sharing notes are contextual observations, not a controlled estimate of contention's effect. Ten hours is not proof that every run completes.
+- **Batch E rows at U = 38,400 (Q branch; e_roster_v2.expected_rows):**
+  - Q1: 6 (3 raw, 3 output_only);
+  - Q1c: 6 (3 raw, 3 output_only);
+  - Q2a: 15 (6 raw, 6 output_only, 3 joint) or Q2b: 21 (9 raw, 9 output_only, 3 joint);
+  - E-det: 3 rows of 960 updates.
+- **A time-budget failure in E today:** eng_gates_v3 (batch E's classifier) classifies it as an OTHER stop (_other_cause → TIME_LIMIT), stop and report. No registered retry covers time limits.
+
+## 2. Rules (in force only after review and the user's confirmation of this text; written before any batch E run)
+1. **Scope.** Every batch E row whose registered updates equal U = 38,400, in every segment of the selected branch (Q1, Q1c, Q2a or Q2b) and every head (raw_waypoint, output_only_frozen_D, joint_original) and q. E-det rows (960 updates) keep the existing cap. Nothing outside batch E changes.
+2. **Per-run cap.** T_E = 36,000 s (10 h) for every row in scope, the same for all heads and q.
+   - The user's 6 h general cap is relaxed for these rows only.
+   - Basis:
+     - the slowest observed output_only pace projects to about 6.0 h, right at the old cap;
+     - the joint head and the ego_only/ego_map inputs are untimed;
+     - a uniform cap is neutral across heads.
+   - The cap is an upper bound only. It changes no training schedule, update count, validation interval or gate.
+3. **Windows and approvals.**
+   - **Planning envelope.** The amendment plans each batch with the conservative serial envelope n × (36,000 + guard) + W (guard 660 s, W ≥ 14,400 s). The chain itself validates a range of action windows, not this equality, and Q2 may run with its approved two-lane schedule. The W bounds (W_MIN, W_MAX) are not widened because T_E is higher.
+   - Each run authorization expiry must cover its batch's window with the chain's margins, clock conversion and run-authorization checks. Each launch request states the window, the expiry and the launch deadline explicitly, each computed for that batch.
+   - A user approval is valid at most 7 days. Under the conservative envelope, 16 rows need 600,960 s and 21 rows need 784,260 s, before outer margins and the time since approval. So "about 16 rows per batch" is an upper-end planning estimate, not a guaranteed capacity: a larger W or a delayed launch can require smaller batches.
+   - Under that envelope, Q2b's 21 rows run as two batches, each reviewed and approved separately. The split keeps the registered ordering, head pairing, reference dependencies and lock.
+4. **Outcomes unchanged.**
+   - A time-budget failure under T_E is still an OTHER stop (stop and report). There is no automatic extension, and no further cap change without a new user decision.
+   - Numerical failure, gate failure, OOM and disconnect (registered retry, two-tier OOM), evidence handling and every other outcome keep their current rules.
+5. **Not result-driven.**
+   - T_E is fixed before any batch E run and depends on no batch E result.
+   - The cap-selection rule uses only calibration timings and coverage (the untimed joint head and q inputs), not any V0, m, g or G value.
+   - This does not mean the decision was made without seeing results: the calibration classes and the m/g/G values were seen (section 3).
+6. **Formal grid.** The options document the user chose from states that the formal grid uses the same constant. That constant is to be recorded with the formal-grid protocol parameters, which the S1–S9 unlock requires anyway. This amendment changes nothing in the formal grid itself.
+
+## 3. Disclosures
+- **Exposure:** a post-calibration resource decision. At decision time the user had seen:
+  - the U result and its m/g/G values (U_CONFIRMATION_PACKAGE.md);
+  - the calibration classes (all six CAL_PASS);
+  - the per-run training durations above.
+  No batch E result exists.
+- **Consequences:**
+  - longer authorization windows per batch;
+  - Q2b split into two batches;
+  - the schedule and the required update count are unchanged, and a run that already finishes under the old limit is not lengthened. But a run that would have timed out at 6 h may now use more GPU time and complete: the higher cap widens the permitted resource envelope, it does not promise unchanged consumption;
+  - batch E starts about one day later (this amendment, then the implementation design, code and reviews).
+- **Precedent:** amendment v6.2 (a 10 h cap for the three calibration output_only rows; reviewed, then confirmed by the user).
+
+## 4. Implementation (separate design and review; listed so the reviewer can judge feasibility)
+- **Chain s2e** (common v26, gate/runner v26, supervisor v17, remote v18, accept v17, accept_evidence_v2, executor v16, bindings_s2_v2) is frozen with RUN_SECONDS_MAX = 21,600. A derived chain is needed in which the batch-E cap rule allows exactly 36,000 s for U-length rows and keeps the old maximum for E-det. Like 2d, it would be produced by a derive script with asserted replacements, and frozen 2b stays untouched.
+- **prepare_step2_v2** (the E preparation) takes limits.seconds from its config. The design checks whether it needs a pinned v6.3 reference, as v6.2 did with its `v62` key, so that a 36,000 s config cannot be generated without this amendment.
+- **Re-verify** every effective timing limit (stage v20, run v17, the training boundary, the action-window range and the approval-expiry checks). Keep the existing approval protections; do not widen the W bounds because T_E is higher. Carry the confirmed amendment through the generated controls.
+- **Tests:**
+  - the cap rule in both directions: exactly 36,000 s accepted for U-length rows with the v6.3 pin; refused without the pin, above 36,000, below 36,000 for U-length rows (part of the exact rule), and 36,000 for E-det;
+  - the lifecycle through the derived chain;
+  - a walk to the SSH boundary;
+  - the 2b suites unchanged.
+
+## 5. Unchanged
+- the contract (r2);
+- the confirmatory hypotheses, data roles, test split and the access rules for B;
+- U and the calibration record;
+- batch E's rows, grids, branch and lock rules, E-det, E-nf and the C10 gates;
+- the registered retry rule and the two-tier OOM definition;
+- the formal grid (section 2 item 6 only records the stated intent).
+
+This amendment authorizes no training and no server action.
+
+
+===== FILE Q1C_RESULTS_SUMMARY_V1.md (sha256 914e7c58b62e665a3b867e295e99e5c8b27e107f7d0429e68268f4c809e07a6b) =====
+# 批次 E：Q1c（b3）结果汇总（2026-11-19）
+
+中文摘要：
+- **结果：** Q1c 的 6 次运行（q full、学习率 1e-4、output_only 和 raw_waypoint、种子 1001–1003）中，5 次 ACCEPTED_PASS（数值门、学习门都通过）。q1c_r_f_1e4_1003 因训练时间预算用完而停止，工程门判为 OTHER_STOP_REPORT，原因 TIME_LIMIT。
+- **证据范围：** 只用 V0；没有读 B、A 或测试集。这些数字只用于工程门，不是科研结论。Q1c 不进入 Q 锁（Q-a，c47238c8… 不变），也不参与正式学习率选择、U 或 B。
+- **按规则：** 超时属于停止报告；没有登记过针对超时的重试，也不会自动延长上限。生成 Q2 需要过 Q1c 门：6 行全部 ACCEPTED_PASS，或者对未通过的这一行有用户签的 proceed 记录（PROCEED_TO_STAGE2），并绑定它当前的历史。这是用户本人的决定（委托第 6 条；修订 v6.3）。
+
+## 六次运行
+| 运行 | 头 | 种子 | 结果 | 用时（墙钟） | 约每步秒数 | step0 V0 | 最后 5 点中位 V0 |
+|---|---|---|---|---|---|---|---|
+| q1c_o_f_1e4_1001 | output_only | 1001 | ACCEPTED_PASS | 7 h 50 m | 0.73 | 18.307 | 0.2801 |
+| q1c_r_f_1e4_1001 | raw_waypoint | 1001 | ACCEPTED_PASS | 2 h 24 m | 0.23 | 12.696 | 0.3712 |
+| q1c_o_f_1e4_1002 | output_only | 1002 | ACCEPTED_PASS | 7 h 25 m | 0.70 | 7.927 | 0.2928 |
+| q1c_r_f_1e4_1002 | raw_waypoint | 1002 | ACCEPTED_PASS | 4 h 8 m | 0.39 | 13.949 | 0.3993 |
+| q1c_o_f_1e4_1003 | output_only | 1003 | ACCEPTED_PASS | 4 h 40 m | 0.44 | 15.149 | 0.2758 |
+| q1c_r_f_1e4_1003 | raw_waypoint | 1003 | STOP（TIME_LIMIT） | 9 h 50 m（训练 34,438 s） | 1.28 | — | —（最好 0.3224，第 24,960 步） |
+
+约每步秒数是按墙钟时间除以步数的粗略值，包含验证等开销，只用于看快慢差异。
+
+## 超时那一次（q1c_r_f_1e4_1003）
+- **进度：** 完成 26,880 / 38,400 步（70%）。训练进程自己按时间预算退出（退出码 2，failure_kind = time_or_authorization_limit），不是被 supervisor 强行终止。
+- **学习情况：** V0 每 1,920 步一个点，共 13 个：2.670、1.371、0.890、0.628、0.508、0.583、0.409、0.446、0.445、0.324、0.348、0.335、0.322。曲线总体在下降，最好值 0.3224（第 24,960 步），已经好于另外两个跑完的 raw 运行的最后中位值（0.371、0.399）。
+- **数值：** 梯度重缩放 0 次，没有非有限值。普通梯度裁剪 13,764 次（这个计数在已完成运行里的对照值尚未比较）。
+- **慢的可能原因：** 这一次约每步 1.28 秒，是同头 r_1001（约 0.23 秒）的 5 倍多。它的准入记录显示开始时 GPU 空闲 13,436 MiB（r_1001 开始时为 32,587 MiB）；监控期间其他主线一直占用约 15–20 GB、利用率 95–100%。所以共享 GPU 拥挤是最可能的原因，但不能完全确定。
+
+## 对后续的影响（提醒，不在本文件中决定）
+- Q2a 有 15 次运行，同样每次上限 36,000 秒、同样共享 GPU。照这次最慢的速度（约 1.28 秒/步），一次 38,400 步的运行需要约 13.7 小时，会超过 10 小时上限。拥挤持续的话，Q2a 也可能出现超时。
+
+## 待用户决定（选项见对话）
+1. 对 q1c_r_f_1e4_1003 签 proceed 记录，继续生成 Q2a。这一行如实保留为超时停止。
+2. 用同样的 10 小时上限重跑这一行（需要新决定，现有规则不允许对超时重试）。
+3. 提高上限后重跑（需要新修订和改链）。
+
+
+===== FILE INCIDENT_E_B2_R1_UNRESOLVED_V1.md (sha256 3bca9501a26b0231e9106667e79f94c60ca4a3af1ce7761756617237f3146a33) =====
+# Incident: b2 readback r1 READBACK_PASS but UNRESOLVED (watchdog proof absent), 2026-11-17
+
+中文摘要：
+- **训练本身：** 6 次运行全部正常结束：
+  - 每次退出码都是 0，状态为 CHILD_EXIT0，各自的 training/completion.json 都已读回；
+  - batch_result 为 ALL_RUNS_ENDED，state.json 为 COMPLETE，result.json 为 BATCH_TERMINAL；
+  - 服务器上已没有任何带我们标记的进程。
+- **问题：** 远端读回只有在 watchdog.json 存在、证明 watchdog 正常收尾时，才会给出 COMPLETE。这次读回时 watchdog.json 不存在：
+  - 不是因为文件超过 64 KiB 上限，超限会报错，而这次回复里没有错误；
+  - watchdog 进程也已经不在了。
+- **结果：**
+  - 读回 r1 记为 READBACK_PASS，但结果是 UNRESOLVED；
+  - 门没有做对账，b2 的占用仍是 LAUNCHED，账本里 6 行仍是"发射待定"；
+  - 后续所有动作（C7 证据读回、下一批）都会被这个占用挡住。
+- **还剩：** 读回槽 r2、r3；运行授权到 2026-11-20T04:25:22Z。
+- **需要用户决定：** 下一步怎么查（见第 3 节）。
+
+## 1. Facts (records)
+| item | record | value |
+|---|---|---|
+| r1 executor | E_B2/r1g_executor_console.txt (v16g, review CODEX_REVIEW_ATTEMPT49, probe e2r1g_p2, VPN e2r1g_v, clock e2r1g_c) | READBACK_PASS, runner 1 call, close 1 |
+| r1 remote reply | CHAIN_S2EF/A4_ACTIONS/a4_s2e_b99548f5_b2_r1/ATTEMPT1/stdout.bin | outcome UNRESOLVED; watchdog None; state status COMPLETE (seq 3, child_exit 0); terminal task status BATCH_TERMINAL; census matches [] unknown 0 |
+| batch result | RETURNED/batch/batch_result.json | ALL_RUNS_ENDED, finished 2026-11-17T13:19:41Z; six runs CHILD_EXIT0, exit 0, one admission each |
+| run durations (UTC) | batch_result | 1001 o 04:33-12:33 (8.0 h); 1001 r 12:33-20:31 (8.0 h); 1002 o 20:31-01:13 (4.7 h); 1002 r 01:13-04:08 (2.9 h); 1003 o 04:08-09:17 (5.2 h); 1003 r 09:17-13:19 (4.0 h) |
+| per-run evidence | run_evidence | each run: training/completion.json, child_a1 stdout/stderr, gpu_checks_a1 startup/post_load |
+| policy after | execution_policy.json | b2 LAUNCHED / LAUNCHED, terminal_by_readback null; b2_r1 READBACK_PASS, readback_result outcome UNRESOLVED |
+| ledger | LEDGER_S2/b99548f5/q1_* | t3 register_launch (b2), pending; no stage1 |
+
+## 2. Code path
+- remote v18f readback(), lines 371-466: watchdog.json is read with document(META_CAP). A missing file gives None; a file over the cap raises, and r1 did not raise.
+- The outcome becomes state["status"] only when:
+  - the watchdog schema matches, and
+  - either the status is NOT_NEEDED with a terminal, or the status is CLEARED with a terminal.
+  
+  Otherwise it stays UNRESOLVED. The batch branch has no other path to COMPLETE.
+- supervisor v17 watchdog(), lines 411-481: every normal exit calls write_watchdog → proc.bounded_receipt(root/watchdog.json). A watchdog that is gone without that file ended abnormally (an exception in bounded_receipt or in a scan, or an external termination). That cannot be decided from the r1 reply.
+- remote launch() redirects the watchdog's stdout and stderr to <root>/watchdog.stdout and <root>/watchdog.stderr. Those files would show a traceback. They are outside the readback allowlist, so r1 did not return them.
+
+## 3. Options (need the user's decision)
+- **A, recommended:** one read-only look at our own task root, a4_s2e_b99548f5_b2:
+  - the file listing (names, sizes, mtimes);
+  - watchdog.stdout and watchdog.stderr;
+  - whether watchdog.json exists.
+  
+  It reads only our own files, with no write and no signal, as a one-off command recorded like the probe. With the cause known, we design the fix: either a reviewed recovery that certifies the batch from its terminal evidence and a clear census (analogous to 2f's non-start proof), or a remote readback fix.
+- **B:** use r2 now. If watchdog.json truly is absent, r2 returns the same UNRESOLVED and spends a slot without new information. Not recommended.
+- **C:** go straight to a design package (2h) for a stage-1 certification without the watchdog proof. Riskier without knowing the cause.
+
+Nothing was deleted or signalled; no other process was touched.
+
+## 4. Findings of option A (user: "Yes, option A"; read-only, records TASKROOT_LOOK_b2l1 and TASKROOT_LOOK2_b2l2)
+- The task root has no watchdog.json, but it has **watchdog.json.pending** (1,504 bytes, 2026-11-17 21:20:55 Taipei, SHA-256 77154ed84d25d9c66faedd4b9d7f1cd4906f96f64d8ff55f26cbbd77f826817e). watchdog.stdout and watchdog.stderr are empty.
+- The pending proof is complete canonical JSON:
+  - schema skillformer_a4_detached_watchdog_v2, status **NOT_NEEDED**;
+  - entry, marker and plan of b2; written_at 13:20:55Z;
+  - two cancel scans.
+- **Root cause:** supervisor v17 write_watchdog gives proc.bounded_receipt a deadline of min(now + 1 s, hard - 0.5 s). The forked writer wrote and fsynced the pending file, but the fsync/rename did not finish within about 1 s; the shared disk was under load, with other-mainline processes in D state. The parent then failed the receipt and the watchdog exited 2 without a traceback. The batch itself completed: state COMPLETE, result BATCH_TERMINAL, six runs exit 0, and no marker process remained at r1.
+- **Consequence for the chain:** remote readback reads only watchdog.json, so every readback of b2 returns UNRESOLVED (r2 and r3 would too). The run plans pin remote v18f in their chain, so a new remote cannot be used for b2's readbacks without new plans.
+
+## 5. Correction (CODEX_REVIEW_ATTEMPT50 NB4)
+- Section 4's root-cause line overstates: the 1-second receipt deadline is a plausible cause. The writer child suppresses its exceptions, so an interruption during fsync or another caught writer error would leave the same visible pending file. Only the completeness of the pending proof is established.
+
+## 6. Resolution (package 2h, 2026-11-17)
+- 第 2h 包的恢复工具已在真实记录上运行完成（2026-11-17 约 22:58 台北时间）：
+  - 第一次运行时，探测连到了 243，工具在写入前拒绝；
+  - 第二次用 241 的探测 e2h_171457 运行，退出码 0，从 S0 走完 23 步。
+- b2 的占用已释放；第一阶段认定为 COMPLETE（本地恢复认定），批次状态 ALL_RUNS_ENDED，6 行账本都记为 stage1 COMPLETE。
+- r1 读回时的原始结果 UNRESOLVED 原样保留在 readback_result_as_returned。
+- 记录：
+  - 恢复文件 E_B2/RECOVERY_R1/（恢复记录 639a378c…）；
+  - 运行前后检查 E_B2/RECOVERY_R1_PRECHECK/（含 POSTCHECK.json）；
+  - 策略 SHA 从 5a671f6e 变为 97cf1db8，只有 b2 和 b2_r1 两个条目改变。
+- 接下来：
+  - C7 证据读回，每个都要单独的逐动作复审和委托批准；
+  - Part B（supervisor 写证明的期限）在下一批发射前单独设计。
+
+
+## Method Description
+===== FILE AMENDMENT_V64_E_RUNCAP_DRAFT_V1.md (sha256 bc482e6d6fb80dd6ab266e34377fa04c95ea3202da6831527600378e35bb696a) =====
+# Amendment v6.4 (draft V1, 2026-11-19): 18 h per-run cap for U-length rows
+
+中文摘要：
+- **问题：** 修订 v6.3 把批次 E 里 U = 38,400 步的行单条上限定为 36,000 秒（10 小时）。b3（Q1c）的 q1c_r_f_1e4_1003 在共享 GPU 拥挤下约 1.28 秒/步，在第 26,880 / 38,400 步按时间预算停止（OTHER_STOP_REPORT，TIME_LIMIT）。按这个速度，跑满需要约 13.7 小时训练时间，加上启动和收尾约 14 小时。正式网格里缺任何一个必需作业都会挡住 limited_support，所以超时在正式网格的代价最大。
+- **用户决定（原话）：** "起草修订上限，提到18小时吧"（2026-11-19T05:53:22Z，回应"在 Q2a 前如何处理超时风险"）。
+- **本修订只做一件事：** 从本修订确认后新生成的批次起，U = 38,400 步的行单条上限统一为 64,800 秒（18 小时），所有头和 q 一视同仁。E-det（960 步）和其他一切不变。已结束的 Q1、Q1c 不受影响；q1c_r_f_1e4_1003 已按用户的 proceed 记录处理，不因本修订重跑。
+- **批次规模：** 批准有效期最多 7 天，按保守包络每批最多 8 行。Q2a 的 15 行要分两批，保持登记的顺序、头的配对、参照依赖和锁。
+- **不变：** 门槛、指标、学习率选择与锁定规则、登记的重试与两层 OOM、时限失败的处理（18 小时下仍撞线，照旧停下报告，由用户另作决定）。
+- **需要披露：** 这是看过 Q1 与 Q1c 结果之后做的资源决定。上限只依据计时与覆盖，不依据任何 V0、m、g、G 值。Q2a 和正式网格都还没有运行。
+- **实现要改代码：** 冻结的链 s2ei 和 prepare v2c 把 36,000 秒写成精确规则，需要派生新链和新 prepare，单独设计、单独复审。
+
+## 1. Facts this amendment rests on
+- **Current rule.** Amendment v6.3 (V2 text 092461d7…, confirmed): T_E = 36,000 s for every batch-E row at U = 38,400 outside E-det. It is enforced as an exact rule in two frozen places, both of which require the v6.3 pin:
+  - common v26i v63_cap_rule (chain s2ei: V63_SECONDS = 36000, lines 126-128 and 358-390);
+  - prepare_step2_v2c cap_rule (lines 82-85 and 172-189).
+  
+  E-det and non-U-length batches keep at most 21,600 s.
+- **Observed run times at U = 38,400 under the 36,000 s cap** (wall time between admission and end, from batch_result.json; serial, shared RTX 5090):
+
+  | batch | run | head | wall h | outcome |
+  |---|---|---|---|---|
+  | b2 (Q1, lr 1e-3) | q1_o_f_1e3_1001 / q1_r_f_1e3_1001 | output_only / raw | 8.0 / 8.0 | COMPLETE / COMPLETE |
+  | b2 | q1_o_f_1e3_1002 / q1_r_f_1e3_1002 | output_only / raw | 4.7 / 2.9 | COMPLETE / COMPLETE |
+  | b2 | q1_o_f_1e3_1003 / q1_r_f_1e3_1003 | output_only / raw | 5.2 / 4.0 | COMPLETE / COMPLETE |
+  | b3 (Q1c, lr 1e-4) | q1c_o_f_1e4_1001 / q1c_r_f_1e4_1001 | output_only / raw | 7.8 / 2.4 | COMPLETE / COMPLETE |
+  | b3 | q1c_o_f_1e4_1002 / q1c_r_f_1e4_1002 | output_only / raw | 7.4 / 4.1 | COMPLETE / COMPLETE |
+  | b3 | q1c_o_f_1e4_1003 / q1c_r_f_1e4_1003 | output_only / raw | 4.7 / 9.8 | COMPLETE / TIME_LIMIT at 26,880 updates |
+
+- **The slowest run** is q1c_r_f_1e4_1003. Its failure record gives:
+  - training_seconds 34,438 for 26,880 updates (about 1.28 s/update), job_seconds 35,081, worker_seconds 35,356;
+  - zero gradient rescalings.
+  
+  At that pace, 38,400 updates need about 49,190 training s (13.7 h), and about 13.9 h with the observed job overhead. The same head and seed class ran at about 0.23 s/update in b3's q1c_r_f_1e4_1001.
+  
+  The admission log shows 13,436 MiB free at its start, against 32,587 MiB for the fast run. During its run the monitor saw other users' jobs holding about 15–20 GB at 95–100 % utilization. Contention is the most likely cause; this is an observation, not a controlled estimate.
+- **Untimed at U = 38,400:**
+  - the joint_original head;
+  - q ego_map and ego_only. Q2a is the first segment with these, so its pace is unknown.
+- **Remaining batch-E rows at U = 38,400 (Q-a branch, lock c47238c8…):** Q2a, 15 rows:
+  - raw_waypoint and output_only_frozen_D at lr 1e-3 for q ego_map and ego_only, seeds 1001–1003 (12 rows);
+  - joint_original at lr 3e-4, seed 1001, for q full, ego_map and ego_only (3 rows; ledger rows q2a_j_f/em/eo_3e4_1001).
+  
+  Edet_Qa has 3 rows of 960 updates and is outside this amendment.
+- **Time-limit outcome today.** eng_gates_v3 classifies it as OTHER_STOP_REPORT with cause TIME_LIMIT (stop and report). No registered retry covers time limits.
+
+## 2. Rules (in force only after review and the user's confirmation of this text)
+1. **Scope.**
+   - **In scope:** every row whose registered updates equal U = 38,400, in a batch generated after this text is confirmed. In batch E this means the remaining Q2a rows.
+   - **Out of scope:**
+     - E-det rows (960 updates) and non-U-length batches keep at most 21,600 s;
+     - batches already launched or ended (b1, b2, b3) keep their recorded limits;
+     - Q1c row q1c_r_f_1e4_1003 is not rerun by this amendment; its proceed record stands. A rerun would be a separate user decision.
+2. **Per-run cap.** T_E = 64,800 s (18 h), for every head and q in scope.
+   - It replaces T_E = 36,000 s for new batches. Old chains and their recorded batches stay unchanged.
+   - **Basis:**
+     - the slowest observed pace projects to about 13.9 h, so 18 h leaves about 30 % margin;
+     - the joint head and the ego_map / ego_only inputs are untimed;
+     - a uniform cap is neutral across heads and q.
+   - The cap is an upper bound only. It changes no training schedule, update count, validation interval, learning rate, gate or selection rule. The training worker's own time budget derives from the run's limits as today; the design re-verifies this.
+3. **Windows and approvals.**
+   - **Planning envelope:** n × (64,800 + guard) + W, with guard 660 s and W ≥ 14,400 s. The W bounds are not widened.
+   - **Rows per batch:** an approval is valid at most 7 days (604,800 s).
+     - 8 rows need 538,080 s (6.2 days);
+     - 9 rows need 603,540 s (6.99 days) before outer margins and the time since approval.
+     
+     So at most 8 rows per batch under the envelope, fewer if W is larger or the launch is delayed.
+   - **Q2a split:** Q2a's 15 rows run as two batches, each reviewed and approved separately. The split keeps the registered ordering, head pairing, reference dependencies and the Q-a lock.
+   - **Per launch:** each launch request states its window, expiry and launch deadline, computed for that batch, with the chain's margins and clock checks.
+4. **Outcomes unchanged.**
+   - A time-budget failure under 64,800 s is still OTHER_STOP_REPORT / TIME_LIMIT (stop and report). There is no automatic extension, and no further cap change without a new user decision.
+   - Numerical failure, gate failure, OOM and disconnect (registered retry, two-tier OOM), evidence handling and every other outcome keep their rules.
+5. **Not result-driven.**
+   - T_E is fixed before any Q2a run.
+   - The cap-selection rule uses only run timings and coverage, not any V0, m, g or G value, and not any per-row gate outcome except the existence of the time-limit stop.
+   - The decision was not made without seeing results: Q1 and Q1c results were seen (section 3).
+6. **Formal grid.**
+   - The same constant is intended for the formal grid's U-length jobs. It is to be recorded with the formal-grid protocol parameters required for the S1–S9 unlock.
+   - This amendment changes nothing in the formal grid itself.
+   - The public-backbone (AutoBot-Ego) route has its own budget and stopping rule (decision 2026-11-19) and is not covered here.
+
+## 3. Disclosures
+- **Exposure:** a resource decision made after Q1 and Q1c. At decision time the user had seen:
+  - the Q1 and Q1c stage-2 classes and V0 gate values (E_B2/Q1_RESULTS_SUMMARY_V1.md, E_B3/Q1C_RESULTS_SUMMARY_V1.md);
+  - the registered Q-a lock;
+  - the time-limit stop and its learning curve.
+  
+  No Q2a or formal-grid result exists.
+- **Consequences:**
+  - longer authorization windows;
+  - Q2a in two batches;
+  - a run that would have timed out at 10 h may now use up to 18 h of shared GPU time and complete;
+  - Q2a starts after this amendment's review, confirmation and the chain derivation (likely 1–2 days).
+- **Precedents:**
+  - amendment v6.2 (10 h for three calibration rows);
+  - amendment v6.3 (10 h for batch E).
+
+## 4. Implementation (separate design and review; listed so the reviewer can judge feasibility)
+- **Derived chain s2ej from frozen s2ei:**
+  - a cap rule accepting exactly 64,800 s with a v64 pin for U-length non-E-det batches, and keeping ≤ 21,600 s without a pin otherwise;
+  - name swaps, plus a prepare_step2_v2d (from v2c) with a `v64` config key. A 36,000 s or v63-pinned config is refused for new batches.
+  
+  The frozen chain s2ei stays for b3's records.
+- **Re-verify every effective timing limit:**
+  - stage v20 and the run boundary;
+  - the training worker's own time budget, so that a request at 64,800 s actually gives the worker the longer budget;
+  - the supervisor's remote_hard and term/kill schedule;
+  - the action-window range and the approval-expiry checks.
+  
+  No other per-run cap may remain at 36,000 s.
+- **Tests:**
+  - the cap rule both ways: 64,800 s accepted with the v64 pin; refused without it, at 36,000 s or with a v63 pin for new batches, above 64,800, and for E-det;
+  - the lifecycle through the derived chain;
+  - a walk to the SSH boundary;
+  - the 2i receipt and detached suites through the new chain.
+
+## 5. Unchanged
+- the contract (r2);
+- the confirmatory hypotheses, data roles, test split and the access rules for B;
+- U and the calibration record;
+- batch E's rows, grids, branch and lock rules, E-det, E-nf and the C10 gates;
+- the registered retry rule and the two-tier OOM definition;
+- the Q1c proceed record;
+- the formal grid (section 2 item 6 only records the stated intent).
+
+This amendment authorizes no training and no server action.
+
+
+## Implementation
+===== FILE a4_action_common_v26i.py (sha256 e7b1d27d68ce66673edc60f3b2b499a65647fa3ef96a87cfa8ac33475562bf51) =====
+"""a4_action_common_v26i (chain s2ei: watchdog receipt budget; package 2i, 2026-11-17; PACKAGE2I_RECEIPT_BUDGET_DESIGN_V2.md section 2, design PASS CODEX_REVIEW_ATTEMPT57).
+Derived from the frozen a4_action_common_v26f (2d1d7651...) by P2I_BUILD_PARTS/derive_chain_s2ei.py.
+Changes: P2I on the path; CHAIN_FILES names the i files and P2I/finish_proven_withdraw_v1i.py (design V2 B1); chain s2ei names in the code body (common/gate/runner v26i, accept v17i, accept_evidence v2i, bindings v2i, remote v18i, supervisor v17i, executor v16i, finisher v1i); provenance comments unchanged; nothing else.
+Predecessor text follows.
+
+a4_action_common_v26f (chain s2ef: batch-E launch fix; package 2f, 2026-11-16; PACKAGE2F_LAUNCH_FIX_DESIGN_V3.md section 2, design PASS CODEX_REVIEW_ATTEMPT42).
+Derived from the frozen a4_action_common_v26c (392c3690..., chain s2ec, frozen) by P2F_BUILD_PARTS/derive_chain_s2ef.py.
+Changes: P2F on the path; CHAIN_FILES names the f files plus P2F/attempt_ledger_v2f.py and P2F/finish_proven_withdraw_v1.py; new ledger_v2f_for and proven_withdraw (design V3 2.2 / 3A.3, shared by gate v26f record-result and finish_proven_withdraw_v1); chain s2ef names in the code body (common/gate/runner v26f, accept v17f, accept_evidence_v2f, executor v16f, bindings_s2_v2f, remote v18f); supervisor v17 unchanged (byte-identical copy beside this file); nothing else.
+Predecessor text follows.
+
+a4_action_common_v26c (chain s2ec: batch E under amendment v6.3; package 2e, 2026-11-16; PACKAGE2E_RUNCAP_DESIGN_V2.md section 3.2, design PASS CODEX_REVIEW_ATTEMPT40).
+Derived from the frozen a4_action_common_v26 (700b4a60..., chain s2e, frozen) by P2E_BUILD_PARTS/derive_chain_s2ec.py.
+Changes: the amendment v6.3 cap rule (v63_cap_rule) replaces the single `seconds <= RUN_SECONDS_MAX` check in task_config: segment from the pinned prepare config, every request cross-checked through e_row, then exactly 36,000 s with the confirmed v6.3 text for 38,400-update non-E-det batches and at most 21,600 s without the pin otherwise; prepare_step2_v2c from P2E (P2E first on the path); chain s2ec names in the code body (common/gate/runner v26c, accept v17c, accept_evidence_v2c, executor v16c, bindings_s2_v2c, prepare_step2_v2c); supervisor v17 and remote v18 unchanged (byte-identical copies beside this file); nothing else.
+Predecessor text follows.
+
+Local plan, approval, ledger and sequence validation for batch E (common v26, chain s2e; package 2b, 2026-11-14;
+PACKAGE2B_DESIGN_ADDENDUM_V3.md section 7, design PASS CODEX_REVIEW_ATTEMPT20). Derived from the frozen common v25
+(472bf150..., chain s2, still serving the pre-U calibration batch) by P2B_BUILD_PARTS/derive_common_v26.py. Changes:
+- profile purpose engineering_coverage_E: entries a4_s2e_<plan8>_b<n> (readbacks _r1..r3, evidence _e1..e4, bundle
+  <entry>_bundle), plan folder a4_s2e_plan (e_plan.json and the three U source files, from make_e_plan_v1);
+- chain files: common/gate/runner v26, supervisor v17, remote v18, accept v17, accept_evidence_v2, executor v16, ledger
+  v2, prepare v2, stage v20 (the P2B folder first on the path); the bundle replaces stage v19 / supervisor v16 by stage
+  v20 / supervisor v17 and adds stage v20's closure; the server command forms name them;
+- task_config re-runs prepare_step2_v2 with the FROZEN snapshot {histories, rulings, gates, lock} taken from the launch
+  payload's pinned continuation.json, gates.json and q_lock.json, so validation never reads the live ledger or the
+  registry; control files may include gates.json, q_lock.json and joint_identity_decision.json; max_parallel is
+  prepare's (Q1/Q1c 1, E-det pair 2 with its flag, Q2 2 only with a COMPLETE_VALID release-2 triple state);
+- rows and ledger: the batch row of a run id is derived from e_roster_v2 through make_e_plan_v1.segment_rows (the plan's
+  own generator); the ledger is attempt_ledger_v2 for the batch's plan, segment, attention and Q lock.
+Everything else (approval, VPN, probe, clock, coexistence, conflict, sequences, storage, C7 admission) is v25's.
+
+v25 text follows.
+
+Local plan, approval, ledger and sequence validation for the step-2 profile (common v25, chain s2; package 2a).
+
+Design: PACKAGE2_DESIGN_ADDENDUM_V2.md (design PASS CODEX_REVIEW_ATTEMPT14), sections 2, 3.1-3.7. This module serves
+only the profile `stage2_batch` (purpose u_calibration_2h in package 2a). Like common v24 it imports common v23 only for
+the helpers that do not depend on a batch (pins, policy reads, roots, names, file checks, conflict) and the 241 site
+modules (wire, transport, probe) first; it inherits NOTHING of the diag_rerun profile (V10.1 section 2): no one-run
+roster, no 57,600 s cap, no rerun eligibility, classification, reservation, approval, delegation, batch approval or
+monitor rule. Everything profile-specific is new here:
+- identity: task entry a4_s2u_<plan8>_b<n> (task root <WORK>/<entry>), readbacks <entry>_r1..r3 (stage 1), evidence
+  readbacks <entry>_e1..e4 (C7), the code bundle <entry>_bundle, the plan folder a4_s2u_plan (v23 ROOT_NAME needs the
+  a4_ prefix); attempt ids s2_k<k>_<run_id> come from prepare_step2_v1;
+- task_config: the launch payload pins the prepare config; prepare_step2_v1.build is re-run and every control and plan
+  file must equal its output byte for byte (generated, never hand-edited); calibration is serial (max_parallel 1);
+- the bundle: the reviewed 241 rerun bundle (a4_dr_bundle2, 43 files, pinned through its launch plan) with supervisor
+  v15 and stage v17r replaced by supervisor v16 and stage v19, plus stage v19's REVIEWED closure;
+- admission (design 3.1, 3.7): a launch requires the exact bundle and plan-folder uploads, no other active occupancy
+  (v23 conflict), and for every run of the spec the attempt ledger's state launchable (no pending launch,
+  requeue-eligible) with the spec's attempt id equal to s2_k<attempts+1>_<run_id>;
+- readback sequence r1..r3 with the proven-transport predecessor rule; evidence readbacks e1..e4 need the task's
+  occupancy RELEASED with a COMPLETE terminal_by_readback (stage 1 registered), each after the previous one closed;
+- approval: one action per user approval (design 3.4: no batch-call wrapping), reply token bound to the whole request
+  body; VPN (bare rasdial), the registered fresh single-use CLEAR probe and the clock measurement as in v24;
+  coexistence per the user's 2026-11-13 relaxation: other users' processes are recorded, never blocking (no job
+  records, no quiet window, no window confirmation).
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import math
+import re
+import sys
+from datetime import timedelta
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+STEP2 = HERE.parent
+B3 = STEP2.parent
+P1 = B3 / "POST_20261110_FORMAL_CHAIN_V1"
+P2B = STEP2 / "P2B"
+P2E = STEP2 / "P2E"  # v26c
+P2F = STEP2 / "P2F"  # v26f
+P2I = STEP2 / "P2I"  # v26i
+SITE241 = P1 / "RERUN_V1_241"
+DIAG = B3 / "POST_20261108_DIAG_BATCH_V1"
+sys.path[:0] = [str(HERE), str(P2I), str(P2F), str(P2E), str(P2B), str(STEP2), str(SITE241), str(P1), str(DIAG)]
+sys.path.extend(str(p) for p in (B3.parents[2] / "tools", B3 / "POST_20261108_STABILIZED_DEPLOY_V1/DEPLOY_DRAFTS_V5/bundle",
+                                 B3 / "POST_20261108_RAW_STAB_DIAG_V1"))  # the step-2 closure folders (as s2_paths_v1)
+# 241 site: these site modules are imported first, so every later import of these names (v23 included) resolves to them
+import a4_action_wire_v3 as _site_wire  # noqa: E402
+import first_d0_server_request_runner_v3 as _site_transport  # noqa: E402
+import readonly_server_probe_v2 as _site_probe  # noqa: E402,F401
+import a4_action_common_v23 as v23  # noqa: E402  (puts its own folders on the path)
+from a4_action_common_v23 import (  # noqa: E402
+    ACTIVE, ALL_AUTH, AUDIT_SCHEMA, CONTRACT, ENTRY_SCHEMA, GATE_OVERHEAD_SECONDS, GATE_WRITER_SHA, HANDSHAKE_SECONDS,
+    LIVE_POLICY, PLAN_SCHEMA, PREREG_SHA, PROC_SCOPE, RELEASE_OUTCOMES, SIGNAL_SCOPE, SUMMARY_SCHEMA, TOOLS,
+    UNKNOWN_SCOPE, VPN_METHOD, VPN_METHOD_SHA, WORK, BATCH_READBACK_MIN, BATCH_WIRE_CAP, CHILD_LOG_BYTES,
+    POST_LOAD_WAITS_BYTES, BATCH_METADATA_BYTES, MAX_BATCH_OUTPUT_BYTES, canonical, digest, entry_name, exact,
+    file_shas, instant, json_pin, load_exact, now, path_for, read_file, read_pin, read_policy, require, root_path,
+    sha, timeouts, valid_sha, verify_files,
+)
+from a4_detached_process_v3 import times as detached_times  # noqa: E402
+from a4_action_wire_v3 import GPU_OBSERVATION_CAP  # noqa: E402
+
+previous = v23.previous
+SITE = "<ADDRESS>"
+GPU0_UUID = "GPU-0b2c709a-5d79-56b4-b644-14f02a3cc18f"
+TRANSPORT_DIR = SITE241  # the reviewed 241 transport, loaded by path and SHA (as common v24)
+TRANSPORT_SHA = "6af123c0de240ba80638fd156e4c18b806a65d50aae1b1a45b75b244784fa224"
+require(WORK == _site_wire.WORK == "/home/thsxw/skillformer_obs_boundary_v1" and _site_transport.HOST == "thsxw@" + SITE
+        and sha(SITE241 / "first_d0_server_request_runner_v3.py") == TRANSPORT_SHA, "241 site modules differ")
+SHARED, DETACHED, DEPLOY = v23.SHARED, v23.DETACHED, v23.DEPLOY
+
+STAGE = "stage2_batch"
+PURPOSE = "engineering_coverage_E"
+SPEC_SCHEMA = "skillformer_stage2_batch_v3"
+APPROVAL_SCHEMA = "skillformer_s2_action_approval_v1"
+USER_APPROVAL_SCHEMA = "skillformer_s2_user_approval_v1"
+PLAN_ENTRY = "a4_s2e_plan"
+TASK_PATTERN = re.compile(r"a4_s2e_([0-9a-f]{8})_b([1-9][0-9]{0,2})")
+READBACK_PATTERN = re.compile(r"(a4_s2e_[0-9a-f]{8}_b[1-9][0-9]{0,2})_r([123])")
+EVIDENCE_PATTERN = re.compile(r"(a4_s2e_[0-9a-f]{8}_b[1-9][0-9]{0,2})_e([1-4])")
+BUNDLE_PATTERN = re.compile(r"(a4_s2e_[0-9a-f]{8}_b[1-9][0-9]{0,2})_bundle")
+EXTRA_CONTROLS = frozenset({"gates.json", "q_lock.json", "joint_identity_decision.json", "continuation.json"})
+CONTROL_RE = re.compile(r"(request|policy)_[a-z0-9_]{1,24}\.json")
+EVIDENCE_AUTH = frozenset(v23.COMMON_AUTH | {"server_task_evidence_read_authorized"})
+AUTH = dict(v23.AUTH, **{"task-evidence-readback": EVIDENCE_AUTH})
+require(EVIDENCE_AUTH <= ALL_AUTH, "the evidence readback flags must be known to the policy writer")
+MAX_RUNS = 23
+MAX_ADMISSIONS = 5
+RUN_OUTPUT_BYTES = 46137344  # v23 RUN_LIMITS output_bytes, the reviewed per-run training output budget
+RUN_SECONDS_MAX = 6 * 3600  # user, 2026-11-09: a run's hard cap at most 6 h (v6.3: E-det and non-U-length batches)
+V63_EXCERPT_SHA256 = "092461d79bdca9bed85d44cc26a9422186fd16365e3191d1d9ffab27abf2099f"  # v26c
+V63_SECONDS = 36000  # v26c: T_E (amendment v6.3 section 2 item 2)
+U_LENGTH = 38400  # v26c: the confirmed U; v6.3 covers rows of exactly this many updates
+W_MIN, W_MAX = 4 * 3600, 72 * 3600  # batch supervised window beyond the runs' own T (user sets it at approval)
+EVIDENCE_WIRE_CAP = 1536 << 20  # base64 of gzip: six full calibration runs fit (recorder files dominate)
+
+# The reviewed 241 rerun launch plan whose bundle (a4_dr_bundle2) and role-store / codec-1 links the step-2 bundle and
+# launch start from (BATCH_LIVE5 qout1001, the last reviewed 241 launch)
+TEMPLATE_LAUNCH = {"path": str(SITE241 / "BATCH_LIVE5" / "B_qout1001" / "LAUNCH_FINAL.json"),
+                   "sha256": "c18d3530876f418f0cb67e78f3d27f986026627e5c04fa0a45dfed7f7c5e6039"}
+DROPPED_FROM_TEMPLATE = ("a4_detached_supervisor_v15.py", "a4_remote_stage_v17r.py")
+CHAIN_FILES = {"a4_detached_supervisor_v17i.py": HERE, "a4_detached_remote_v18i.py": HERE,
+               "a4_detached_accept_v17i.py": HERE, "accept_evidence_v2i.py": HERE, "a4_action_common_v26i.py": HERE,
+               "a4_action_gate_v26i.py": HERE, "a4_action_runner_v26i.py": HERE, "execute_delegated_action_v16i.py": HERE,
+               "attempt_ledger_v2.py": P2B, "attempt_ledger_v2f.py": P2F, "finish_proven_withdraw_v1i.py": P2I, "step2_entries_v1.py": STEP2, "prepare_step2_v2c.py": P2E,
+               "make_e_plan_v1.py": P2B, "edet_triple_state_v1.py": P2B, "edet_report_v3.py": P2B,
+               "q_lock_registry_v1.py": P2B, "lock_q_grid_v3.py": P2B, "a4_remote_stage_v20.py": P2B}
+CLOSURE_FOLDERS = (P2B, P1, B3 / "POST_20261108_STABILIZED_DEPLOY_V1/DEPLOY_DRAFTS_V5/bundle",
+                   B3 / "POST_20261108_RAW_STAB_DIAG_V1", SITE241)
+STEP2_EVIDENCE_SCOPE = ("read, for each run of the batch, only training/completion.json, the per-admission GPU "
+                        "observations and child logs (stage 1); checkpoints, snapshots, the provenance and the other "
+                        "evidence files stay on the server as size and SHA pins")
+C7_SCOPE = ("evidence readback (read-only): for the listed runs only, the files in artifacts v8 RETURNED_PATHS "
+            "(prefix curve, failure record, rescale log, provenance, recorder steps/diagnostics/TRUNCATED) that the "
+            "supervisor pinned, each equal to its pinned size and SHA; never checkpoints, prefix checkpoints, "
+            "snapshots or completion.json; no writes, no signals, no process census")
+
+
+def _stage():
+    import a4_remote_stage_v20 as stage  # P2B is first on the path; the stage of chain s2e
+    return stage
+
+
+def chain_pins():
+    """SHA of every step-2 chain file and of the shared helpers it runs with."""
+    return {**{name: sha(folder / name) for name, folder in CHAIN_FILES.items()},
+            "a4_detached_process_v3.py": sha(DETACHED / "a4_detached_process_v3.py"),
+            **{name: sha(SHARED / name) for name in ("a4_action_common_v7.py", "a4_action_runner_v7.py",
+                                                     "a4_action_remote_v7.py")},
+            "a4_action_common_v23.py": sha(DIAG / "a4_action_common_v23.py"),
+            "a4_detached_supervisor_scan_v1.py": sha(DEPLOY / "a4_detached_supervisor_scan_v1.py"),
+            # code review round 1 B1: artifacts v8's own imports travel in the detached payload too
+            "formal_data_boundary_v3.py": sha(closure_path("formal_data_boundary_v3.py")),
+            "failure_kind_v1.py": sha(closure_path("failure_kind_v1.py")),
+            "stabilization_artifacts_v8.py": sha(P1 / "stabilization_artifacts_v8.py"),
+            "a4_action_wire_v3.py": sha(SITE241 / "a4_action_wire_v3.py")}
+
+
+# ------------------------------------------------------------------------------------------------ identities
+def task_identity(entry):
+    """Names and paths of one step-2 batch entry."""
+    match = TASK_PATTERN.fullmatch(entry)
+    require(match is not None, "not a step-2 task entry: " + str(entry))
+    root = path_for(WORK, entry)
+    return {"entry": entry, "plan8": match.group(1), "batch": int(match.group(2)), "task_root": root,
+            "bundle_entry": entry + "_bundle", "bundle_root": path_for(WORK, entry + "_bundle"),
+            "readbacks": [entry + "_r%d" % i for i in (1, 2, 3)], "evidence": [entry + "_e%d" % j for j in (1, 2, 3, 4)]}
+
+
+def action_kind(plan):
+    """('upload', 'bundle'|'plan'), ('task-launch', identity), ('task-readback', (identity, i)) or
+    ('task-evidence-readback', (identity, j))."""
+    action, entry = plan["action"], plan["entry"]
+    if action == "upload":
+        if entry == PLAN_ENTRY:
+            return action, "plan"
+        match = BUNDLE_PATTERN.fullmatch(entry)
+        require(match is not None, "step-2 upload entry differs")
+        task_identity(match.group(1))
+        return action, "bundle"
+    if action == "task-launch":
+        return action, task_identity(entry)
+    pattern = READBACK_PATTERN if action == "task-readback" else EVIDENCE_PATTERN
+    require(action in ("task-readback", "task-evidence-readback"), "step-2 action differs")
+    match = pattern.fullmatch(entry)
+    require(match is not None, "step-2 readback entry differs")
+    return action, (task_identity(match.group(1)), int(match.group(2)))
+
+
+# ------------------------------------------------------------------------------------------------ bundle
+def template_launch():
+    return json_pin(TEMPLATE_LAUNCH)
+
+
+def closure_path(name):
+    """Local path of a stage v20 REVIEWED closure file with exactly its reviewed bytes."""
+    return Path(_closure_source(name, _stage().REVIEWED[name])["path"])
+
+
+def _closure_source(name, expected):
+    for folder in CLOSURE_FOLDERS:
+        path = folder / name
+        if path.is_file() and sha(path) == expected:
+            return {"path": str(path), "sha256": expected}
+    raise ValueError("no local source with stage v20's reviewed bytes for " + name)
+
+
+def bundle_files():
+    """{name: {path, sha256}} of the step-2 code bundle (local sources)."""
+    stage = _stage()
+    template = template_launch()["payload"]["bundle"]["files"]
+    require(len(template) == 43 and all(name in template for name in DROPPED_FROM_TEMPLATE),
+            "template bundle file set differs")
+    files = {name: dict(pin) for name, pin in template.items() if name not in DROPPED_FROM_TEMPLATE}
+    for name, expected in stage.REVIEWED.items():
+        if name in files:
+            require(files[name]["sha256"] == expected, "template bundle and stage v20 closure differ on " + name)
+        else:
+            files[name] = _closure_source(name, expected)
+    files["a4_remote_stage_v20.py"] = {"path": str(P2B / "a4_remote_stage_v20.py"),
+                                       "sha256": sha(P2B / "a4_remote_stage_v20.py")}
+    files["a4_detached_supervisor_v17i.py"] = {"path": str(HERE / "a4_detached_supervisor_v17i.py"),
+                                              "sha256": sha(HERE / "a4_detached_supervisor_v17i.py")}
+    return files
+
+
+def check_bundle(files):
+    expected = file_shas(bundle_files())
+    exact(files, set(expected), "step-2 bundle")
+    verify_files(files)
+    require(file_shas(files) == expected, "step-2 bundle SHAs differ from the template bundle plus the step-2 closure")
+
+
+# ------------------------------------------------------------------------------------------------ storage
+def run_storage_bytes():
+    """Every writer's own allowance for one run (as common v23/v24): the training output budget, the prefix allowance,
+    the recorder cap and per admission two child logs, two GPU observations and the post-load wait log."""
+    from stabilization_artifacts_v8 import prefix_storage_bytes
+    from formal_training_boundary_v17 import RECORDER_QUOTA_BYTES
+    admission = 2 * CHILD_LOG_BYTES + 2 * GPU_OBSERVATION_CAP + POST_LOAD_WAITS_BYTES
+    return RUN_OUTPUT_BYTES + prefix_storage_bytes(RUN_OUTPUT_BYTES) + RECORDER_QUOTA_BYTES + MAX_ADMISSIONS * admission
+
+
+def batch_output_bytes(runs):
+    require(type(runs) is int and 1 <= runs <= MAX_RUNS, "run count differs")
+    return runs * run_storage_bytes() + BATCH_METADATA_BYTES
+
+
+def storage_scope(output_bytes, runs):
+    return ("server storage for the %d runs under the task root, at most %d bytes in total, the sum of every writer's "
+            "own allowance per run (training output %d bytes, prefix allowance, recorder cap at peak, per admission "
+            "two child logs, two GPU observations and the post-load wait log), plus the batch state and result files; "
+            "nothing is deleted" % (runs, output_bytes, RUN_OUTPUT_BYTES))
+
+
+# ------------------------------------------------------------------------------------------------ task config
+def prepared(config_pin, frozen=None):
+    """Re-run the deterministic generator from the pinned config and, for a continuation, the FROZEN snapshot (never the
+    live ledger: code review round 1 B3)."""
+    import prepare_step2_v2c as prep
+    return prep.build(json_pin(config_pin, canonical_required=False), frozen)
+
+
+def continuation_snapshot(payload):
+    """The immutable snapshot of a batch-E launch plan (v26): {histories, rulings} from its pinned continuation.json
+    (empty when no row has an attempt), gates from its pinned gates.json and the lock bytes from its pinned q_lock.json
+    (None outside lock-gated segments). Never None: every validation re-runs prepare from this snapshot."""
+    files = payload["files"]
+    require("gates.json" in files, "a batch-E launch pins its gates record")
+    histories, rulings = {}, {}
+    if "continuation.json" in files:
+        record = json.loads(read_pin(files["continuation.json"]))
+        histories, rulings = record["histories"], record["rulings"]
+    lock = read_pin(files["q_lock.json"]) if "q_lock.json" in files else None
+    return {"histories": histories, "rulings": rulings, "gates": json.loads(read_pin(files["gates.json"])),
+            "lock": lock}
+
+
+def plan_rulings(launch_plan):
+    """{run_id: tier-B rulings} registered in the launch's frozen snapshot (code review round 1 B4): every admission and
+    ledger transition of this batch's rows uses exactly these."""
+    snap = continuation_snapshot(launch_plan["payload"])
+    return {} if snap is None else dict(snap["rulings"])
+
+
+def task_config(plan, *, ready=True):
+    """The batch's spec, requests and authorizations, each equal to prepare_step2_v2c's output for the pinned config."""
+    require(ready is True, "step-2 plans are generated READY; drafts are not used")
+    stage = _stage()
+    payload, root = plan["payload"], plan["remote_root"]
+    exact(payload, {"stage", "bundle", "plan_folder", "prepare", "role_stores", "codec_task", "files"}, "s2 payload")
+    require(payload["stage"] == STAGE, "this chain serves only stage2_batch")
+    identity = task_identity(plan["entry"])
+    require(root == identity["task_root"], "task root differs")
+    prep = payload["prepare"]
+    exact(prep, {"config", "manifest_sha256"}, "prepare link")
+    files = prepared(prep["config"], continuation_snapshot(payload))
+    require(digest(files["PREPARE_MANIFEST.json"]) == prep["manifest_sha256"], "prepare manifest differs")
+    manifest = json.loads(files["PREPARE_MANIFEST.json"])
+    require(manifest["entry"] == plan["entry"], "the prepared batch names another entry")
+    controls = {name[5:]: raw for name, raw in files.items() if name.startswith("task/")}
+    exact(payload["files"], set(controls), "step-2 control files")
+    require(all(name in EXTRA_CONTROLS or name == "task_spec.json" or CONTROL_RE.fullmatch(name) for name in controls),
+            "an unexpected batch-E control file")
+    verify_files(payload["files"], max_files=2 * MAX_RUNS + 1 + len(EXTRA_CONTROLS))
+    require(all(payload["files"][name]["sha256"] == digest(raw) for name, raw in controls.items()),
+            "launch controls differ from the generated ones")
+    plan_files = {name[5:]: raw for name, raw in files.items() if name.startswith("plan/")}
+    folder = payload["plan_folder"]
+    exact(folder, {"entry", "root", "files"}, "plan folder link")
+    require(folder["entry"] == PLAN_ENTRY and folder["root"] == path_for(WORK, PLAN_ENTRY)
+            and file_shas(folder["files"]) == {k: digest(v) for k, v in plan_files.items()}, "plan folder differs")
+    b = payload["bundle"]
+    exact(b, {"entry", "root", "files"}, "bundle link")
+    require(b["entry"] == identity["bundle_entry"] and b["root"] == identity["bundle_root"], "bundle root differs")
+    check_bundle(b["files"])
+    template = template_launch()["payload"]
+    require(payload["role_stores"] == template["role_stores"] and payload["codec_task"] == template["codec_task"],
+            "role stores and codec-1 producer must be the reviewed 241 ones")
+    spec = json.loads(controls["task_spec.json"])
+    require(spec["schema"] == SPEC_SCHEMA and spec["stage"] == stage.STAGE and spec["purpose"] == PURPOSE
+            and spec["max_parallel"] in (1, 2) and spec["module_root"] == b["root"]
+            and spec["batch_output_dir"] == path_for(root, "batch")
+            and 1 <= len(spec["runs"]) <= MAX_RUNS, "batch-E spec identity differs")
+    requests, auths = {}, {}
+    for run in spec["runs"]:
+        rid = run["run_id"]
+        require(run["request"]["path"] == path_for(root, "request_%s.json" % rid)
+                and run["policy"]["path"] == path_for(root, "policy_%s.json" % rid)
+                and run["output_dir"] == root + "/runs/%s/training" % rid, "run control paths differ")
+        requests[rid] = json.loads(controls["request_%s.json" % rid])
+        auths[rid] = json.loads(controls["policy_%s.json" % rid])["calibration_pilot"]
+        require(requests[rid]["limits"]["output_bytes"] == RUN_OUTPUT_BYTES
+                and auths[rid].get("edet_pair_parallel_authorized", False) is (
+                    spec["max_parallel"] == 2 and "e_two_lane_triple_state_sha256" not in auths[rid]),
+                "run limits or the parallel authorization differ")
+        instant(auths[rid]["expires_at"])
+    v63_cap_rule(prep["config"], spec, requests)  # v26c
+    return spec, requests, auths
+
+
+def v63_cap_rule(config_pin, spec, requests):
+    """v26c (amendment v6.3 V2; design V2 section 3.2, round 1 B1): the batch's segment comes from the pinned prepare
+    config (the spec has no segment field); every request is cross-checked through e_row (make_e_plan_v1.segment_rows):
+    its row belongs to that segment and trains the request's updates. Then: an E-det segment keeps at most 21,600 s and
+    no v63 pin; a non-E-det segment whose rows all train U_LENGTH runs at exactly 36,000 s with the confirmed v6.3 text
+    pinned; any other batch keeps at most 21,600 s and no pin. Mixed update counts refuse."""
+    import e_roster_v2 as roster
+    config = json_pin(config_pin, canonical_required=False)
+    segment, v63 = config.get("segment"), config.get("v63")
+    rids = [run["run_id"] for run in spec["runs"]]
+    require(rids and set(rids) == set(requests), "the spec and the requests name different runs")
+    updates = set()
+    for rid in rids:
+        request = requests[rid]
+        seg_i, row = e_row(rid, request["training"]["updates"])
+        require(seg_i == segment and row["updates"] == request["training"]["updates"],
+                "run %s is not a row of the configured segment with these updates" % rid)
+        seconds = request["limits"]["seconds"]
+        require(type(seconds) is int and seconds > 0, "run limits.seconds is not a positive int")
+        updates.add(row["updates"])
+    require(len(updates) == 1, "a batch mixes update counts")
+    (count,) = updates
+    seconds = {requests[rid]["limits"]["seconds"] for rid in rids}
+    if segment in roster.EDET_SEGMENTS:
+        require(count == roster.EDET_UPDATES and max(seconds) <= RUN_SECONDS_MAX and v63 is None,
+                "an E-det batch keeps at most 21,600 s and carries no v63 pin")
+    elif count == U_LENGTH:
+        require(seconds == {V63_SECONDS} and isinstance(v63, dict) and v63.get("sha256") == V63_EXCERPT_SHA256
+                and digest(read_pin(v63)) == V63_EXCERPT_SHA256,
+                "a 38,400-update batch-E batch runs at exactly 36,000 s with the confirmed v6.3 text pinned")
+    else:
+        require(max(seconds) <= RUN_SECONDS_MAX and v63 is None,
+                "a batch outside amendment v6.3 keeps at most 21,600 s and carries no v63 pin")
+
+
+def plan_rows(spec, requests):
+    """{run_id: attempt_id} of the spec's runs; every run id must be a batch-E row (batch_row refuses otherwise)."""
+    out = {}
+    for run in spec["runs"]:
+        rid = run["run_id"]
+        batch_row(rid, requests)
+        out[rid] = requests[rid]["attempt_id"]
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ plans
+def validate_plan(plan, ready=True):
+    exact(plan, {"schema", "contract_id", "status", "entry", "action", "remote_root", "chain_sha256", "limits",
+                 "payload"}, "step-2 action plan")
+    require(plan["schema"] == PLAN_SCHEMA and plan["contract_id"] == CONTRACT
+            and plan["status"] == "READY_FOR_SEPARATE_USER_APPROVAL" and ready is True
+            and plan["action"] in AUTH, "step-2 action identity/readiness differs")
+    entry_name(plan["entry"])
+    root_path(plan["remote_root"])
+    require(plan["chain_sha256"] == chain_pins(), "step-2 chain SHA differs")
+    limits = plan["limits"]
+    exact(limits, {"action_seconds", "gate_overhead_seconds", "return_bytes", "output_bytes"}, "step-2 limits")
+    action, detail = action_kind(plan)
+    if action == "upload":
+        require(plan["remote_root"] == path_for(WORK, plan["entry"]) and limits["output_bytes"] is None
+                and limits["gate_overhead_seconds"] == GATE_OVERHEAD_SECONDS
+                and type(limits["action_seconds"]) is int and 60 <= limits["action_seconds"] <= 3600
+                and type(limits["return_bytes"]) is int and 512 <= limits["return_bytes"] <= 2 << 20,  # reviewed upload: 2 MiB
+                "step-2 upload root or caps differ")
+        exact(plan["payload"], {"kind", "files"}, "upload payload")
+        if detail == "bundle":
+            require(plan["payload"]["kind"] == "a4_bundle", "upload scope differs")
+            check_bundle(plan["payload"]["files"])
+        else:
+            require(plan["payload"]["kind"] == "a4_s2e_plan", "upload scope differs")
+            files = plan["payload"]["files"]
+            require(isinstance(files, dict) and "e_plan.json" in files, "the plan folder carries e_plan.json")
+            verify_files(files)
+            e_plan = json.loads(read_pin(files["e_plan.json"]))
+            require(all(item["path"].rsplit("/", 1)[0] == path_for(WORK, PLAN_ENTRY)
+                        for item in e_plan["u_sources"].values()), "the plan's U sources are not in the plan folder")
+            names = {"e_plan.json"} | {item["path"].rsplit("/", 1)[1] for item in e_plan["u_sources"].values()}
+            exact(files, names, "plan folder files")
+        return
+    require(limits["gate_overhead_seconds"] == GATE_OVERHEAD_SECONDS, "step-2 gate overhead differs")
+    if action == "task-launch":
+        spec, requests, _ = task_config(plan, ready=ready)
+        runs = len(spec["runs"])
+        t_max = max(r["limits"]["seconds"] for r in requests.values())
+        require(plan["remote_root"] == detail["task_root"]
+                and type(limits["action_seconds"]) is int
+                and t_max + stage_guard() + W_MIN <= limits["action_seconds"] <= runs * (t_max + stage_guard()) + W_MAX,
+                "step-2 batch window differs")
+        require(type(limits["return_bytes"]) is int and 512 <= limits["return_bytes"] <= BATCH_WIRE_CAP
+                and type(limits["output_bytes"]) is int and limits["output_bytes"] == batch_output_bytes(runs)
+                <= MAX_BATCH_OUTPUT_BYTES, "step-2 output cap differs from the writers' allowances")
+        detached_times(0, timeouts(limits))
+        return
+    identity, index = detail
+    payload = plan["payload"]
+    require(plan["remote_root"] == identity["task_root"] and limits["output_bytes"] is None
+            and type(limits["action_seconds"]) is int and 1 <= limits["action_seconds"] <= 3600,
+            "step-2 readback root or caps differ")
+    if action == "task-readback":
+        exact(payload, {"target_plan", "target_entry", "target_plan_sha256", "legacy", "proc_scope"}, "readback payload")
+        require(payload["legacy"] is False and payload["proc_scope"] == PROC_SCOPE
+                and payload["target_entry"] == identity["entry"] and limits["return_bytes"] >= BATCH_READBACK_MIN
+                and limits["return_bytes"] <= BATCH_WIRE_CAP, "step-2 readback target, scope or caps differ")
+    else:
+        exact(payload, {"target_plan", "target_entry", "target_plan_sha256", "stage1_entry", "terminal_sha256",
+                        "launch_sha256", "evidence_files"}, "evidence readback payload")
+        require(payload["target_entry"] == identity["entry"] and payload["stage1_entry"] in identity["readbacks"]
+                and valid_sha(payload["terminal_sha256"]) and valid_sha(payload["launch_sha256"])
+                and type(limits["return_bytes"]) is int and 512 <= limits["return_bytes"] <= EVIDENCE_WIRE_CAP,
+                "step-2 evidence readback target or caps differ")
+        check_evidence_files(payload["evidence_files"])
+    readback_plan(plan)
+
+
+def check_evidence_files(request):
+    """{run_id: {RETURNED_PATH: {size_bytes, sha256}}}: the stage-1 pins of exactly the files C7 reads back."""
+    from stabilization_artifacts_v8 import RETURNED_PATHS
+    require(isinstance(request, dict) and request and all(
+        isinstance(pins, dict) and pins and set(pins) <= set(RETURNED_PATHS)
+        and all(isinstance(p, dict) and set(p) == {"size_bytes", "sha256"} and type(p["size_bytes"]) is int
+                and p["size_bytes"] >= 0 and valid_sha(p["sha256"]) for p in pins.values())
+        for pins in request.values()), "evidence request names a path outside RETURNED_PATHS or malformed pins")
+
+
+def evidence_names(request):
+    return {rid: sorted(pins) for rid, pins in request.items()}
+
+
+def check_evidence_admission(plan, ledger_root=None, entries_root=None):
+    """C7 admission (design 3.3, 3.7): every listed run's last attempt belongs to this batch's stage-1 entry, is
+    COMPLETE or FAILED with stage 2 empty or EVIDENCE_INCOMPLETE before its reread, and every requested file is pinned
+    by that stage-1 entry with exactly the plan's size and SHA; no launch is pending. Returns (ledger, stage-1 summary)."""
+    import step2_entries_v1 as E
+    payload = plan["payload"]
+    target = readback_plan(plan)
+    spec, requests, _ = task_config(target)
+    led = ledger_for(spec, requests, ledger_root)
+    summary, s1_sha, _ = E.load_stage1(entries_root or ENTRIES_ROOT, payload["stage1_entry"])
+    require(summary["batch_entry"] == target["entry"], "the stage-1 entry belongs to another batch")
+    for rid, pins in payload["evidence_files"].items():
+        require(rid in requests, "an evidence row outside the batch")
+        history, pending, _ = led.state(batch_row(rid, requests), plan_rulings(target).get(rid))
+        require(pending is None and history["attempts"], "evidence row %s has no settled attempt" % rid)
+        last = history["attempts"][-1]
+        require(last["attempt_id"] == requests[rid]["attempt_id"] and last["stage1"] is not None
+                and last["stage1"]["readback_entry"] == payload["stage1_entry"]
+                and last["stage1"]["summary_sha256"] == s1_sha and last["stage1"]["status"] in ("COMPLETE", "FAILED"),
+                "evidence row %s is not this batch's stage-1 COMPLETE/FAILED attempt" % rid)
+        require(last["stage2"] is None or (last["stage2"]["status"] == "EVIDENCE_INCOMPLETE"
+                                           and last["stage2"]["evidence_rereads_used"] == 0),
+                "evidence row %s is decided (no further evidence readback)" % rid)
+        stage1_pins = summary["runs"][rid]["pins"]
+        require(all(path in stage1_pins and stage1_pins[path]["bytes"] == pin["size_bytes"]
+                    and stage1_pins[path]["sha256"] == pin["sha256"] for path, pin in pins.items()),
+                "evidence row %s requests a file the stage-1 entry does not pin as given" % rid)
+    return led, summary
+
+
+def stage_guard():
+    return _stage().GUARD_MARGIN
+
+
+def readback_plan(plan, *, ready=True):
+    payload = plan["payload"]
+    pin = payload["target_plan"]
+    require(pin["sha256"] == payload["target_plan_sha256"], "readback target pin differs")
+    target = json_pin(pin)
+    require(target["entry"] == payload["target_entry"] and target["action"] == "task-launch",
+            "readback target entry differs")
+    validate_plan(target, ready=ready)
+    return target
+
+
+def load_plan(pin):
+    plan = json_pin(pin)
+    validate_plan(plan)
+    return plan
+
+
+def action_seconds(plan):
+    return timeouts(plan["limits"])["local_hard"]
+
+
+def transport_seconds(plan):
+    return HANDSHAKE_SECONDS if plan["action"] == "task-launch" else timeouts(plan["limits"])["remote_term"]
+
+
+def record_path(plan, plan_pin, policy):
+    if policy == LIVE_POLICY.resolve():
+        return HERE / "A4_ACTIONS" / plan["entry"] / "ATTEMPT1"
+    path = Path(plan_pin["path"]).parent
+    require(path.is_relative_to(HERE / "test-evidence"), "policy copies use only test-evidence")
+    return path / "A4_ACTIONS" / plan["entry"] / "ATTEMPT1"
+
+
+ORIGINAL_TASK = "a4_diagb_task_1109"
+
+
+def certified_view(policy):
+    """Amendment v5.4 (2026-11-12, a registered rule, kept verbatim from common v24): for CHECKS only, the original
+    diagnostic task's occupancy counts as released when its readback has a certified completion
+    (original_certification_v1.light_check, reviewed). The policy itself is never changed by this view."""
+    import original_certification_v1 as certification
+    row = policy.get(ORIGINAL_TASK)
+    if isinstance(row, dict) and row.get("remote_occupancy") in ACTIVE and certification.light_check(policy):
+        return dict(policy, **{ORIGINAL_TASK: dict(row, remote_occupancy="RELEASED")})
+    return policy
+
+
+def conflict(policy, plan):
+    """v23's conflict check (no other active occupancy for a launch or readback) on the certified view."""
+    view = certified_view(policy)
+    if plan["action"] == "task-evidence-readback":
+        return previous.conflict(view, dict(plan, action="task-readback"))
+    return v23.conflict(view, plan)
+
+
+# ------------------------------------------------------------------------------------------------ ledger admission
+LEDGER_ROOT = STEP2 / "LEDGER_S2"
+ENTRIES_ROOT = STEP2 / "ENTRIES_S2"
+
+
+def ledger_for(spec, requests, ledger_root=None):
+    import attempt_ledger_v2 as L
+    import e_roster_v2 as roster
+    shas = {r["e_plan"]["sha256"] for r in requests.values()}
+    require(len(shas) == 1, "requests name different plans")
+    segments = {e_row(rid, r["training"]["updates"])[0] for rid, r in requests.items()}
+    locks = {None if r.get("q_lock") is None else r["q_lock"]["sha256"] for r in requests.values()}
+    require(len(segments) == 1 and len(locks) == 1, "requests name different segments or Q locks")
+    return L.Ledger(ledger_root or LEDGER_ROOT, roster.PLAN_SCHEMA_E, shas.pop(), segments.pop(),
+                    roster.ATTENTION["Q"], locks.pop())
+
+
+def e_row(run_id, updates):
+    """(segment, plan row) of a batch-E run id, from e_roster_v2 through make_e_plan_v1.segment_rows (the plan's own
+    generator). E-det rows train 960 updates whatever U is; any other row's updates is U."""
+    import e_roster_v2 as roster
+    import make_e_plan_v1 as mk
+    for U in roster.ALLOWED_U:
+        for segment in roster.SEGMENTS["Q"]:
+            for row in mk.segment_rows(segment, U):
+                if row["run_id"] == run_id and row["updates"] == updates:
+                    return segment, row
+    raise ValueError("not a batch-E run: " + str(run_id))
+
+
+def batch_row(run_id, requests):
+    return e_row(run_id, requests[run_id]["training"]["updates"])[1]
+
+
+def check_ledger_admission(plan, ledger_root=None):
+    """Fresh launch admission (design 3.1 / 3.7; code review round 1 B3/B4): every run of the spec launchable NOW with the
+    rulings of the frozen snapshot, its current ledger history byte-equal to the snapshot's (explicit empty for a first
+    attempt), and the generated attempt id k = attempts + 1. A pending launch, a stale snapshot (the ledger moved) or a
+    second launch of the same plan is refused; the frozen plan itself stays valid for result recording and readbacks."""
+    spec, requests, _ = task_config(plan)
+    led = ledger_for(spec, requests, ledger_root)
+    snap = continuation_snapshot(plan["payload"]) or {"histories": {}, "rulings": {}}
+    for run in spec["runs"]:
+        rid = run["run_id"]
+        row = batch_row(rid, requests)
+        row_rulings = snap["rulings"].get(rid)
+        history, pending, _ = led.state(row, row_rulings)
+        require(pending is None and led.launchable(row, row_rulings), "run %s is not launchable" % rid)
+        frozen = snap["histories"].get(rid)
+        require((frozen is None and history["attempts"] == []) or (frozen is not None and canonical(history) == canonical(frozen)),
+                "run %s: the ledger differs from the approved snapshot (stale or duplicate launch)" % rid)
+        require(requests[rid]["attempt_id"] == "s2_k%d_%s" % (len(history["attempts"]) + 1, rid),
+                "run %s: the attempt id is not the next one" % rid)
+    return led
+
+
+def ledger_v2f_for(spec, requests, ledger_root=None):
+    """v26f: the ledger_for ledger through attempt_ledger_v2f (the same on-disk format; adds the proof writer)."""
+    import attempt_ledger_v2f as LF
+    led = ledger_for(spec, requests, ledger_root)
+    return LF.Ledger(led.root, led.plan_schema, led.plan_sha256, led.segment, led.attention, led.q_lock_sha256)
+
+
+def proven_withdraw(launch_plan, name, action_record_sha256, proof, ledger_root=None):
+    """v26f (design V3 2.2 / 3A.3): withdraw this launch's still-pending ledger launches on proof of non-start.
+    Shared by gate v26f record-result (action record = the launch SUMMARY SHA, proof = the accepted remote proof),
+    finish_proven_withdraw_v1i (the same, after a reported gate stop) and recover_nonstart_v1 (action record = the
+    recovery record SHA, proof = its pin). Every row is classified before anything is written:
+    - pending with this launch's attempt id and launch entry -> withdrawn now;
+    - no pending launch, last transition launch_withdrawn with this attempt id, this entry and this action record
+      SHA -> already done (only for this same recorded result);
+    - anything else refuses (another attempt or entry pending, a withdrawal pinning another record, the attempt id
+      already in the history)."""
+    require(valid_sha(action_record_sha256), "action record SHA malformed")
+    spec, requests, _ = task_config(launch_plan)
+    led = ledger_v2f_for(spec, requests, ledger_root)
+    rulings = plan_rulings(launch_plan)
+    todo, done = [], []
+    for run in spec["runs"]:
+        rid = run["run_id"]
+        row, row_rulings, attempt = batch_row(rid, requests), rulings.get(rid), requests[rid]["attempt_id"]
+        history, pending, _ = led.state(row, row_rulings)
+        require(all(a["attempt_id"] != attempt for a in history["attempts"]),
+                "run %s: the attempt id is already in the history" % rid)
+        if pending is not None:
+            require(pending["attempt_id"] == attempt and pending["launch_entry"] == name,
+                    "run %s: a launch of another attempt or entry is pending" % rid)
+            todo.append((rid, row, attempt, row_rulings))
+        else:
+            last = led.last_transition(row, row_rulings)
+            require(last["event"] == "launch_withdrawn" and last["attempt_id"] == attempt
+                    and last["action_entry"] == name and last["action_record_sha256"] == action_record_sha256,
+                    "run %s: neither pending for this launch nor withdrawn by this recorded result" % rid)
+            done.append(rid)
+    withdrawn = []
+    for rid, row, attempt, row_rulings in todo:
+        led.launch_withdrawn_on_proof(row, attempt, name, action_record_sha256, proof, row_rulings)
+        withdrawn.append(rid)
+    return {"withdrawn": withdrawn, "already_done": done}
+
+
+# ------------------------------------------------------------------------------------------------ dependencies
+def dependencies(policy, plan):
+    action = plan["action"]
+    if action == "task-readback":
+        readback_target(policy, plan)
+        return
+    if action == "task-evidence-readback":
+        evidence_target(policy, plan)
+        return
+    if action != "task-launch":
+        return
+    payload = plan["payload"]
+    for link, label in ((payload["bundle"], "bundle"), (payload["plan_folder"], "plan folder")):
+        prior = policy.get(link["entry"], {})
+        require(prior.get("status") == "PASS" and prior.get("completed_action") == "upload"
+                and prior.get("remote_root") == link["root"] and prior.get("file_sha256") == file_shas(link["files"]),
+                "the launch needs the exact %s upload PASS" % label)
+    for item in payload["role_stores"].values():
+        role = policy.get(item["entry"], {})
+        store = role.get("role_store") or {}
+        evo = {"root": item["root"], "manifests": item["manifests"]}
+        require(role.get("status") == "PASS" and role.get("completed_action") == "aggregate"
+                and store.get("manifests") == item["manifests"]
+                and Path(store.get("root", "")).name == Path(item["root"]).name, "task needs an accepted role store")
+        require(evo["root"].startswith("/mnt/evo/thsxw/skillformer_obs_boundary_v1_data/"), "role store is not evo")
+    spec, requests, _ = task_config(plan)
+    link = payload["codec_task"]
+    producer = policy.get(link["entry"], {})
+    codec = next(iter(requests.values()))["codec"]
+    require(producer.get("status") == "PASS" and producer.get("completed_action") == "task"
+            and producer.get("stage") == "codec-1"
+            and producer.get("phase_plan_sha256") == spec["predecessor"]["codec_plan"]["sha256"]
+            and producer.get("request_sha256") == codec["producer_request_sha256"]
+            and producer.get("training_evidence_sha256") == {
+                "checkpoint.pt": codec["sha256"], "completion.json": codec["completion_sha256"],
+                "provenance.json": codec["provenance_sha256"]}, "the batch needs the recorded accepted codec-1")
+
+
+def readback_target(policy, plan):
+    target = readback_plan(plan)
+    payload = plan["payload"]
+    row = policy.get(target["entry"], {})
+    require(row.get("execution_forbidden") is True and row.get("attempts_started") == 1
+            and not any(value is True for key, value in row.items() if key.endswith("_authorized"))
+            and row.get("plan") == payload["target_plan"] and row.get("remote_root") == plan["remote_root"],
+            "readback target not the locked launch")
+    require(row.get("completed_action") == "task-launch" and row.get("remote_occupancy") in ACTIVE,
+            "stage-1 readback target does not have active occupancy")
+    marker = row.get("task_marker")
+    from a4_detached_process_v3 import selector
+    selector(marker)
+    require(marker.startswith(target["entry"] + ":1:"), "readback marker identity differs")
+    return target, marker
+
+
+def task_marker(policy, target):
+    """The locked launch marker of a batch (code review round 1 B2): C7 binds launch.json and state.json to it."""
+    from a4_detached_process_v3 import selector
+    marker = (policy.get(target["entry"]) or {}).get("task_marker")
+    selector(marker)
+    require(isinstance(marker, str) and marker.startswith(target["entry"] + ":1:"), "launch marker identity differs")
+    return marker
+
+
+def evidence_target(policy, plan):
+    """C7 precondition (design 3.3): occupancy released and the stage-1 readback registered with a COMPLETE terminal."""
+    target = readback_plan(plan)
+    payload = plan["payload"]
+    row = policy.get(target["entry"], {})
+    terminal = row.get("terminal_by_readback") or {}
+    require(row.get("completed_action") == "task-launch" and row.get("remote_occupancy") == "RELEASED"
+            and terminal.get("outcome") == "COMPLETE" and terminal.get("readback_entry") == payload["stage1_entry"]
+            and terminal.get("terminal_sha256") == payload["terminal_sha256"]
+            and (row.get("launch_result") or {}).get("launch_sha256") == payload["launch_sha256"],
+            "evidence readback needs the released batch with its registered COMPLETE stage-1 readback (same terminal "
+            "and launch SHAs)")
+    stage1 = policy.get(payload["stage1_entry"], {})
+    require(stage1.get("status") == "READBACK_PASS" and stage1.get("completed_action") == "task-readback"
+            and (stage1.get("readback_result") or {}).get("outcome") == "COMPLETE", "stage-1 readback not registered")
+    return target
+
+
+def check_readback_sequence(policy, plan, phase, record_root):
+    """init / open / runner of `<task>_r<i>` (as v24 §5.2) and `<task>_e<j>` (each after the previous one closed)."""
+    kind, (identity, index) = action_kind(plan)
+    names = identity["readbacks"] if kind == "task-readback" else identity["evidence"]
+    later = names[index:] if phase != "init" else names[index - 1:]
+    require(not any(name in policy for name in later), "a current or later readback entry exists")
+    if kind == "task-readback":
+        target = policy.get(identity["entry"], {})
+        require(target.get("completed_action") == "task-launch" and target.get("remote_occupancy") in ACTIVE
+                and target.get("plan") == plan["payload"]["target_plan"]
+                and isinstance(target.get("task_marker"), str)
+                and target["task_marker"].startswith(identity["entry"] + ":1:"), "readback target is not the active launch")
+    else:
+        evidence_target(policy, plan)
+    row = policy.get(names[index - 1], {})
+    if phase == "open":
+        require(row.get("status") == "LOCKED_NOT_STARTED" and row.get("attempts_started") == 0
+                and not (record_root / names[index - 1] / "ATTEMPT1").exists(), "open requires the readback locked")
+    if phase == "runner":
+        require(row.get("status") == "OPEN_ONCE" and row.get("attempts_started") == 1
+                and row.get("execution_forbidden") is False and row.get("active_action") == kind,
+                "runner requires the readback open once")
+    if index >= 2:
+        prev = policy.get(names[index - 2], {})
+        require(prev.get("execution_forbidden") is True and prev.get("active_action") is None
+                and prev.get("completed_action") == kind, "predecessor readback is not closed")
+        if kind == "task-readback":
+            outcome = (prev.get("readback_result") or {}).get("outcome")
+            require((prev.get("status") == "READBACK_PASS" and outcome in {"RUNNING_BY_READBACK", "UNRESOLVED"})
+                    or prev.get("status") == "READBACK_FAILED", "predecessor outcome is not eligible")
+
+
+# ------------------------------------------------------------------------------------------------ failure phase (as v24)
+SSH_ENDPOINT = SITE
+require(_site_transport.HOST == "thsxw@" + SSH_ENDPOINT, "241 site SSH endpoint differs from its transport")
+CONNECT_POSITIVE = re.compile(r"ssh: connect to host %s port 22: "
+                              r"(Connection timed out|Connection refused|No route to host|Network is unreachable)"
+                              % re.escape(SSH_ENDPOINT))
+CONNECT_CORROBORATING = re.compile(r"kex_exchange_identification: .+|Connection (closed|reset) by %s port 22"
+                                   % re.escape(SSH_ENDPOINT))
+BANNER = "Connection timed out during banner exchange"
+
+
+def failure_phase(ssh_exit, stdout_bytes, stderr_raw, helper_errors):
+    """transport_connect, transport_timeout or other, from the raw facts (common v24, unchanged)."""
+    lines = [line.strip() for line in stderr_raw.decode("utf-8", "replace").splitlines() if line.strip()]
+    positive = [line for line in lines if CONNECT_POSITIVE.fullmatch(line) or line == BANNER]
+    if (ssh_exit == 255 and stdout_bytes == 0 and helper_errors == [] and positive
+            and all(line in positive or CONNECT_CORROBORATING.fullmatch(line) for line in lines)):
+        return "transport_connect"
+    if helper_errors == ["process timeout; no retry"] and stdout_bytes == 0 and len(stderr_raw) == 0:
+        return "transport_timeout"
+    return "other"
+
+
+# ------------------------------------------------------------------------------------------------ probe, review, approval
+PROBE_MAX_AGE_SECONDS = 1800
+VERDICT_LINE = re.compile(r"^[\s*_`#>\-]*verdict[\s*_`]*[:：]", re.IGNORECASE)
+REVIEWED_REQUEST_LINE = re.compile(r"REVIEWED_REQUEST_SHA256: ([0-9a-f]{64})")
+APPROVAL_MARKER = "\n\n批准方式："
+LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
+def vpn_label_ok(label):
+    return isinstance(label, str) and LABEL.fullmatch(label) is not None
+
+
+def check_probe_evidence(probe, entry, at):
+    """The registered, inspected (CLEAR), fresh, single-use probe the executor used (as common v24)."""
+    import readonly_server_probe_v2 as probe_tool
+    exact(probe, {"record", "stdout", "inspection", "used_by"}, "probe evidence")
+    folder = Path(probe["record"]["path"]).parent
+    require(all(Path(probe[k]["path"]).parent == folder for k in probe), "probe evidence spans folders")
+    record = json.loads(read_pin(probe["record"]))
+    stdout = read_pin(probe["stdout"])
+    inspection = json.loads(read_pin(probe["inspection"]))
+    used = json.loads(read_pin(probe["used_by"]))
+    label = folder.name
+    require(record.get("label") == label and record.get("outcome") == "COMPLETED" and record.get("exit_code") == 0
+            and record.get("read_only") is True and record.get("connections") == 1 and record.get("retry") is False
+            and record.get("argv") == [str(x) for x in probe_tool.transport.ssh_argv(probe_tool.REMOTE)]
+            and record.get("stdout_sha256") == digest(stdout), "probe record is not the exact completed probe")
+    age = (at - instant(record["finished_at_utc"])).total_seconds()
+    require(0 <= age <= PROBE_MAX_AGE_SECONDS, "probe is stale")
+    require(inspection.get("probe_label") == label and inspection.get("stdout_sha256") == record["stdout_sha256"]
+            and inspection.get("verdict") == "CLEAR" and str(inspection.get("inspected_by", "")).strip(),
+            "probe inspection missing, not CLEAR, or for other bytes")
+    require(used.get("entry") == entry, "probe is claimed by another action (single use)")
+    return stdout.decode("utf-8", "strict")
+
+
+def review_passes(raw):
+    lines = raw.decode("utf-8", "strict").splitlines()
+    filled = [line.strip() for line in lines if line.strip()]
+    verdicts = [line for line in lines if VERDICT_LINE.match(line)]
+    return bool(filled) and filled[0].strip("*").strip() == "VERDICT: PASS" and len(verdicts) == 1
+
+
+def reviewed_request(raw):
+    found = [m.group(1) for m in (REVIEWED_REQUEST_LINE.fullmatch(line.strip().strip("`*").strip())
+                                  for line in raw.decode("utf-8", "strict").splitlines()) if m]
+    require(len(found) == 1, "the review response does not name exactly one reviewed request record")
+    return found[0]
+
+
+def approval_body(text):
+    require(text.count(APPROVAL_MARKER) == 1, "the approval request must hold exactly one reply instruction")
+    return text.split(APPROVAL_MARKER)[0]
+
+
+def approval_token(body):
+    return "批准 " + digest(body.encode("utf-8"))[:12]
+
+
+def required_scopes(plan):
+    kind = plan["action"]
+    if kind == "task-launch":
+        spec, _, _ = task_config(plan)
+        return (SIGNAL_SCOPE, UNKNOWN_SCOPE, PROC_SCOPE, storage_scope(plan["limits"]["output_bytes"], len(spec["runs"])))
+    if kind == "task-readback":
+        return (PROC_SCOPE, UNKNOWN_SCOPE, STEP2_EVIDENCE_SCOPE)
+    if kind == "task-evidence-readback":
+        return (C7_SCOPE,)
+    return ()
+
+
+def check_user_approval(record, plan, plan_sha, *, at=None):
+    """One server action per user approval (design 3.4): the plan SHA, the reply equal to the token of the exact
+    request body, the review response and its request record pinned and named in that body, a strict PASS covering
+    the plan, the required scopes, request and reply times."""
+    exact(record, {"schema", "entry", "action", "plan_sha256", "request_verbatim", "user_reply_verbatim",
+                   "requested_at_utc", "replied_at_utc", "review_response", "review_request", "reviewer"},
+          "step-2 user approval")
+    require(record["schema"] == USER_APPROVAL_SCHEMA and record["entry"] == plan["entry"]
+            and record["action"] == plan["action"] and record["plan_sha256"] == plan_sha, "the approval names another plan")
+    text = record["request_verbatim"]
+    body = approval_body(text)
+    token = approval_token(body)
+    review_raw = read_pin(record["review_response"])
+    request_raw = read_pin(record["review_request"])
+    require(plan_sha in body and record["review_response"]["sha256"] in body and record["review_request"]["sha256"] in body
+            and token in text.split(APPROVAL_MARKER)[1], "the approval request body does not name the plan and review")
+    for scope in required_scopes(plan):
+        require(scope in body, "the approval request lacks a required scope")
+    reply = record["user_reply_verbatim"].strip().rstrip("。.!！ ")
+    require(reply == token, "the reply is not the affirmative token %r" % token)
+    asked, replied = instant(record["requested_at_utc"]), instant(record["replied_at_utc"])
+    require(asked < replied <= (at or now()), "request and reply times differ")
+    require(review_passes(review_raw), "per-action review is not a strict PASS")
+    require(reviewed_request(review_raw) == record["review_request"]["sha256"],
+            "the review response names another request record than the one this approval pins")
+    require(plan_sha in json.loads(request_raw)["files"].values(), "the review does not cover the plan")
+    require(isinstance(record["reviewer"], str) and record["reviewer"].strip(), "reviewer identity missing")
+    return record
+
+
+def validate_approval(approval, plan, plan_sha, request_sha, *, at_open, policy=None, record_root=None):
+    """v24's approval checks with the single-action user approval; coexistence relaxed (2026-11-13): the probe is the
+    registered fresh CLEAR single-use probe; other users' processes are recorded, never blocking."""
+    exact(approval, {"schema", "contract_id", "attempt_number", "entry", "action", "plan_sha256",
+                     "request_document_sha256", "review_status", "review_response", "user_approval_verbatim",
+                     "vpn_connected_user_confirmed", "vpn_evidence", "local_awake_user_confirmed", "expires_at",
+                     "server_expires_at", "clock_measurement", "user_approval", "probe"}, "step-2 approval")
+    require(approval["schema"] == APPROVAL_SCHEMA and approval["contract_id"] == CONTRACT
+            and approval["attempt_number"] == 1 and approval["entry"] == plan["entry"]
+            and approval["action"] == plan["action"] and approval["plan_sha256"] == plan_sha
+            and approval["request_document_sha256"] == request_sha and approval["review_status"] == "PASS",
+            "step-2 approval identity/review differs")
+    record = check_user_approval(json_pin(approval["user_approval"]), plan, plan_sha)
+    require(approval["user_approval_verbatim"] == record["user_reply_verbatim"], "approval reply differs from the record")
+    require(read_pin(approval["review_response"]) == read_pin(record["review_response"]), "review pin differs")
+    require(approval["vpn_connected_user_confirmed"] is True and approval["local_awake_user_confirmed"] is True,
+            "VPN / wake confirmations differ")
+    when = now()
+    vpn = json_pin(approval["vpn_evidence"])
+    require(vpn["argv"] == ["rasdial"] and vpn["exit_code"] == 0 and vpn["method_sha256"] == sha(VPN_METHOD) == VPN_METHOD_SHA
+            and vpn["require_escalated"] is True and re.search(r"(?m)^\s*NEWSLAB442\s*$", vpn["stdout"]) is not None
+            and 0 <= (when - instant(vpn["observed_at_utc"])).total_seconds() <= (180 if at_open else 900),
+            "no-argument rasdial evidence is missing or stale")
+    check_probe_evidence(approval["probe"], plan["entry"], when)
+    clock = json_pin(approval["clock_measurement"], canonical_required=False)
+    require(clock["schema"] == "skillformer_server_clock_offset_measurement_v1" and clock["contract_id"] == CONTRACT
+            and 0 <= clock["round_trip_seconds"] <= 10 and type(clock["server_clock_offset_seconds"]) is int
+            and abs(clock["server_clock_offset_seconds"]) <= 3600
+            and 0 <= (when - instant(clock["local_before_utc"])).total_seconds() <= 6 * 3600,
+            "clock is stale or invalid (each invocation takes its own measurement)")
+    expiry, server = instant(approval["expires_at"]), instant(approval["server_expires_at"])
+    require(abs((server - expiry).total_seconds() - clock["server_clock_offset_seconds"]) <= 1,
+            "expiry clock conversion differs")
+    margin = math.ceil(clock["round_trip_seconds"]) + 330
+    require((expiry - when).total_seconds() > action_seconds(plan) + margin, "approval expired or window insufficient")
+    require(expiry <= instant(record["replied_at_utc"]) + timedelta(days=7), "user approval older than 7 days")
+    cutoff = server - timedelta(seconds=margin)
+    if plan["action"] == "task-launch":
+        _, _, auths = task_config(plan)
+        for auth in auths.values():
+            require(cutoff >= instant(auth["expires_at"])
+                    > server - (expiry - when) + timedelta(seconds=action_seconds(plan)),
+                    "projected run authorization expiry is outside the server authorization window")
+    return cutoff
+
+
+# ----------------------------------------------------------- the target's own process tree (as common v24)
+HEX64 = r"[0-9a-f]{64}"
+NUM = r"[0-9eE.+-]+"
+
+
+def target_tree(rows, identity, spec_sha, launch_sha=None):
+    """PIDs of the authorized target's own processes, identified by their exact reviewed command lines and their
+    parent/session chain: watchdog -> supervise -> stage batch -> run-one -> multiprocessing helpers. A mere mention
+    of the task root identifies nothing (an indicator, never a substitute for these marker-chain checks)."""
+    py = re.escape(WORK + "/env/sf_server_cu128/bin/python")
+    b, r = re.escape(identity["bundle_root"]), re.escape(identity["task_root"])
+    launch = re.escape(launch_sha) if launch_sha else HEX64
+    spec = re.escape(spec_sha)
+    forms = {
+        "watchdog": re.compile(r"%s -I -B %s/a4_detached_supervisor_v17i\.py watchdog %s %s" % (py, b, r, launch)),
+        "supervise": re.compile(r"%s -I -B %s/a4_detached_supervisor_v17i\.py supervise %s %s \d+" % (py, b, r, launch)),
+        "batch": re.compile(r"%s -I -B %s/a4_remote_stage_v20\.py batch --spec %s/task_spec\.json --spec-sha256 %s "
+                            r"--supervised-deadline %s --supervised-deadline-utc \S+" % (py, b, r, spec, NUM)),
+        "run-one": re.compile(r"%s -I -B %s/a4_remote_stage_v20\.py run-one --spec %s/task_spec\.json --spec-sha256 %s "
+                              r"--index \d+ --admission [1-5] --admitted-monotonic %s --supervised-deadline-monotonic %s "
+                              r"--auth-deadline-monotonic %s --auth-expires-at \S+ --run-seconds %s"
+                              % (py, b, r, spec, NUM, NUM, NUM, NUM)),
+        "helper": re.compile(r"%s -B -I -c from multiprocessing\.(?:spawn import spawn_main; spawn_main\(tracker_fd=\d+, "
+                             r"pipe_handle=\d+\) --multiprocessing-fork|resource_tracker import main;main\(\d+\))" % py)}
+    parent_kind = {"supervise": "watchdog", "batch": "supervise", "run-one": "batch", "helper": "run-one"}
+    kinds = {}
+    for row in rows:
+        for kind, pattern in forms.items():
+            if pattern.fullmatch(row["args"]):
+                kinds[row["pid"]] = kind
+    leaders = [row for row in rows if kinds.get(row["pid"]) == "watchdog" and row["sid"] == row["pid"]]
+    if len(leaders) != 1:
+        return set()
+    session = leaders[0]["pid"]
+    tree, grown = {session}, True
+    while grown:
+        more = {row["pid"] for row in rows if row["pid"] not in tree and row["ppid"] in tree and row["sid"] == session
+                and kinds.get(row["pid"]) in parent_kind and kinds.get(row["ppid"]) == parent_kind[kinds[row["pid"]]]}
+        grown = bool(more)
+        tree |= more
+    return tree
+
+
+===== FILE prepare_step2_v2c.py (sha256 c8f59fa1c814a8d4eb5262e72436cb9814acd28307c5d0e1c22daf5fcab5ee7f) =====
+# -*- coding: utf-8 -*-
+"""prepare_step2_v2c (package 2e, 2026-11-16; PACKAGE2E_RUNCAP_DESIGN_V2.md section 3.1, design PASS CODEX_REVIEW_ATTEMPT40).
+Derived from the frozen prepare_step2_v2 (d3e54030...) by P2E_BUILD_PARTS/derive_prepare_v2c.py. Changes (amendment
+v6.3 V2, 092461d7..., confirmed by the user 2026-11-16):
+- config key `v63`: null or the pin {path, sha256} of the confirmed amendment v6.3 V2 text;
+- the cap rule (both directions), run in build for live generation and frozen regeneration alike:
+  - E-det segment: every row at EDET_UPDATES (960), limits.seconds <= 21,600, v63 null;
+  - non-E-det segment, every row at U_LENGTH = 38,400: limits.seconds exactly 36,000, v63 pinned to the confirmed text;
+  - non-E-det segment at another registered U: limits.seconds <= 21,600, v63 null;
+  - mixed update counts in one batch: refused;
+- the command line sets up the verified closure path.
+Nothing else changes.
+
+Predecessor text follows.
+
+Deterministic generator of a batch-E batch (package 2b; PACKAGE2B_DESIGN_ADDENDUM_V3.md sections 3-7, design PASS
+CODEX_REVIEW_ATTEMPT20; carry-forward P2B_DESIGN_CARRY_FORWARD_V1). Successor of prepare_step2_v1 (frozen; it keeps the
+pre-U calibration batch). Docstring fix carried from P2A_CARRY_FORWARD_V1 item 2: the continuation cover holds each
+history's SHA only, no ledger version.
+
+What it generates (never edited by hand; the user approves the generated set, compared byte for byte):
+- per batch row: the training request and the policy authorization for entry v3 (formal_eng_coverage_run_v3 on boundary
+  v17's common_gate), attempt id s2_k<k>_<run_id>;
+- the stage v20 batch spec (skillformer_stage2_batch_v3, purpose engineering_coverage_E);
+- task files written flat by the launch: task_spec.json, request_/policy_<run>.json, continuation.json (when a row has
+  an attempt), q_lock.json (lock-gated segments), joint_identity_decision.json (when a joint row is in the batch);
+- task/gates.json: the gate results this batch rests on (registered lock SHA, Q1c gate, E-det triple state), pinned in
+  the launch payload, so validation re-runs from the frozen snapshot and never from the live ledger (2a code review
+  round 1 B3);
+- plan/: e_plan.json and the three U source files under their plan-folder names (the plan folder upload's content);
+- PREPARE_MANIFEST.json: every generated file's SHA-256, the config SHA, this tool's SHA.
+The E plan itself comes from make_e_plan_v1 (plan folder <work_root>/a4_s2e_plan/: e_plan.json and the three U source
+files at the server paths the plan pins).
+
+Rules enforced here (code, not approval text):
+- one segment per batch, rows of that segment in DD5 D6 order (e_roster_v2.check_d6_order), each row launchable
+  (attempt_ledger_v2: no pending launch, requeue-eligible), k = attempts + 1; a row with an attempt goes into the
+  continuation record with its current history and rulings;
+- parallelism (user decision 2026-11-14): Q1 and Q1c at max_parallel 1; the E-det pair {edet_pair_a, edet_pair_b} at 2
+  with edet_pair_parallel_authorized, the E-det solo alone at 1; Q2 at 1, or 2 only with a COMPLETE_VALID triple state
+  of release 2 (edet_triple_state_v1.admits_q2), pinned as e_two_lane_triple_state_sha256;
+- E-det and Q2 need the plan's registered Q lock (q_lock_registry_v1), verified now with lock_q_grid_v3.verify_lock from
+  the ledger's Q1 histories, and it must unlock the segment; E-det must be the locked path's segment;
+- E-det pair continuation only when both pair members never trained (carry-forward item 1); a pair member that trained
+  without completing makes the triple INCOMPLETE (decision 13), so no pair batch is generated;
+- Q2 needs the Q1c stage-2 gate (every Q1c row ACCEPTED_PASS, or a pinned q1c_stop_proceed user record bound to its
+  current history) and the E-det triple state COMPLETE_VALID (recomputed here from the ledger and the E-det evidence
+  through edet_report_v3); release 1 never permits progression by itself;
+- joint rows need a pinned joint identity decision (the entry gate checks it again on the server).
+usage: python -I -B prepare_step2_v2.py <config.json> <out folder (must not exist)>
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+CONFIG_SCHEMA = "skillformer_step2e_prepare_config_v1"
+MANIFEST_SCHEMA = "skillformer_step2e_prepare_manifest_v1"
+COVER_SCHEMA = "skillformer_step2_continuation_cover_v1"
+GATES_SCHEMA = "skillformer_step2e_gates_v1"
+Q1C_RECORD_SCHEMA = "skillformer_user_decision_v1"
+Q1C_RECORD_KEYS = frozenset({"schema", "matter", "e_plan_sha256", "run_id", "history_sha256", "decision",
+                             "user_words_verbatim", "decided_at_utc"})
+CONFIG_KEYS = frozenset({"schema", "template", "work_root", "entry", "limits", "expires_at", "poll_seconds",
+                         "max_admissions", "max_parallel", "plan", "u_local", "segment", "rows", "ledger_root",
+                         "rulings", "joint_decision", "edet_inputs", "q1c_proceed", "v63"})  # v2c
+TEMPLATE_KEYS = frozenset({"request", "policy", "task"})
+LIMIT_KEYS = frozenset({"seconds", "output_bytes", "gpu_memory_cap_mib"})
+ENTRY_RE = re.compile(r"a4_s2e_[0-9a-f]{8}_b[1-9][0-9]{0,2}")
+DIAG_REQUEST_KEYS = ("diagnostic", "diagnostic_observation", "calibration_code_sha256", "calibration_stage",
+                     "a4_designated", "a4_plan_phase", "a4_plan_sha256", "updates_are_provisional")
+DIAG_TRAINING_KEYS = ("diagnostic_observation", "diagnostic_variant")
+DIAG_POLICY_KEYS = ("calibration_tool_sha256",)
+PURPOSE = "engineering_coverage_E"
+PLAN_DIR = "a4_s2e_plan"
+V63_EXCERPT_SHA256 = "092461d79bdca9bed85d44cc26a9422186fd16365e3191d1d9ffab27abf2099f"  # v2c: amendment v6.3 V2
+V63_SECONDS = 36000  # v2c: T_E (amendment v6.3 section 2 item 2)
+U_LENGTH = 38400  # v2c: the confirmed U (2026-11-16); v6.3 applies to rows that train exactly this many updates
+GENERAL_SECONDS_MAX = 6 * 3600  # v2c: the user's general per-run cap (common v26 RUN_SECONDS_MAX), unchanged
+STAGE1_SEGMENTS = ("Q1", "Q1c")
+Q2_SEGMENTS = ("Q2a", "Q2b")
+
+
+class PrepareError(ValueError):
+    """A refused input: nothing is written."""
+
+
+def require(ok, message):
+    if not ok:
+        raise PrepareError(message)
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def modules():
+    """The reviewed closure (imports deferred so the module can be compiled anywhere)."""
+    import a4_remote_stage_v20 as stage
+    import attempt_ledger_v2 as ledger
+    import e_attempt_schema_v2 as sch
+    import e_roster_v2 as roster
+    import edet_report_v3 as edet_report
+    import edet_triple_state_v1 as triple
+    import eng_gates_v3 as gates
+    import formal_eng_coverage_run_v3 as entry
+    import formal_training_boundary_v17 as boundary
+    import lock_q_grid_v3 as qlock
+    import q_lock_registry_v1 as registry
+    from formal_data_boundary_v3 import canonical
+    from u_approval_check_v2 import check_u_approval
+    return {"stage": stage, "ledger": ledger, "sch": sch, "roster": roster, "edet_report": edet_report,
+            "triple": triple, "gates": gates, "entry": entry, "boundary": boundary, "qlock": qlock,
+            "registry": registry, "canonical": canonical, "check_u_approval": check_u_approval}
+
+
+def _read_pinned(item, label):
+    require(isinstance(item, dict) and set(item) == {"path", "sha256"}, label + ": pin fields differ")
+    raw = Path(item["path"]).read_bytes()
+    require(sha(raw) == item["sha256"], label + ": file differs from its pin")
+    return raw
+
+
+def _json(raw, label):
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        raise PrepareError(label + " is not JSON: %s" % exc) from exc
+    require(isinstance(value, dict), label + " is not an object")
+    return value
+
+
+def _rebase(path, old_root, new_root):
+    require(isinstance(path, str) and path.startswith(old_root + "/"), "template path outside its bundle: " + path)
+    return new_root + "/" + path[len(old_root) + 1:]
+
+
+def check_config(config, roster):
+    require(isinstance(config, dict) and set(config) == CONFIG_KEYS and config["schema"] == CONFIG_SCHEMA,
+            "config keys or schema differ")
+    require(isinstance(config["template"], dict) and set(config["template"]) == TEMPLATE_KEYS, "template pins differ")
+    work = config["work_root"]
+    require(isinstance(work, str) and work.startswith("/") and not work.endswith("/") and ".." not in work,
+            "work_root must be an absolute server path")
+    require(isinstance(config["entry"], str) and ENTRY_RE.fullmatch(config["entry"]) is not None,
+            "entry must be a4_s2e_<plan8>_b<n>")
+    limits = config["limits"]
+    require(isinstance(limits, dict) and set(limits) == LIMIT_KEYS and all(type(v) is int and v > 0
+            for v in limits.values()) and 256 <= limits["gpu_memory_cap_mib"] <= 32768, "limits malformed")
+    require(type(config["poll_seconds"]) is int and 30 <= config["poll_seconds"] <= 600
+            and type(config["max_admissions"]) is int and 1 <= config["max_admissions"] <= 5,
+            "scheduler controls malformed")
+    require(type(config["max_parallel"]) is int and config["max_parallel"] in (1, 2), "max_parallel is 1 or 2")
+    require(isinstance(config["expires_at"], str) and re.fullmatch(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", config["expires_at"]) is not None, "expires_at must be UTC +00:00")
+    require(config["segment"] in roster.SEGMENTS["Q"], "segment is not a Q segment")
+    rows = config["rows"]
+    require(isinstance(rows, list) and rows and len(set(rows)) == len(rows)
+            and all(isinstance(r, str) for r in rows), "rows must be distinct run ids")
+    require(config["rulings"] is None or isinstance(config["rulings"], dict), "rulings malformed")
+    require(isinstance(config["q1c_proceed"], list), "q1c_proceed is a list of pins")
+    require(config["v63"] is None or (isinstance(config["v63"], dict) and set(config["v63"]) == {"path", "sha256"}),
+            "v63 pin differs")  # v2c
+
+
+def cap_rule(config, segment, batch_rows, roster):
+    """v2c (amendment v6.3, both directions; design V2 section 3.1). Returns the rule branch applied."""
+    seconds = config["limits"]["seconds"]
+    updates = {row["updates"] for row in batch_rows}
+    require(len(updates) == 1, "a batch mixes update counts")
+    (count,) = updates
+    if segment in roster.EDET_SEGMENTS:
+        require(count == roster.EDET_UPDATES and seconds <= GENERAL_SECONDS_MAX and config["v63"] is None,
+                "an E-det batch keeps at most 21,600 s and carries no v63 pin")
+        return "EDET"
+    if count == U_LENGTH:
+        require(seconds == V63_SECONDS and config["v63"] is not None,
+                "a 38,400-update batch-E batch runs at exactly 36,000 s with the confirmed v6.3 text pinned")
+        require(sha(_read_pinned(config["v63"], "amendment v6.3")) == V63_EXCERPT_SHA256,
+                "the v63 pin is not the confirmed amendment v6.3 V2 text")
+        return "V63"
+    require(seconds <= GENERAL_SECONDS_MAX and config["v63"] is None,
+            "a batch outside amendment v6.3 keeps at most 21,600 s and carries no v63 pin")
+    return "GENERAL"
+
+
+def _approval(config, plan, m):
+    u_local = config["u_local"]
+    require(isinstance(u_local, dict) and set(u_local) == set(plan["u_sources"]), "u_local names differ")
+    raws = {}
+    for name, item in u_local.items():
+        require(isinstance(item, dict) and item.get("sha256") == plan["u_sources"][name]["sha256"],
+                "local %s is not the plan's pin" % name)
+        raws[name] = _read_pinned(item, name)
+    return m["check_u_approval"](raws["compute_u"], raws["confirmation"], plan["branch"], plan["U"],
+                                 raws["amendment_excerpt"]), raws
+
+
+def _segment_histories(m, root, plan, plan_sha, segment, rulings):
+    led = m["ledger"].Ledger(root, m["roster"].PLAN_SCHEMA_E, plan_sha, segment, plan["attention"])
+    out, pending = {}, {}
+    for row in plan["segments"][segment]["rows"]:
+        history, launch, _ = led.state(row, rulings.get(row["run_id"]))
+        out[row["run_id"]] = history
+        if launch is not None:
+            pending[row["run_id"]] = launch["attempt_id"]
+    return out, pending
+
+
+def _q1c_gate(m, plan_raw, plan_sha, approval, root, plan, rulings, proceed_pins):
+    """Every Q1c row ACCEPTED_PASS, or a pinned proceed record bound to its current history. Returns the gate record."""
+    gates, sch, canonical = m["gates"], m["sch"], m["canonical"]
+    histories, pending = _segment_histories(m, root, plan, plan_sha, "Q1c", rulings)
+    result = gates.classify_segment(plan_raw, plan_sha, approval, "Q1c", histories,
+                                    {k: v for k, v in rulings.items() if k in histories} or None)
+    records = {}
+    for item in proceed_pins:
+        raw = _read_pinned(item, "q1c proceed record")
+        record = sch.strict_loads(raw)
+        require(isinstance(record, dict) and set(record) == Q1C_RECORD_KEYS and record["schema"] == Q1C_RECORD_SCHEMA
+                and record["matter"] == "q1c_stop_proceed" and record["decision"] == "PROCEED_TO_STAGE2"
+                and record["e_plan_sha256"] == plan_sha and isinstance(record["user_words_verbatim"], str)
+                and record["user_words_verbatim"].strip() and isinstance(record["decided_at_utc"], str),
+                "a q1c proceed record is malformed")
+        require(record["run_id"] not in records, "two proceed records for one Q1c row")
+        records[record["run_id"]] = (record, sha(raw))
+    rows = {}
+    for rid, out in sorted(result["runs"].items()):
+        hist_sha = sha(canonical(histories[rid]))
+        if out["closeout"] == "PASS" and rid not in pending:
+            rows[rid] = {"class": out["class"], "history_sha256": hist_sha, "proceed_record_sha256": None}
+            continue
+        require(rid in records, "Q1c row %s is %s: stage 2 needs its closeout or a pinned proceed record"
+                % (rid, out["class"]))
+        record, record_sha = records[rid]
+        require(record["history_sha256"] == hist_sha, "the proceed record for %s names another history" % rid)
+        rows[rid] = {"class": out["class"], "history_sha256": hist_sha, "proceed_record_sha256": record_sha}
+    require(set(records) <= set(rows) and all(rows[r]["proceed_record_sha256"] for r in records),
+            "a proceed record names a passing row or a row outside Q1c")
+    return {"rows": rows}
+
+
+def _lock(m, plan_raw, plan_sha, approval, root, plan, rulings, segment):
+    registered = m["registry"].registered(root, plan_sha)
+    require(registered is not None, "no Q lock is registered for this plan")
+    lock_raw, lock_sha, ruling_raw = registered
+    q1, pending = _segment_histories(m, root, plan, plan_sha, "Q1", rulings)
+    require(not pending, "a Q1 row has a pending launch")
+    q1_rulings = {k: v for k, v in rulings.items() if k in q1} or None
+    record = m["qlock"].verify_lock(plan_raw, plan_sha, approval, lock_raw, q1, q1_rulings, ruling_raw)
+    m["qlock"].admits(record, plan, segment) if segment in Q2_SEGMENTS else None
+    return lock_raw, lock_sha, record
+
+
+def _edet_report(m, plan_raw, plan_sha, inputs):
+    require(isinstance(inputs, dict) and set(inputs) == {"batches", "runs", "preregistration_sha256"},
+            "edet_inputs fields differ")
+    batches = []
+    for item in inputs["batches"]:
+        require(isinstance(item, dict) and set(item) == {"spec", "result"}, "edet batch pins differ")
+        batches.append({"spec_raw": _read_pinned(item["spec"], "edet spec"), "spec_sha256": item["spec"]["sha256"],
+                        "result_raw": _read_pinned(item["result"], "edet result"),
+                        "result_sha256": item["result"]["sha256"]})
+    runs = {}
+    for rid, item in inputs["runs"].items():
+        require(isinstance(item, dict) and set(item) == {"request", "completion", "returned"}, "edet run pins differ")
+        runs[rid] = {"request_raw": _read_pinned(item["request"], "edet request"),
+                     "completion_raw": _read_pinned(item["completion"], "edet completion"),
+                     "returned": {path: _read_pinned(pin, "edet returned " + path)
+                                  for path, pin in item["returned"].items()}}
+    return m["edet_report"].determinism_report(plan_raw, plan_sha, batches, runs,
+                                               preregistration_sha256=inputs["preregistration_sha256"])
+
+
+def compute_gates(config, m, plan_raw, plan, plan_sha, approval):
+    """The live gate results for this batch (read from the ledger, the registry and the pinned evidence)."""
+    roster, canonical = m["roster"], m["canonical"]
+    segment, root = config["segment"], config["ledger_root"]
+    rulings = config["rulings"] or {}
+    gates_record = {"schema": GATES_SCHEMA, "e_plan_sha256": plan_sha, "segment": segment, "lock_sha256": None,
+                    "q1c_gate": None, "triple_state": None, "triple_state_sha256": None}
+    lock_raw = None
+    if segment in STAGE1_SEGMENTS:
+        return gates_record, None
+    lock_raw, lock_sha, lock = _lock(m, plan_raw, plan_sha, approval, root, plan, rulings, segment)
+    gates_record["lock_sha256"] = lock_sha
+    if segment in roster.EDET_SEGMENTS:
+        require(m["triple"].EDET_FOR_LOCK[lock["decision"]] == segment, "the E-det segment is not on the locked path")
+        return gates_record, lock_raw
+    gates_record["q1c_gate"] = _q1c_gate(m, plan_raw, plan_sha, approval, root, plan, rulings, config["q1c_proceed"])
+    edet_segment = m["triple"].EDET_FOR_LOCK[lock["decision"]]
+    histories, pending = _segment_histories(m, root, plan, plan_sha, edet_segment, rulings)
+    require(not pending, "an E-det row has a pending launch")
+    report = None if config["edet_inputs"] is None else _edet_report(m, plan_raw, plan_sha, config["edet_inputs"])
+    state_raw, state = m["triple"].triple_state(plan_raw, plan_sha, approval, lock_raw, histories,
+                                                {k: v for k, v in rulings.items() if k in histories} or None, report)
+    m["triple"].admits_q2(state, plan_sha, lock_sha, config["max_parallel"])
+    gates_record["triple_state"] = state
+    gates_record["triple_state_sha256"] = sha(state_raw)
+    return gates_record, lock_raw
+
+
+def build(config, frozen=None):
+    """{relative name: bytes} of every generated file. `frozen` = {histories, rulings, gates, lock} from the pinned
+    outputs (validation path): then neither the ledger nor the registry is read."""
+    m = modules()
+    stage, sch, roster, entry, boundary, canonical = (m["stage"], m["sch"], m["roster"], m["entry"], m["boundary"],
+                                                      m["canonical"])
+    check_config(config, roster)
+    plan_raw = _read_pinned(config["plan"], "E plan")
+    plan = sch.strict_loads(plan_raw)
+    require(canonical(plan) == plan_raw and plan.get("schema") == roster.PLAN_SCHEMA_E and plan.get("branch") == "Q",
+            "not a canonical v3 Q plan")
+    plan_sha = sha(plan_raw)
+    approval, u_raws = _approval(config, plan, m)
+    index = roster.check_plan_roster(plan, approval)
+    work, name = config["work_root"], config["entry"]
+    require(name.startswith("a4_s2e_%s_" % plan_sha[:8]), "entry must carry the plan's first 8 hex: " + plan_sha[:8])
+    plan_dir = work + "/" + PLAN_DIR
+    require(plan["u_sources"]["compute_u"]["path"].startswith(plan_dir + "/")
+            and all(item["path"].startswith(plan_dir + "/") for item in plan["u_sources"].values()),
+            "the plan's U sources are not in the plan folder")
+    segment = config["segment"]
+    seg_rows = {row["run_id"]: row for row in plan["segments"][segment]["rows"]}
+    require(set(config["rows"]) <= set(seg_rows), "a batch row is not a row of the segment")
+    batch_rows = [seg_rows[rid] for rid in config["rows"]]
+    roster.check_d6_order(batch_rows)
+    cap_rule(config, segment, batch_rows, roster)  # v2c
+    roles = [row["role"] for row in batch_rows]
+    mp = config["max_parallel"]
+    if segment in STAGE1_SEGMENTS:
+        require(mp == 1, "Q1 and Q1c are serial (user decision 2026-11-14)")
+    elif segment in roster.EDET_SEGMENTS:
+        kind = roster.check_edet_batch(roles, mp, pair_parallel_authorized=(mp == 2))
+    else:
+        require(not any(role in roster.EDET_ROLES for role in roles), "E-det roles outside an E-det batch")
+    rulings_all = config["rulings"] or {}
+    require(set(rulings_all) <= set(index), "rulings name a run outside the plan")
+
+    if frozen is None:
+        gates_record, lock_raw = compute_gates(config, m, plan_raw, plan, plan_sha, approval)
+        led = m["ledger"].Ledger(config["ledger_root"], roster.PLAN_SCHEMA_E, plan_sha, segment, plan["attention"],
+                                 gates_record["lock_sha256"] if segment in roster.SEGMENT_LOCK else None)
+    else:
+        require(isinstance(frozen, dict) and set(frozen) == {"histories", "rulings", "gates", "lock"},
+                "the frozen snapshot fields differ")
+        gates_record, lock_raw = frozen["gates"], frozen["lock"]
+        require(isinstance(gates_record, dict) and gates_record.get("schema") == GATES_SCHEMA
+                and gates_record.get("e_plan_sha256") == plan_sha and gates_record.get("segment") == segment,
+                "the frozen gates record differs")
+        require((lock_raw is None) == (gates_record["lock_sha256"] is None)
+                and (lock_raw is None or sha(lock_raw) == gates_record["lock_sha256"]), "the frozen lock differs")
+        if segment in Q2_SEGMENTS:
+            m["triple"].admits_q2(gates_record["triple_state"], plan_sha, gates_record["lock_sha256"], mp)
+    lock_sha = gates_record["lock_sha256"]
+    attempts_k, cont_histories, cont_rulings, cover_rows = {}, {}, {}, {}
+    for row in batch_rows:
+        rid = row["run_id"]
+        row_rulings = rulings_all.get(rid)
+        identity = sch.history_identity(roster.PLAN_SCHEMA_E, plan_sha, segment, row, plan["attention"])
+        if frozen is None:
+            history, pending, _ = led.state(row, row_rulings)
+            require(pending is None and led.launchable(row, row_rulings), "row %s is not launchable" % rid)
+        else:
+            history = frozen["histories"].get(rid) or sch.make_history(identity, [])
+        require(m["gates"].requeue_eligible(history, identity, row_rulings) is True,
+                "row %s is not requeue-eligible (a decided row is never re-admitted)" % rid)
+        attempts_k[rid] = len(history["attempts"]) + 1
+        if history["attempts"]:
+            cont_histories[rid] = m["gates"].validate_history(history, identity, row_rulings)
+            cover_rows[rid] = {"history_sha256": sha(canonical(cont_histories[rid]))}
+            if row_rulings:
+                cont_rulings[rid] = row_rulings
+    if segment in roster.EDET_SEGMENTS and kind == "pair":
+        for row in batch_rows:  # carry-forward item 1: whole-pair requeue only when neither member ever trained
+            history = cont_histories.get(row["run_id"])
+            require(history is None or m["triple"]._never_trained(history),
+                    "pair member %s trained before: the triple is INCOMPLETE (decision 13, new identity)"
+                    % row["run_id"])
+    if frozen is not None:
+        require(set(frozen["histories"]) == set(cont_histories)
+                and frozen["rulings"] == {k: v for k, v in cont_rulings.items()},
+                "the frozen continuation snapshot differs from the regenerated one")
+
+    joint_rows = [row for row in batch_rows if roster.joint_identity_record_required(segment, row["role"])]
+    joint_raw = None
+    if joint_rows:
+        require(config["joint_decision"] is not None, "joint rows need the user's joint identity decision")
+        joint_raw = _read_pinned(config["joint_decision"], "joint identity decision")
+        entry._check_joint_decision(joint_raw)
+    else:
+        require(config["joint_decision"] is None, "a joint decision is given for a batch without joint rows")
+
+    t_request = _json(_read_pinned(config["template"]["request"], "template request"), "template request")
+    t_policy = _json(_read_pinned(config["template"]["policy"], "template policy"), "template policy")
+    t_task = _json(_read_pinned(config["template"]["task"], "template task"), "template task")
+    old_root = t_task.get("module_root")
+    require(isinstance(old_root, str) and old_root.startswith("/"), "template module_root differs")
+    base = work + "/" + name
+    bundle, batch_dir = base + "_bundle", base + "/batch"
+    files = {"task/gates.json": canonical(gates_record), "plan/e_plan.json": plan_raw}
+    for uname, item in plan["u_sources"].items():
+        files["plan/" + item["path"][len(plan_dir) + 1:]] = u_raws[uname]
+    q_lock_pin = None
+    if segment in roster.SEGMENT_LOCK:
+        require(lock_raw is not None, "a lock-gated segment needs the registered lock")
+        files["task/q_lock.json"] = lock_raw
+        q_lock_pin = {"path": base + "/q_lock.json", "sha256": lock_sha}
+    joint_pin = None
+    if joint_raw is not None:
+        files["task/joint_identity_decision.json"] = joint_raw
+        joint_pin = {"path": base + "/joint_identity_decision.json", "sha256": sha(joint_raw)}
+    closure = dict(stage.REVIEWED)
+    training_codes = {n: closure[n] for n in boundary.TRAINING_FILES}
+    require(all(n in closure for n in entry.ENTRY_FILES), "an entry v3 file is outside stage v20's REVIEWED closure")
+    engineering_codes = {n: closure[n] for n in entry.ENTRY_FILES}
+    model_sources = {k: {"path": _rebase(v["path"], old_root, bundle), "sha256": v["sha256"]}
+                     for k, v in t_request["model_sources"].items()}
+    shared = {k: {"path": _rebase(v["path"], old_root, bundle), "sha256": v["sha256"]}
+              for k, v in t_task["shared"].items()}
+    plan_pin_a4 = {"path": _rebase(t_task["plan"]["path"], old_root, bundle), "sha256": t_task["plan"]["sha256"]}
+    two_lane = gates_record["triple_state_sha256"] if (segment in Q2_SEGMENTS and mp == 2) else None
+    run_entries = []
+    for row in batch_rows:
+        rid, k = row["run_id"], attempts_k[row["run_id"]]
+        attempt_id = "s2_k%d_%s" % (k, rid)
+        output = base + "/runs/" + rid + "/training"
+        request = copy.deepcopy(t_request)
+        for key in DIAG_REQUEST_KEYS:
+            request.pop(key, None)
+        training = {key: value for key, value in request["training"].items() if key not in DIAG_TRAINING_KEYS}
+        training.update({"q": row["q"], "head": row["head"], "learning_rate": row["learning_rate"],
+                         "seed": row["seed"], "updates": row["updates"], "attention": plan["attention"],
+                         "registered_learning_rates": roster.grid(segment, row["head"]), "kind": "s6",
+                         "device": "cuda:0", "resume": False, "codec_id": "codec-1"})
+        request.update({"attempt_id": attempt_id, "output_dir": output, "limits": dict(config["limits"]),
+                        "training": training, "training_code_sha256": training_codes,
+                        "engineering_code_sha256": engineering_codes, "not_confirmatory": True,
+                        "engineering_only": True, "e_run_id": rid,
+                        "e_plan": {"path": plan_dir + "/e_plan.json", "sha256": plan_sha},
+                        "q_lock": q_lock_pin,
+                        "joint_identity_decision": joint_pin if row in joint_rows else None,
+                        "recorder": dict(boundary.RECORDER_BLOCK), "model_sources": model_sources,
+                        "status": "LOCAL_DESIGN_VALIDATED_NOT_EXECUTION_AUTHORIZATION"})
+        request_raw = canonical(request)
+        auth = copy.deepcopy(t_policy["calibration_pilot"])
+        for key in DIAG_POLICY_KEYS:
+            auth.pop(key, None)
+        auth.update({"authorized": True, "purpose": PURPOSE, "request_sha256": sha(request_raw),
+                     "expires_at": config["expires_at"], "limits": dict(config["limits"]),
+                     "training_tool_sha256": training_codes, "engineering_tool_sha256": engineering_codes,
+                     "e_plan_sha256": plan_sha, "q_lock_sha256": lock_sha if q_lock_pin else None,
+                     "device": "cuda:0", "gpu_startup_queries_and_run_authorized": True})
+        if segment in roster.EDET_SEGMENTS and mp == 2:
+            auth["edet_pair_parallel_authorized"] = True
+        if row in joint_rows:
+            auth["joint_identity_decision_sha256"] = sha(joint_raw)
+        if two_lane is not None:
+            auth["e_two_lane_triple_state_sha256"] = two_lane
+        policy = copy.deepcopy(t_policy)
+        policy["calibration_pilot"] = auth
+        policy_raw = canonical(policy)
+        files["task/request_%s.json" % rid] = request_raw
+        files["task/policy_%s.json" % rid] = policy_raw
+        files["local/requests_by_sha/%s.json" % sha(request_raw)] = request_raw
+        run_entries.append({"run_id": rid, "output_dir": output,
+                            "request": {"path": base + "/request_%s.json" % rid, "sha256": sha(request_raw)},
+                            "policy": {"path": base + "/policy_%s.json" % rid, "sha256": sha(policy_raw)}})
+    continuation = None
+    if cont_histories:
+        record = {"schema": stage.CONTINUATION_SCHEMA, "plan_sha256": plan_sha, "segment": segment,
+                  "histories": cont_histories, "rulings": cont_rulings}
+        record_raw = canonical(record)
+        files["task/continuation.json"] = record_raw
+        continuation = {"path": base + "/continuation.json", "sha256": sha(record_raw)}
+        files["local/CONTINUATION_COVER.json"] = canonical({"schema": COVER_SCHEMA, "continuation_sha256":
+                                                            sha(record_raw), "rows": cover_rows})
+    spec = {"schema": stage.SPEC_SCHEMA, "status": "READY_FOR_SEPARATE_USER_APPROVAL", "stage": stage.STAGE,
+            "purpose": PURPOSE, "not_confirmatory": True, "module_sha256": closure, "module_root": bundle,
+            "runs": run_entries, "plan": plan_pin_a4, "predecessor": copy.deepcopy(t_task["predecessor"]),
+            "shared": shared, "max_parallel": mp, "poll_seconds": config["poll_seconds"],
+            "max_admissions": config["max_admissions"], "per_task_user_execution_authorized": True,
+            "batch_output_dir": batch_dir, "continuation": continuation}
+    files["task/task_spec.json"] = canonical(spec)
+    manifest = {"schema": MANIFEST_SCHEMA, "tool_sha256": sha(Path(__file__).read_bytes()),
+                "config_sha256": sha(canonical(config)), "plan_sha256": plan_sha, "entry": name, "segment": segment,
+                "attempts": {r["run_id"]: "s2_k%d_%s" % (attempts_k[r["run_id"]], r["run_id"]) for r in batch_rows},
+                "u_sources_sha256": {k: sha(v) for k, v in u_raws.items()},
+                "files": {key: sha(value) for key, value in sorted(files.items())}}
+    files["PREPARE_MANIFEST.json"] = canonical(manifest)
+    return files
+
+
+def write(files, out):
+    out = Path(out)
+    require(not out.exists(), "the output folder exists already")
+    for fname, raw in sorted(files.items()):
+        path = out / fname
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as handle:
+            handle.write(raw)
+
+
+def main(argv):
+    if len(argv) != 2:
+        raise SystemExit(__doc__)
+    config = json.loads(Path(argv[0]).read_bytes())
+    files = build(config)
+    write(files, argv[1])
+    print(json.dumps({"out": argv[1], "files": len(files),
+                      "manifest_sha256": sha(files["PREPARE_MANIFEST.json"])}, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.path[:0] = [str(HERE), str(HERE.parent / "P2B"), str(HERE.parent.parent / "POST_20261110_FORMAL_CHAIN_V1"),
+                    str(HERE.parent)]
+    import s2_paths_v1  # v2c: the verified closure path
+    s2_paths_v1.setup()
+    raise SystemExit(main(sys.argv[1:]))
+
+
+Check for:
+1. Does the code correctly implement the method described in the proposal?
+2. Are all hyperparameters from the plan reflected in the code?
+3. Are there logic bugs: wrong loss, wrong data split, missing eval, leakage, metric mismatch?
+4. Is the evaluation metric computed against ground truth, not another model's output?
+5. Are seeds, result paths, logging, and failure handling sufficient for reproducible experiments?
+
+Output:
+- BLOCKING issues that must be fixed before deployment
+- NON-BLOCKING issues that can wait
+- Suggested patches or checks
+
+=== SCOPE LIMITS (these bound what you PROPOSE, never what you look for) ===
+Report anything that is actually wrong here — including a rare-looking case, if
+this repo actually produces it. Then keep the fix in scope:
+1. This is a RESEARCH-WORKFLOW tool, not a security paper. Verification is
+   welcome; over-defense is not. Assume a cooperating operator on their own
+   machine — a malicious local user is NOT in the threat model.
+2. Do NOT propose SHA / hash / content-fingerprint / digest-binding schemes.
+   Reporting a real defect in hashing code that already exists is fine.
+3. NO speculative machinery: do not add feature flags, migration frameworks,
+   compat layers, wrappers, pins, or similar mechanisms unless evidence shows
+   a current repo defect they fix or an explicit existing invariant they must
+   preserve. "Load-bearing", "compatibility", and "not scaffolding" are labels,
+   not evidence. Point to the failing path/artifact or invariant, and check the
+   proposal's factual premises, such as whether a named package version exists.
+4. NO corner-case obsession: exotic encodings, symlink races, RTL text and
+   millisecond races are out of scope unless you can show the case arises here.
+5. Where a rubric or checklist is genuinely needed, do not over-mechanize
+   judgement. A clear sentence a human reads beats a scored table nobody
+   maintains.
+Exception: code that runs remote commands, starts a network service, or installs
+an MCP server runs on the user's machine with their credentials — trust-boundary
+findings there are in scope and the default is strict.
+Say plainly when something is correct. Do not manufacture findings.
+
+Context added by the requester (output format and the user's rules only; the checks above are unchanged):
+METHOD REVIEW (decision text) of amendment v6.4 draft V1: raise the per-run cap for U-length (38,400-update) rows from 36,000 s to 64,800 s (18 h) for batches generated after confirmation, after b3's q1c_r_f_1e4_1003 stopped on its training time budget at 26,880/38,400 updates under GPU contention. User decision verbatim: '起草修订上限，提到18小时吧' (2026-11-19T05:53:22Z), recorded in aris-handoff/AMENDMENT_REQUEST.md. Plan slot: the confirmed v6.3 text (template and the rule being replaced), the Q1c results summary (timings, the time-limit stop and its curve) and the b2 incident record (b2 run durations in its section 1 table). Method slot: the draft. Implementation slot: the frozen common v26i (v63_cap_rule) and prepare_step2_v2c (cap_rule), the two places enforcing 36,000 s. On disk (read-only): E_B3/bindings, CHAIN_S2EI/A4_ACTIONS/a4_s2e_b99548f5_b3_r1 (batch_result.json), ENTRIES_S2/a4_s2e_b99548f5_b3_e1 (failure_record.json, prefix_curve.json), E_B2/Q1_RESULTS_SUMMARY_V1.md, P2B/eng_gates_v3.py, P2B/e_roster_v2.py. Judge: that the facts are accurate (timings, projection, Q2a rows, current enforcement sites); that the rules are complete and unambiguous (scope incl. old batches and the Q1c proceed record, the exact 64,800 rule, windows and the 8-rows-per-batch envelope, the Q2a split, unchanged outcomes, the not-result-driven basis and its disclosure, the formal-grid intent); that nothing is loosened beyond the cap; and whether the implementation outline is feasible and complete (including the training worker's own budget and other timing limits). This review approves text only; the user must confirm the reviewed text before it takes effect, and the chain derivation is a separate design review.
+Begin your answer with exactly one line:
+VERDICT: PASS or VERDICT: BLOCK

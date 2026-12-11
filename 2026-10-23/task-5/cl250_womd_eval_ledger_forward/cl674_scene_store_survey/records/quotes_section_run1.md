@@ -1,0 +1,37 @@
+- q01（V3）`cl196_womd_probe_stage0/REPORT_CL196_FINAL.md` 第 36 行：「方案二只尝试一次，环境为 `/mnt/evo/thsxw/womd_probe/env_stage0_py39_plan2`」
+- q02（V3）`cl196_womd_probe_stage0/REPORT_CL196_FINAL.md` 第 40 行：「| Python | 3.9.23 |」
+- q03（V3）`cl196_womd_probe_stage0/REPORT_CL196_FINAL.md` 第 41 行：「| TensorFlow CPU | 2.12.0（安装包 `tensorflow-cpu`） |」
+- q04（V3）`cl196_womd_probe_stage0/REPORT_CL196_FINAL.md` 第 44 行：「| ScenarioNet | 0.0.1；提交 `d4acdb5f5a844744fc85cb2dc3880d7d4a6eb170`，安装元数据 commit_id 已核对 |」
+- q05（V3）`cl196_womd_probe_stage0/REPORT_CL196_FINAL.md` 第 45 行：「| MetaDrive（转换环境） | 0.4.3 |」
+- q06（V3）`cl250_womd_eval_ledger_forward/REPORT_CL250.md` 第 9 行：「A2 以 `env_stage0_py39_plan2` 的 Python 3.9.23 轉換 20 片，共 5,867 場景，失敗 0。」
+- q07（V3）`cl250_womd_eval_ledger_forward/REPORT_CL250.md` 第 9 行：「CL196 三支原腳本在本機和 241 的 SHA-256 均與 CL196 清單一致。」
+- q08（V3）`cl250_womd_eval_ledger_forward/convert_shards_cl250.py` 第 3 行：「Calls the pinned converter directly, retaining full converted source fields.」
+- q09（V3）`cl208_womd_train_full_data/REPORT_CL208.md` 第 126 行：「| 转换，Python 3.9.23 `env_stage0_py39_plan2` | 1.23.5 |」
+- q10（V3）`cl208_womd_train_full_data/REPORT_CL208.md` 第 122 行：「两次使用相同的转换环境、相同的写出环境。」
+- q11（V3）`cl208_womd_train_full_data/REPORT_CL208.md` 第 240 行：「00008 于 12:36:37 启动，12:38:38 以退出码 23 结束」
+- q12（V3）`cl211_womd_train_repilot/REPORT_CL211.md` 第 3 行：「最终状态：PASS。100/100 分片均有 DONE」
+- q13（V3）`cl211_womd_train_repilot/REPORT_CL211.md` 第 15 行：「全量从 13:34 启动，16:25 左右处理完毕；16:48 完成最终原生读取验收。」
+- q14（V3）`cl211_womd_train_repilot/REPORT_CL211.md` 第 77 行：「于 2026-11-15T15:36:28.701061+08:00 将余下分片暂停线」
+- q15（V3）`cl211_womd_train_repilot/REPORT_CL211.md` 第 38 行：「转换与 writer 的解释器均由 run_repilot.sh 在启动前 export PYTHONHASHSEED=0」
+- q16（V3）`cl211_womd_train_repilot/REPORT_CL211.md` 第 42 行：「| metadata.tracks_to_predict | 保留 | 转换写盘前只删除此键 |」
+- q17（V3）`cl211_womd_train_repilot/REPORT_CL211.md` 第 44 行：「| 输出根目录 | cache_v1/converted_v1 | repilot_a、repilot_b；全量 cache_v2/converted_v2 |」
+- q18（V1）`cl213_womd_training/PROMPT_CL213_womd_training.md` 第 8 行：「训练数据 `/mnt/evo/thsxw/womd_train/cache_v2/`（100 个根目录）」
+- q19（V1）`cl213_womd_training/PROMPT_CL213_womd_training.md` 第 17 行：「训练根目录列表（`cache_v2/` 下 100 个根，按分片序号升序）」
+- q20（V1）`cl213_womd_training/REPORT_CL213_START.md` 第 13 行：「构建 100 根完整数据集」
+- q21（V1）`cl213_womd_training/REPORT_CL213_RESTART.md` 第 45 行：「数据 100 根、486484 样本」
+- q22（V1）`cl211_womd_train_repilot/REPORT_CL211.md` 第 73 行：「最终确认四个清理根及 stage1 源均不存在，repilot_a、cache_v2、converted_v2、raw 均保留。」
+- q23（V1）`cl211_womd_train_repilot/REPORT_CL211.md` 第 65 行：「对 repilot_b、cache_v1、converted_v1、pilot 全部枚举并核对任务归属」
+- q24（V1）`cl208_womd_train_full_data/REPORT_CL208.md` 第 3 行：「其他 99 个分片未启动，DONE 数为 0」
+- q25（V4）`cl211_womd_train_repilot/REPORT_CL211.md` 第 24 行：「缓存 3,233,006,171 B（H5 3,231,078,608 B；file_list 1,927,563 B）；转换目录 331,901,757 B；每样本缓存 684,668.820627 B。」
+- q26（V4）`cl211_womd_train_repilot/REPORT_CL211.md` 第 26 行：「A 转换 23.836760 s，B 转换 28.298304 s；B 写出 172.774190 s、读取核对 0.036041 s、writer 总时长 178.188450 s。」
+- q27（V4）`cl211_womd_train_repilot/REPORT_CL211.md` 第 12 行：「H5 + file_list 共 333,082,033,421 B；cache_v2 含 DONE 等文件共 333,082,318,989 B；converted_v2 共 33,920,809,078 B；两目录合计 367,003,128,067 B。」
+- q28（V4）`cl211_womd_train_repilot/REPORT_CL211.md` 第 15 行：「三次控制器活动时长合计 9440.017 s（2.622 小时，不含等待空间和人工核对间隔）。」
+- q29（V4）`cl211_womd_train_repilot/REPORT_CL211.md` 第 95 行：「完整用时、转换体积、分支次数和身份 SHA 另见 final_aggregate.json。」
+- q30（V4）`cl211_womd_train_repilot/REPORT_CL211.md` 第 28 行：「以 B 转换+writer 总时长外推串行约 5.736 小时；8 并行理想值约 0.717 小时」
+- q31（V4）`cl211_womd_train_repilot/REPORT_CL211.md` 第 55 行：「最初最多 8 个分片并行，每一批结束记录 df」
+- q32（V4）`cl208_womd_train_full_data/REPORT_CL208.md` 第 230 行：「| 转换 | 25.569228 s |」
+- q33（V4）`cl208_womd_train_full_data/REPORT_CL208.md` 第 231 行：「| 原生写出及 file_list | 69.636413 s |」
+- q34（V4）`cl208_womd_train_full_data/REPORT_CL208.md` 第 235 行：「| 新缓存 | 1,232,664,001 B |」
+- q35（V4）`cl208_womd_train_full_data/REPORT_CL208.md` 第 236 行：「| 新转换目录 | 332,076,272 B |」
+- q36（V4）`cl250_womd_eval_ledger_forward/REPORT_CL250.md` 第 9 行：「轉換產物 4,119,691,181 個邏輯位元組，用時 423.64 秒。」
+- q37（V4）`cl250_womd_eval_ledger_forward/REPORT_CL250.md` 第 11 行：「A4–A5 原生輸入用時 1,553.81 秒。」

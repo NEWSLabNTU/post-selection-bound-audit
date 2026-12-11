@@ -1,0 +1,486 @@
+"""Local plan and approval validation for one-shot A4 actions."""
+from __future__ import annotations
+
+import json
+import math
+import re
+import sys
+import types
+from datetime import timedelta
+from pathlib import Path, PurePosixPath
+
+from a4_action_wire_v3 import (
+    CONTRACT, FILE_CAP, PACKAGE_CAP, WIRE_CAP, WORK, canonical, digest, instant, now,
+    read_file, require, timeouts,
+)
+from a4_remote_stage_v5 import CONTROL_KEYS, REVIEWED, SPEC_SCHEMA
+
+HERE = Path(__file__).resolve().parent
+TOOLS = HERE.parents[3] / "tools"
+LIVE_POLICY = TOOLS.parent / "config/execution_policy.json"
+PROBE_PATH = HERE.parent / "POST_20261103_A4_EXEC_PREP_V1/a4_gpu_idle_probe_v1.py"
+PROBE_SHA = "d518464441ed3b9c99bb0d9c30f04bb62f62fd2694e0bd0ec64f8b93aba4dc29"
+VPN_METHOD = HERE.parent / "POST_20261103_D0B08_LOCAL_PREP_V1/D0B08_VPN_CHECK_METHOD_USER_VERBATIM_V2.md"
+VPN_METHOD_SHA = "def3f8bafa3a742e638dd828045c9726f19bfee16f1d06f89d62b7f268e2d6b0"
+GATE_WRITER_SHA = "febc3bd389309b985c5ae2b2811de5186733d2dcf0fa3c8755963a9cf94bd9a6"
+TRANSPORT_SHA = "2b38c1edd6a266435cbd6ffeab93ab65f34ee325cd6a069b894e910826250b87"
+COEXISTENCE_SHA = "c51cd450bf5b1386b23bb060ef62d7f42a248addcd10a1c43615d5a25fee1d75"
+PLAN_SCHEMA = "skillformer_a4_action_plan_v3"
+APPROVAL_SCHEMA = "skillformer_a4_action_approval_v2"
+ENTRY_SCHEMA = "skillformer_a4_action_gate_entry_v1"
+AUDIT_SCHEMA = "skillformer_a4_action_gate_audit_v1"
+SUMMARY_SCHEMA = "skillformer_a4_action_summary_v1"
+RESULT_SCHEMA = "skillformer_a4_remote_result_v2"
+HOLD = "read2-final-20261105-hold"
+QUIET = "other_mainline_next_preflight_or_launch_at_least_minutes_user_confirmed"
+RUNNING = "other_mainline_server_action_running_user_confirmed"
+GPU_QUIET = "other_mainline_gpu_job_or_waiter_running_user_confirmed"
+COEXISTENCE = (
+    "coexistence_decision_path", "coexistence_decision_sha256", "coexistence_other_mainline_job_name",
+    "coexistence_user_decision_verbatim", "coexistence_other_mainline_reply_sha256",
+)
+COMMON_AUTH = {"runner_action_execution_authorized", "server_connection_authorized"}
+AUTH = {
+    "probe": COMMON_AUTH | {"gpu_status_read_authorized"},
+    "upload": COMMON_AUTH | {"server_write_authorized"},
+    "task": COMMON_AUTH | {"server_write_authorized", "gpu_status_read_authorized", "gpu_execution_authorized",
+                           "real_data_read_authorized", "numeric_array_read_authorized"},
+    "aggregate": COMMON_AUTH | {"server_write_authorized", "role_manifest_and_exclusion_metadata_read_authorized"},
+}
+ALL_AUTH = frozenset().union(*AUTH.values())
+CHAIN = (
+    "a4_action_common_v3.py", "a4_action_wire_v3.py", "a4_action_gate_v3.py",
+    "a4_action_runner_v3.py", "a4_action_remote_v3.py", "a4_remote_stage_v5.py",
+    "formal_a4_calibration_plan_gate_v3.py",
+)
+BUNDLE_CONTROLS = {
+    "freeze": "role_freeze.json", "parents": "parents.csv", "contract": "research_contract.md",
+    "request": "training_request.json", "preregistration": "preregistration.json",
+    "old_assets": "old_assets.json",
+}
+BUNDLE_MODELS = {key: "model_" + key + ".py" for key in ("utils", "fourier", "state", "codec")}
+TASK_INPUTS = {"task_spec.json", "task_policy.json"}
+TRAINING_FILES = ("checkpoint.pt", "provenance.json", "completion.json")
+ROLE_OUTPUTS = ("inputs_manifest.json", "targets_manifest.json", "finalization_receipt.json", "summary.json")
+FINALIZER_FILES = {
+    "formal_extraction_finalizer_v2.py": "04c8499f3987e05b2fba62cf4ed4f2da69c97f53eafb180accb892fabe34843e",
+    "formal_extraction_ledger_v2.py": "e5ef502fa7e5945e9b17dc39d5d3c8dd71b196b2f2dc350172422dbb23f41bc5",
+    "formal_frozen_parents_v1.py": "fd4dd9f0fa9abf2055d28f546df89542a57c521929e394d96514f893cc2f7377",
+    "formal_parent_receipt_v2.py": "7bf5f506e6e3a9d3666ca827ea80d89a791b11f45ce01861cb725b9ca2c51357",
+}
+AGGREGATE_SCOPE = "FULL_ROLE_LOADER_AUTHORIZATION"
+AGGREGATE_LINK_MODE = "same_filesystem_hardlink_without_array_read"
+ROLE_PACKAGE_CAP = 5 << 20
+GATE_OVERHEAD_SECONDS = 60
+MAX_TASK_SECONDS = 24 * 3600  # Compiled ceiling, each approved action must set its own limit.
+SHA = re.compile(r"[0-9a-f]{64}")
+ROOT_NAME = re.compile(r"a4_[a-z0-9][a-z0-9_]{0,46}")
+
+
+def exact(value, keys, label):
+    require(isinstance(value, dict) and set(value) == set(keys), label + " fields differ")
+
+
+def valid_sha(value):
+    return isinstance(value, str) and SHA.fullmatch(value) is not None
+
+
+def sha(path, cap=FILE_CAP):
+    return digest(read_file(Path(path).resolve(), cap))
+
+
+def read_pin(pin, cap=FILE_CAP):
+    exact(pin, {"path", "sha256"}, "pin")
+    require(valid_sha(pin["sha256"]), "pin SHA malformed")
+    raw = read_file(pin["path"], cap)
+    require(digest(raw) == pin["sha256"], "pin SHA differs: " + Path(pin["path"]).name)
+    return raw
+
+
+def load_exact(path, expected, name):
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    raw = read_pin({"path": str(path), "sha256": expected})
+    sys.modules[name] = module
+    exec(compile(raw, str(path), "exec"), module.__dict__)
+    return module
+
+
+def json_pin(pin, cap=FILE_CAP, canonical_required=True):
+    raw = read_pin(pin, cap)
+    value = json.loads(raw)
+    require(isinstance(value, dict) and (not canonical_required or canonical(value) == raw),
+            "pin must bind canonical JSON: " + Path(pin["path"]).name)
+    return value
+
+
+def read_policy(path):
+    raw = read_file(path, 16 << 20)
+    value = json.loads(raw)
+    require(isinstance(value, dict), "policy root differs")
+    return value, digest(raw)
+
+
+def chain_pins():
+    return {name: sha(HERE / name) for name in CHAIN}
+
+
+def root_path(value):
+    require(isinstance(value, str), "remote root absent")
+    path = PurePosixPath(value)
+    require(str(path.parent) == WORK and str(path) == value and ROOT_NAME.fullmatch(path.name),
+            "remote root must be a unique child of our work root")
+    return value
+
+
+def entry_name(value):
+    require(isinstance(value, str) and ROOT_NAME.fullmatch(value), "A4 policy entry name differs")
+    return value
+
+
+def file_name(value):
+    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,91}", value)
+            and value.endswith((".py", ".json", ".csv", ".md")), "upload filename differs")
+
+
+def path_for(root, name):
+    return root + "/" + name
+
+
+def bundle_pins():
+    return dict(REVIEWED, **{"a4_remote_stage_v5.py": sha(HERE / "a4_remote_stage_v5.py")})
+
+
+def file_shas(files):
+    return {name: pin["sha256"] for name, pin in files.items()}
+
+
+def bundle(files):
+    reviewed = bundle_pins()
+    required = set(reviewed) | set(BUNDLE_CONTROLS.values()) | set(BUNDLE_MODELS.values()) | {"phase_plan.json"}
+    exact(files, required, "A4 static bundle")
+    verify_files(files)
+    require(all(files[name]["sha256"] == expected for name, expected in reviewed.items()),
+            "A4 reviewed bundle module SHA differs")
+
+
+def verify_files(files, *, max_files=64):
+    require(isinstance(files, dict) and 0 < len(files) <= max_files, "upload file count differs")
+    total = 0
+    for name, pin in files.items():
+        file_name(name)
+        local = Path(pin["path"])
+        require(local.is_relative_to(TOOLS.parents[1]) and local.suffix in {".py", ".json", ".csv", ".md"},
+                "bundle sources must be local project code or metadata")
+        total += len(read_pin(pin))
+        require(total <= PACKAGE_CAP, "upload package exceeds cap")
+
+
+def role_roots(roots):
+    exact(roots, {"D0", "V0"}, "A4 role roots")
+    for role, item in roots.items():
+        exact(item, {"entry", "root", "manifests"}, "A4 role store")
+        entry_name(item["entry"])
+        require(item["root"].endswith("/" + role), "A4 role directory differs")
+        root_path(str(PurePosixPath(item["root"]).parent))
+        require(str(PurePosixPath(item["root"])) == item["root"], "A4 role root not normalized")
+        exact(item["manifests"], {"inputs", "targets"}, "role manifest SHA")
+        require(all(valid_sha(x) for x in item["manifests"].values()), "role manifest SHA differs")
+
+
+def task_config(plan):
+    """Verify the task's exact config and every allowed remote pathname before SSH."""
+    payload, root = plan["payload"], plan["remote_root"]
+    exact(payload, {"stage", "bundle", "role_stores", "codec_task", "raw_task_entry", "files"}, "task payload")
+    task = payload["stage"]
+    require(task in ("codec-1", "raw", "output_only"), "A4 stage differs")
+    b = payload["bundle"]
+    exact(b, {"entry", "root", "files"}, "task bundle link")
+    entry_name(b["entry"])
+    br = root_path(b["root"])
+    require(br != root, "task and bundle must use separate roots")
+    bundle(b["files"])
+    role_roots(payload["role_stores"])
+    exact(payload["files"], TASK_INPUTS, "task metadata files")
+    verify_files(payload["files"])
+    spec = json_pin(payload["files"]["task_spec.json"])
+    policy = json_pin(payload["files"]["task_policy.json"])
+    files = file_shas(b["files"])
+    expected_plan = {"path": path_for(br, "phase_plan.json"), "sha256": files["phase_plan.json"]}
+    require(spec.get("schema") == SPEC_SCHEMA and spec.get("status") == "READY_FOR_SEPARATE_USER_APPROVAL"
+            and spec.get("stage") == task and spec.get("not_confirmatory") is True
+            and spec.get("per_task_user_execution_authorized") is True
+            and spec["output_dir"] == path_for(root, "training")
+            and spec["module_root"] == br and spec["module_sha256"] == REVIEWED
+            and spec["plan"] == expected_plan, "A4 task spec identity or root differs")
+    controls = {k: {"path": path_for(br, name), "sha256": files[name]} for k, name in BUNDLE_CONTROLS.items()}
+    controls["policy"] = {"path": path_for(root, "task_policy.json"),
+                          "sha256": payload["files"]["task_policy.json"]["sha256"]}
+    require(set(controls) == CONTROL_KEYS and spec["controls"] == controls, "A4 task control path or SHA differs")
+    request = json_pin(b["files"]["training_request.json"])
+    phase_plan = json_pin(b["files"]["phase_plan.json"])
+    stage_limits = [row["limits"] for row in phase_plan["stages"] if row["stage"] == task]
+    require(len(stage_limits) == 1, "A4 task stage limits absent or ambiguous")
+    cap = stage_limits[0].get("gpu_memory_cap_mib")
+    require(type(cap) is int and 256 <= cap <= 32768 and (task != "codec-1" or cap == 4096),
+            "A4 stage cap differs")
+    expected_limits = {"seconds": plan["limits"]["action_seconds"], "output_bytes": plan["limits"]["output_bytes"],
+                       "gpu_memory_cap_mib": cap}
+    require(stage_limits[0] == expected_limits and type(request["limits"].get("gpu_memory_cap_mib")) is int,
+            "A4 plan/request GPU cap differs")
+    require(request["limits"] == expected_limits and request["training"]["device"] == "cuda:0"
+            and request["training"]["shared_resource_timing"] is True
+            and request["output_dir"] == spec["output_dir"]
+            and request["a4_plan_sha256"] == expected_plan["sha256"]
+            and request["preregistration_sha256"] == files["preregistration.json"],
+            "A4 task time/output/device/plan binding differs")
+    auth = policy["calibration_pilot"]
+    require(auth.get("authorized") is True and auth.get("purpose") == "A4_calibration_only"
+            and auth.get("request_sha256") == controls["request"]["sha256"]
+            and auth.get("limits") == expected_limits and type(auth["limits"]["gpu_memory_cap_mib"]) is int
+            and auth.get("device") == "cuda:0"
+            and auth.get("gpu_startup_queries_and_run_authorized") is True,
+            "A4 projected authorization differs")
+    require(request["model_sources"] == {key: {"path": path_for(br, name), "sha256": files[name]}
+                                         for key, name in BUNDLE_MODELS.items()},
+            "model sources must be from the uploaded A4 bundle")
+    exact(request["data_artifacts"], {"D0", "V0"}, "A4 data artifacts")
+    for role, parts in request["data_artifacts"].items():
+        exact(parts, {"inputs", "targets"}, "A4 data artifact types")
+        store = payload["role_stores"][role]
+        for kind, item in parts.items():
+            require(item["path"] == path_for(store["root"], kind + "_manifest.json")
+                    and item["sha256"] == store["manifests"][kind],
+                    "data artifacts must use the fixed complete role store")
+    previous = payload["codec_task"]
+    if task == "codec-1":
+        require(previous is None and payload["raw_task_entry"] is None and spec["predecessor"] is None
+                and request.get("codec") is None, "codec-1 cannot consume an earlier codec")
+    else:
+        exact(previous, {"entry", "root", "bundle_root"}, "A4 producer link")
+        entry_name(previous["entry"])
+        pr = root_path(previous["root"])
+        pb = root_path(previous["bundle_root"])
+        require(len({pr, pb, br, root}) == 4, "codec and task roots must be distinct")
+        codec = request["codec"]
+        require(codec["path"] == path_for(pr, "training/checkpoint.pt")
+                and codec["provenance_path"] == path_for(pr, "training/provenance.json")
+                and codec["completion_path"] == path_for(pr, "training/completion.json"),
+                "native codec files are outside the accepted producer output")
+        require(spec["predecessor"] == {
+            "codec_plan": {"path": path_for(pb, "phase_plan.json"),
+                           "sha256": spec["predecessor"]["codec_plan"]["sha256"]},
+            "codec_producer_request": {"path": path_for(pb, "training_request.json"),
+                                       "sha256": codec["producer_request_sha256"]},
+            "codec_completion": {"path": codec["completion_path"], "sha256": codec["completion_sha256"]},
+        }, "native predecessor paths differ")
+        if task == "output_only":
+            entry_name(payload["raw_task_entry"])
+        else:
+            require(payload["raw_task_entry"] is None, "raw must be the first native task")
+    return spec, request, auth
+
+
+def validate_plan(plan, ready=True):
+    exact(plan, {"schema", "contract_id", "status", "entry", "action", "remote_root",
+                 "chain_sha256", "limits", "payload"}, "A4 action plan")
+    require(plan["schema"] == PLAN_SCHEMA and plan["contract_id"] == CONTRACT
+            and plan["status"] == ("READY_FOR_SEPARATE_USER_APPROVAL" if ready else "DRAFT")
+            and plan["action"] in AUTH, "A4 action identity/readiness differs")
+    entry_name(plan["entry"])
+    root_path(plan["remote_root"])
+    require(plan["chain_sha256"] == chain_pins(), "A4 action chain SHA differs")
+    limits = plan["limits"]
+    exact(limits, {"action_seconds", "gate_overhead_seconds", "return_bytes", "output_bytes"}, "A4 limits")
+    require(type(limits["action_seconds"]) is int and 1 <= limits["action_seconds"] <= MAX_TASK_SECONDS
+            and limits["gate_overhead_seconds"] == GATE_OVERHEAD_SECONDS
+            and type(limits["return_bytes"]) is int and 512 <= limits["return_bytes"] <= WIRE_CAP,
+            "A4 time/return caps differ")
+    action = plan["action"]
+    if action == "task":
+        require(type(limits["output_bytes"]) is int and 1 <= limits["output_bytes"] <= 32 << 20,
+                "task output cap differs")
+        task_config(plan)
+    else:
+        require(limits["output_bytes"] is None, "non-training action output cap must be null")
+        payload = plan["payload"]
+        if action == "upload":
+            exact(payload, {"kind", "files"}, "upload payload")
+            require(payload["kind"] == "a4_bundle", "upload scope differs")
+            bundle(payload["files"])
+        elif action == "aggregate":
+            aggregate_config(plan)
+        else:
+            exact(payload, {"probe_approval"}, "probe payload")
+            probe = json_pin(payload["probe_approval"], 1 << 20)
+            require(probe["gpu_status_read_authorized"] is True and probe["training_authorized"] is False
+                    and probe["user_approval_verbatim"].strip(), "separate GPU probe approval absent")
+            read_pin({"path": str(PROBE_PATH), "sha256": PROBE_SHA})
+
+
+def aggregate_config(plan):
+    payload, root = plan["payload"], plan["remote_root"]
+    exact(payload, {"role", "metadata_package", "files", "ledger_name", "finalizer_request",
+                    "expected_manifests", "records"}, "role aggregation payload")
+    role, files = payload["role"], payload["files"]
+    require(role in {"D0", "V0"} and type(payload["records"]) is int and payload["records"] > 0,
+            "role aggregation scope differs")
+    require(isinstance(files, dict) and 0 < len(files) <= 1024, "role metadata file count differs")
+    for name, expected in files.items():
+        file_name(name)
+        require(valid_sha(expected) and (name in FINALIZER_FILES or name in {
+            "parents.csv", "finalizer_request.json", "aggregate_scope.json"}
+            or re.fullmatch(r"(?:ledger_[0-9]{6}|evidence_[0-9a-f]{64})\.json", name)),
+            "role metadata upload allowlist differs")
+    require(all(files.get(name) == value for name, value in FINALIZER_FILES.items()),
+            "reviewed finalizer tool closure differs")
+    read_pin(payload["metadata_package"], ROLE_PACKAGE_CAP)
+    request = json_pin(payload["finalizer_request"])
+    require(request["schema"] == "skillformer_extraction_finalizer_request_v2"
+            and request["contract_id"] == CONTRACT and request["role"] == role
+            and request["aggregation_scope"] == AGGREGATE_SCOPE and request["link_mode"] == AGGREGATE_LINK_MODE
+            and payload["finalizer_request"]["sha256"] == files["finalizer_request.json"]
+            and re.fullmatch(r"ledger_[0-9]{6}\.json", payload["ledger_name"])
+            and request["ledger_sha256"] == files[payload["ledger_name"]]
+            and request["parents_csv"] == {"path": root + "/metadata/parents.csv", "sha256": files["parents.csv"]},
+            "role finalizer request binding differs")
+    controls = request["aggregate_control_sha256"]
+    exact(controls, {"policy", "request", "freeze", "parents", "contract"}, "aggregate controls")
+    require(all(valid_sha(value) for value in controls.values()) and controls["parents"] == files["parents.csv"]
+            and controls["request"] == files["aggregate_scope.json"], "aggregate controls differ")
+    names = request["expected_parents"]
+    require(isinstance(names, list) and names and names == sorted(set(names))
+            and all(re.fullmatch(r"[0-9.]+_veh-[0-9]+", name) for name in names), "role parent coverage differs")
+    exact(payload["expected_manifests"], {"inputs", "targets"}, "expected role manifests")
+    for kind, item in payload["expected_manifests"].items():
+        manifest = json_pin(item)
+        require(manifest["schema"] == "skillformer_formal_manifest_v5" and manifest["role"] == role
+                and manifest["kind"] == kind and manifest["control_sha256"] == controls
+                and manifest["record_count"] == payload["records"]
+                and [row["parent_log"] for row in manifest["parents"]] == names,
+                "expected aggregate manifest differs")
+    return request
+
+
+def load_plan(pin):
+    plan = json_pin(pin)
+    validate_plan(plan)
+    return plan
+
+
+def action_seconds(plan):
+    return timeouts(plan["limits"])["local_hard"]
+
+
+def validate_approval(approval, plan, plan_sha, request_sha, *, at_open):
+    exact(approval, {"schema", "contract_id", "attempt_number", "entry", "action", "plan_sha256",
+                     "request_document_sha256", "review_status", "review_response", "user_approval_verbatim",
+                     "occupancy_window_id", "occupancy_hold_user_guaranteed",
+                     "occupancy_released_user_confirmed", "vpn_connected_user_confirmed", "vpn_evidence",
+                     "local_awake_user_confirmed", "K_mainline_mutex_released_user_confirmed",
+                     "expires_at", "server_expires_at", "clock_measurement", QUIET, RUNNING, GPU_QUIET, *COEXISTENCE},
+          "A4 approval")
+    require(approval["schema"] == APPROVAL_SCHEMA and approval["contract_id"] == CONTRACT
+            and type(approval["attempt_number"]) is int and approval["attempt_number"] == 1
+            and approval["entry"] == plan["entry"] and approval["action"] == plan["action"]
+            and approval["plan_sha256"] == plan_sha and approval["request_document_sha256"] == request_sha
+            and approval["review_status"] == "PASS" and approval["user_approval_verbatim"].strip(),
+            "A4 approval identity/review differs")
+    require(approval[GPU_QUIET] is False,
+            "other-mainline GPU job or waiter must be confirmed absent for the entire action window")
+    review = read_pin(approval["review_response"])
+    require(re.search(rb"(?im)^\s*\*{0,2}VERDICT\s*:\s*\*{0,2}PASS\b", review),
+            "review response lacks PASS verdict")
+    require(isinstance(approval["occupancy_window_id"], str) and approval["occupancy_window_id"].strip()
+            and approval["occupancy_hold_user_guaranteed"] is True
+            and approval["occupancy_released_user_confirmed"] is False
+            and approval["vpn_connected_user_confirmed"] is True
+            and approval["local_awake_user_confirmed"] is True
+            and approval["K_mainline_mutex_released_user_confirmed"] is True
+            and type(approval[QUIET]) is int and approval[QUIET] >= 60,
+            "A4 hold/VPN/wake/mutex/quiet confirmations differ")
+    when = now()
+    vpn = json_pin(approval["vpn_evidence"])
+    require(vpn["argv"] == ["rasdial"] and type(vpn["exit_code"]) is int and vpn["exit_code"] == 0
+            and vpn["method_sha256"] == sha(VPN_METHOD) == VPN_METHOD_SHA and vpn["require_escalated"] is True
+            and re.search(r"(?m)^\s*NEWSLAB442\s*$", vpn["stdout"]) is not None
+            and 0 <= (when - instant(vpn["observed_at_utc"])).total_seconds() <= (300 if at_open else 900),
+            "A4 no-argument rasdial evidence is missing or stale")
+    evidence = load_exact(TOOLS / "generic_coexistence_evidence_v1.py", COEXISTENCE_SHA, "_a4_coexistence")
+    evidence.validate_approval_fields(approval)
+    clock = json_pin(approval["clock_measurement"], canonical_required=False)
+    require(clock["schema"] == "skillformer_server_clock_offset_measurement_v1"
+            and clock["contract_id"] == CONTRACT and type(clock["round_trip_seconds"]) in (int, float)
+            and 0 <= clock["round_trip_seconds"] <= 10
+            and type(clock["server_clock_offset_seconds"]) is int and abs(clock["server_clock_offset_seconds"]) <= 3600
+            and 0 <= (when - instant(clock["local_before_utc"])).total_seconds() <= 86400,
+            "A4 clock is stale or invalid")
+    expiry, server = instant(approval["expires_at"]), instant(approval["server_expires_at"])
+    require(abs((server - expiry).total_seconds() - clock["server_clock_offset_seconds"]) <= 1,
+            "A4 expiry clock conversion differs")
+    margin = math.ceil(clock["round_trip_seconds"]) + 330
+    required_seconds = action_seconds(plan) + margin
+    require((expiry - when).total_seconds() > required_seconds and approval[QUIET] * 60 >= required_seconds,
+            "A4 approval expired or quiet/authorization window insufficient")
+    cutoff = server - timedelta(seconds=margin)
+    if plan["action"] == "task":
+        _, _, auth = task_config(plan)
+        require(cutoff >= instant(auth["expires_at"]) > server - (expiry - when) + timedelta(seconds=action_seconds(plan)),
+                "A4 projected policy expiry is outside the server authorization window")
+    if plan["action"] == "probe":
+        probe = json_pin(plan["payload"]["probe_approval"])
+        require(probe["user_approval_verbatim"] == approval["user_approval_verbatim"]
+                and cutoff >= instant(probe["expires_at"]) > server - (expiry - when) + timedelta(seconds=action_seconds(plan)),
+                "GPU probe approval/expiry does not match outer approval")
+    return cutoff
+
+
+def record_path(plan, plan_pin, policy):
+    if policy == LIVE_POLICY.resolve():
+        return HERE / "A4_ACTIONS" / plan["entry"] / "ATTEMPT1"
+    # Reproducible copy tests place all attempt state alongside their pinned plan.
+    path = Path(plan_pin["path"]).parent
+    require(path.is_relative_to(HERE / "test-evidence"), "policy copies use only test-evidence")
+    return path / "A4_ACTIONS" / plan["entry"] / "ATTEMPT1"
+
+
+def conflict(policy, plan):
+    prefixes = ("scaleout_batch_", "k_read1_", "k_read2_", "k_select_", "k_bracket_", "a4_")
+    require(not any(isinstance(value, dict) and key != plan["entry"] and key.startswith(prefixes)
+                    and value.get("execution_forbidden") is False for key, value in policy.items()),
+            "another local mainline/K/A4 action is open")
+
+
+def dependencies(policy, plan):
+    if plan["action"] != "task":
+        return
+    task = plan["payload"]
+    bundle_link = task["bundle"]
+    prior = policy.get(bundle_link["entry"], {})
+    require(prior.get("status") == "PASS" and prior.get("completed_action") == "upload"
+            and prior.get("remote_root") == bundle_link["root"]
+            and prior.get("file_sha256") == file_shas(bundle_link["files"]), "task needs the exact bundle upload PASS")
+    for item in task["role_stores"].values():
+        role = policy.get(item["entry"], {})
+        require(role.get("status") == "PASS" and role.get("completed_action") == "aggregate"
+                and role.get("role_store") == {"root": item["root"], "manifests": item["manifests"]},
+                "task needs an accepted complete role store")
+    if task["stage"] != "codec-1":
+        spec, request, _ = task_config(plan)
+        link = task["codec_task"]
+        producer = policy.get(link["entry"], {})
+        codec = request["codec"]
+        require(producer.get("status") == "PASS" and producer.get("completed_action") == "task"
+                and producer.get("stage") == "codec-1" and producer.get("remote_root") == link["root"]
+                and producer.get("bundle_root") == link["bundle_root"]
+                and producer.get("phase_plan_sha256") == spec["predecessor"]["codec_plan"]["sha256"]
+                and producer.get("request_sha256") == codec["producer_request_sha256"]
+                and producer.get("training_evidence_sha256") == {
+                    "checkpoint.pt": codec["sha256"], "completion.json": codec["completion_sha256"],
+                    "provenance.json": codec["provenance_sha256"]},
+                "native task needs the recorded accepted codec-1")
+        if task["stage"] == "output_only":
+            raw = policy.get(task["raw_task_entry"], {})
+            require(raw.get("status") == "PASS" and raw.get("completed_action") == "task"
+                    and raw.get("stage") == "raw" and raw.get("phase_plan_sha256") == spec["plan"]["sha256"],
+                    "output_only requires raw PASS on the same native plan")

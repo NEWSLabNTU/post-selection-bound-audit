@@ -1,0 +1,1415 @@
+SOURCE SF Wayformer/wf_dataset.py
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+import pickle,random,multiprocessing as mp,zlib
+
+import warnings
+warnings.filterwarnings('ignore', category=RuntimeWarning, message='invalid value encountered in cast')
+
+from tqdm import tqdm
+from .utils import *
+from .wayformer_config import config
+from utils.common_utils import (
+    get_scenario_map,
+    get_filter_parameters
+)
+from einops import rearrange
+
+from nuplan.planning.utils.multithreading.worker_parallel import SingleMachineParallelExecutor
+from nuplan.planning.scenario_builder.scenario_filter import ScenarioFilter
+from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_builder import NuPlanScenarioBuilder
+from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import ScenarioMapping
+from nuplan.common.actor_state.state_representation import Point2D
+
+
+VECTOR_PRE_X = 0
+VECTOR_PRE_Y = 1
+VECTOR_X = 2
+VECTOR_Y = 3
+COMPRESS = {"zlib": (zlib.compress, zlib.decompress)}
+compress, decompress = COMPRESS["zlib"]
+
+class data_processor(object):
+
+    def __init__(self, scenario, iteration: int = 0):
+        
+        self.scenario = scenario
+        self.iteration = iteration
+        num_iterations = scenario.get_number_of_iterations()
+        if not 0 <= iteration < num_iterations:
+            raise IndexError(
+                f"iteration must be in [0, {num_iterations - 1}], "
+                f"got {iteration}"
+            )
+        self.map_api = scenario.map_api
+
+        self.discrete_size       = config.DISCRETE_SIZE
+        self.past_time_horizon   = config.PAST_TIME_HORIZON
+        self.num_past_poses      = config.NUM_PAST_POSES
+        self.future_time_horizon = config.FUTURE_TIME_HORIZON
+        self.num_future_poses    = config.NUM_FUTURE_POSES
+        self.num_agents          = config.NUM_AGENTS
+        self.use_history         = config.USE_HISTORY
+
+        # name of map features to be extracted.
+        self._map_features = [
+            'LANE', 
+            'ROUTE_LANES', 
+            'CROSSWALK'
+        ] 
+        
+        # maximum number of elements to extract per feature layer.
+        self._max_elements = {
+            'LANE'       : config.LANE_NUM, 
+            'ROUTE_LANES': config.ROUTE_LANES_NUM, 
+            'CROSSWALK'  : config.CROSSWALKS_NUM
+        } 
+        
+        # maximum number of points per feature to extract per feature layer.
+        self._max_points = {
+            'LANE'       : config.LANE_POINTS_NUM, 
+            'ROUTE_LANES': config.ROUTE_LANES_POINTS_NUM, 
+            'CROSSWALK'  : config.CROSSWALKS_POINTS_NUM
+        } 
+        
+        # [m] query radius scope relative to the current pose.
+        self._radius = config.QUERY_RADIUS 
+        
+        self._interpolation_method = 'linear' # interpolation method for points in the map features.
+    
+    
+    def get_min_distance(self,polygon : np.ndarray) ->float:
+        """
+        polygon: aray of [N,2]
+        """
+        dists = polygon[:,0] ** 2 + polygon[:,1] ** 2
+        return np.min(dists)
+
+    
+    def get_map_features(self) -> np.ndarray:
+        """
+        extract lanes close to ego car
+        """
+        ego_state = self.scenario.get_ego_state_at_iteration(self.iteration)
+        ego_head = ego_state.rear_axle.heading
+        ego_rot = -ego_head + np.pi / 2.0     #rotate to +Y direction
+        ego_coords = Point2D(ego_state.rear_axle.x, ego_state.rear_axle.y)
+        route_roadblock_ids = self.scenario.get_route_roadblock_ids()
+        traffic_light_data = self.scenario.get_traffic_light_status_at_iteration(
+            self.iteration
+        )
+        vectors = list()
+        polyline_span = list()
+        sample_points = 20
+        
+        lane_polygons, lane_polygons_left, lane_polygons_right, tls_data = get_neighbor_lanes_polygon(
+            self.map_api,
+            self._map_features,
+            ego_coords,
+            ego_rot,
+            self._radius,
+            route_roadblock_ids,
+            sample_points,
+            traffic_light_data
+        )
+        # tls_data: green [1, 0, 0, 0] yellow [0, 1, 0, 0], red [0, 0, 1, 0], unknown [0, 0, 0, 1]
+        #print(f'lanes number:{len(lane_polygons)}, traffic light shape:{tls_data.shape}')
+        lane_polygons = sorted(lane_polygons,key=self.get_min_distance)
+        lane_polygons_left = sorted(lane_polygons_left,key=self.get_min_distance)
+        lane_polygons_right = sorted(lane_polygons_right,key=self.get_min_distance)
+        
+        for idx_polygon, polygon in enumerate(lane_polygons):
+            start = len(vectors)
+            poly_idx = idx_polygon
+            for i in range(1,len(polygon)):
+                    point_pre,point = polygon[i-1], polygon[i]
+                    vector = [0] * config.GRAPH_HIDDEN_SIZE
+                    vector[-1 - VECTOR_PRE_X], vector[-1 - VECTOR_PRE_Y] = point_pre[0],point_pre[1]
+                    vector[-1 - VECTOR_X], vector[-1 - VECTOR_Y] = point[0],point[1]
+                    vector[-5] = 1.0   #lane flag
+                    vector[-6] = i
+                    vector[-7] = poly_idx
+                    point_pre_pre = (2 * point_pre[0] - point[0], 2 * point_pre[1] - point[1])
+                    vector[-8] = tls_data[poly_idx][0]
+                    vector[-9] = tls_data[poly_idx][1]
+                    vector[-10] = tls_data[poly_idx][2]
+                    vector[-11] = tls_data[poly_idx][3]
+                    if(i >= 2):
+                      point_pre_pre = polygon[i-2]
+                    vector[-12] = lane_polygons_left[poly_idx][i][0]
+                    vector[-13] = lane_polygons_left[poly_idx][i][1]
+                    vector[-14] = lane_polygons_right[poly_idx][i][0]
+                    vector[-15] = lane_polygons_right[poly_idx][i][1]   #add left/right boundaries
+                    vector[-17] = point_pre_pre[0]
+                    vector[-18] = point_pre_pre[1]
+
+                    vectors.append(vector)
+            end = len(vectors)
+            if(start < end):
+                polyline_span.append([start, end])
+            if len(polyline_span) > self._max_elements['LANE']:
+                break
+        vectors = np.array(vectors, dtype=np.float32)
+        lane_count = len(polyline_span)
+        matrix = rearrange(vectors, '(S V) D -> S V D', V=20)
+
+        if lane_count > config.LANE_NUM:
+             matrix = matrix[:config.LANE_NUM]
+        return matrix
+    
+    def collect_agents(self):
+        """collect agents from scenario (history)s
+
+        returns a np array of shape (num_agents, 20, 9)
+        """
+        initial_ego_state = self.scenario.get_ego_state_at_iteration(
+            self.iteration
+        )
+        angle = initial_ego_state.rear_axle.heading
+        ego_x, ego_y = (
+            initial_ego_state.rear_axle.x,
+            initial_ego_state.rear_axle.y,
+        )
+        rot = -angle + np.pi / 2.0
+
+        past_tracked_objects = [
+            tracked_objects.tracked_objects
+            for tracked_objects in self.scenario.get_past_tracked_objects(
+                iteration=self.iteration,
+                time_horizon=self.past_time_horizon,
+                num_samples=self.num_past_poses,
+            )
+        ]
+        past_tracked_ego = self.scenario.get_ego_past_trajectory(
+            iteration=self.iteration,
+            num_samples=self.num_past_poses,
+            time_horizon=self.past_time_horizon,
+        )
+        past_timestamp = list(
+            self.scenario.get_past_timestamps(
+                iteration=self.iteration,
+                num_samples=self.num_past_poses,
+                time_horizon=self.past_time_horizon,
+            )
+        )
+
+        sampled_past_observations = past_tracked_objects
+
+        # 1. 接收 Tensor 与 raw_tokens
+        agents_hist, raw_tokens = sampled_tracked_objects_to_agents(
+            sampled_past_observations, rot, ego_x, ego_y, past_timestamp
+        )
+
+        # 强校验：确保 Tensor 维度与 Token 数量严格同频
+        assert agents_hist.shape[0] == len(raw_tokens), \
+            f"Agent/token mismatch: {agents_hist.shape[0]} vs {len(raw_tokens)}"
+
+        ego_hist = sampled_tracked_ego_to_tensor(
+            past_tracked_ego,
+            rot,
+            ego_x,
+            ego_y,
+            isPast=True,
+            past_timestamps=past_timestamp,
+        )
+
+        # 2. 距离计算与排序 (全程纯 Tensor 操作)
+        dist2 = (agents_hist[:, :, 0:2] ** 2).sum(dim=-1)
+        pad_mask = (agents_hist[:, :, 0] == 0) & (agents_hist[:, :, 1] == 0)
+        dist2[pad_mask] = 1e8
+        min_dist, _ = dist2.min(dim=1)
+
+        order = min_dist.argsort()
+        order_np = order.cpu().numpy()
+
+        # 3. 严格 1-to-1 映射索引置换
+        agents_hist = agents_hist[order]
+        sorted_tokens = [raw_tokens[int(i)] for i in order_np]
+
+        # 4. 截断 (留出 1 个位置给 Ego)
+        max_agents = config.NUM_AGENTS - 1
+        agents_hist = agents_hist[:max_agents]
+        sorted_tokens = sorted_tokens[:max_agents]
+
+        # 5. 保存并对齐 agent_tokens 属性
+        self.agent_tokens = ["ego"] + sorted_tokens
+
+        # 6. 拼接 Ego 历史，统一转成 NumPy 返回
+        agents_list = torch.cat([ego_hist.unsqueeze(0), agents_hist], dim=0)
+
+        return agents_list.cpu().numpy()
+
+    def collect_future(self):
+        """collect ego's future trajectory, returns a np array of [num_future_poses, 2], in initial ego frame"""
+        initial_ego_state = self.scenario.get_ego_state_at_iteration(
+            self.iteration
+        )
+        angle = initial_ego_state.rear_axle.heading
+        ego_x, ego_y = (
+            initial_ego_state.rear_axle.x,
+            initial_ego_state.rear_axle.y,
+        )
+        rot = -angle + np.pi / 2.0
+        trajectory_absolute_states = self.scenario.get_ego_future_trajectory(
+            iteration=self.iteration,
+            num_samples=self.num_future_poses,
+            time_horizon=self.future_time_horizon,
+        )
+
+        ego_future = sampled_tracked_ego_to_tensor(
+            trajectory_absolute_states,
+            rot,
+            ego_x,
+            ego_y,
+            isPast=False,
+            past_timestamps=None,
+        )
+        future = ego_future[:, :3]  # x, y, heading
+        return np.array(future, dtype=np.float32)
+
+    def build_mapping(self,debug=False):
+
+       agents = self.collect_agents()
+       matrix = self.get_map_features()
+       labels = self.collect_future()
+       ego_state = self.scenario.get_ego_state_at_iteration(self.iteration)
+
+       mapping = {
+           'agents': agents,
+           'matrix': matrix,
+           'labels': labels,
+           'token': self.scenario.token,
+           'agent_tokens': self.agent_tokens,  # <-- 新增此行
+           'map_api': self.map_api,
+           'iteration': self.iteration,
+           'timestamp_us': self.scenario.get_time_point(
+               self.iteration
+           ).time_us,
+           'ego_global_pose': np.asarray(
+               [
+                   ego_state.rear_axle.x,
+                   ego_state.rear_axle.y,
+                   ego_state.rear_axle.heading,
+               ],
+               dtype=np.float64,
+           ),
+       }
+       if debug:
+           self.plot_scenario(mapping)
+       return mapping
+    
+
+class NuplanDataset(torch.utils.data.Dataset):
+    '''
+    extract and dump scenarios
+    '''
+    def __init__(self,
+                 config:config,
+                 mode:str='train',
+                 to_screen=True,
+                 shuffle:bool = False,
+                 reuse_cache: bool = True,
+                 num_workers : int = 4,
+                 val_ratio: float = 0.2):  
+        os.makedirs(config.temp_file_dir,exist_ok=True)
+        cache_file = os.path.join(config.temp_file_dir,f"ex_list_nuplan_{mode}.pkl")
+        if reuse_cache and os.path.exists(cache_file):
+            with open(cache_file,"rb") as f:
+                self.ex_list = pickle.load(f)
+            print(f"Load cache Nuplan files,{len(self.ex_list)} in total.")
+            return
+        scenario_mapping = ScenarioMapping(
+            scenario_map=get_scenario_map(),
+            subsample_ratio_override=0.5
+        )
+        print('Building scenarios...')
+        builder = NuPlanScenarioBuilder(
+            data_root=config.DATA_PATH,
+            map_root=config.MAP_PATH,
+            sensor_root=None,
+            db_files=None,
+            map_version=config.MAP_VERSION,
+            scenario_mapping=scenario_mapping
+        )
+        print('Filtering scenario...')
+        
+        if mode == 'val':
+            scenarios_per_type = max(1, int(config.SCENARIOS_PER_TYPE * val_ratio))
+            limit_total_scenarios = None
+        else:
+            scenarios_per_type = config.SCENARIOS_PER_TYPE
+            limit_total_scenarios = None
+            
+        scenario_filter = ScenarioFilter(
+            *get_filter_parameters(
+                scenarios_per_type,
+                limit_total_scenarios,
+                shuffle
+            )
+        )
+        #Enable parallel process
+        # 改为单进程顺序读取，彻底解决 WSL 多进程死锁
+        worker = SingleMachineParallelExecutor(use_process_pool=False)
+        scenarios = builder.get_scenarios(scenario_filter, worker)
+        print(f"Processing {len(scenarios)} scenarios for {mode} mode...")
+
+        self.ex_list = []
+        processed_count = 0
+
+        for sc in tqdm(scenarios, desc=f"Building {mode} scenarios"):
+            try:
+                mapping = data_processor(sc).build_mapping()
+                self.ex_list.append(compress(pickle.dumps(mapping)))
+                processed_count += 1
+            except Exception as e:
+                print(f"[Warn] skip scenario {sc.token}:{e}")
+                
+        print(f"Processed {processed_count} valid scenarios for {mode} mode, dumping...")
+        with open(cache_file,"wb") as f:
+            pickle.dump(self.ex_list,f)
+        
+    def __len__(self):
+        return len(self.ex_list)
+
+    def __getitem__(self, idx):
+
+        data_compress = self.ex_list[idx]
+        while True:
+            try:
+                instance = pickle.loads(decompress(data_compress))
+                if 'agents' in instance:
+                    agents = instance['agents']
+                    if np.isnan(agents).any() or np.isinf(agents).any():
+                        print(f"Warning: NaN/Inf in agents data for sample {idx}")
+                if 'matrix' in instance:
+                    matrix = instance['matrix'] 
+                    if np.isnan(matrix).any() or np.isinf(matrix).any():
+                        print(f"Warning: NaN/Inf in matrix data for sample {idx}")
+                if 'labels' in instance:
+                    labels = instance['labels']
+                    if np.isnan(labels).any() or np.isinf(labels).any():
+                        print(f"Warning: NaN/Inf in labels data for sample {idx}")
+                break
+            except:
+                # print(f"error {idx}")
+                num = random.randint(0, idx)
+                data_compress = self.ex_list[num]
+        return instance
+
+
+    
+
+ 
+
+SOURCE SF diagnostics/extract.py
+"""Capture the actual pre-TopK tensor without modifying training preprocessing."""
+from pathlib import Path
+import numpy as np
+
+from .common import SCHEMA, SOURCE_REVISION, sha256, write_json
+
+
+def first_seen_token_ids(observations, types):
+    """Match local extract_agent_feature: preserve raw object order, not type grouping."""
+    token_ids = {}
+    for observation in observations:
+        for obj in observation.tracked_objects:
+            if obj.tracked_object_type in types and obj.track_token not in token_ids:
+                token_ids[obj.track_token] = len(token_ids)
+    return token_ids
+
+
+def extract_scenario(scenario, directory, iteration=0):
+    import torch
+    from Wayformer.wf_dataset import (data_processor, sampled_tracked_objects_to_agents,
+                                      sampled_tracked_ego_to_tensor, config)
+    from Wayformer.utils import TrackedObjectType
+
+    class CaptureProcessor(data_processor):
+        def collect_agents(self):
+            # Adapter for the user's audited token-aware local pipeline.
+            anchor = self.scenario.get_ego_state_at_iteration(self.iteration)
+            rot = -anchor.rear_axle.heading + np.pi / 2.0
+            ego_x, ego_y = anchor.rear_axle.x, anchor.rear_axle.y
+            observations = [frame.tracked_objects for frame in
+                self.scenario.get_past_tracked_objects(iteration=self.iteration,
+                    time_horizon=self.past_time_horizon, num_samples=self.num_past_poses)]
+            ego_states = self.scenario.get_ego_past_trajectory(iteration=self.iteration,
+                num_samples=self.num_past_poses, time_horizon=self.past_time_horizon)
+            timestamps = list(self.scenario.get_past_timestamps(iteration=self.iteration,
+                num_samples=self.num_past_poses, time_horizon=self.past_time_horizon))
+            types = [TrackedObjectType.PEDESTRIAN, TrackedObjectType.VEHICLE, TrackedObjectType.BICYCLE]
+            self.raw_token_ids = first_seen_token_ids(observations, types)
+            extracted = sampled_tracked_objects_to_agents(observations, rot, ego_x, ego_y, timestamps)
+            if not isinstance(extracted, tuple) or len(extracted) != 2:
+                raise ValueError('This adapter requires the audited local (tensor, tokens) pipeline')
+            agents_hist, raw_tokens = extracted
+            if len(agents_hist) != len(raw_tokens):
+                raise ValueError('Pre-TopK tensor/token mismatch')
+            ego_hist = sampled_tracked_ego_to_tensor(ego_states, rot, ego_x, ego_y,
+                isPast=True, past_timestamps=timestamps)
+            distances = (agents_hist[:, :, :2] ** 2).sum(dim=-1)
+            distances[(agents_hist[:, :, 0] == 0) & (agents_hist[:, :, 1] == 0)] = 1e8
+            minimum = distances.min(dim=1).values
+            order = minimum.argsort()  # exactly the upstream Torch call, on CPU
+            self.pool = agents_hist[order].cpu().numpy().copy()
+            self.dist2 = minimum[order].cpu().numpy().copy()
+            self.original_indices = order.cpu().numpy().copy()
+            self.pool_tokens = [str(raw_tokens[int(i)]) for i in self.original_indices]
+            self.neighbor_budget = int(config.NUM_AGENTS)-1
+            if self.neighbor_budget <= 0:
+                raise ValueError('NUM_AGENTS must allow ego plus at least one neighbor')
+            self.agent_tokens = ['ego'] + self.pool_tokens[:self.neighbor_budget]
+            selected = agents_hist[order][:self.neighbor_budget]
+            return torch.cat([ego_hist.unsqueeze(0), selected], dim=0).cpu().numpy()
+
+    processor = CaptureProcessor(scenario, iteration)
+    mapping = processor.build_mapping()
+    # Independent unchanged processor comparison detects extraction drift.
+    original_processor = data_processor(scenario, iteration)
+    original_agents = original_processor.collect_agents()
+    if not np.array_equal(original_agents, mapping['agents']):
+        raise ValueError('Capture differs from original collect_agents baseline')
+    if list(original_processor.agent_tokens) != processor.agent_tokens:
+        raise ValueError('Capture baseline tokens differ from original pipeline')
+    # Same observations and same raw ordering as local feature extraction.
+    token_ids = processor.raw_token_ids
+    reverse = {idx: token for token, idx in token_ids.items()}
+    ids = processor.pool[:, 0, 4].astype(int)
+    tokens = processor.pool_tokens
+    if [reverse[int(idx)] for idx in ids] != tokens:
+        raise ValueError('Returned tokens differ from independently reconstructed first-seen IDs')
+    # Eligibility guarantees first-frame presence; interior ones are NOT repaired.
+    if len(set(tokens)) != len(tokens):
+        raise ValueError('Ambiguous track IDs in original features')
+    scene_id = f'{scenario.token}__{iteration}'
+    destination = Path(directory) / (scene_id + '.npz')
+    if destination.exists() or destination.with_suffix('.json').exists():
+        raise FileExistsError(f'Pool already exists: {destination}')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(destination, pool=processor.pool, ego=mapping['agents'][0],
+                        matrix=mapping['matrix'], labels=mapping['labels'],
+                        baseline_agents=mapping['agents'], dist2=processor.dist2,
+                        original_indices=processor.original_indices)
+    write_json(destination.with_suffix('.json'), dict(
+        schema=SCHEMA, upstream_reference_revision=SOURCE_REVISION,
+        pipeline_variant='local_token_aware_ego_in_NUM_AGENTS', scene_id=scene_id,
+        scenario_token=str(scenario.token), iteration=iteration,
+        timestamp_us=int(mapping['timestamp_us']), K=processor.neighbor_budget,
+        pipeline_config_NUM_AGENTS=int(config.NUM_AGENTS), ego_slots=1,
+        baseline_tokens=processor.agent_tokens, baseline_tokens_equal=True,
+        N=len(tokens), agent_tokens=tokens, first_seen_ids=ids,
+        raw_type_filtered_tracks=len(token_ids), prefilter_cap=100,
+        num_dropped_by_cap=max(0, len(token_ids)-100),
+        distance_tie_count=len(processor.dist2)-len(np.unique(processor.dist2)),
+        torch_version=torch.__version__, numpy_version=np.__version__,
+        ordering='Original CPU torch.argsort on full pool; subsets preserve this total order',
+        history_horizon=processor.past_time_horizon, history_samples=processor.num_past_poses,
+        future_horizon=processor.future_time_horizon, future_samples=processor.num_future_poses,
+        npz_sha256=sha256(destination), baseline_tensor_equal=True))
+    return destination
+
+
+def extract_physics(scenario, pool_metadata):
+    """Legacy physical definitions, stored separately and never used by search.
+
+    Future distance is to the fixed initial ego origin (not moving ego).
+    Legacy six-second visibility and displacement/6 speed are retained explicitly.
+    """
+    iteration = pool_metadata['iteration']
+    origin = scenario.get_ego_state_at_iteration(iteration).rear_axle
+    futures = list(scenario.get_future_tracked_objects(iteration=iteration,
+                                                     time_horizon=6., num_samples=60))
+    wanted = set(pool_metadata['agent_tokens'])
+    points = {token: [] for token in wanted}
+    for frame in futures:
+        for obj in frame.tracked_objects:
+            if obj.track_token in wanted:
+                points[obj.track_token].append([obj.center.x, obj.center.y])
+    result = {}
+    for token, coordinates in points.items():
+        xy = np.asarray(coordinates)
+        coverage = len(xy) / 60.
+        row = dict(future_coverage=coverage, d_future_min=None, future_avg_speed=None)
+        if coverage >= .8:
+            row.update(d_future_min=float(np.linalg.norm(xy-[origin.x, origin.y], axis=1).min()),
+                       future_avg_speed=float(np.linalg.norm(np.diff(xy, axis=0), axis=1).sum()/6.))
+        result[token] = row
+    return dict(scene_id=pool_metadata['scene_id'], agent_features=result,
+                definitions='legacy: 6s/60 frames; >=80% visible; fixed initial ego origin; path_length/6')
+
+SOURCE SF Wayformer/utils.py
+def merge_tensors(tensors: List[Tensor], device, max_length: int = None) -> Tuple[Tensor, float, List]:
+    lengths = [t.shape[0] for t in tensors]
+    if max_length is None:
+        max_length = max(lengths)
+    res = torch.zeros((len(tensors), max_length, *tensors[0].shape[1:]), device=device)
+    for i, tensor in enumerate(tensors):
+        res[i, :tensor.shape[0]] = tensor
+    # res: (batch_size, max_length, embedding_dim)
+    return res, max_length, lengths
+
+
+def get_1D_padding_mask(lengths: List[int], max_length: int, device) -> Tensor:
+    '''
+    [B,max_len],with invalid position to be true
+    '''
+    mask = torch.zeros((len(lengths), max_length), dtype=torch.bool, device=device)
+    for i, length in enumerate(lengths):
+        mask[i, length:] = True
+    return mask
+
+def get_src_mask(src_key_padding_mask: Tensor, num_heads: int) -> Tensor:
+    """
+    input: [B, L], src_mask : [B*num_heads,L,L]
+    """
+    batch_size, src_len = src_key_padding_mask.shape
+    batch_size, src_len = src_key_padding_mask.shape
+    src_mask = torch.zeros((batch_size, src_len, src_len), device=src_key_padding_mask.device)
+    src_mask.masked_fill_(src_key_padding_mask.unsqueeze(1), -1e5)
+    src_mask = src_mask.repeat_interleave(num_heads, dim=0)
+    return src_mask
+
+
+
+def get_2D_padding_mask(lengths: List[List[int]], max_length1: int, max_length2: int, device) -> Tensor:
+    mask = torch.zeros((len(lengths), max_length1, max_length2), dtype=torch.bool, device=device)
+    for i, len_list in enumerate(lengths):
+        length1 = len(len_list)
+        mask[i, length1:, :] = True
+        for j, length2 in enumerate(len_list):
+            mask[i, j, length2:] = True
+    return mask
+
+def wrap_angle(angle:float) -> float:
+    return (angle + np.pi) % (2 * np.pi) - np.pi    
+
+def extract_agent_feature(type_list,tracked_objects,track_token_ids,timestamp):
+    '''
+    extract specific type agents, returns [num_agents,8] tensor
+    '''
+    agents = [
+        obj
+        for obj in tracked_objects.tracked_objects
+        if obj.tracked_object_type in type_list
+    ]
+    output = torch.zeros((len(agents),9),dtype=torch.float32)
+    max_agent_ids = len(track_token_ids)
+    for idx, agent in enumerate(agents):
+        if agent.track_token not in track_token_ids:
+            track_token_ids[agent.track_token] = max_agent_ids
+            max_agent_ids += 1
+        track_token_int = track_token_ids[agent.track_token]
+        output[idx,0] = agent.center.x
+        output[idx,1] = agent.center.y
+        output[idx,2] = agent.center.heading 
+        output[idx,3] = math.sqrt(agent.velocity.x ** 2 + agent.velocity.y ** 2)
+        output[idx,4] = float(track_token_int)
+        output[idx,5] = agent.tracked_object_type == TrackedObjectType.PEDESTRIAN
+        output[idx,6] = agent.tracked_object_type == TrackedObjectType.VEHICLE
+        output[idx,7] = agent.tracked_object_type == TrackedObjectType.BICYCLE
+        output[idx,8] = float(timestamp)  # Store agent index instead of timestamp
+    
+    return output,track_token_ids
+
+def sampled_tracked_ego_to_tensor(past_ego_states:List[EgoState],
+                                  rot: float,
+                                  ego_x:float,
+                                  ego_y:float,
+                                  isPast:bool,
+                                  past_timestamps:List[TimePoint]) -> torch.Tensor:
+    '''
+    extract ego states and transform to [T,D] tensor
+    '''
+    #assert len(past_ego_states) == len(past_timestamps)     #both 20
+    if isPast:
+      output = torch.zeros((len(past_timestamps),9),dtype=torch.float32)
+      initial_time = past_timestamps[0].time_s
+    else:
+      output = torch.zeros((30,9),dtype=torch.float32)
+    c,s = np.cos(rot),np.sin(rot)
+    rot_mat = np.array([[c, -s],
+                        [s, c]])    #2x2旋转矩阵
+    for i, ego_state in enumerate(past_ego_states):
+        dx ,dy = ego_state.rear_axle.x - ego_x, ego_state.rear_axle.y - ego_y
+        output[i,0], output[i,1] = rot_mat @ np.array([dx,dy])
+        output[i,2] = wrap_angle(ego_state.rear_axle.heading + rot)
+        output[i,3] = ego_state.dynamic_car_state.rear_axle_velocity_2d.x
+        output[i,4] = ego_state.dynamic_car_state.rear_axle_acceleration_2d.x
+        output[i,5] = wrap_angle(ego_state.tire_steering_angle+rot)
+        output[i,6] = ego_state.dynamic_car_state.angular_velocity
+        if isPast:
+          output[i,7] = int(past_timestamps[i].time_s - initial_time)
+    return output
+
+
+def sampled_tracked_objects_to_agents(
+    sampled_past_observations: List[TrackedObjects],
+    rot: float,
+    ego_x: float,
+    ego_y: float,
+    past_timestamp: List[TimePoint],
+) -> Tuple[torch.Tensor, List[str]]:
+    """Output: agents history features for mapping['agents'], shape:[num_agents, T, 9],
+
+    and corresponding agent track tokens aligned 1-to-1.
+    """
+    object_type = [
+        TrackedObjectType.PEDESTRIAN,
+        TrackedObjectType.VEHICLE,
+        TrackedObjectType.BICYCLE,
+    ]
+   
+class EncoderBlock(nn.Module):
+
+    def __init__(self,config:BlockConfig) -> None:
+        super().__init__()
+        
+        option = config.option
+        dim_D = config.dim_D
+        dim_T = config.dim_T
+        dim_S = config.dim_S
+        n_head = config.n_head
+        dim_feedforward = config.dim_feedforward
+        self.latent_query = config.latent_query
+        self.lq_ratio = config.lq_ratio   
+        dropout = config.dropout
+        
+
+        #[A, T, S, D]
+        assert not self.latent_query
+        if option == 'temporal':
+            self.in_pattern = 'A T S D -> (A S) T D'    
+            self.in_pattern_mask = 'A T S -> (A S) T'  
+            self.out_pattern = '(A S) T D -> A T S D'   
+            self.L_in = dim_T                           
+        elif option == 'spacial':
+            self.in_pattern = 'A T S D -> (A T) S D'
+            self.in_pattern_mask = 'A T S -> (A T) S'
+            self.out_pattern = '(A T) S D -> A T S D'
+            self.L_in = dim_T
+        elif option == 'multi_axis':
+            self.in_pattern = 'A T S D -> A (T S) D'
+            self.in_pattern_mask = 'A T S -> A (T S)'
+            self.out_pattern = 'A (T S) D -> A T S D'
+            self.L_in = dim_T * dim_S
+        else:
+            raise NotImplementedError(f'EncoderBlock with {option} not implemented')
+        self.apply_out_rearrange = (option == 'spacial' or option == 'temporal')
+        if self.latent_query:
+            self.L_out = int(self.L_in * self.lq_ratio)
+            self.latent_pattern = 'A L D -> A D L'   
+            self.latent_mapping = nn.Linear(self.L_in, self.L_out)
+        
+        self.tfm_layer = nn.TransformerEncoderLayer(
+            d_model=dim_D,   
+            nhead=n_head,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            batch_first=True,
+            norm_first=True  # Pre-LayerNorm for better stability
+        )
+        self.n_head = n_head
+
+    def forward(self, x:Tensor, mask: Tensor = None) ->Tensor:
+        if x.dim() == 4:   # x:[A T S D]
+            axes_lengths = parse_shape(x,'A T S D')    
+            x = rearrange(x,self.in_pattern)    
+        else:
+            assert x.dim() == 3
+        if mask is not None:
+            mask = rearrange(mask,self.in_pattern_mask)
+            all_true_rows = mask.all(dim=1)
+            
+            if all_true_rows.any():
+                mask[all_true_rows] = False
+            
+            #src_key_padding_mask = mask
+            src_mask = get_src_mask(mask,config.NUM_HEADS)
+        if self.latent_query:    #L_in -> L_out
+            x = rearrange(x,self.latent_pattern)
+            x = self.latent_mapping(x)
+            x = rearrange(x,self.latent_pattern)
+            axes_lengths = {}
+        # x : [A, L, D]
+        x = self.tfm_layer(x, src_mask = src_mask)
+        if self.apply_out_rearrange:    
+            x = rearrange(x,self.out_pattern,**axes_lengths)
+        return x
+    
+
+class Encoder(nn.Module):
+    """
+    [B,N,D],N = T*S or N = Lq
+    """
+    def __init__(self, config:config) -> None:
+        super().__init__()
+        block_configs = config.get_block_config()
+        self.blocks = nn.ModuleList([EncoderBlock(block_cfg) for block_cfg in block_configs])
+        self.num_blocks = len(self.blocks)
+        self.norm = nn.LayerNorm(config.HIDDEN_SIZE)    
+
+    def forward(self, x: Tensor, mask: Tensor = None) -> Tensor:
+        for i, block in enumerate(self.blocks):
+            x = block(x, mask)
+            if (i == self.num_blocks - 1) and (x.dim() == 4):    #rearrange to [A,N,D] at the last encoder block if not multi-axis
+                x = rearrange(x,'A T S D -> A (T S) D')     
+        x = self.norm(x)
+        return x
+
+class _TrajectoryVAE(nn.Module):
+    """Standalone VAE for ego-local trajectory encoding/decoding.
+
+    Architecture (reverse-engineered from checkpoint):
+      encoder: 60→128→128→16  → mu(8) + logvar(8)
+      decoder: 8→128→128→60  → [30, 2]
+    """
+
+    def __init__(self, latent_dim: int = 8, traj_len: int = 30, feature_dim: int = 2):
+        super().__init__()
+        self.latent_dim = latent_dim
+        in_dim = traj_len * feature_dim  # 60
+
+        self.encoder = nn.Sequential(
+            nn.Linear(in_dim, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, latent_dim * 2),     # mu + logvar
+        )
+        self.decoder = nn.Sequential(
+            nn.Linear(latent_dim, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, in_dim),
+        )
+
+    def encode(self, x: Tensor) -> Tuple[Tensor, Tensor]:
+        """x: [B, traj_len, 2] → mu, logvar: [B, latent_dim]"""
+        x = x.reshape(x.shape[0], -1)
+        h = self.encoder(x)
+        mu, logvar = h.chunk(2, dim=-1)
+        return mu, logvar
+
+    def reparameteri
+SOURCE WF Wayformer/wf_dataset.py
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+import pickle,random,multiprocessing as mp,zlib
+
+import warnings
+warnings.filterwarnings('ignore', category=RuntimeWarning, message='invalid value encountered in cast')
+
+from tqdm import tqdm
+from .utils import *
+from .wayformer_config import config
+from utils.common_utils import (
+    get_scenario_map,
+    get_filter_parameters
+)
+from einops import rearrange
+
+from nuplan.planning.utils.multithreading.worker_parallel import SingleMachineParallelExecutor
+from nuplan.planning.scenario_builder.scenario_filter import ScenarioFilter
+from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_builder import NuPlanScenarioBuilder
+from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import ScenarioMapping
+from nuplan.common.actor_state.state_representation import Point2D
+
+
+VECTOR_PRE_X = 0
+VECTOR_PRE_Y = 1
+VECTOR_X = 2
+VECTOR_Y = 3
+COMPRESS = {"zlib": (zlib.compress, zlib.decompress)}
+compress, decompress = COMPRESS["zlib"]
+
+class data_processor(object):
+
+    def __init__(self,scenario):
+        
+        self.scenario = scenario
+        self.map_api = scenario.map_api
+
+        self.discrete_size       = config.DISCRETE_SIZE
+        self.past_time_horizon   = config.PAST_TIME_HORIZON
+        self.num_past_poses      = config.NUM_PAST_POSES
+        self.future_time_horizon = config.FUTURE_TIME_HORIZON
+        self.num_future_poses    = config.NUM_FUTURE_POSES
+        self.num_agents          = config.NUM_AGENTS
+        self.use_history         = config.USE_HISTORY
+
+        # name of map features to be extracted.
+        self._map_features = [
+            'LANE', 
+            'ROUTE_LANES', 
+            'CROSSWALK'
+        ] 
+        
+        # maximum number of elements to extract per feature layer.
+        self._max_elements = {
+            'LANE'       : config.LANE_NUM, 
+            'ROUTE_LANES': config.ROUTE_LANES_NUM, 
+            'CROSSWALK'  : config.CROSSWALKS_NUM
+        } 
+        
+        # maximum number of points per feature to extract per feature layer.
+        self._max_points = {
+            'LANE'       : config.LANE_POINTS_NUM, 
+            'ROUTE_LANES': config.ROUTE_LANES_POINTS_NUM, 
+            'CROSSWALK'  : config.CROSSWALKS_POINTS_NUM
+        } 
+        
+        # [m] query radius scope relative to the current pose.
+        self._radius = config.QUERY_RADIUS 
+        
+        self._interpolation_method = 'linear' # interpolation method for points in the map features.
+    
+    
+    def get_min_distance(self,polygon : np.ndarray) ->float:
+        """
+        polygon: aray of [N,2]
+        """
+        dists = polygon[:,0] ** 2 + polygon[:,1] ** 2
+        return np.min(dists)
+    
+    def sort_agents_hist_by_distance(self,agents_hist: torch.Tensor) -> torch.Tensor:
+
+        dist2 = (agents_hist[:, :, 0:2] ** 2).sum(dim=-1)
+
+        pad_mask = (agents_hist[:, :, 0] == 0) & (agents_hist[:, :, 1] == 0)
+        dist2[pad_mask] = 1e8
+
+        min_dist, _ = dist2.min(dim=1)        # [N]
+
+        order = min_dist.argsort()           
+        return agents_hist[order]             
+    
+    def get_map_features(self) -> np.ndarray:
+        """
+        extract lanes close to ego car
+        """
+        ego_state = self.scenario.initial_ego_state
+        ego_head = ego_state.rear_axle.heading
+        ego_rot = -ego_head + np.pi / 2.0     #rotate to +Y direction
+        ego_coords = Point2D(ego_state.rear_axle.x, ego_state.rear_axle.y)
+        route_roadblock_ids = self.scenario.get_route_roadblock_ids()
+        traffic_light_data = self.scenario.get_traffic_light_status_at_iteration(0)
+        vectors = list()
+        polyline_span = list()
+        sample_points = 20
+        
+        lane_polygons, lane_polygons_left, lane_polygons_right, tls_data = get_neighbor_lanes_polygon(
+            self.map_api,
+            self._map_features,
+            ego_coords,
+            ego_rot,
+            self._radius,
+            route_roadblock_ids,
+            sample_points,
+            traffic_light_data
+        )
+        # tls_data: green [1, 0, 0, 0] yellow [0, 1, 0, 0], red [0, 0, 1, 0], unknown [0, 0, 0, 1]
+        #print(f'lanes number:{len(lane_polygons)}, traffic light shape:{tls_data.shape}')
+        lane_polygons = sorted(lane_polygons,key=self.get_min_distance)
+        lane_polygons_left = sorted(lane_polygons_left,key=self.get_min_distance)
+        lane_polygons_right = sorted(lane_polygons_right,key=self.get_min_distance)
+        
+        for idx_polygon, polygon in enumerate(lane_polygons):
+            start = len(vectors)
+            poly_idx = idx_polygon
+            for i in range(1,len(polygon)):
+                    point_pre,point = polygon[i-1], polygon[i]
+                    vector = [0] * config.GRAPH_HIDDEN_SIZE
+                    vector[-1 - VECTOR_PRE_X], vector[-1 - VECTOR_PRE_Y] = point_pre[0],point_pre[1]
+                    vector[-1 - VECTOR_X], vector[-1 - VECTOR_Y] = point[0],point[1]
+                    vector[-5] = 1.0   #lane flag
+                    vector[-6] = i
+                    vector[-7] = poly_idx
+                    point_pre_pre = (2 * point_pre[0] - point[0], 2 * point_pre[1] - point[1])
+                    vector[-8] = tls_data[poly_idx][0]
+                    vector[-9] = tls_data[poly_idx][1]
+                    vector[-10] = tls_data[poly_idx][2]
+                    vector[-11] = tls_data[poly_idx][3]
+                    if(i >= 2):
+                      point_pre_pre = polygon[i-2]
+                    vector[-12] = lane_polygons_left[poly_idx][i][0]
+                    vector[-13] = lane_polygons_left[poly_idx][i][1]
+                    vector[-14] = lane_polygons_right[poly_idx][i][0]
+                    vector[-15] = lane_polygons_right[poly_idx][i][1]   #add left/right boundaries
+                    vector[-17] = point_pre_pre[0]
+                    vector[-18] = point_pre_pre[1]
+
+                    vectors.append(vector)
+            end = len(vectors)
+            if(start < end):
+                polyline_span.append([start, end])
+            if len(polyline_span) > self._max_elements['LANE']:
+                break
+        vectors = np.array(vectors, dtype=np.float32)
+        lane_count = len(polyline_span)
+        matrix = rearrange(vectors, '(S V) D -> S V D', V=20)
+
+        if lane_count > config.LANE_NUM:
+             matrix = matrix[:config.LANE_NUM]
+        return matrix
+    
+    def collect_agents(self):
+       """
+       collect agents from scenario (history)s
+       returns a np array of shape (num_agents, 20, 7)
+       """
+       initial_ego_state = self.scenario.initial_ego_state
+       angle = initial_ego_state.rear_axle.heading     
+       ego_x, ego_y = initial_ego_state.rear_axle.x, initial_ego_state.rear_axle.y
+       rot = -angle + np.pi / 2.0
+
+       past_tracked_objects = [
+            tracked_objects.tracked_objects
+            for tracked_objects in self.scenario.get_past_tracked_objects(
+                iteration=0, time_horizon=self.past_time_horizon, num_samples=self.num_past_poses
+            )
+        ]
+       past_tracked_ego = self.scenario.get_ego_past_trajectory(     #read ego past
+            iteration=0, 
+            num_samples=self.num_past_poses, 
+            time_horizon=self.past_time_horizon
+        )
+       past_timestamp = list(
+            self.scenario.get_past_timestamps(
+                iteration=0, num_samples=self.num_past_poses, time_horizon=self.past_time_horizon
+            )
+       )
+
+       sampled_past_observations = past_tracked_objects 
+       agents_hist = sampled_tracked_objects_to_agents(sampled_past_observations, rot,ego_x,ego_y,past_timestamp)
+       ego_hist = sampled_tracked_ego_to_tensor(past_tracked_ego,rot,ego_x,ego_y,isPast=True, past_timestamps=past_timestamp)
+       agents_hist = self.sort_agents_hist_by_distance(agents_hist)
+       if(len(agents_hist) > config.NUM_AGENTS):
+           agents_hist = agents_hist[:config.NUM_AGENTS]    #[19,20,9]
+       
+       agents_list = torch.cat([ego_hist.unsqueeze(0),agents_hist],dim=0)     #concatenate ego and other agents to form a [20,20,9] array
+       agents = np.array(agents_list,dtype=np.float32)
+       return agents
+
+    def collect_future(self):
+       """
+       collect ego's future trajectory, returns a np array of [num_future_poses, 2], in initial ego frame 
+       """
+       initial_ego_state = self.scenario.initial_ego_state   #absolute pose
+       angle = initial_ego_state.rear_axle.heading
+       ego_x, ego_y = initial_ego_state.rear_axle.x, initial_ego_state.rear_axle.y
+       rot = -angle + np.pi / 2.0
+       trajectory_absolute_states = self.scenario.get_ego_future_trajectory(
+            iteration=0, 
+            num_samples=self.num_future_poses, 
+            time_horizon=self.future_time_horizon
+        )
+
+       ego_future = sampled_tracked_ego_to_tensor(trajectory_absolute_states,rot,ego_x,ego_y,isPast=False,past_timestamps= None)                                                     
+       future = ego_future[:,:3]   #x,y,heading,no timestamp
+       return np.array(future, dtype=np.float32)
+
+    def build_mapping(self,debug=False):
+
+       agents = self.collect_agents()
+       matrix = self.get_map_features()
+       labels = self.collect_future()
+       
+       mapping = {
+           'agents': agents,
+           'matrix': matrix,     
+           'labels': labels,
+           'token' : self.scenario.token,
+           'map_api': self.map_api,
+       }
+       if debug:
+           self.plot_scenario(mapping)
+       return mapping
+    
+
+class NuplanDataset(torch.utils.data.Dataset):
+    '''
+    extract and dump scenarios
+    '''
+    def __init__(self,
+                 config:config,
+                 mode:str='train',
+                 to_screen=True,
+                 shuffle:bool = False,
+                 reuse_cache: bool = True,
+                 num_workers : int = 4,
+                 val_ratio: float = 0.2):  
+        os.makedirs(config.temp_file_dir,exist_ok=True)
+        cache_file = os.path.join(config.temp_file_dir,f"ex_list_nuplan_{mode}.pkl")
+        if reuse_cache and os.path.exists(cache_file):
+            with open(cache_file,"rb") as f:
+                self.ex_list = pickle.load(f)
+            print(f"Load cache Nuplan files,{len(self.ex_list)} in total.")
+            return
+        scenario_mapping = ScenarioMapping(
+            scenario_map=get_scenario_map(),
+            subsample_ratio_override=0.5
+        )
+        print('Building scenarios...')
+        builder = NuPlanScenarioBuilder(
+            data_root=config.DATA_PATH,
+            map_root=config.MAP_PATH,
+            sensor_root=None,
+            db_files=None,
+            map_version=config.MAP_VERSION,
+            scenario_mapping=scenario_mapping
+        )
+        print('Filtering scenario...')
+        
+        if mode == 'val':
+            scenarios_per_type = max(1, int(config.SCENARIOS_PER_TYPE * val_ratio))
+            limit_total_scenarios = None
+        else:
+            scenarios_per_type = config.SCENARIOS_PER_TYPE
+            limit_total_scenarios = None
+            
+        scenario_filter = ScenarioFilter(
+            *get_filter_parameters(
+                scenarios_per_type,
+                limit_total_scenarios,
+                shuffle
+            )
+        )
+        #Enable parallel process
+        worker = SingleMachineParallelExecutor(use_process_pool=True)
+        scenarios = builder.get_scenarios(scenario_filter,worker)
+        print(f"Processing {len(scenarios)} scenarios for {mode} mode...")
+        queue_in,queue_out = mp.Queue(num_workers),mp.Queue()
+        def _worker(q_in, q_out):
+            while True:
+                sc = q_in.get()
+                if sc is None: break
+                try:
+                    mapping = data_processor(sc).build_mapping()
+                    q_out.put(compress(pickle.dumps(mapping)))
+                except Exception as e:
+                    print(f"[Warn] skip scenario {sc.token}:{e}")
+        
+        procs = [mp.Process(target=_worker,args=(queue_in,queue_out))
+                 for _ in range(num_workers)]
+        for p in procs : p.start()
+        for sc in scenarios : queue_in.put(sc)
+        for _ in procs : queue_in.put(None)    
+        
+        self.ex_list = []
+        pbar = tqdm(total=len(scenarios))
+        finished = 0
+        processed_count = 0
+        
+        while finished < len(scenarios):
+            try:
+                item = queue_out.get(timeout=30) 
+                finished += 1
+                if item is not None:
+                    self.ex_list.append(item)
+                    processed_count += 1
+                pbar.update(1)
+            except Exception as e:
+                print(f"Queue timeout or error: {e}")
+                break
+                
+        pbar.close()
+        
+        for p in procs:
+            p.join(timeout=10)
+            if p.is_alive():
+                p.terminate()
+                p.join()
+                
+        print(f"Processed {processed_count} valid scenarios for {mode} mode, dumping...")
+        with open(cache_file,"wb") as f:
+            pickle.dump(self.ex_list,f)
+        
+    def __len__(self):
+        return len(self.ex_list)
+
+    def __getitem__(self, idx):
+
+        data_compress = self.ex_list[idx]
+        while True:
+            try:
+                instance = pickle.loads(decompress(data_compress))
+                if 'agents' in instance:
+                    agents = instance['agents']
+                    if np.isnan(agents).any() or np.isinf(agents).any():
+                        print(f"Warning: NaN/Inf in agents data for sample {idx}")
+                if 'matrix' in instance:
+                    matrix = instance['matrix'] 
+                    if np.isnan(matrix).any() or np.isinf(matrix).any():
+                        print(f"Warning: NaN/Inf in matrix data for sample {idx}")
+                if 'labels' in instance:
+                    labels = instance['labels']
+                    if np.isnan(labels).any() or np.isinf(labels).any():
+                        print(f"Warning: NaN/Inf in labels data for sample {idx}")
+                break
+            except:
+                # print(f"error {idx}")
+                num = random.randint(0, idx)
+                data_compress = self.ex_list[num]
+        return instance
+
+
+    
+
+ 
+
+SOURCE WF Wayformer/utils.py
+def merge_tensors(tensors: List[Tensor], device, max_length: int = None) -> Tuple[Tensor, float, List]:
+    lengths = [t.shape[0] for t in tensors]
+    if max_length is None:
+        max_length = max(lengths)
+    res = torch.zeros((len(tensors), max_length, *tensors[0].shape[1:]), device=device)
+    for i, tensor in enumerate(tensors):
+        res[i, :tensor.shape[0]] = tensor
+    # res: (batch_size, max_length, embedding_dim)
+    return res, max_length, lengths
+
+
+def get_1D_padding_mask(lengths: List[int], max_length: int, device) -> Tensor:
+    '''
+    [B,max_len],with invalid position to be true
+    '''
+    mask = torch.zeros((len(lengths), max_length), dtype=torch.bool, device=device)
+    for i, length in enumerate(lengths):
+        mask[i, length:] = True
+    return mask
+
+def get_src_mask(src_key_padding_mask: Tensor, num_heads: int) -> Tensor:
+    """
+    input: [B, L], src_mask : [B*num_heads,L,L]
+    """
+    batch_size, src_len = src_key_padding_mask.shape
+    batch_size, src_len = src_key_padding_mask.shape
+    src_mask = torch.zeros((batch_size, src_len, src_len), device=src_key_padding_mask.device)
+    src_mask.masked_fill_(src_key_padding_mask.unsqueeze(1), -1e5)
+    src_mask = src_mask.repeat_interleave(num_heads, dim=0)
+    return src_mask
+
+
+
+def get_2D_padding_mask(lengths: List[List[int]], max_length1: int, max_length2: int, device) -> Tensor:
+    mask = torch.zeros((len(lengths), max_length1, max_length2), dtype=torch.bool, device=device)
+    for i, len_list in enumerate(lengths):
+        length1 = len(len_list)
+        mask[i, length1:, :] = True
+        for j, length2 in enumerate(len_list):
+            mask[i, j, length2:] = True
+    return mask
+
+def wrap_angle(angle:float) -> float:
+    return (angle + np.pi) % (2 * np.pi) - np.pi    
+
+def extract_agent_feature(type_list,tracked_objects,track_token_ids,timestamp):
+    '''
+    extract specific type agents, returns [num_agents,8] tensor
+    '''
+    agents = tracked_objects.get_tracked_objects_of_types(type_list)   #Filtered agents
+    output = torch.zeros((len(agents),9),dtype=torch.float32)
+    max_agent_ids = len(track_token_ids)
+    for idx, agent in enumerate(agents):
+        if agent.track_token not in track_token_ids:
+            track_token_ids[agent.track_token] = max_agent_ids
+            max_agent_ids += 1
+        track_token_int = track_token_ids[agent.track_token]
+        output[idx,0] = agent.center.x
+        output[idx,1] = agent.center.y
+        output[idx,2] = agent.center.heading 
+        output[idx,3] = math.sqrt(agent.velocity.x ** 2 + agent.velocity.y ** 2)
+        output[idx,4] = float(track_token_int)
+        output[idx,5] = agent.tracked_object_type == TrackedObjectType.PEDESTRIAN
+        output[idx,6] = agent.tracked_object_type == TrackedObjectType.VEHICLE
+        output[idx,7] = agent.tracked_object_type == TrackedObjectType.BICYCLE
+        output[idx,8] = float(timestamp)  # Store agent index instead of timestamp
+    
+    return output,track_token_ids
+
+def sampled_tracked_ego_to_tensor(past_ego_states:List[EgoState],
+                                  rot: float,
+                                  ego_x:float,
+                                  ego_y:float,
+                                  isPast:bool,
+                                  past_timestamps:List[TimePoint]) -> torch.Tensor:
+    '''
+    extract ego states and transform to [T,D] tensor
+    '''
+    #assert len(past_ego_states) == len(past_timestamps)     #both 20
+    if isPast:
+      output = torch.zeros((len(past_timestamps),9),dtype=torch.float32)
+      initial_time = past_timestamps[0].time_s
+    else:
+      output = torch.zeros((30,9),dtype=torch.float32)
+    c,s = np.cos(rot),np.sin(rot)
+    rot_mat = np.array([[c, -s],
+                        [s, c]])    #2x2旋转矩阵
+    for i, ego_state in enumerate(past_ego_states):
+        dx ,dy = ego_state.rear_axle.x - ego_x, ego_state.rear_axle.y - ego_y
+        output[i,0], output[i,1] = rot_mat @ np.array([dx,dy])
+        output[i,2] = wrap_angle(ego_state.rear_axle.heading + rot)
+        output[i,3] = ego_state.dynamic_car_state.rear_axle_velocity_2d.x
+        output[i,4] = ego_state.dynamic_car_state.rear_axle_acceleration_2d.x
+        output[i,5] = wrap_angle(ego_state.tire_steering_angle+rot)
+        output[i,6] = ego_state.dynamic_car_state.angular_velocity
+        if isPast:
+          output[i,7] = int(past_timestamps[i].time_s - initial_time)
+    return output
+
+
+def sampled_tracked_objects_to_agents(sampled_past_observations : List[TrackedObjects],
+                                      rot: float,
+                                      ego_x:float,
+                                      ego_y:float,
+                                      past_timestamp:List[TimePoint]) -> np.ndarray:
+    '''
+    output: agents history features for mapping['agents], shape:[B,T,D] 20 past+1 now
+    '''
+    object_type = [TrackedObjectType.PEDESTRIAN,TrackedObjectType.VEHICLE,TrackedObjectType.BICYCLE]
+    agents_per_timestamp 
+class EncoderBlock(nn.Module):
+
+    def __init__(self,config:BlockConfig) -> None:
+        super().__init__()
+        
+        option = config.option
+        dim_D = config.dim_D
+        dim_T = config.dim_T
+        dim_S = config.dim_S
+        n_head = config.n_head
+        dim_feedforward = config.dim_feedforward
+        self.latent_query = config.latent_query
+        self.lq_ratio = config.lq_ratio   
+        dropout = config.dropout
+        
+
+        #[A, T, S, D]
+        assert not self.latent_query
+        if option == 'temporal':
+            self.in_pattern = 'A T S D -> (A S) T D'    
+            self.in_pattern_mask = 'A T S -> (A S) T'  
+            self.out_pattern = '(A S) T D -> A T S D'   
+            self.L_in = dim_T                           
+        elif option == 'spacial':
+            self.in_pattern = 'A T S D -> (A T) S D'
+            self.in_pattern_mask = 'A T S -> (A T) S'
+            self.out_pattern = '(A T) S D -> A T S D'
+            self.L_in = dim_T
+        elif option == 'multi_axis':
+            self.in_pattern = 'A T S D -> A (T S) D'
+            self.in_pattern_mask = 'A T S -> A (T S)'
+            self.out_pattern = 'A (T S) D -> A T S D'
+            self.L_in = dim_T * dim_S
+        else:
+            raise NotImplementedError(f'EncoderBlock with {option} not implemented')
+        self.apply_out_rearrange = (option == 'spacial' or option == 'temporal')
+        if self.latent_query:
+            self.L_out = int(self.L_in * self.lq_ratio)
+            self.latent_pattern = 'A L D -> A D L'   
+            self.latent_mapping = nn.Linear(self.L_in, self.L_out)
+        
+        self.tfm_layer = nn.TransformerEncoderLayer(
+            d_model=dim_D,   
+            nhead=n_head,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            batch_first=True,
+            norm_first=True  # Pre-LayerNorm for better stability
+        )
+        self.n_head = n_head
+
+    def forward(self, x:Tensor, mask: Tensor = None) ->Tensor:
+        if x.dim() == 4:   # x:[A T S D]
+            axes_lengths = parse_shape(x,'A T S D')    
+            x = rearrange(x,self.in_pattern)    
+        else:
+            assert x.dim() == 3
+        if mask is not None:
+            mask = rearrange(mask,self.in_pattern_mask)
+            all_true_rows = mask.all(dim=1)
+            
+            if all_true_rows.any():
+                mask[all_true_rows] = False
+            
+            #src_key_padding_mask = mask
+            src_mask = get_src_mask(mask,config.NUM_HEADS)
+        if self.latent_query:    #L_in -> L_out
+            x = rearrange(x,self.latent_pattern)
+            x = self.latent_mapping(x)
+            x = rearrange(x,self.latent_pattern)
+            axes_lengths = {}
+        # x : [A, L, D]
+        x = self.tfm_layer(x, src_mask = src_mask)
+        if self.apply_out_rearrange:    
+            x = rearrange(x,self.out_pattern,**axes_lengths)
+        return x
+    
+
+class Encoder(nn.Module):
+    """
+    [B,N,D],N = T*S or N = Lq
+    """
+    def __init__(self, config:config) -> None:
+        super().__init__()
+        block_configs = config.get_block_config()
+        self.blocks = nn.ModuleList([EncoderBlock(block_cfg) for block_cfg in block_configs])
+        self.num_blocks = len(self.blocks)
+        self.norm = nn.LayerNorm(config.HIDDEN_SIZE)    
+
+    def forward(self, x: Tensor, mask: Tensor = None) -> Tensor:
+        for i, block in enumerate(self.blocks):
+            x = block(x, mask)
+            if (i == self.num_blocks - 1) and (x.dim() == 4):    #rearrange to [A,N,D] at the last encoder block if not multi-axis
+                x = rearrange(x,'A T S D -> A (T S) D')     
+        x = self.norm(x)
+        return x
+
+class Decoder(nn.Module):
+
+    def __init__(self,config:config):
+        super(Decoder,self).__init__()
+        self.config = config
+        
+        # lateral query: random learnable parameters 
+        lateral_qs = torch.randn(config.k_components, config.HIDDEN_SIZE)
+        self.lateral_queries = nn.Parameter(lateral_qs)
+        
+        self.hist_encoder = FourierEmbedding(3, config.HIDDEN_SIZE // 2, 64)
+        self.projection = nn.Linear(config.dim_D_h, config.HIDDEN_SIZE // 2)
+        self.longitudinal_proj = nn.Linear(config.DIM_T * (config.HIDDEN_SIZE // 2), config.HIDDEN_SIZE)
+        
+        self.query_fusion = nn.Linear(config.HIDDEN_SIZE*2, config.HIDDEN_SIZE)
+        
+        # m2m attention layer
+        # self.cross_modal_attention = nn.MultiheadAttention(
+        #     embed_dim=config.HIDDEN_SIZE,
+        #     num_heads=config.NUM_HEADS,
+        #     dropout=config.DROPOUT,
+        #     batch_first=True
+        # )
+        #self.modal_norm = nn.LayerNorm(config.HIDDEN_SIZE)
+        
+        layer = nn.TransformerDecoderLayer(
+            d_model=config.HIDDEN_SIZE,
+            nhead=config.NUM_HEADS,
+            dim_feedforward=config.DIM_FEEDFORWARD,
+            dropout=config.DROPOUT,
+            batch_first=True,
+            norm_firs
+CGroup
+/sys/fs/cgroup/cpu.max 1600000 100000
+
+/sys/fs/cgroup/memory.max 128849018880
+
+
+
+EXIT 0

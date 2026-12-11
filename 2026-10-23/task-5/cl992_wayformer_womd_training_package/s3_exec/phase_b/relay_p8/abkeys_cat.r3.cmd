@@ -1,0 +1,2 @@
+C cd /tmp3/thsxw_wf/womd_v1/p8 && test ! -e ab_keys_all.jsonl && test ! -e .staging/ab_keys_all.jsonl.r3cat && cat  ab_keys/b01.jsonl ab_keys/b02.jsonl ab_keys/b03.jsonl ab_keys/b04.jsonl ab_keys/b05.jsonl ab_keys/b06.jsonl ab_keys/b07.jsonl ab_keys/b08.jsonl ab_keys/b09.jsonl ab_keys/b10.jsonl > .staging/ab_keys_all.jsonl.r3cat && mv .staging/ab_keys_all.jsonl.r3cat ab_keys_all.jsonl && sha256sum ab_keys_all.jsonl && wc -l < ab_keys_all.jsonl
+T 2026-12-08T01:52:31+08:00

@@ -1,0 +1,253 @@
+"""CL v0.83.1 C-2 local runner for driver v4.1: ONE ssh per call, one mode per call.
+argv: <deploy|preflight|launch> "<approval line>"   (the line must equal APPROVALS[mode]; it is written to the evidence)
+deploy and launch refuse if evidence/<mode>/SSH_EXIT.json exists (an attempt that reached the server; an attempt that
+never connected -- exit 255, no stdout -- is recorded as attempt_NN.json only).  preflight may be repeated.
+Server side: remote_c2_v4_1.py (stdin; python -B -I -, site-packages needed for numpy).  The payload is built only from
+bound local files, each SHA-checked here (see build_payload); deploy adds the file contents.  SSH parameters as in
+v4 stage B / C: -i, BatchMode=yes, StrictHostKeyChecking=yes."""
+import base64
+import datetime
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+T5 = HERE.parent
+V4 = T5 / 'cl75_driver_v4'
+V41 = T5 / 'cl83_driver_v4_1'
+S0 = T5 / 'cl61_h5_contract/stage0/code'
+R2 = T5 / 'cl61_h5_contract/stage1r2/code'
+P = '/mnt/disk1/thsxw/unitraj_av2_v1'
+REMOTE_SCRIPT = HERE / 'remote_c2_v4_1.py'
+APPROVALS = {'deploy': '批准 CL v0.83.1 阶段 B：deploy', 'preflight': '批准 CL v0.83.1 只读预检：preflight',
+             'launch': '批准 CL v0.83.1 阶段 C：launch'}
+SSH = ['ssh', '-i', r'C:\Users\12254\.ssh\id_ed25519', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+       '-o', r'UserKnownHostsFile=C:\Users\12254\.ssh\known_hosts', '-o', 'HostKeyAlgorithms=ssh-ed25519',
+       '-o', 'ConnectTimeout=15', 'thsxw@10.4.42.243']
+REMOTE = P + '/env/miniforge3/envs/unitraj_cu128/bin/python -B -I -'
+TIMEOUT = {'deploy': 5 * 3600, 'preflight': 5 * 3600, 'launch': 5 * 3600}
+
+# bound local evidence (path, SHA-256)
+B = {
+    'config': (V41 / 'config/SERIAL_CONFIG_C2_v4_1_DRAFT.json', 'b8515647266b414ea9187e349760f9d7c1661baf90eb123cac81ebe6e58c451f'),
+    'manifest_v4_1': (V41 / 'PAYLOAD_MANIFEST_v4_1_DRAFT.json', '4e340c5c3054299192ab6f12d4dc059add9c1387ae8a56e6f38562283ca6ca79'),
+    'driver_v4_1': (V41 / 'serial_driver.py', '4ef75682df94664a36b240d25438eba19868f3da462b02ad60da1b2997d4fd70'),
+    'ruling_record': (V41 / 'ruling/RESUME_EXCEPTION_RULING_dev-v1.json', '790968edfb041654115b2aabc2b6454abe0a433ecac21092aa5b7db2ced12d87'),
+    'manifest_v4': (V4 / 'stage_b/evidence/PAYLOAD_MANIFEST.json', '2afe0f9f1a9a1cceaf9e9bf6567891aa98169cdd7a3835ecfe0089c28ba3df2f'),
+    'stage_b_b0_stdout': (T5 / 'cl81_b0_supplement/stage_b/evidence/stdout.jsonl', 'b191153b3b8f0166a3979ecb44a6e32ec90d01c04a3c96db9a71c9aa4903a20e'),
+    'handoff': (V4 / 'HANDOFF.json', '9c20b9ec9fb86a2ade7a9c61d95caa670ce56f8813379220066d82d240d59322'),
+    'progress_server_copy': (V4 / 'stage_c/evidence/receipt_reads/progress.jsonl.server', '074964ee202192bac5ab7e54b964793cbbdf4e1b7b2f2b250930880c276f72f0'),
+    'dev_receipt': (V4 / 'stage_c/evidence/receipt_reads/dev-v1_BATCH_RECEIPT.json', '49df3b1b7524ad418624112f489a2c769bd02fa62bb2ff74f6f355339ff48eb6'),
+    'cl82_preflight_stdout': (T5 / 'cl82_dev_v1_evidence/evidence/PREFLIGHT/attempt_02/stdout.jsonl', '6b01999ce36d6038752f0203acc2d1454ff060e60f2ff7d1d909858a7742ff3c'),
+    'manifest_b0': (T5 / 'cl81_b0_supplement/PAYLOAD_MANIFEST_B0.json', '81bc83a0ebd34bf4e6019e4b68d53860cdec019ae280087d45de5bc53ffe4df2'),
+}
+SOURCES = {'d_parent.py': S0, 'run_full_autobot_h5.py': S0, 'base_dataset_provenance.py': S0, 'shared_budget.py': S0,
+           'ledger_client.py': S0, 'supervisor.py': R2, 'verify_full_h5.py': V4, 'serial_driver.py': V41,
+           'dev_filter_confirm.py': V4, 'expected_set.py': V4, 'v4_rules.py': V4}
+RULING_SOURCES = {'ruling/RESUME_EXCEPTION_RULING_dev-v1.json': V41 / 'ruling/RESUME_EXCEPTION_RULING_dev-v1.json',
+                  'ruling/APPROVAL_NOTE_CL_v0_83.md': V41 / 'APPROVAL_NOTE_CL_v0_83.md',
+                  'ruling/PROMPT_CL_v0_83_driver_v4_1_local.md': V41 / 'PROMPT_CL_v0_83_driver_v4_1_local.md'}
+VENDOR = Path(r'D:\Codex\NewsLab RTX5090\数据集\writer_adapter_2026-10-22\vendor\UniTraj')
+REGISTER_ONLY = ('unitraj/datasets/types.py', 'unitraj/utils/__init__.py', 'unitraj/utils/visualization.py')
+OLD_HELD = '973eb53b534e4845af2ae608751484f2'
+OLD_HELD_ROOT = P + '/data/h5/train-s02-batch-0001-autobot-sample-gate'  # C2_LAUNCH_NOTES_DRAFT §4 (4e2357fe)
+ACCEPTANCE_SHA = 'e85e1ae175bd13d5e2876556f6be3e5ae2c8d5ce79a23d923f615a14a857d40d'
+CONFIG_NAME = 'serial_config_c2_v4_1.json'
+WATCH_NAMES = ('serial_driver.py', 'supervisor.py', 'run_full_autobot_h5.py', 'expected_set.py', 'verify_full_h5.py',
+               'dev_filter_confirm.py', 'supplement_committed.py', 'd_parent.py', 'run_dynamic_autobot_sample.py',
+               'corrected_target_gate.py', 'production_entry.py')
+
+
+def sha(b): return hashlib.sha256(b).hexdigest()
+
+
+def bound(key):
+    path, want = B[key]
+    raw = path.read_bytes()
+    if want is not None and sha(raw) != want:
+        raise SystemExit('SHA mismatch: %s' % path)
+    return raw
+
+
+def item(data): return {'b64': base64.b64encode(data).decode('ascii'), 'sha256': sha(data)}
+
+
+def remote_module():
+    ns = {'PAYLOAD_B64': base64.b64encode(b'{}').decode(), '__name__': 'remote_c2_v4_1'}
+    exec(compile(REMOTE_SCRIPT.read_text(encoding='utf-8'), 'remote_c2_v4_1.py', 'exec'), ns)
+    return ns
+
+
+def jsonl(raw):
+    return [json.loads(l) for l in raw.decode('utf-8', 'replace').splitlines() if l.startswith('{')]
+
+
+def control_expected(cfg):
+    """Stage C end state as listed by the CL v0.76.2 stage B preflight (b191153b), plus the 20 supplement entries
+    that stage B wrote (its control_files / write_scope rows), plus SHAs bound elsewhere for files the listing gives
+    without SHA (each with an equal size): progress.jsonl, the dev-v1 failure receipt, the batch 9-20 receipts."""
+    rows = jsonl(bound('stage_b_b0_stdout'))
+    pre = next(r for r in rows if r['kind'] == 'preflight')['info']['control_listing']
+    files = next(r for r in rows if r['kind'] == 'control_files')['files']
+    new = next(r for r in rows if r['kind'] == 'write_scope')['new_control_entries']
+    control = cfg['control_dir']
+    exp, source = {}, {}
+    for rel, rec in pre.items():
+        exp[rel] = {k: rec[k] for k in ('kind', 'size', 'mode', 'mtime_ns', 'sha256') if k in rec}
+        source[rel] = 'stage_b_b0 preflight control_listing'
+    for f in files:
+        rel = f['path'][len(control) + 1:]
+        exp[rel] = {'kind': 'f', **{k: f[k] for k in ('size', 'mode', 'mtime_ns', 'sha256')}}
+        source[rel] = 'stage_b_b0 control_files'
+    for rel in new:
+        if rel not in exp:
+            exp[rel] = {'kind': 'd'}
+            source[rel] = 'stage_b_b0 write_scope (directory, kind only)'
+    assert set(new) <= set(exp) and len(new) == 20 and not set(new) & set(pre)
+    extra = {'progress.jsonl': bound('progress_server_copy'),
+             'dev-v1/run-1793170699599229445/BATCH_RECEIPT.json': bound('dev_receipt')}
+    for rel, raw in extra.items():
+        assert exp[rel]['size'] == len(raw) and 'sha256' not in exp[rel], rel
+        exp[rel]['sha256'] = sha(raw)
+        source[rel] += ' + SHA of the local server copy %s' % sha(raw)[:8]
+    for p in cfg['resume']['prior_committed']:
+        if p['receipt']['path'].startswith(control + '/'):
+            rel = p['receipt']['path'][len(control) + 1:]
+            assert rel in exp and 'sha256' not in exp[rel], rel
+            exp[rel]['sha256'] = p['receipt']['sha256']
+            source[rel] += ' + SHA bound in the config resume.prior_committed'
+    return exp, source
+
+
+def build_payload(mode, with_files=None):
+    assert mode in APPROVALS
+    with_files = mode == 'deploy' if with_files is None else with_files
+    cfg_raw = bound('config')
+    cfg = json.loads(cfg_raw)
+    man = json.loads(bound('manifest_v4_1'))
+    v4m = json.loads(bound('manifest_v4'))
+    bound('driver_v4_1')
+    bound('ruling_record')
+    code_files, file_items = {}, {}
+    for name, src in SOURCES.items():
+        data = (src / name).read_bytes()
+        assert sha(data) == man['code_files'][name] == cfg['code_sha256'][name], name
+        code_files[name] = sha(data)
+        file_items[name] = item(data)
+    ruling = {}
+    for rel, src in RULING_SOURCES.items():
+        data = src.read_bytes()
+        assert sha(data) == man['ruling_files'][rel], rel
+        ruling[rel] = sha(data)
+        file_items[rel] = item(data)
+    assert set(code_files) == set(man['code_files']) and set(ruling) == set(man['ruling_files'])
+    e = cfg['resume']['stopped_pending_ruling'][0]
+    assert e['failure_receipt'] == e['close_held_receipt'] and e['failure_receipt']['sha256'] == B['dev_receipt'][1]
+    h = json.loads(bound('handoff'))
+    rows = jsonl(bound('stage_b_b0_stdout'))
+    b67 = next(r for r in rows if r['kind'] == 'preflight')['info']['batches']
+    billed = {b: [b67[b]['ledger_row']['token'], b67[b]['ledger_row']['actual_written_bytes']] for b in ('train-s02-batch-0006', 'train-s02-batch-0007')}
+    billed.update({b['batch_id']: [b['token'], b['committed_bytes']] for b in h['batches'] if b['batch_id'] != 'dev-v1'})
+    assert {p['batch_id']: p['token'] for p in cfg['resume']['prior_committed']} == {b: v[0] for b, v in billed.items()}
+    cl82 = jsonl(bound('cl82_preflight_stdout'))
+    daemon = [p for r in cl82 for p in (r.get('project_processes') or (r.get('info') or {}).get('project_processes') or [])
+              if p.get('role') == 'ledger_daemon_serve']
+    daemon_argv = daemon[0]['cmdline'].split() if daemon else None
+    assert daemon_argv and daemon_argv[2] == cfg['c_dir'] + '/production_entry.py' and daemon_argv[-1] == 'serve', daemon_argv
+    register = {rel: sha((VENDOR / rel).read_bytes().replace(b'\r\n', b'\n')) for rel in REGISTER_ONLY}
+    exp, _ = control_expected(cfg)
+    supplement = P + '/code/task_CL76_supplement_v1'
+    payload = {
+        'mode': mode, 'project_root': cfg['project_root'], 'code_dir': cfg['code_dir'], 'v4_code_dir': v4m['code_dir'],
+        'control_dir': cfg['control_dir'], 'config_name': CONFIG_NAME, 'config_sha256': sha(cfg_raw),
+        'code_files': code_files, 'ruling_files': ruling, 'v4_code_files': v4m['code_files'], 'v4_inputs': v4m['inputs'],
+        'control_expected': exp, 'supplement_code_dir': supplement,
+        'unitraj_bound': {'unitraj/datasets/common_utils.py': cfg['code_sha256']['unitraj/datasets/common_utils.py'],
+                          **cfg['unitraj_source_sha256']},
+        'unitraj_register_only': register,
+        'common_utils_key': 'unitraj/datasets/common_utils.py',
+        'common_utils_sha256': cfg['code_sha256']['unitraj/datasets/common_utils.py'],
+        'dev': {'token': e['token'], 'task_id': e['task_id'], 'output_root': e['output_root'],
+                'failure_receipt': e['failure_receipt']['path'], 'failure_receipt_sha256': e['failure_receipt']['sha256'],
+                'expected_tree_state_sha256': e['expected_tree_state_sha256'], 'committed_residual_bytes': e['committed_residual_bytes']},
+        'old_held': OLD_HELD, 'old_held_output_root': OLD_HELD_ROOT, 'accepted_token': cfg['acceptance'][0]['token'],
+        'acceptance_sha256': ACCEPTANCE_SHA, 'committed_billed': billed,
+        'start': 'train-s02-batch-0002', 'through': 'train-s02-batch-0001',
+        'isolation_root': cfg['project_root'] + '/isolation', 'bound_count': len(remote_module()['bindings'](cfg)),
+        'target_roots': [cfg['project_root'] + '/data/h5', cfg['control_dir'], cfg['code_dir'], v4m['code_dir'], supplement,
+                         cfg['project_root'] + '/isolation'],
+        'ledger_daemon_argv': daemon_argv, 'watch_names': list(WATCH_NAMES)}
+    assert payload['unitraj_bound'] == {'unitraj/datasets/common_utils.py': 'f26f3866d4058beea7f5f139db572ca0cfdda748b6950f6ae546852876ff1e7a',
+                                        'unitraj/datasets/base_dataset.py': 'c190bd89a2dfbe9f278f4bfbd3b906810d5f37ff4bb8c66ba7ff2fa9de9701d3',
+                                        'unitraj/datasets/autobot_dataset.py': '620f04d3a80dbb66d6c17bd49f2ec09a80d3c735a2034c20392e14e7b8084a41'}
+    if with_files:
+        payload['file_items'] = file_items
+        payload['config_item'] = item(cfg_raw)
+    return payload
+
+
+def script_for(payload):
+    body = REMOTE_SCRIPT.read_bytes()
+    return ('PAYLOAD_B64 = %r\n' % base64.b64encode(json.dumps(payload, sort_keys=True).encode('utf-8')).decode('ascii')).encode('utf-8') + body
+
+
+def summary_payload(payload):
+    out = {k: v for k, v in payload.items() if k not in ('file_items', 'config_item')}
+    if 'file_items' in payload:
+        out['file_items_sha256'] = {k: v['sha256'] for k, v in payload['file_items'].items()}
+        out['config_item_sha256'] = payload['config_item']['sha256']
+    return out
+
+
+def main(argv):
+    if len(argv) != 3 or argv[1] not in APPROVALS or argv[2] != APPROVALS[argv[1]]:
+        raise SystemExit('usage: run_c2_v4_1.py <mode> "<approval line>"; lines: %s' % json.dumps(APPROVALS, ensure_ascii=False))
+    mode, approval = argv[1], argv[2]
+    ev = HERE / 'evidence' / mode
+    ev.mkdir(parents=True, exist_ok=True)
+    if mode in ('deploy', 'launch') and (ev / 'SSH_EXIT.json').exists():
+        raise SystemExit('%s SSH already reached the server once; no retry' % mode)
+    payload = build_payload(mode)
+    script = script_for(payload)
+    n = len(list(ev.glob('attempt_*'))) + 1
+    adir = ev / ('attempt_%02d' % n)
+    adir.mkdir()
+    (adir / 'stdin.sha256').write_text(sha(script) + '\n', encoding='utf-8')
+    (adir / 'PAYLOAD.json').write_text(json.dumps({**summary_payload(payload), 'remote_script_sha256': sha(REMOTE_SCRIPT.read_bytes()),
+                                                   'runner_sha256': sha(Path(__file__).read_bytes()), 'approval_line': approval},
+                                                  indent=1, sort_keys=True, ensure_ascii=False), encoding='utf-8')
+    start = datetime.datetime.now(datetime.timezone.utc)
+    try:
+        cp = subprocess.run(SSH + [REMOTE], input=script, capture_output=True, timeout=TIMEOUT[mode])
+        rc, out, err, note = cp.returncode, cp.stdout, cp.stderr, None
+    except subprocess.TimeoutExpired as exc:
+        rc, out, err, note = None, exc.stdout or b'', exc.stderr or b'', 'local timeout'
+    end = datetime.datetime.now(datetime.timezone.utc)
+    result = {'mode': mode, 'attempt': n, 'approval_line': approval, 'local_clock_utc_start': start.isoformat(),
+              'local_clock_utc_end': end.isoformat(), 'exit_code': rc, 'note': note, 'stdout_bytes': len(out),
+              'stderr_bytes': len(err), 'stderr_tail': err.decode('utf-8', 'replace')[-2000:], 'stdin_sha256': sha(script)}
+    (adir / 'attempt.json').write_text(json.dumps(result, indent=1, ensure_ascii=False), encoding='utf-8')
+    if rc == 255 and not out:
+        print(json.dumps(result, indent=1, ensure_ascii=False))
+        raise SystemExit('ssh did not connect; nothing ran on the server')
+    (adir / 'stdout.jsonl').write_bytes(out)
+    (adir / 'stderr.raw').write_bytes(err)
+    rows = jsonl(out)
+    result['kinds'] = [r['kind'] for r in rows]
+    for kind in ('pre_deploy_verdict', 'preflight_verdict'):
+        v = next((r for r in rows if r['kind'] == kind), None)
+        result[kind] = v and {'all_pass': v['all_pass'], 'stop_reasons': v['stop_reasons']}
+    started = next((r for r in rows if r['kind'] == 'driver_started'), None)
+    result['driver'] = started and {k: started[k] for k in ('pid', 'stat', 'ppid_is_1', 'own_session', 'alive', 'logs')}
+    result['done'] = next((r for r in rows if r['kind'] == 'done'), None)
+    text = json.dumps(result, indent=1, ensure_ascii=False, default=str)
+    (adir / 'SSH_EXIT.json').write_text(text, encoding='utf-8')
+    if mode in ('deploy', 'launch'):
+        (ev / 'SSH_EXIT.json').write_text(text, encoding='utf-8')
+    print(text)
+
+
+if __name__ == '__main__':
+    main(sys.argv)

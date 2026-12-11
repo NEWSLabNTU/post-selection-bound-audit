@@ -1,0 +1,42 @@
+"""Adversarial verdict-gate cases: (name, review text, expected verdict_is_pass)."""
+
+P = "VERDICT: PASS"
+CASES = [
+    # accepted: exactly one declaration, and it is the standalone line
+    ("plain_pass", P + "\n", True),
+    ("pass_with_body", P + "\n\nThe write path is correct.\n", True),
+    ("pass_after_title", "# Write package review\n\n" + P + "\n", True),
+    ("pass_with_prose_mentioning_verdict", "The verdict gate is fine.\n\n" + P + "\n", True),
+    ("pass_with_numbered_prose", "### 1. The verdict gate now counts declarations\n\n" + P + "\n", True),
+    ("pass_with_trailing_spaces", "  " + P + "   \n", True),
+    ("pass_with_bom", "﻿" + P + "\n", True),
+    ("pass_crlf", "# r\r\n\r\n" + P + "\r\n", True),
+    ("pass_with_prose_word_verdicts", "Earlier verdicts were BLOCK for good reasons.\n" + P + "\n", True),
+    # rejected: no declaration, malformed, or conflicting declarations
+    ("empty", "", False),
+    ("no_verdict", "Looks fine.\n", False),
+    ("block", "VERDICT: BLOCK\n", False),
+    ("lowercase_pass_only", "verdict: pass\n", False),
+    ("conditional_pass", "VERDICT: PASS (pending required fixes)\n", False),
+    ("pass_with_suffix", "VERDICT: PASS.\n", False),
+    ("split_line", "VERDICT:\nPASS\n", False),
+    ("bold_pass_only", "**VERDICT: PASS**\n", False),
+    ("heading_pass_only", "## VERDICT: PASS\n", False),
+    ("chinese_pass_only", "结论：PASS\n", False),
+    ("two_plain", P + "\n...\nVERDICT: BLOCK\n", False),
+    ("duplicate_pass", P + "\n" + P + "\n", False),
+    ("plus_bold_block", P + "\n**VERDICT: BLOCK**\n", False),
+    ("plus_italic_block", P + "\n_VERDICT: BLOCK_\n", False),
+    ("plus_code_block", P + "\n`VERDICT: BLOCK`\n", False),
+    ("plus_star_bullet_bold", P + "\n* **VERDICT: BLOCK**\n", False),
+    ("plus_dash_bullet", P + "\n- VERDICT: BLOCK\n", False),
+    ("plus_numbered_bold", P + "\n1. **VERDICT: BLOCK**\n", False),
+    ("plus_numbered_paren", P + "\n2) VERDICT: BLOCK\n", False),
+    ("plus_blockquote_bold", P + "\n> **VERDICT: BLOCK**\n", False),
+    ("plus_table_cell", P + "\n| VERDICT: BLOCK |\n", False),
+    ("plus_heading_verdict", "## Verdict\n\n" + P + "\n", False),
+    ("plus_chinese_block", P + "\n结论：BLOCK\n", False),
+    ("plus_chinese_bold_block", P + "\n**结论：BLOCK**\n", False),
+    ("plus_final_verdict_colon", P + "\nFinal verdict: BLOCK\n", False),
+    ("plus_fullwidth_colon", P + "\nVerdict：BLOCK\n", False),
+]

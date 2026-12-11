@@ -1,0 +1,3 @@
+# 243 observation-script correction
+
+First readback 4925 certified each of the 19 new products and printed the reused batch 0001. The observer then asserted its 690,060 new-product subtotal against the builder's cumulative terminal record. Read-only diagnostic 4927 reported the original terminal record of 705,832; the 15,772 difference equals the pinned reused batch. The producer initializes the nuPlan terminal accumulator with batch 0001. The corrected observer includes the reused certificate count in the same terminal identity check. The 19 certificate checks, common scope checks, and process checks retain their original conditions. The old stdout/stderr, diagnostic and exact diff are preserved. This is one new invocation of the corrected read-only observer.

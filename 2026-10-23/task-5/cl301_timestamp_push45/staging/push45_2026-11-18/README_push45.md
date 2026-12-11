@@ -1,0 +1,11 @@
+# Push 45 (2026-11-18, UTC+08:00): draft v0.5 of addendum 04 to the WOMD registration, after an independent review of v0.4
+
+All times are local (UTC+08:00) on 2026-11-18.
+
+- `cl265_womd_addendum04/WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_5.md` (23:02) is a draft, not frozen. It revises v0.4 (push 44) after an independent review of v0.4 by a fresh Codex session (16 findings, 9 of them must-fix; listed below by hash). No WOMD evaluation label has been read.
+- What v0.5 changes: the window numbering of the random streams of the two noise controls is fixed on the label-free superset (v0.4 numbered after an eligibility filter that needs labels); the count-matched variant is shown beside the U32 of the frozen registration, as the frozen noise-controls registration says (v0.4 dropped it on a wrong premise); the 15 label reads of the nuPlan procedure become part of the single read per seed; rules for seeds that fail the usability gate; a stratum empty at both levels stops instead of being left uncorrected; units and forced-off windows of N6; zero extension and tuning stated per arm; readings rewritten so that each state says only what its criterion supports, and the reading of M2 no longer names a mechanism; the forecast table states for each forecast the event, level and baseline as originally asked and how it will be scored.
+- v0.5 has a section listing what was chosen after nuPlan development-set results had been seen. It also records that the readings, the rules for failed seeds and the scoring rules of two forecasts were written after the forecasts had been given.
+- `RULINGS_2026-11-18_2250_three_confirmations.md` records the user's ruling of 22:50 (three points of v0.4 confirmed as drafted) and the two points the reviewer changed afterwards on the strength of the review, which the user will see again at freezing.
+- `cl300_codex_review_cl298_and_addendum04/`: the reviewer's six rulings on the port specification CL298 v0.1 (written between 22:20 and 22:50), the dispatch that asked for the two independent reviews, the reviewer's handling of both reviews (23:04), and the dispatch asking Codex for CL298 v0.2.
+- `cl302_codex_review_addendum04_v0_5/DISPATCH_CODEX_REVIEW_ADDENDUM04_v0_5.md` asks a fresh Codex session to review v0.5 before it is frozen.
+- The two reviews and the CL298 v0.1 files are listed by hash only.

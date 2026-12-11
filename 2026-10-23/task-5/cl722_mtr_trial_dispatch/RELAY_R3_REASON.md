@@ -1,0 +1,5 @@
+# CL722 relay revision 3 reason
+
+The host-key repair worked. The next attempt reached the relay's own 150-second source limit and exited 124. The task-local receiver grew to 57,671,680 bytes in 142 receipt 0051 and stopped with 76,546,048 bytes in receipt 0052. Both names still share the transfer-owned inode. No chunk was certified. The source cap covered about 0.49 MiB/s in this interval, so a 256 MiB chunk at the observed rate needs about 526 seconds. The 1,200-second per-endpoint cap gives more than twice that interval.
+
+This revision enables authenticated SSH transport compression to reduce transmitted bytes and retains the 16 MiB/s write cap, priorities, ownership anchor, 256 MiB logical chunk size, source/relay/persisted digest comparisons, whole-file digest checks, and three-attempt ledger bound. Compression is below the uncompressed application digest boundary. The 243 standard trust store and exact ED25519 pin remain bound, no trust store is edited, and both hosts still use strict verification. Ruling section 2.5 permits the one tooling retry. This is attempt 3 for chunk 0. No certified chunk is changed.

@@ -1,0 +1,87 @@
+# Source bindings for amendments 01 to CL306 and CL308
+
+The line numbers below are one-based and refer to the source bytes identified in the register. The v0.14 digest authenticates the drafting source. The governing WOMD Addendum 04 version and SHA-256 are **bound at scientific freeze**. `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:13–15,24–28`
+
+## CL306 clauses
+
+| Clause | Source lines |
+|---|---|
+| A0 · Scope and freeze binding | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:7,14–16` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:543,557,571–572` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:42,52,58–61` |
+| A1 · §1 · Final scene order | `SPEC_CL306_v0_2.md:9–21` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:186,533–534,571` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:42` · `WOMD_TRAINING_REGISTRATION_v1_0_FROZEN.md:49–50` · `RULINGS_2026-11-17_2326_window_eligibility_deferral.md:5–7` · `PROMPT_CL250_SUPPLEMENT_01.md:11–17` |
+| A1a · Consumers of the order | `SPEC_CL306_v0_2.md:13–17,27–30` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:186,188,384` · `window_candidates_stage0_v2.py:119–136` · `window_candidates_cl250.py:155–164,170–181` · `prepare_inputs_cl250.py:170–180,193–197` · `score_and_analyze.py:88–102` · `statistics_core.py:5–7,43–56` · `cl155_posthoc.py:118–126` |
+| A2 · §1(3) · Shared matrix and prefix receipt | `SPEC_CL306_v0_2.md:17–21,87,95` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:185–186,376` · `WOMD_TRAINING_REGISTRATION_v1_0_FROZEN.md:78` |
+| A2a · Required evidence | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:36` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:376` · `SPEC_CL306_v0_2.md:21` · `WOMD_TRAINING_REGISTRATION_v1_0_FROZEN.md:78` · `statistics_core.py:100–108` · `stand_in.py:155–161` |
+| A3 · §4 · Draw ranges and reducers | `SPEC_CL306_v0_2.md:87–102,104–105` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:185,191,376,379–386` · `statistics_core.py:103–119` |
+| A3a · Paired transfers | `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:185,189,191,376` · `SPEC_CL306_v0_2.md:87,95,99,102` |
+| A4 · §§2–3 · One wrapper threshold | `SPEC_CL306_v0_2.md:73–80,105` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:190,364–369,571` · `PROMPT_CL189_cross_seed_wrappers.md:23` · `wrap_cl168.py:137–155` · `cl168_cross.py:108–110,358–367` |
+| A5 · §2 · Both wrapper selectors and the CL168 handoff | `SPEC_CL306_v0_2.md:44,50–54,62–67,83` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:189,571` · `cl152_desc.py:315–326,374–376` · `wrap_cl168.py:82–95` · `cl168_cross.py:345–355` · `wrap_cl176.py:40–53,125–145` · `cl176_cross.py:244–252,288–297,309–325` |
+| A6 · §§2, 4 · Step 1a field contract | `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:189,193,202,210,533,579–581` · `NOISE_CONTROLS_REGISTRATION_ADDENDUM_03_FROZEN.md:35–39` · `SPEC_CL306_v0_2.md:73,95` |
+| A6a · Scene and winner records | `SPEC_CL306_v0_2.md:9–13,38–41,51,78` · `SPEC_CL308_v0_2.md:112` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:193,197–202,580` · `cl168_cross.py:141–147,167–185` |
+| A6b · Target scores and shared draws | `SPEC_CL306_v0_2.md:41,51,87,95,101–102` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:185,192–193,210,533,580` · `NOISE_CONTROLS_REGISTRATION_ADDENDUM_03_FROZEN.md:35–41` |
+| A6c · Disk and publication | `SPEC_CL306_v0_2.md:95,111–115` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:185,193–210,214,257–258,382–385,533,582` · `NOISE_CONTROLS_REGISTRATION_ADDENDUM_03_FROZEN.md:39–45` · `NOISE_CONTROLS_REGISTRATION_ADDENDUM_01_FROZEN.md:50` |
+| A7 · §§3–4 · Integrity and declared absence (P9/Q12) | `SPEC_CL306_v0_2.md:78,82–83` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:192–204,370` · `RULINGS_2026-11-20_1047_rounds_29_31.md:49` · `RULINGS_2026-11-20_1219_thirteen_items.md:19` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:23–33` |
+| A7a · Integrity stop at either amplitude | `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:194–209,535` · `RULINGS_2026-11-20_1047_rounds_29_31.md:49` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:25–33` |
+| A8 · §4 · Search and retest output order | `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:212–244,366–371` · `SPEC_CL306_v0_2.md:102,107` · `RULINGS_2026-11-20_1047_rounds_29_31.md:47` · `NOISE_CONTROLS_REGISTRATION_ADDENDUM_03_FROZEN.md:11–27` |
+| A8a · Retest (Q12) | `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:196,214–230,256–276,370–371` · `NOISE_CONTROLS_REGISTRATION_ADDENDUM_03_FROZEN.md:33,43–49` · `RULINGS_2026-11-20_1219_thirteen_items.md:19` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:25–33` |
+| A9 · §4 · Companion bands and forecast labels (P6) | `SPEC_CL306_v0_2.md:93,105` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:373,381,438–449,452,465,482–483` · `RULINGS_2026-11-20_1047_rounds_29_31.md:48` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:67,75–76` |
+| A10 · §5 · Acceptance and release | `SPEC_CL306_v0_2.md:122–134` · `SPEC_CL308_v0_2.md:9–11,41,51` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:540,549–550,572,576,579–582` · `RULINGS_2026-11-20_1306_two_confirmations.md:18` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:42–48` · `RULINGS_2026-11-19_1449_cl308_wave1_stop_and_cl286b.md:71–76` |
+
+## CL308 clauses
+
+| Clause | Source lines |
+|---|---|
+| B0 · Exhaustive change list and freeze binding | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:7,14–15,44–46` · `SPEC_CL308_v0_2.md:97,108–110,120` · `RULINGS_2026-11-20_1254_Q4_Q10_Q11.md:34–37,51` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:543,571–572` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:42` |
+| B1 · §6(1), line 110 · Shared scene indices | `SPEC_CL308_v0_2.md:108–110` · `SPEC_CL306_v0_2.md:13,19–21,87–89` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:185–186,376,571–572` · `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:36` |
+| B2 · §6(5), line 120 · Completeness and integrity | `SPEC_CL308_v0_2.md:120` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:194–204,234–246,370–371` · `RULINGS_2026-11-20_1047_rounds_29_31.md:47–49` · `RULINGS_2026-11-20_1219_thirteen_items.md:19` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:25–33` |
+| B2a · Retest precedence | `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:194–209,256–276` · `RULINGS_2026-11-20_1047_rounds_29_31.md:49` · `RULINGS_2026-11-20_1219_thirteen_items.md:19` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:23–33` |
+| B3 · Companion bands in the joint reader | `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:373,381,441–449,465,572` · `RULINGS_2026-11-20_1047_rounds_29_31.md:48` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:67,75–76` |
+| B4 · Existing authority for gates, scorer checks and time | `SPEC_CL308_v0_2.md:9–11,41,49–52,93,106` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:540,544–550,576` · `RULINGS_2026-11-20_1047_rounds_29_31.md:45` · `RULINGS_2026-11-20_1254_Q4_Q10_Q11.md:35,51` · `RULINGS_2026-11-19_1449_cl308_wave1_stop_and_cl286b.md:71–76` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:44,48` |
+
+## Reviewer notes
+
+| Clause | Source lines |
+|---|---|
+| N1 · C1 and C2 · P13/P14 | `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:372–373,381,447–449,465` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:67,75–76` |
+| N2 · C6 · CL308 citation | `PENDING_CONFIRMATIONS_v0_14.md:19–24` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:540,572,576` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:77` |
+| N3 · C3 and earlier sign-offs | `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:214,595,614` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:67` |
+| N4 · Dispatch items 1–8 | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:36` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:376,572,576,579–582` · `RULINGS_2026-11-20_1254_Q4_Q10_Q11.md:35–37` · `RULINGS_2026-11-20_1306_two_confirmations.md:18` · `SPEC_CL306_v0_2.md:132` · `SPEC_CL308_v0_2.md:93` · `RULINGS_2026-11-19_1449_cl308_wave1_stop_and_cl286b.md:71–76` |
+| N5 · Requirements beyond the eight-item summary | `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:188–191,543,571–572,579–582` · `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:7` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:42–45` |
+| N6 · Verification limits | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:7,11–12` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:42–48` |
+
+## Source register
+
+Paths are relative to `D:/Codex/2026-10-23/task-5/`. SHA-256 values are for complete files as opened. The two base manifests identify local code and document dependencies. Their remote inventories were not accessed. `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:11,20–28` · `BOUND_FILES_CL306_v0_2.txt:1–6` · `BOUND_FILES_CL308_v0_2.txt:1–8`
+
+| Source path | SHA-256 | Where identified |
+|---|---|---|
+| `cl152_seed2_oracle_descriptives/cl152_desc.py` | `072fa085b7e8fe954778b7593d1cc9791fbf472b5cb209f978f1d754d5905e59` | `BOUND_FILES_CL306_v0_2.txt:11` |
+| `cl168_cross_seed_s2_s3/cl168_cross.py` | `ed64ad2adefa0032fb6e03cabbf4853692dc7e24aacef63a69b2798378d00902` | `BOUND_FILES_CL306_v0_2.txt:16` · `BOUND_FILES_CL308_v0_2.txt:68` |
+| `cl176_cross_seed_additivity/cl176_cross.py` | `20dabc5ac06602f08116a4d72be4981822ed92b9020c1e6b46f78057f0abfc0d` | `BOUND_FILES_CL306_v0_2.txt:24` |
+| `cl189_cross_seed_wrappers/PROMPT_CL189_cross_seed_wrappers.md` | `96b2d49be3d2143cc230178d125e90905fb4debd33608f8c252b60f853025cb8` | `BOUND_FILES_CL306_v0_2.txt:30` |
+| `cl189_cross_seed_wrappers/wrap_cl168.py` | `2396758924f8eb9dc1498192686e6959fa76d8d3f36faa244618acf0064d5301` | `BOUND_FILES_CL306_v0_2.txt:35` · `BOUND_FILES_CL308_v0_2.txt:69` |
+| `cl189_cross_seed_wrappers/wrap_cl176.py` | `73866feb3d791da302740d5d19af0adf165c57a78e8d34d688c072a647ce1dbf` | `BOUND_FILES_CL306_v0_2.txt:36` · `BOUND_FILES_CL308_v0_2.txt:70` |
+| `cl196_womd_probe_stage0/window_candidates_stage0_v2.py` | `8c81801cd462d8abd225dd48d3ee1fc49b9c6ded217fa1919ee0fa87739b1fa1` | `BOUND_FILES_CL306_v0_2.txt:37` · `BOUND_FILES_CL308_v0_2.txt:29` |
+| `cl197_womd_probe_stage1/bound_tools/cl155_posthoc.py` | `4ae24d7d31d4bcfb439c609bb118b48a79329ebad95acb7bfdeb146875495640` | `BOUND_FILES_CL306_v0_2.txt:43` |
+| `cl197_womd_probe_stage1/score_and_analyze.py` | `6ea7478d606f39a66ac384f98ca1ceef09d4385aeaf1f7af2ecbd04d65e22589` | `BOUND_FILES_CL306_v0_2.txt:47` · `BOUND_FILES_CL308_v0_2.txt:36` |
+| `cl197_womd_probe_stage1/statistics_core.py` | `ccbc5d38e21f17b7d03b563e7ace0a07f89acc030aa72b652e2041317b538d1c` | `BOUND_FILES_CL306_v0_2.txt:48` · `BOUND_FILES_CL308_v0_2.txt:35` |
+| `cl205_womd_training_registration/WOMD_TRAINING_REGISTRATION_v1_0_FROZEN.md` | `9dc2f184948b389ab2b994271b0fa02ce5507844fa44ea9599583bf47f4ad313` | `BOUND_FILES_CL306_v0_2.txt:49` · `BOUND_FILES_CL308_v0_2.txt:24` |
+| `cl250_womd_eval_ledger_forward/prepare_inputs_cl250.py` | `9265474637ccda3cdd702de644c0b7108b54938a7cdd481488cc7f194c738da4` | `BOUND_FILES_CL306_v0_2.txt:58` · `BOUND_FILES_CL308_v0_2.txt:48` |
+| `cl250_womd_eval_ledger_forward/PROMPT_CL250_SUPPLEMENT_01.md` | `80d4b746f4280158016fa25c752dc1bf9e11d3c0bed5ea78a612e8bcd59cd24f` | `BOUND_FILES_CL306_v0_2.txt:50` · `BOUND_FILES_CL308_v0_2.txt:38` |
+| `cl250_womd_eval_ledger_forward/RULINGS_2026-11-17_2326_window_eligibility_deferral.md` | `61a4338ff289d437f05af1ae0480c049f864c1d8a37cf3b00806aa3476b06f9e` | `BOUND_FILES_CL306_v0_2.txt:55` · `BOUND_FILES_CL308_v0_2.txt:41` |
+| `cl250_womd_eval_ledger_forward/window_candidates_cl250.py` | `2332f1cc8f44ec627bdd6e6117bf0cff0e8c62622ac09c17471ce7d4c1eb809a` | `BOUND_FILES_CL306_v0_2.txt:60` · `BOUND_FILES_CL308_v0_2.txt:47` |
+| `cl275_noise_controls_v0_2/NOISE_CONTROLS_REGISTRATION_ADDENDUM_01_FROZEN.md` | `ddf33b5f0bb532f758c2a2209763fdbeab1b2924c50231371da7398bab274a89` | `BOUND_FILES_CL306_v0_2.txt:61` · `BOUND_FILES_CL308_v0_2.txt:27` |
+| `cl279_womd_analysis_port/port/stand_in.py` | `98a2b487b196ed68afbcd8db83f0528867b8ee505f4232a2c5e5e48aaa03f814` | `BOUND_FILES_CL306_v0_2.txt:67` · `BOUND_FILES_CL308_v0_2.txt:53` |
+| `cl306_womd_wrapper_port_and_window_order/BOUND_FILES_CL306_v0_2.txt` | `2371fc1b8421752efabaaa8d43541be085fae384b9ba808b0a991af425f11cfd` | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:28` |
+| `cl306_womd_wrapper_port_and_window_order/SPEC_CL306_v0_2.md` | `0bc77729cd21eeb438cda8ba6f5c9e86e7cf022a91427f992a8d33b65e7bf863` | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:22` |
+| `cl308_womd_noise_controls_presealing/BOUND_FILES_CL308_v0_2.txt` | `5c68183367d9318a7f4ac1771c2341f0a17caf245da548d7a050b8dc7737a4a3` | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:28` |
+| `cl308_womd_noise_controls_presealing/SPEC_CL308_v0_2.md` | `5e17c74b63200563d022682f3b3bcd22d02fe2ac136e584b7d89c6e81d43c88b` | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:23` |
+| `cl329_cl308_stop_and_cl286b/RULINGS_2026-11-19_1449_cl308_wave1_stop_and_cl286b.md` | `5634f7cf50ac1bbe7cfdca1302683a529bd826f7fb4e9dad61bbd316d01aaf89` | `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:80,576` |
+| `cl337_noise_addendum03/NOISE_CONTROLS_REGISTRATION_ADDENDUM_03_FROZEN.md` | `ab5ca9e5a1917af4def28056465e020866c9784658fcf6014676bb39e9b9a504` | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:27` |
+| `cl366_draft_womd_addendum04_v0_11/out/PENDING_CONFIRMATIONS_v0_14.md` | `694d24ef4000b76bd0e486499e7cc9ae4eb4c6d63dc8cdc23a43739e8741da82` | `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:67` |
+| `cl366_draft_womd_addendum04_v0_11/out/WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md` | `a17e5c2b403f1c3baa22237fd19a9a0c5e6b4d4602d65c16fe68bebed35648d4` | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:24` |
+| `cl390_rulings_rounds_29_31/RULINGS_2026-11-20_1047_rounds_29_31.md` | `09d7a48693e3f3f36f1e523a821b65384c2ea60a027146b590374d5fd843de23` | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:26` |
+| `cl399_rulings_1219_gate_cl268/RULINGS_2026-11-20_1219_thirteen_items.md` | `12e739dc7c3bb50bf4386825670df4a368700ef8612fbb31bbcb9ca3f2c7cc15` | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:26` |
+| `cl405_rulings_1254/RULINGS_2026-11-20_1254_Q4_Q10_Q11.md` | `1e4c682d551bdaaaa7d33992f8e3e5922276bb5a457b62e517ce77d170f546f3` | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:26` |
+| `cl407_rulings_1306/RULINGS_2026-11-20_1306_two_confirmations.md` | `d9e8f3e949b60303b08707747b88ab91055e5ce323a0499d42628360a969928f` | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:26` |
+| `cl415_gate_push53_cl286_rev04_womd_v0_14/CONFIRMATION_WOMD_ADDENDUM04_v0_14.md` | `8ecb29a6ae4ffbfd10aa4863e5d297281732a8d3e0a78c9030675204681ec640` | `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:25` |
+| `cl418_execution_amendments_cl306_cl308/DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md` | `8b38a8a3cea34427bdffb06dfaf8b9bc60f327aba5670148fac660b88afb006f` | User-supplied dispatch digest |

@@ -1,0 +1,190 @@
+set -euo pipefail
+nvidia-smi
+set -euo pipefail
+root=/home/thsxw/mtr_formal_241/womd_accept_20261202_01
+cd -- "$root"
+/usr/bin/timeout 180s /usr/bin/env -i PATH=/usr/local/cuda-12.8/bin:/usr/bin:/bin HOME="$root/home" TMPDIR="$root/tmp" XDG_CACHE_HOME="$root/cache" XDG_CONFIG_HOME="$root/cache" XDG_DATA_HOME="$root/cache" MPLCONFIGDIR="$root/cache" CUDA_VISIBLE_DEVICES= PYTHONPATH="$root/archive_entry_r2" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 /home/thsxw/cl870_mtr_5090_short/venv/bin/python -B - <<'CL829_S5'
+import json
+from pathlib import Path
+
+import torch
+
+from compare_acceptance import file_ids, first_different, last_checkpoint, ordered_log, prefixed_state, state_distance
+
+base = Path.cwd()
+a, b, recovered = (base / name for name in ('native_a', 'native_b', 'native_b_recovery'))
+
+def compare_log(name):
+    left = ordered_log(a, name, 1)
+    before = ordered_log(b, name, 1)
+    after = ordered_log(recovered, name, 1)
+    assert [row['epoch'] for row in left] == [1] * 8 + [2] * 8
+    assert [row['epoch'] for row in before] == [1] * 8
+    assert [row['epoch'] for row in after] == [2] * 8
+    return first_different(left, before + after)
+
+initial_a, initial_b = [torch.load(file_ids(run, 'initial_model_state.pt'), map_location='cpu', weights_only=True) for run in (a, b)]
+sample_manifest_a = file_ids(a, 'sample_manifest.jsonl').read_bytes()
+comparison = {
+    'initial_model_equal': prefixed_state(initial_a) == prefixed_state(initial_b),
+    'sample_manifest_equal': all(file_ids(run, 'sample_manifest.jsonl').read_bytes() == sample_manifest_a for run in (b, recovered)),
+    'first_different_step_row': compare_log('step_log_rank0.jsonl'),
+    'first_different_exposure_row': compare_log('exposure_rank0.jsonl'),
+    'microbatches': [16, 16],
+    'comparison_epoch': 2,
+    'native_b_checkpoints': ['original_epoch_1', 'registered_recovery_epoch_2'],
+}
+assert comparison['initial_model_equal'] and comparison['sample_manifest_equal']
+assert comparison['first_different_exposure_row'] is None
+del initial_a, initial_b
+names = json.loads(file_ids(a, 'parameter_names.json').read_bytes())
+comparison.update(state_distance(last_checkpoint(a, 2)['state_dict'], last_checkpoint(recovered, 2)['state_dict'], names))
+print('CL829_NATIVE_S5', json.dumps(comparison, sort_keys=True))
+CL829_S5
+set -euo pipefail
+cd -- /home/thsxw/mtr_formal_241/womd_accept_20261202_01
+/usr/bin/python3 -I -S -B - <<'CL829_TIMING'
+import json
+import statistics
+from pathlib import Path
+
+def read(run, name):
+    path, = (Path(run) / 'runs').glob('*/'+name)
+    return [json.loads(row) for row in path.read_text().splitlines()]
+
+def step_summary(timing):
+    return {'microbatches': len(timing),
+            'mean_ms_per_microbatch': 1000*statistics.mean(row['batch_s'] for row in timing),
+            'median_ms_per_microbatch': 1000*statistics.median(row['batch_s'] for row in timing),
+            'mean_wait_ms': 1000*statistics.mean(row['before_batch_s'] for row in timing),
+            'mean_ms_with_wait': 1000*statistics.mean(row['batch_s']+row['before_batch_s'] for row in timing)}
+
+def evidence(*runs):
+    timing = [row for run in runs for row in read(run, 'timing_rank0.jsonl')]
+    assert len(timing) == 16
+    assert [(row['epoch'], row['batch_idx']) for row in timing] == [(epoch, batch) for epoch in (1, 2) for batch in range(8)]
+    peaks = [row for run in runs for row in read(run, 'run_events.jsonl') if row.get('kind') == 'gpu_memory_peak']
+    assert len(peaks) == len(runs)
+    summary = step_summary(timing)
+    summary.update(peak_allocated_bytes=max(row['max_memory_allocated'] for row in peaks),
+                   peak_reserved_bytes=max(row['max_memory_reserved'] for row in peaks))
+    summary['by_epoch'] = {epoch: step_summary([row for row in timing if row['epoch'] == epoch]) for epoch in (1, 2)}
+    return {'summary': summary, 'rows': timing, 'source_runs': runs, 'source_peaks': peaks}
+
+def manifest(run):
+    path, = (Path(run) / 'runs').glob('*/sample_manifest.jsonl')
+    return path.read_bytes()
+
+strict = 'native_a'
+non_strict = ('timing_non_strict', 'timing_non_strict_recovery')
+print('CL829_NATIVE_INPUTS', json.dumps({
+    'sample_manifest_equal': all(manifest(strict) == manifest(run) for run in non_strict),
+    'exposure_equal': read(strict, 'exposure_rank0.jsonl') == [row for run in non_strict for row in read(run, 'exposure_rank0.jsonl')]}, sort_keys=True))
+print('CL829_NATIVE_TIMING', strict, json.dumps(evidence(strict), sort_keys=True))
+print('CL829_NATIVE_TIMING', non_strict[0], json.dumps(evidence(*non_strict), sort_keys=True))
+CL829_TIMING
+
+/usr/bin/python3 -I -S -B - <<'CL829_PUBLICATIONS'
+import hashlib
+import json
+from pathlib import Path
+
+root = Path('/home/thsxw/mtr_formal_241/womd_accept_20261202_01')
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+records = []
+for marker in sorted((root/'archive_requests').glob('*.archive_request.json.ready')):
+    request = marker.with_name(marker.name.removesuffix('.ready'))
+    ack_path = root/'archive_acks'/request.name.replace('.archive_request.', '.archive_ack.')
+    req = json.loads(request.read_bytes())
+    ack = json.loads(ack_path.read_bytes())
+    assert sha(request) == json.loads(marker.read_bytes())['request_sha256'] == ack['request_sha256']
+    assert req['checkpoint']['sha256'] == ack['checkpoint_sha256']
+    assert req['components_sha256'] == ack['components_sha256'] and ack['per_tensor_equal'] is True
+    original = Path(req['checkpoint']['path'])
+    assert original.is_relative_to(root) and original.resolve(strict=True) == original
+    assert original.stat().st_size == req['checkpoint']['bytes']
+    run = original.parent.parent
+    rows = [json.loads(line) for line in (run/'RUN_LINEAGE.jsonl').read_text().splitlines()]
+    complete = [row for row in rows if row.get('kind') == 'checkpoint_complete' and row['checkpoint_sha256'] == req['checkpoint']['sha256']]
+    assert len(complete) == 1
+    records.append({'checkpoint':str(original),'bytes':original.stat().st_size,
+                    'checkpoint_sha256':req['checkpoint']['sha256'],'components_sha256':ack['components_sha256'],
+                    'request_sha256':ack['request_sha256'],'run_id':req['run_id'],
+                    'epoch':complete[0]['epoch'],'global_step':complete[0]['global_step']})
+assert len(records) == 11
+print('CL829_11_PUBLICATIONS',json.dumps(records,sort_keys=True))
+config_names = ('s2_bound.json','reference_a_launch.json','reference_b_launch.json','reference_c.json',
+                'native_a.json','native_b.json','native_b_recovery_remaining.json',
+                'timing_non_strict_wait.json','timing_non_strict_recovery.json')
+print('CL829_CONFIG_READBACK',json.dumps({name:sha(root/name) for name in config_names if (root/name).is_file()},sort_keys=True))
+entries = ('archive_entry_r2','native_entry','native_entry_archive_wait','native_entry_b_remaining','native_entry_non_strict_recovery')
+print('CL829_SOURCE_READBACK',json.dumps({name:{path.name:sha(path) for path in sorted((root/name).glob('*.py'))} for name in entries},sort_keys=True))
+for name in ('timing_non_strict_stdout.txt','native_b_recovery_stdout.txt','timing_non_strict_recovery_stdout.txt'):
+    for line in (root/name).read_text().splitlines():
+        if line.startswith('CL829_ARCHIVE_INTERVAL'):
+            print('CL829_SEPARATE_WAIT',name,line)
+CL829_PUBLICATIONS
+cd -- /home/thsxw
+set -euo pipefail
+nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits
+/usr/bin/python3 -I -S -B - <<'CL829_WOMD_CLOSE'
+import json
+import os
+from pathlib import Path
+
+root = '/home/thsxw/mtr_formal_241/womd_accept_20261202_01'
+matching = []
+for proc in Path('/proc').iterdir():
+    if not proc.name.isdecimal() or int(proc.name) == os.getpid():
+        continue
+    try:
+        if proc.stat().st_uid != os.getuid():
+            continue
+        arguments = (proc / 'cmdline').read_bytes().split(b'\0')
+        cwd = os.readlink(proc / 'cwd')
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        continue
+    if cwd == root or cwd.startswith(root + '/') or any(arg.startswith((root+'/').encode()) for arg in arguments):
+        matching.append({'pid': proc.name, 'cwd': cwd})
+task = Path(root)
+requests = sorted(p.name for p in (task/'archive_requests').glob('*.archive_request.json'))
+received = sorted(p.name for p in (task/'archive_acks').glob('*.archive_ack.json'))
+missing = [name for name in requests if name.replace('.archive_request.','.archive_ack.') not in received]
+print('CL829_WOMD_241_CLOSEOUT',json.dumps({'own_processes':matching,'pending_archive_requests':missing,'requests':len(requests),'acknowledgements':len(received)},sort_keys=True))
+raise SystemExit(int(bool(matching or missing)))
+CL829_WOMD_CLOSE
+
+
+root=/home/thsxw/mtr_formal_241/womd_accept_20261202_01
+set -o noclobber
+base64 -d > "$root/check_attention_s1_real.py" <<'CL829_S1_SOURCE'
+IiIiT25lIHJlYWwgV09NRCBtaWNyb2JhdGNoIHVuZGVyIHRoZSBwcmVyZWdpc3RlcmVkIG1pbmltYWwgUzEgY3JpdGVyaW9uLiIiIgoKaW1wb3J0IGpzb24KaW1wb3J0IHN5cwppbXBvcnQgdGltZQpmcm9tIGNvbnRleHRsaWIgaW1wb3J0IGNvbnRleHRtYW5hZ2VyCmZyb20gcGF0aGxpYiBpbXBvcnQgUGF0aApmcm9tIHVuaXR0ZXN0Lm1vY2sgaW1wb3J0IHBhdGNoCgpST09UID0gUGF0aChfX2ZpbGVfXykucmVzb2x2ZSgpLnBhcmVudApzeXMucGF0aC5pbnNlcnQoMCwgc3RyKFJPT1QgLyAnYXJjaGl2ZV9lbnRyeV9yMicpKQppbXBvcnQgdHJhaW5fZW50cnkgYXMgZW50cnkKaW1wb3J0IGF0dGVudGlvbl9yZWZlcmVuY2UgYXMgcmVmZXJlbmNlCmltcG9ydCBudW1weSBhcyBucAppbXBvcnQgdG9yY2gKCgpkZWYgY3B1KHRlbnNvcik6CiAgICByZXR1cm4gdGVuc29yLmRldGFjaCgpLmNwdSgpLm51bXB5KCkKCgpkZWYgaW5kZXBlbmRlbnRfYmFzZWxpbmUoa2luZCwgaW5wdXRzLCB1cHN0cmVhbSk6CiAgICAiIiJFbnVtZXJhdGUgbmF0aXZlIGxvY2FsIHNsb3RzIGluZGVwZW5kZW50bHkgYW5kIHN1bSBGUDY0IHByb2R1Y3RzIG9uIENQVS4iIiIKICAgIF8sIGtleV9jb3VudHMsIHF1ZXJ5X2JhdGNoLCBwYWlycywgZmlyc3QsIHNlY29uZCA9IGlucHV0cwogICAgY291bnRzLCBiYXRjaCwgc2xvdHMgPSAoY3B1KGl0ZW0pLmFzdHlwZShucC5pbnQ2NCkgZm9yIGl0ZW0gaW4gKGtleV9jb3VudHMsIHF1ZXJ5X2JhdGNoLCBwYWlycykpCiAgICBsZWZ0LCByaWdodCwgZ3JhZGllbnQgPSAoY3B1KGl0ZW0pIGZvciBpdGVtIGluIChmaXJzdCwgc2Vjb25kLCB1cHN0cmVhbSkpCiAgICBmb3IgdmFsdWUgaW4gKGxlZnQsIHJpZ2h0LCBncmFkaWVudCk6CiAgICAgICAgaWYgdmFsdWUuZHR5cGUgIT0gbnAuZmxvYXQzMiBvciBub3QgbnAuaXNmaW5pdGUodmFsdWUpLmFsbCgpOgogICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yKCdTMSByZXF1aXJlcyBmaW5pdGUgY2FwdHVyZWQgRlAzMiBpbnB1dHMgYW5kIHVwc3RyZWFtIGdyYWRpZW50cycpCiAgICBvZmZzZXRzID0gbnAuY29uY2F0ZW5hdGUoKFswXSwgbnAuY3Vtc3VtKGNvdW50c1s6LTFdKSkpCiAgICBmaXJzdF9zdW0gPSBucC56ZXJvcyhsZWZ0LnNoYXBlLCBkdHlwZT1ucC5mbG9hdDY0KQogICAgZmlyc3RfYWJzID0gbnAuemVyb3NfbGlrZShmaXJzdF9zdW0pCiAgICBzZWNvbmRfc3VtID0gbnAuemVyb3MocmlnaHQuc2hhcGUsIGR0eXBlPW5wLmZsb2F0NjQpCiAgICBzZWNvbmRfYWJzID0gbnAuemVyb3NfbGlrZShzZWNvbmRfc3VtKQogICAgaW5jb21pbmcgPSBucC56ZXJvcyhyaWdodC5zaGFwZVswXSwgZHR5cGU9bnAuaW50NjQpCiAgICAjIEtlZXAgdGVtcG9yYXJ5IHByb2R1Y3RzIG5lYXIgb25lIG1pbGxpb24gZWxlbWVudHMuIE5vIHJlZmVyZW5jZSBncm91cGluZyBpcyB1c2VkLgogICAgd2lkdGggPSByaWdodC5zaGFwZVsxXSAqIHJpZ2h0LnNoYXBlWzJdCiAgICBxdWVyeV9jaHVuayA9IG1heCgxLCAoMSA8PCAyMCkgLy8gKHNsb3RzLnNoYXBlWzFdICogd2lkdGgpKQogICAgZm9yIGJlZ2luIGluIHJhbmdlKDAsIHNsb3RzLnNoYXBlWzBdLCBxdWVyeV9jaHVuayk6CiAgICAgICAgbG9jYWxfcXVlcmllcywgcG9zaXRpb25zID0gbnAubm9uemVybyhzbG90c1tiZWdpbjpiZWdpbiArIHF1ZXJ5X2NodW5rXSA+PSAwKQogICAgICAgIHF1ZXJpZXMgPSBsb2NhbF9xdWVyaWVzICsgYmVnaW4KICAgICAgICBrZXlzID0gb2Zmc2V0c1tiYXRjaFtxdWVyaWVzXV0gKyBzbG90c1txdWVyaWVzLCBwb3NpdGlvbnNdCiAgICAgICAgbnAuYWRkLmF0KGluY29taW5nLCBrZXlzLCAxKQogICAgICAgIGlmIGtpbmQgPT0gJ3dlaWdodCc6CiAgICAgICAgICAgIGNvZWZmaWNpZW50ID0gZ3JhZGllbnRbcXVlcmllcywgcG9zaXRpb25zXS5hc3R5cGUobnAuZmxvYXQ2NClbLi4uLCBOb25lXQogICAgICAgICAgICBwcm9kdWN0cyA9IGNvZWZmaWNpZW50ICogcmlnaHRba2V5c10uYXN0eXBlKG5wLmZsb2F0NjQpCiAgICAgICAgICAgIG5wLmFkZC5hdChmaXJzdF9zdW0sIHF1ZXJpZXMsIHByb2R1Y3RzKQogICAgICAgICAgICBucC5hZGQuYXQoZmlyc3RfYWJzLCBxdWVyaWVzLCBucC5hYnMocHJvZHVjdHMpKQogICAgICAgICAgICBwcm9kdWN0cyA9IGNvZWZmaWNpZW50ICogbGVmdFtxdWVyaWVzXS5hc3R5cGUobnAuZmxvYXQ2NCkKICAgICAgICAgICAgbnAuYWRkLmF0KHNlY29uZF9zdW0sIGtleXMsIHByb2R1Y3RzKQogICAgICAgICAgICBucC5hZGQuYXQoc2Vjb25kX2Ficywga2V5cywgbnAuYWJzKHByb2R1Y3RzKSkKICAgICAgICBlbHNlOgogICAgICAgICAgICBjb2VmZmljaWVudCA9IGdyYWRpZW50W3F1ZXJpZXNdLmFzdHlwZShucC5mbG9hdDY0KQogICAgICAgICAgICBwcm9kdWN0cyA9IGNvZWZmaWNpZW50ICogcmlnaHRba2V5c10uYXN0eXBlKG5wLmZsb2F0NjQpCiAgICAgICAgICAgIGZpcnN0X3N1bVtxdWVyaWVzLCBwb3NpdGlvbnNdID0gcHJvZHVjdHMuc3VtKGF4aXM9LTEsIGR0eXBlPW5wLmZsb2F0NjQpCiAgICAgICAgICAgIGZpcnN0X2Fic1txdWVyaWVzLCBwb3NpdGlvbnNdID0gbnAuYWJzKHByb2R1Y3RzKS5zdW0oYXhpcz0tMSwgZHR5cGU9bnAuZmxvYXQ2NCkKICAgICAgICAgICAgcHJvZHVjdHMgPSBjb2VmZmljaWVudCAqIGxlZnRbcXVlcmllcywgcG9zaXRpb25zXS5hc3R5cGUobnAuZmxvYXQ2NClbLi4uLCBOb25lXQogICAgICAgICAgICBucC5hZGQuYXQoc2Vjb25kX3N1bSwga2V5cywgcHJvZHVjdHMpCiAgICAgICAgICAgIG5wLmFkZC5hdChzZWNvbmRfYWJzLCBrZXlzLCBucC5hYnMocHJvZHVjdHMpKQogICAgZmlyc3RfY291bnQgPSAoKHNsb3RzID49IDApLnN1bShheGlzPTEpWzosIE5vbmUsIE5vbmVdIGlmIGtpbmQgPT0gJ3dlaWdodCcKICAgICAgICAgICAgICAgICAgIGVsc2UgKChzbG90cyA+PSAwKSAqIHJpZ2h0LnNoYXBlWy0xXSlbLi4uLCBOb25lXSkKICAgIHJldHVybiAoKGZpcnN0X3N1bSwgZmlyc3RfYWJzLCBmaXJzdF9jb3VudCksCiAgICAgICAgICAgIChzZWNvbmRfc3VtLCBzZWNvbmRfYWJzLCBpbmNvbWluZ1s6LCBOb25lLCBOb25lXSkpCgoKZGVmIGNvbXBhcmVfZ3JhZGllbnQob2JzZXJ2ZWQsIGJhc2VsaW5lKToKICAgIHksIGFic29sdXRlX3N1bSwgY291bnRzID0gYmFzZWxpbmUKICAgIGFjdHVhbCA9IGNwdShvYnNlcnZlZCkuYXN0eXBlKG5wLmZsb2F0NjQpCiAgICBuID0gbnAuYnJvYWRjYXN0X3RvKGNvdW50cywgeS5zaGFwZSkKICAgIGdhbW1hID0gKG4gKiAyLjAqKi0yNCkgLyAoMSAtIG4gKiAyLjAqKi0yNCkKICAgIGJ1ZGdldCA9IDIgKiBnYW1tYSAqIGFic29sdXRlX3N1bSArIDggKiBuICogMi4wKiotMTI2CiAgICBlcnJvciA9IG5wLmFicyhhY3R1YWwgLSB5KQogICAgemVybyA9IChuID09IDApIHwgKGFic29sdXRlX3N1bSA9PSAwKQogICAgZmluaXRlID0gbnAuaXNmaW5pdGUoYWN0dWFsKSAmIG5wLmlzZmluaXRlKHkpICYgbnAuaXNmaW5pdGUoYWJzb2x1dGVfc3VtKQogICAgcGFzc2VkID0gZmluaXRlICYgbnAud2hlcmUoemVybywgYWN0dWFsID09IDAsIGVycm9yIDw9IGJ1ZGdldCkKICAgIHV0aWxpemF0aW9uID0gbnAuZGl2aWRlKGVycm9yLCBidWRnZXQsIG91dD1ucC56ZXJvc19saWtlKGVycm9yKSwgd2hlcmU9YnVkZ2V0ID4gMCkKICAgIHV0aWxpemF0aW9uW3plcm8gJiAoYWN0dWFsICE9IDApXSA9IG5wLmluZgogICAgdXRpbGl6YXRpb25bfmZpbml0ZV0gPSBucC5pbmYKICAgIGxvY2F0aW9uID0gbnAudW5yYXZlbF9pbmRleChpbnQobnAuYXJnbWF4KHV0aWxpemF0aW9uKSksIHkuc2hhcGUpCiAgICBpbmRleCA9IHR1cGxlKGludCh2YWx1ZSkgZm9yIHZhbHVlIGluIGxvY2F0aW9uKQogICAgcmV0dXJuIHsncGFzc2VkJzogYm9vbChwYXNzZWQuYWxsKCkpLCAnZWxlbWVudHMnOiBpbnQoeS5zaXplKSwKICAgICAgICAgICAgJ2ZhaWxlZF9lbGVtZW50cyc6IGludCgofnBhc3NlZCkuc3VtKCkpLCAnbWF4X2J1ZGdldF91dGlsaXphdGlvbic6IGZsb2F0KHV0aWxpemF0aW9uW2xvY2F0aW9uXSksCiAgICAgICAgICAgICdsb2NhdGlvbic6IGluZGV4LCAnbic6IGludChuW2xvY2F0aW9uXSksICdtYXhfbic6IGludChuLm1heCgpKSwKICAgICAgICAgICAgJ1M2NCc6IGZsb2F0KGFic29sdXRlX3N1bVtsb2NhdGlvbl0pLCAnWSc6IGZsb2F0KHlbbG9jYXRpb25dKSwKICAgICAgICAgICAgJ291dHB1dCc6IGZsb2F0KGFjdHVhbFtsb2NhdGlvbl0pLCAnYWJzb2x1dGVfZXJyb3InOiBmbG9hdChlcnJvcltsb2NhdGlvbl0pLAogICAgICAgICAgICAnYnVkZ2V0JzogZmxvYXQoYnVkZ2V0W2xvY2F0aW9uXSl9CgoKY2xhc3MgQ29tcGFyaXNvbjoKICAgIGRlZiBfX2luaXRfXyhzZWxmLCBvdXRwdXQpOgogICAgICAgIHNlbGYub3V0cHV0ID0gb3V0cHV0CiAgICAgICAgc2VsZi5waGFzZSA9IE5vbmUKICAgICAgICBzZWxmLmZvcndhcmRzID0gW10KICAgICAgICBzZWxmLmJhY2t3YXJkcyA9IFtdCiAgICAgICAgc2VsZi5zdGFydGVkID0gdGltZS5tb25vdG9uaWMoKQoKICAgIGRlZiB3cml0ZShzZWxmLCByb3cpOgogICAgICAgIHdpdGggKHNlbGYub3V0cHV0IC8gJ2NvbXBhcmlzb25zLmpzb25sJykub3BlbignYScsIGVuY29kaW5nPSd1dGYtOCcpIGFzIHN0cmVhbToKICAgICAgICAgICAgc3RyZWFtLndyaXRlKGpzb24uZHVtcHMocm93LCBzb3J0X2tleXM9VHJ1ZSkgKyAnXG4nKQogICAgICAgIHByaW50KCdDTDgyOV9TMV9DQUxMJywganNvbi5kdW1wcyhyb3csIHNvcnRfa2V5cz1UcnVlKSwgZmx1c2g9VHJ1ZSkKCiAgICBAY29udGV4dG1hbmFnZXIKICAgIGRlZiBmb3J3YXJkX2NoZWNrcyhzZWxmLCBtb2RlbCwgdjIpOgogICAgICAgIG9yaWdpbmFsX3dlaWdodCA9IHYyLkF0dGVudGlvbldlaWdodENvbXB1dGF0aW9uLmZvcndhcmQKICAgICAgICBvcmlnaW5hbF92YWx1ZSA9IHYyLkF0dGVudGlvblZhbHVlQ29tcHV0YXRpb24uZm9yd2FyZAoKICAgICAgICBjbGFzcyBSZWZlcmVuY2VXZWlnaHQodG9yY2guYXV0b2dyYWQuRnVuY3Rpb24pOgogICAgICAgICAgICBmb3J3YXJkID0gc3RhdGljbWV0aG9kKG9yaWdpbmFsX3dlaWdodCkKICAgICAgICAgICAgYmFja3dhcmQgPSBzdGF0aWNtZXRob2QocmVmZXJlbmNlLl93ZWlnaHRfYmFja3dhcmQpCgogICAgICAgIGNsYXNzIFJlZmVyZW5jZVZhbHVlKHRvcmNoLmF1dG9ncmFkLkZ1bmN0aW9uKToKICAgICAgICAgICAgZm9yd2FyZCA9IHN0YXRpY21ldGhvZChvcmlnaW5hbF92YWx1ZSkKICAgICAgICAgICAgYmFja3dhcmQgPSBzdGF0aWNtZXRob2QocmVmZXJlbmNlLl92YWx1ZV9iYWNrd2FyZCkKCiAgICAgICAgZGVmIGNoZWNrZWQoa2luZCwgb3JpZ2luYWwsIHJlcGxhY2VtZW50KToKICAgICAgICAgICAgZGVmIGZvcndhcmQoY3R4LCAqaW5wdXRzKToKICAgICAgICAgICAgICAgIG5hdGl2ZSA9IG9yaWdpbmFsKGN0eCwgKmlucHV0cykKICAgICAgICAgICAgICAgIGFsdGVybmF0aXZlID0gcmVwbGFjZW1lbnQuYXBwbHkoKmlucHV0cykKICAgICAgICAgICAgICAgIGVxdWFsID0gdG9yY2guZXF1YWwobmF0aXZlLmNvbnRpZ3VvdXMoKS52aWV3KHRvcmNoLnVpbnQ4KSwgYWx0ZXJuYXRpdmUuY29udGlndW91cygpLnZpZXcodG9yY2gudWludDgpKQogICAgICAgICAgICAgICAgaW5mbyA9IHsnY2FsbCc6IGxlbihzZWxmLmZvcndhcmRzKSwgJ2tpbmQnOiBraW5kLCAncGhhc2UnOiBzZWxmLnBoYXNlLAogICAgICAgICAgICAgICAgICAgICAgICAnZmlyc3Rfc2hhcGUnOiBsaXN0KGlucHV0c1s0XS5zaGFwZSksICdzZWNvbmRfc2hhcGUnOiBsaXN0KGlucHV0c1s1XS5zaGFwZSksCiAgICAgICAgICAgICAgICAgICAgICAgICdwYWlyX3NoYXBlJzogbGlzdChpbnB1dHNbM10uc2hhcGUpLCAnZm9yd2FyZF9iaXR3aXNlX2VxdWFsJzogYm9vbChlcXVhbCl9CiAgICAgICAgICAgICAgICBjdHguczFfaW5mbyA9IGluZm8KICAgICAgICAgICAgICAgIHNlbGYuZm9yd2FyZHMuYXBwZW5kKGluZm8pCiAgICAgICAgICAgICAgICBpZiBub3QgZXF1YWw6CiAgICAgICAgICAgICAgICAgICAgdG9yY2guc2F2ZSh7J2lucHV0cyc6IFtpdGVtLmRldGFjaCgpLmNwdSgpIGZvciBpdGVtIGluIGlucHV0c10sCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgJ25hdGl2ZSc6IG5hdGl2ZS5kZXRhY2goKS5jcHUoKSwgJ3JlZmVyZW5jZSc6IGFsdGVybmF0aXZlLmRldGFjaCgpLmNwdSgpfSwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHNlbGYub3V0cHV0IC8gJ2ZvcndhcmRfZmFpbHVyZS5wdCcpCiAgICAgICAgICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcignUzEgcGFpcmVkIGZvcndhcmQgb3V0cHV0IGRpZmZlcnMnKQogICAgICAgICAgICAgICAgcmV0dXJuIG5hdGl2ZQogICAgICAgICAgICByZXR1cm4gZm9yd2FyZAoKICAgICAgICBkZWYgZW50ZXIocGhhc2UpOgogICAgICAgICAgICBkZWYgYmVmb3JlKF9tb2R1bGUsIF9hcmdzKToKICAgICAgICAgICAgICAgIHNlbGYucGhhc2UgPSBwaGFzZQogICAgICAgICAgICByZXR1cm4gYmVmb3JlCgogICAgICAgIGRlZiBsZWF2ZShfbW9kdWxlLCBfYXJncywgX3Jlc3VsdCk6CiAgICAgICAgICAgIHNlbGYucGhhc2UgPSBOb25lCgogICAgICAgIGhhbmRsZXMgPSBbXQogICAgICAgIGZvciBwaGFzZSwgbmFtZSBpbiAoKCdlbmNvZGVyJywgJ2NvbnRleHRfZW5jb2RlcicpLCAoJ2RlY29kZXInLCAnbW90aW9uX2RlY29kZXInKSk6CiAgICAgICAgICAgIG1vZHVsZSA9IGdldGF0dHIobW9kZWwsIG5hbWUpCiAgICAgICAgICAgIGhhbmRsZXMuZXh0ZW5kKChtb2R1bGUucmVnaXN0ZXJfZm9yd2FyZF9wcmVfaG9vayhlbnRlcihwaGFzZSkpLCBtb2R1bGUucmVnaXN0ZXJfZm9yd2FyZF9ob29rKGxlYXZlKSkpCiAgICAgICAgdHJ5OgogICAgICAgICAgICB3aXRoIHBhdGNoLm9iamVjdCh2Mi5BdHRlbnRpb25XZWlnaHRDb21wdXRhdGlvbiwgJ2ZvcndhcmQnLCBzdGF0aWNtZXRob2QoY2hlY2tlZCgnd2VpZ2h0Jywgb3JpZ2luYWxfd2VpZ2h0LCBSZWZlcmVuY2VXZWlnaHQpKSksIFwKICAgICAgICAgICAgICAgICAgICBwYXRjaC5vYmplY3QodjIuQXR0ZW50aW9uVmFsdWVDb21wdXRhdGlvbiwgJ2ZvcndhcmQnLCBzdGF0aWNtZXRob2QoY2hlY2tlZCgndmFsdWUnLCBvcmlnaW5hbF92YWx1ZSwgUmVmZXJlbmNlVmFsdWUpKSk6CiAgICAgICAgICAgICAgICB5aWVsZAogICAgICAgIGZpbmFsbHk6CiAgICAgICAgICAgIGZvciBoYW5kbGUgaW4gaGFuZGxlczoKICAgICAgICAgICAgICAgIGhhbmRsZS5yZW1vdmUoKQoKICAgIGRlZiBhdHRhY2goc2VsZiwgbG9zcyk6CiAgICAgICAgc2Vlbiwgbm9kZXMsIHBlbmRpbmcgPSBzZXQoKSwgW10sIFtsb3NzLmdyYWRfZm5dCiAgICAgICAgd2hpbGUgcGVuZGluZzoKICAgICAgICAgICAgbm9kZSA9IHBlbmRpbmcucG9wKCkKICAgICAgICAgICAgaWYgbm9kZSBpcyBOb25lIG9yIG5vZGUgaW4gc2VlbjoKICAgICAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgICAgIHNlZW4uYWRkKG5vZGUpCiAgICAgICAgICAgIGlmIHR5cGUobm9kZSkuX19uYW1lX18gaW4gKCdBdHRlbnRpb25XZWlnaHRDb21wdXRhdGlvbkJhY2t3YXJkJywgJ0F0dGVudGlvblZhbHVlQ29tcHV0YXRpb25CYWNrd2FyZCcpOgogICAgICAgICAgICAgICAgbm9kZXMuYXBwZW5kKG5vZGUpCiAgICAgICAgICAgIHBlbmRpbmcuZXh0ZW5kKGNoaWxkIGZvciBjaGlsZCwgXyBpbiBub2RlLm5leHRfZnVuY3Rpb25zKQogICAgICAgIGhhbmRsZXMgPSBbXQogICAgICAgIGZvciBub2RlIGluIG5vZGVzOgogICAgICAgICAgICBpbnB1dHMgPSB0dXBsZShub2RlLmZvcl9iYWNrd2FyZHNbNjpdKQogICAgICAgICAgICBpbmZvID0gZGljdChub2RlLnMxX2luZm8pCgogICAgICAgICAgICBkZWYgY29tcGFyZShuYXRpdmVfZ3JhZGllbnRzLCB1cHN0cmVhbXMsIGlucHV0cz1pbnB1dHMsIGluZm89aW5mbyk6CiAgICAgICAgICAgICAgICBzdGFydCA9IHRpbWUubW9ub3RvbmljKCkKICAgICAgICAgICAgICAgIHVwc3RyZWFtLCA9IHVwc3RyZWFtcwogICAgICAgICAgICAgICAga2luZCA9IGluZm9bJ2tpbmQnXQogICAgICAgICAgICAgICAgXywgY291bnRzLCBiYXRjaCwgcGFpcnMsIGZpcnN0LCBzZWNvbmQgPSBpbnB1dHMKICAgICAgICAgICAgICAgIHdpdGggdG9yY2gubm9fZ3JhZCgpOgogICAgICAgICAgICAgICAgICAgIGdyYWRpZW50cyA9IChyZWZlcmVuY2Uud2VpZ2h0X2JhY2t3YXJkKGNvdW50cywgYmF0Y2gsIHBhaXJzLCBmaXJzdCwgc2Vjb25kLCB1cHN0cmVhbSkKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgaWYga2luZCA9PSAnd2VpZ2h0JyBlbHNlIHJlZmVyZW5jZS52YWx1ZV9iYWNrd2FyZChjb3VudHMsIGJhdGNoLCBwYWlycywgZmlyc3QsIHNlY29uZCwgdXBzdHJlYW0pKQogICAgICAgICAgICAgICAgICAgIGJhc2VsaW5lcyA9IGluZGVwZW5kZW50X2Jhc2VsaW5lKGtpbmQsIGlucHV0cywgdXBzdHJlYW0pCiAgICAgICAgICAgICAgICAgICAgbmFtZXMgPSAoJ3F1ZXJ5JywgJ2tleScpIGlmIGtpbmQgPT0gJ3dlaWdodCcgZWxzZSAoJ3dlaWdodCcsICd2YWx1ZScpCiAgICAgICAgICAgICAgICAgICAgcmVzdWx0cyA9IHt9CiAgICAgICAgICAgICAgICAgICAgZm9yIG5hbWUsIG5hdGl2ZSwgYWx0ZXJuYXRpdmUsIGJhc2VsaW5lIGluIHppcChuYW1lcywgbmF0aXZlX2dyYWRpZW50c1s0Ol0sIGdyYWRpZW50cywgYmFzZWxpbmVzKToKICAgICAgICAgICAgICAgICAgICAgICAgcmVzdWx0c1tuYW1lXSA9IHsnbmF0aXZlJzogY29tcGFyZV9ncmFkaWVudChuYXRpdmUsIGJhc2VsaW5lKSwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAncmVmZXJlbmNlJzogY29tcGFyZV9ncmFkaWVudChhbHRlcm5hdGl2ZSwgYmFzZWxpbmUpfQogICAgICAgICAgICAgICAgICAgIHBhc3NlZCA9IGFsbChpdGVtWydwYXNzZWQnXSBmb3IgcGFpciBpbiByZXN1bHRzLnZhbHVlcygpIGZvciBpdGVtIGluIHBhaXIudmFsdWVzKCkpCiAgICAgICAgICAgICAgICAgICAgcm93ID0gZGljdChpbmZvLCBncmFkaWVudHM9cmVzdWx0cywgcGFzc2VkPXBhc3NlZCwgc2Vjb25kcz10aW1lLm1vbm90b25pYygpIC0gc3RhcnQpCiAgICAgICAgICAgICAgICAgICAgc2VsZi5iYWNrd2FyZHMuYXBwZW5kKHJvdykKICAgICAgICAgICAgICAgICAgICBzZWxmLndyaXRlKHJvdykKICAgICAgICAgICAgICAgICAgICBpZiBub3QgcGFzc2VkOgogICAgICAgICAgICAgICAgICAgICAgICB0b3JjaC5zYXZlKHsnaW5mbyc6IGluZm8sICdpbnB1dHMnOiBbaXRlbS5kZXRhY2goKS5jcHUoKSBmb3IgaXRlbSBpbiBpbnB1dHNdLAogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAndXBzdHJlYW0nOiB1cHN0cmVhbS5kZXRhY2goKS5jcHUoKSwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgJ25hdGl2ZSc6IFtpdGVtLmRldGFjaCgpLmNwdSgpIGZvciBpdGVtIGluIG5hdGl2ZV9ncmFkaWVudHNbNDpdXSwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgJ3JlZmVyZW5jZSc6IFtpdGVtLmRldGFjaCgpLmNwdSgpIGZvciBpdGVtIGluIGdyYWRpZW50c10sICdjb21wYXJpc29uJzogcm93fSwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBzZWxmLm91dHB1dCAvICgnbnVtZXJpY2FsX2ZhaWx1cmVfJTAzZC5wdCcgJSBpbmZvWydjYWxsJ10pKQogICAgICAgICAgICAgICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yKCdTMSBudW1lcmljYWwgY3JpdGVyaW9uIGZhaWxlZCcpCiAgICAgICAgICAgIGhhbmRsZXMuYXBwZW5kKG5vZGUucmVnaXN0ZXJfaG9vayhjb21wYXJlKSkKICAgICAgICByZXR1cm4gaGFuZGxlcwoKCmRlZiBtYWluKCk6CiAgICBvdXRwdXQgPSBST09UIC8gJ3MxX21pbmltYWwnCiAgICBvdXRwdXQubWtkaXIoKQogICAgY29uZmlnID0gUk9PVCAvICdzMl9ib3VuZC5qc29uJwogICAgZXhwZWN0ZWQsID0gc3lzLmFyZ3ZbMTpdCiAgICBpZiBlbnRyeS5zaGEyNTZfZmlsZShjb25maWcpICE9IGV4cGVjdGVkOgogICAgICAgIHJhaXNlIFZhbHVlRXJyb3IoJ1RoZSBvcmlnaW5hbCBuYXRpdmUgbWljcm9iYXRjaCBjb25maWd1cmF0aW9uIGNoYW5nZWQnKQogICAgZG9jdW1lbnQgPSBqc29uLmxvYWRzKGNvbmZpZy5yZWFkX2J5dGVzKCkpCiAgICBvcHRpb25zID0gZG9jdW1lbnQucG9wKCdtdHInKQogICAgdmFsdWVzID0gZW50cnkuZW50cnlfY29uZmlnLnJlc29sdmUoZG9jdW1lbnQsICdzZWdtZW50JykKICAgIGVudHJ5LmVudHJ5X2NvbmZpZy5jaGVja19mbG93KHZhbHVlcywgJ3NlZ21lbnQnLCAnc2VnbWVudCcpCiAgICB2YWx1ZXNbJ210ciddID0gZW50cnkubXRyX3J1bnRpbWUuY2hlY2tfb3B0aW9ucyh2YWx1ZXMsIG9wdGlvbnMsICdzZWdtZW50JywgZW50cnkuU1RBUlRVUCkKICAgIGVudHJ5LmVudHJ5X2RldGVybWluaXNtLmNoZWNrX3JlcXVpcmVkX2Vudih2YWx1ZXNbJ3JlcXVpcmVkX3Byb2Nlc3NfZW52J10pCiAgICBydCA9IGVudHJ5LmxvYWRfcnVudGltZSh2YWx1ZXMpCiAgICBpbXBvcnRzID0gZW50cnkuZW50cnlfZW52LmltcG9ydF9yZXBvcnQoc3lzLm1vZHVsZXMsIHZhbHVlc1snYm91bmRfaW1wb3J0X3NoYTI1NiddLAogICAgICAgIHZhbHVlc1snc2l0ZV9wdGhfYmluZGluZ3MnXVsncHVyZWxpYiddLCB2YWx1ZXNbJ3VuaXRyYWpfcm9vdCddLCBydC50b3JjaCwgVHJ1ZSwKICAgICAgICBlbnRyeS5TVEFSVFVQWydoZWF2eV9tb2R1bGVzX2F0X2ZpcnN0X2xpbmUnXSwgb3B0aW9uc1snZXh0cmFfcHVyZWxpYiddKQogICAgdW5tYXRjaGVkID0gZW50cnkuZW50cnlfZW52LmV2YWx1YXRlX2Vudmlyb25tZW50KGltcG9ydHNbJ2lzc3VlcyddLCB2YWx1ZXNbJ2FwcHJvdmVkX2Vudmlyb25tZW50X2V4Y2VwdGlvbnMnXSlbJ3VubWF0Y2hlZCddCiAgICBpZiBpbXBvcnRzWydzaGFfcHJvYmxlbXMnXSBvciB1bm1hdGNoZWQ6CiAgICAgICAgcmFpc2UgVmFsdWVFcnJvcih7J3NoYSc6IGltcG9ydHNbJ3NoYV9wcm9ibGVtcyddLCAndW5tYXRjaGVkJzogdW5tYXRjaGVkfSkKICAgIGV2ZW50cyA9IGVudHJ5LkV2ZW50QnVmZmVyKCkKICAgIGVudHJ5LmVudHJ5X2RldGVybWluaXNtLmFwcGx5X21vZGUocnQudG9yY2gsIHZhbHVlc1snZGV0ZXJtaW5pc3RpYyddLCB2YWx1ZXNbJ2JlbmNobWFyayddKQogICAgcnQudG9yY2guc2V0X2Zsb2F0MzJfbWF0bXVsX3ByZWNpc2lvbih2YWx1ZXNbJ2Zsb2F0MzJfbWF0bXVsX3ByZWNpc2lvbiddKQogICAgZW50cnkuZW50cnlfZGV0ZXJtaW5pc20uc2VlZF9hbGwodmFsdWVzWydzZWVkJ10sIHJ0LnRvcmNoLCBydC5ucCwgcnQucGwpCiAgICBlbnRyeS5jaGVja19ncHVfYnVzKHJ0LCB2YWx1ZXMsIGV2ZW50cykKICAgIGNmZyA9IGVudHJ5LnJlc29sdmVfbW9kZWxfY29uZmlnKHJ0LCB2YWx1ZXMpCiAgICBtb2RlbCA9IHJ0LmJ1aWxkX21vZGVsKGNmZykKICAgIGluaXRpYWwgPSBlbnRyeS5tdHJfcnVudGltZS5jb21wb25lbnRfZGlnZXN0cyh7J3N0YXRlX2RpY3QnOiBtb2RlbC5zdGF0ZV9kaWN0KCksICdvcHRpbWl6ZXJfc3RhdGVzJzogW10sCiAgICAgICAgJ2xyX3NjaGVkdWxlcnMnOiBbXSwgJ2NsODlfcm5nJzoge30sICdlcG9jaCc6IDAsICdnbG9iYWxfc3RlcCc6IDB9LCB0b3JjaCwgbnApCiAgICAob3V0cHV0IC8gJ2luaXRpYWxfbW9kZWxfZGlnZXN0cy5qc29uJykud3JpdGVfYnl0ZXMoZW50cnkubXRyX3J1bnRpbWUuY2Fub25pY2FsKGluaXRpYWwpKQogICAgZGF0YXNldCwgXyA9IGVudHJ5LmJ1aWxkX2RhdGEocnQsIHZhbHVlcywgY2ZnLCBldmVudHMpCiAgICBzYW1wbGVzID0gZGF0YXNldC5pZGVudGl0eV9yb3dzWzo2NF0KICAgIChvdXRwdXQgLyAnc2FtcGxlX21hbmlmZXN0Lmpzb25sJykud3JpdGVfYnl0ZXMoYicnLmpvaW4oZW50cnkubXRyX3J1bnRpbWUuY2Fub25pY2FsKHJvdykgZm9yIHJvdyBpbiBzYW1wbGVzKSkKICAgIGdlbmVyYXRvciA9IHRvcmNoLkdlbmVyYXRvcigpLm1hbnVhbF9zZWVkKHZhbHVlc1snc2VlZCddKQogICAgdHJhY2tpbmcgPSBlbnRyeS5lbnRyeV9zYW1wbGVzLklkZW50aXR5VHJhY2tpbmdEYXRhc2V0KGRhdGFzZXQpCiAgICBsb2FkZXIgPSBlbnRyeS5idWlsZF9sb2FkZXIocnQsIHZhbHVlcywgdHJhY2tpbmcsIGxpc3QocmFuZ2UoNjQpKSwgZ2VuZXJhdG9yKQogICAgYmF0Y2gsID0gbG9hZGVyCiAgICBhc3NlcnQgYmF0Y2gucG9wKCdjbDg5X3NhbXBsZV9pbmRpY2VzJykgPT0gbGlzdChyYW5nZSg2NCkpIGFuZCBiYXRjaFsnYmF0Y2hfc2l6ZSddID09IDY0CiAgICBtb2RlbCA9IG1vZGVsLnRyYWluKCkudG8odG9yY2guZGV2aWNlKCdjdWRhOjAnKSkKICAgIGJhdGNoID0gbW9kZWwudHJhbnNmZXJfYmF0Y2hfdG9fZGV2aWNlKGJhdGNoLCB0b3JjaC5kZXZpY2UoJ2N1ZGE6MCcpLCAwKQogICAgZnJvbSB1bml0cmFqLm1vZGVscy5tdHIub3BzLmF0dGVudGlvbiBpbXBvcnQgYXR0ZW50aW9uX3V0aWxzX3YyIGFzIHYyCiAgICBvYnNlcnZlciA9IENvbXBhcmlzb24ob3V0cHV0KQogICAgcHJpbnQoJ0NMODI5X1MxX0JFR0lOJywganNvbi5kdW1wcyh7J2NvbmZpZ19zaGEyNTYnOiBleHBlY3RlZCwgJ21pY3JvYmF0Y2gnOiA2NCwgJ3NlZWQnOiB2YWx1ZXNbJ3NlZWQnXSwKICAgICAgICAgICdyZWZlcmVuY2Vfc2hhMjU2JzogZW50cnkuc2hhMjU2X2ZpbGUoUGF0aChyZWZlcmVuY2UuX19maWxlX18pKSwKICAgICAgICAgICdzY3JpcHRfc2hhMjU2JzogZW50cnkuc2hhMjU2X2ZpbGUoUGF0aChfX2ZpbGVfXykpLCAndHJhaW5pbmcnOiBtb2RlbC50cmFpbmluZywKICAgICAgICAgICdzYW1wbGVzX3NoYTI1Nic6IGVudHJ5LnNoYTI1Nl9maWxlKG91dHB1dCAvICdzYW1wbGVfbWFuaWZlc3QuanNvbmwnKSwgJ2V2ZW50cyc6IGV2ZW50cy5wZW5kaW5nfSwgc29ydF9rZXlzPVRydWUpLCBmbHVzaD1UcnVlKQogICAgd2l0aCBvYnNlcnZlci5mb3J3YXJkX2NoZWNrcyhtb2RlbCwgdjIpOgogICAgICAgIF8sIGxvc3MgPSBtb2RlbChiYXRjaCkKICAgICAgICBoYW5kbGVzID0gb2JzZXJ2ZXIuYXR0YWNoKGxvc3MpCiAgICAgICAgdHJ5OgogICAgICAgICAgICAobG9zcyAvIDQpLmJhY2t3YXJkKCkKICAgICAgICBmaW5hbGx5OgogICAgICAgICAgICBmb3IgaGFuZGxlIGluIGhhbmRsZXM6CiAgICAgICAgICAgICAgICBoYW5kbGUucmVtb3ZlKCkKICAgIGFzc2VydCBsZW4ob2JzZXJ2ZXIuZm9yd2FyZHMpID09IGxlbihvYnNlcnZlci5iYWNrd2FyZHMpIGFuZCBvYnNlcnZlci5mb3J3YXJkcwogICAgYXNzZXJ0IHtyb3dbJ3BoYXNlJ10gZm9yIHJvdyBpbiBvYnNlcnZlci5mb3J3YXJkc30gPT0geydlbmNvZGVyJywgJ2RlY29kZXInfQogICAgYXNzZXJ0IHtyb3dbJ2tpbmQnXSBmb3Igcm93IGluIG9ic2VydmVyLmZvcndhcmRzfSA9PSB7J3dlaWdodCcsICd2YWx1ZSd9CiAgICBzdW1tYXJ5ID0geydyZXN1bHQnOiAnUEFTUycsICdmb3J3YXJkX2NhbGxzJzogbGVuKG9ic2VydmVyLmZvcndhcmRzKSwgJ2JhY2t3YXJkX2NhbGxzJzogbGVuKG9ic2VydmVyLmJhY2t3YXJkcyksCiAgICAgICAgICAgICAgICdzZWNvbmRzJzogdGltZS5tb25vdG9uaWMoKSAtIG9ic2VydmVyLnN0YXJ0ZWQsICdtaWNyb2JhdGNoZXMnOiAxLCAnb3B0aW1pemVyX3N0ZXBzJzogMCwKICAgICAgICAgICAgICAgJ2ZvcndhcmRfYml0d2lzZV9lcXVhbCc6IGFsbChyb3dbJ2ZvcndhcmRfYml0d2lzZV9lcXVhbCddIGZvciByb3cgaW4gb2JzZXJ2ZXIuZm9yd2FyZHMpLAogICAgICAgICAgICAgICAncGVha19hbGxvY2F0ZWRfYnl0ZXMnOiB0b3JjaC5jdWRhLm1heF9tZW1vcnlfYWxsb2NhdGVkKCksCiAgICAgICAgICAgICAgICdwZWFrX3Jlc2VydmVkX2J5dGVzJzogdG9yY2guY3VkYS5tYXhfbWVtb3J5X3Jlc2VydmVkKCl9CiAgICAob3V0cHV0IC8gJ3N1bW1hcnkuanNvbicpLndyaXRlX2J5dGVzKGVudHJ5Lm10cl9ydW50aW1lLmNhbm9uaWNhbChzdW1tYXJ5KSkKICAgIHByaW50KCdDTDgyOV9TMV9TVU1NQVJZJywganNvbi5kdW1wcyhzdW1tYXJ5LCBzb3J0X2tleXM9VHJ1ZSksIGZsdXNoPVRydWUpCgoKaWYgX19uYW1lX18gPT0gJ19fbWFpbl9fJzoKICAgIG1haW4oKQo=
+CL829_S1_SOURCE
+printf '%s  %s\n' '199f1977391b175547145fc540181d2125c06a9e0bc641dfa0c99d4ea8f2fa6d' "$root/check_attention_s1_real.py" | sha256sum -c -
+printf 'CL829_S1_PLAN_SHA256 %s\n' '6bdfcb3af44ab6db9783d499ed36b6f3abd665f3ff5d6d2c7c0ea3f1426c19ee'
+set +o noclobber
+
+set -euo pipefail
+umask 077
+nvidia-smi
+root=/home/thsxw/mtr_formal_241/womd_accept_20261202_01
+uuid=GPU-0b2c709a-5d79-56b4-b644-14f02a3cc18f
+expected=0cc3f1b1f1f8cbdab158f592b9921276b52b33db0e062b2001cef5864d8b1342
+cd -- "$root"
+printf '%s  %s\n' "$expected" s2_bound.json | sha256sum -c -
+snapshot=$(nvidia-smi -i "$uuid" --query-gpu=uuid,memory.free --format=csv,noheader,nounits)
+printf 'CL829_S1_GPU_PRE %s\n' "$snapshot"
+free=$(printf '%s\n' "$snapshot" | awk -F ', ' -v id="$uuid" '$1==id {print $2}')
+[[ "$free" =~ ^[0-9]+$ && "$free" -ge 22528 ]]
+nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits
+set +e
+/usr/bin/timeout -k 20s 1200s /usr/bin/env -i PATH=/usr/local/cuda-12.8/bin:/usr/bin:/bin LD_LIBRARY_PATH=/usr/local/cuda-12.8/lib64 HOME="$root/home" TMPDIR="$root/tmp" TMP="$root/tmp" TEMP="$root/tmp" XDG_CACHE_HOME="$root/cache" XDG_CONFIG_HOME="$root/cache" XDG_DATA_HOME="$root/cache" MPLCONFIGDIR="$root/cache" TORCH_HOME="$root/cache" TORCH_EXTENSIONS_DIR="$root/cache" CUDA_CACHE_PATH="$root/cache" CUDA_VISIBLE_DEVICES="$uuid" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 WANDB_MODE=disabled PYTHONHASHSEED=20261006 CUDA_DEVICE_ORDER=PCI_BUS_ID CUBLAS_WORKSPACE_CONFIG=:4096:8 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True /home/thsxw/cl870_mtr_5090_short/venv/bin/python -B -u "$root/check_attention_s1_real.py" "$expected" > "$root/s1_minimal_stdout.txt" 2> "$root/s1_minimal_stderr.txt"
+rc=$?
+set -e
+printf 'CL829_S1_EXIT %s\n' "$rc"
+sha256sum "$root/s1_minimal_stdout.txt" "$root/s1_minimal_stderr.txt"
+cat "$root/s1_minimal_stdout.txt"
+cat "$root/s1_minimal_stderr.txt" >&2
+nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits
+exit "$rc"

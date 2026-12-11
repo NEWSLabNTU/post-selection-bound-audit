@@ -1,0 +1,193 @@
+   1 """File identities, run-scoped bindings and counters for the CL286 truth entry."""
+   2 import csv
+   3 import hashlib
+   4 import importlib.util
+   5 import json
+   6 import os
+   7 import sys
+   8 from datetime import datetime
+   9 from pathlib import Path
+  10 
+  11 
+  12 def now():
+  13     return datetime.now().astimezone().isoformat(timespec='seconds')
+  14 
+  15 
+  16 def digest(path):
+  17     h = hashlib.sha256()
+  18     with Path(path).open('rb') as stream:
+  19         for block in iter(lambda: stream.read(2 ** 20), b''):
+  20             h.update(block)
+  21     return h.hexdigest()
+  22 
+  23 
+  24 def checked(path, expected):
+  25     path = Path(path).resolve(strict=True)
+  26     if path.suffix.lower() in ('.h5', '.hdf5') or digest(path) != expected:
+  27         raise ValueError(f'identity mismatch or invalid metadata path: {path}')
+  28     return path
+  29 
+  30 
+  31 def load(path):
+  32     with Path(path).open(encoding='utf-8') as stream:
+  33         return json.load(stream)
+  34 
+  35 
+  36 def save_new(path, body):
+  37     path = Path(path)
+  38     path.parent.mkdir(parents=True, exist_ok=True)
+  39     with path.open('x', encoding='utf-8', newline='\n') as stream:
+  40         stream.write(body)
+  41         stream.flush()
+  42         os.fsync(stream.fileno())
+  43 
+  44 
+  45 def write_json(path, value):
+  46     save_new(path, json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2) + '\n')
+  47 
+  48 
+  49 def csv_rows(path):
+  50     with Path(path).open(encoding='utf-8', newline='') as stream:
+  51         reader = csv.DictReader(stream)
+  52         if not reader.fieldnames or len(reader.fieldnames) != len(set(reader.fieldnames)):
+  53             raise ValueError(f'invalid CSV schema at {path}')
+  54         yield from reader
+  55 
+  56 
+  57 def load_module(name, path):
+  58     spec = importlib.util.spec_from_file_location(name, str(path))
+  59     module = importlib.util.module_from_spec(spec)
+  60     sys.modules[name] = module
+  61     spec.loader.exec_module(module)
+  62     return module
+  63 
+  64 
+  65 def authenticated(freeze_path, freeze_sha, bindings_path, bindings_sha, root=None):
+  66     """Both digests are supplied independently by the later authorized launch."""
+  67     freeze = checked(freeze_path, freeze_sha).read_text(encoding='utf-8')
+  68     mark = '\n\u0060\u0060\u0060json\n'
+  69     if freeze.count(mark) != 1:
+  70         raise ValueError('missing unique signed runtime identity block')
+  71     identity = json.loads(freeze.split(mark)[1].split('\n\u0060\u0060\u0060')[0])
+  72     root = Path(root) if root else Path(__file__).resolve().parent
+  73     checked(root.parent / 'amendment04_deploy.tar', identity['package_sha256'])
+  74     manifest = load(checked(root / 'manifest.json', identity['manifest_sha256']))
+  75     if not {'cl286_runtime.py', 'cl286_truth.py', 'cl286_analysis.py', 'cl286_roles.py', 'config.json'} <= manifest.keys():
+  76         raise ValueError('incomplete deployment manifest')
+  77     for name, sha in manifest.items():
+  78         if Path(name).is_absolute() or '..' in Path(name).parts:
+  79             raise ValueError(f'invalid package member {name}')
+  80         checked(root / name, sha)
+  81     config = load(root / 'config.json')
+  82     bindings = load(checked(bindings_path, bindings_sha))
+  83     if bindings['freeze_sha256'] != freeze_sha:
+  84         raise ValueError('runtime input bindings do not reference this freeze')
+  85     for path, sha in config['dependencies'].items():
+  86         checked(path, sha)
+  87     for name, sha in config['documents'].items():
+  88         checked(root / name, sha)
+  89     modules = ['cl286_runtime', 'cl286_analysis', 'cl286_roles', 'cl286_truth']
+  90     if 'cl286_preflight' in sys.modules:
+  91         modules.append('cl286_preflight')
+  92     for name in modules:
+  93         module = sys.modules.get(name) or (sys.modules['__main__'] if name == 'cl286_truth' else None)
+  94         if module is None:
+  95             raise ValueError(f'missing production import {name}')
+  96         checked(module.__file__, manifest[name + '.py'])
+  97         if root.resolve() == Path(__file__).resolve().parent:
+  98             resolved(module, root / (name + '.py'))
+  99     return config, bindings, manifest
+ 100 
+ 101 
+ 102 def resolved(module, expected):
+ 103     if Path(module.__file__).resolve() != Path(expected).resolve():
+ 104         raise ValueError(f'{module.__name__}: resolved import differs from {expected}')
+ 105 
+ 106 
+ 107 def checked_spec(wrapper, spec, path):
+ 108     parts = spec.split('::')
+ 109     listing, entry = parts[-2:]
+ 110     with open(listing, encoding='utf-8') as stream:
+ 111         count = sum(line[65:].strip().lstrip('*') == entry for line in stream)
+ 112     if count != 1:
+ 113         raise ValueError(f'{listing}: expected one entry for {entry}, found {count}')
+ 114     expected, _ = wrapper.resolve_expected(spec)
+ 115     return checked(path, expected)
+ 116 
+ 117 
+ 118 class Access:
+ 119     """One counted open per role. The H5 constructor does the original split/unlock check."""
+ 120     def __init__(self, factory, receipt, expected_ids, h5_sha=None, opened_path=None):
+ 121         self.factory = factory
+ 122         self.record = receipt
+ 123         self.expected = set(expected_ids)
+ 124         self.seen = set()
+ 125         self.underlying = None
+ 126         self.h5_sha = h5_sha
+ 127         self.opened_path = Path(opened_path) if opened_path else None
+ 128 
+ 129     def mark_opened(self):
+ 130         self.record['opened_at'] = now()
+ 131         if self.opened_path is not None:
+ 132             write_json(self.opened_path, {k: self.record.get(k) for k in
+ 133                        ('opens', 'opened_at', 'role', 'seed', 'epsilon', 'planned_windows')})
+ 134 
+ 135     def acquire(self, *args):
+ 136         if self.record['opens'] or self.underlying is not None:
+ 137             raise ValueError('second open in one role')
+ 138         # Retain the handle if the bound constructor fails while mapping cache keys after opening.
+ 139         instance = self.factory.__new__(self.factory)
+ 140         try:
+ 141             self.factory.__init__(instance, *args)
+ 142         except BaseException:
+ 143             if getattr(instance, 'f', None) is not None:
+ 144                 self.underlying = instance
+ 145                 self.record['opens'] += 1
+ 146                 self.record['truth_gate'] = getattr(instance, 'gate', None)
+ 147                 self.mark_opened()
+ 148             raise
+ 149         self.underlying = instance
+ 150         self.record['opens'] += 1
+ 151         self.gate = self.underlying.gate
+ 152         self.record['truth_gate'] = self.gate
+ 153         self.mark_opened()
+ 154         if self.h5_sha:
+ 155             observed = self.identity()
+ 156             self.record['observed_h5_sha256'] = observed
+ 157             if observed != self.h5_sha:
+ 158                 raise ValueError('first-open H5 identity mismatch')
+ 159         return self
+ 160 
+ 161     def identity(self):
+ 162         if hasattr(self.underlying, 'synthetic_identity'):
+ 163             return self.underlying.synthetic_identity()
+ 164         fd = self.underlying.f.id.get_vfd_handle()
+ 165         size = os.fstat(fd).st_size
+ 166         h = hashlib.sha256()
+ 167         offset = 0
+ 168         while offset < size:
+ 169             data = os.pread(fd, min(8 << 20, size - offset), offset)
+ 170             if not data:
+ 171                 raise ValueError('short read of first opened H5')
+ 172             h.update(data)
+ 173             offset += len(data)
+ 174         return h.hexdigest()
+ 175 
+ 176     def get(self, wid):
+ 177         if wid in self.seen or wid not in self.expected:
+ 178             raise ValueError(f'duplicate or unexpected get {wid}')
+ 179         self.record['last_window'] = wid
+ 180         self.record['gets'] += 1
+ 181         gtmask = self.underlying.get(wid)
+ 182         self.seen.add(wid)
+ 183         return gtmask
+ 184 
+ 185     def finish(self):
+ 186         if self.record['opens'] != 1 or self.seen != self.expected:
+ 187             raise ValueError('incomplete truth window coverage')
+ 188 
+ 189     def close(self):
+ 190         self.record['unique_windows'] = len(self.seen)
+ 191         if self.underlying is not None:
+ 192             self.underlying.f.close()
+ 193             self.record['closes'] += 1

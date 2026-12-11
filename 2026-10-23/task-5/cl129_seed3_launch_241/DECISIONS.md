@@ -1,0 +1,53 @@
+# DECISIONS CL129（自动执行中执行者自己做的选择）
+
+时间为本机 +08:00；241 的时钟与本机一致（启动记录 10:30:41，本机 10:30:40 发起）。
+
+- **D01 输入核对**
+  - PROMPT 实测 SHA256 为 `60e110a0…5272`，与用户消息一致。
+  - CL128 清单 `bf5eeb3b…6e81` 一致，`sha256sum -c` 46/46 OK，包括 `formal_241_corun\` 全部 20 个文件。
+  - 1144 裁定 `b520a596…`、1401 裁定 `c4ffd585…`、1532 裁定 `3389ca5f…c545` 均一致。
+  - CL125 的 `verify_241.txt`、`h5_stat_241.txt` 按 CL128 的用法使用：
+    - 生成器读 `h5_stat_241.txt`，并按 `a70434ec…` 绑定；
+    - 启动脚本在 241 上检查 CL125 的 `verify.txt` 40/40。
+- **D02 测试在本机跑，没有放到 241 上（用户中途建议在 241 上跑）**
+  - 测试依赖的东西：
+    - 假的 nvidia-smi、df、ps、ssh、setsid、python；
+    - 本机 CL107、CL117、CL118、CL125 的参考文件，按 SHA 绑定；
+    - Git Bash。
+  - 测试不访问真实 GPU 或数据，放到 241 上跑，结果不会更接近真实情况。
+  - PROMPT_CL129 规定 241 上只写种子 3 的部署目录和输出目录，启动只发一次 SSH。在 241 上跑测试，需要额外的 SSH 和写入。
+  - 真实环境由启动脚本的预检逐项核对：nvidia-smi、空间、verify 40/40、H5 stat、file_list 与 frozen 的 SHA、部署字节。
+  - 已写入报告"待裁定"第 1 条。
+- **D03 复制范围**
+  - 没有复制 `out\formal-s20261007-v1\`：那是种子 2 的生成物，复制过来容易混淆。CL128 清单里有它，可以随时对照。
+  - CL128 的 `CHANGES.md` 改名为 `CHANGES_corun_CL128.md`，内容逐字节未改；新写的 `CHANGES.md` 只记 CL129 的改动。
+- **D04 `--data-order-seed` 的允许值**：原来是 {20261006（seed 1 的顺序）, 20261007（本种子自己的顺序）}，按相同结构改为 {20261006, 20261008}。本次实际传入的是 20261008。
+- **D05 只允许 GPU0**
+  - `--gpu-bus` 只接受 `00000000:02:00.0`。启动脚本的候选卡循环里只有 GPU0，GPU1 不是候选，所以：
+    - 两张卡都不合格时，绑定的就是 GPU0；
+    - 启动脚本不再检查 GPU1 的 bus（CL128 检查过两张卡的 bus）。
+  - 两张卡的完整状态仍由远端第一条 `nvidia-smi` 和 `--query-gpu` 输出。job 每次判定时都核对"按 bus 排序后，visible 那张就是目标卡"，如果 bus 编号错位会进入 `card_mismatch` 结束状态。
+- **D06 种子 2 的进程检查放进启动脚本**
+  - PROMPT 第 4 步要求只看 ps，确认种子 2 的进程在启动前后都在运行；同时规定只发一次 SSH。
+  - 做法：在启动脚本中加两行只读 `ps -o pid,etime,stat,cmd -p 1466080 < /dev/null`，一行在所有检查之前，一行在启动 10 秒之后。
+  - 原有的"10 秒后进程列表"列出本账号的全部 job/entry 进程，也包含种子 2。
+- **D07 每次读取时顺带记下种子 2 的状态**
+  - 在 `status_241.sh` 末尾加只读段，读取以下内容：
+    - `ps -p 1466080`；
+    - 本账号下种子 2 的进程；
+    - 种子 2 步记录的行数和最后一行（`wc -l`、`tail -1 | cut`）；
+    - 种子 2 的 `terminal.json` 是否存在。
+  - 这样每次读取只需一次 SSH，不使用 CL128 的状态工具（它会把证据写进 CL128 目录）。
+  - 种子 2 的任何文件和进程都没有写入或改动。
+- **D08 `exp_name`**：`cl125-formal-s%d-v1` 的前缀没有改，结果为 `cl125-formal-s20261008-v1`。PROMPT 只允许改列出的几处，这个前缀不在其中；CL128 也沿用了它。
+- **D09 本地测试**
+  - run1：37/38。失败的是测试自身：`test_cl128_2` 仍断言输出里有 "gpu1 does not qualify"，但 GPU1 已不在候选中，不会出现这一行。改为断言没有 `gpu1 ` 行。被测代码没有改动。
+  - run2：**38/38 OK**，满足"全部通过才能继续"。
+  - run3：在写入 `EXPECTED_START_SHA` 之后重跑，用来确认最终状态。`test_runner` 的最后一条断言改为"SHA 为 None，或等于真实 `start_241.sh` 的 SHA"。
+- **D10 包装器**：做法同 CL128 D09，把 CL123 包装器逐字节复制到本目录 `sandbox_tool\`（SHA `08732c4b…`，与 CL123 一致）。日志落在本目录 `sandbox_log\`，再复制到 `evidence\lineage_243\`。243 只读了一次（#1，rc=0）。请求字节与 CL128 完全相同（request SHA `edf12ad1…`）。
+- **D11 `EXPECTED_START_SHA`**：生成 payload 并核对 ALL_OK 之后，按 PROMPT 第 4 步把 `start_241.sh` 的 SHA `2f178d28…bfab` 写入 runner，然后只启动一次。
+- **D12 跟踪间隔**：两次状态读取之间，本机在后台等待约 30 分钟（`sleep 1790`）。
+- **D13 payload 核对脚本**
+  - `evidence\check_payload.py` 逐项读取 payload、job.json、formal_application 和启动脚本头部，输出写入 `evidence\payload_check.txt`。
+  - 最后一项"远端第一条命令是 nvidia-smi"的布尔判定正确（检查的是头部变量之后的第一行），但同一行显示的 got 文字取错了行，显示成 `export LC_ALL=C`。
+  - 实际第一条命令已另外核对，为 `start_241.sh` 第 14 行：`echo "=== gpu (checked first)"; nvidia-smi < /dev/null 2>&1 | head -30`。

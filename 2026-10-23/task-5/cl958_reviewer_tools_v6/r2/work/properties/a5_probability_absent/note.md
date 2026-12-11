@@ -1,0 +1,8 @@
+# Acceptance fixture
+Tier 3
+Action: none
+Kind: freeze-request
+建议冻结，概率 75% [N01]。
+```claims
+N01 | nonvalue | 作者的冻结判断概率
+```

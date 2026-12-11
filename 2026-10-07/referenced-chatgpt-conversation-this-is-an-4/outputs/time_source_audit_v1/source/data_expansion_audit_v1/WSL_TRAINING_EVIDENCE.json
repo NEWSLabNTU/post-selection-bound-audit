@@ -1,0 +1,978 @@
+{
+  "evidence": {
+    "WF": {
+      "root": "/home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master",
+      "files": {
+        "train_wf.py": {
+          "path": "/home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/train_wf.py",
+          "sha256": "57f7e6c048608d620fc7ff10ed1c60c1ad14c88c5e768a8d3ffb85e04f787f44",
+          "bytes": 3504,
+          "mtime_ns": 1784390051000000000,
+          "text": "import torch\nimport pytorch_lightning as pl\nimport Wayformer.wayformer_config as wf_cfg\nfrom pytorch_lightning.callbacks import LearningRateMonitor, ModelCheckpoint\nfrom pytorch_lightning.loggers import TensorBoardLogger\nfrom torch.utils.data import DataLoader\nfrom argparse import ArgumentParser\nimport os\nfrom Wayformer.wayformer_config import config,load_config,batch_list_to_batch_tensors\nfrom Wayformer.wayformer import WayformerPL\nfrom Wayformer.wf_dataset import NuplanDataset\ntorch.set_float32_matmul_precision('high')\ndef train_model(model: WayformerPL):\n    config = model.config\n    logger = TensorBoardLogger(save_dir=f'{config.output_dir}',name=config.exp_name)\n    callbacks = [\n        LearningRateMonitor(),\n        ModelCheckpoint(\n            filename='{epoce}-{val_loss:.4f}',\n            monitor='val_loss',\n            mode='min',\n            save_top_k=1,\n            save_last=True\n        ),\n    ]\n    trainer = pl.Trainer(\n    accelerator=\"gpu\",         \n    devices=config.num_gpu,     \n    logger=logger,\n    log_every_n_steps=config.log_period,\n    max_epochs=config.max_epochs,\n    gradient_clip_val=5.0,      \n    gradient_clip_algorithm=\"norm\",\n    callbacks=callbacks,\n    accumulate_grad_batches=1,   \n    precision=32,              \n    detect_anomaly=True,        \n)\n    try:\n        train_set = NuplanDataset(config=config,mode='train',num_workers=6,reuse_cache=True,val_ratio=0.2)\n        val_set = NuplanDataset(config=config,mode='val',reuse_cache=True,num_workers=6,val_ratio=0.2)\n        print(f\"Dataset loaded successfully: train={len(train_set)}, val={len(val_set)}\")\n    except Exception as e:\n        print(f\"Error loading dataset: {e}\")\n        raise e\n    ckpt_path = '/home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/output/wayformer.1/version_0/checkpoints/last.ckpt'\n    train_loader = DataLoader(\n        train_set,\n        batch_size=config.batch_size,\n        shuffle=True,\n        num_workers=0,\n        collate_fn=batch_list_to_batch_tensors,\n        pin_memory=True,\n        persistent_workers=False,\n        drop_last=True,\n    )\n    val_loader = DataLoader(\n        val_set,\n        batch_size=config.batch_size,\n        shuffle=False,\n        num_workers=0,\n        collate_fn=batch_list_to_batch_tensors,\n        pin_memory=True,\n        persistent_workers=False,\n        drop_last=False\n    )\n    trainer.fit(\n        model,\n        train_dataloaders=train_loader,\n        val_dataloaders=val_loader,\n        #ckpt_path=ckpt_path\n    )\n\n\nif __name__ == \"__main__\":\n    os.environ.setdefault(\"CUDA_DEVICE_ORDER\", \"PCI_BUS_ID\")\n    os.environ[\"PYTORCH_CUDA_ALLOC_CONF\"] = \"max_split_size_mb:128\"\n    \n    parser = ArgumentParser(description=\"Wayformer NuPlan training entry point\")\n    parser.add_argument('--config_dir', type=str, default='/home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/config/wayformer.1.json')\n    args_run = parser.parse_args()\n    args: config = load_config(args_run.config_dir)\n    \n    import time\n    seed = int(time.time()) % 10000\n    pl.seed_everything(seed, workers=False)  \n    print(f\"Using dynamic seed: {seed}\")\n    \n    torch.autograd.set_detect_anomaly(True)\n    \n    try:\n        model = WayformerPL(args)\n        print(f\"Model initialized with {sum(p.numel() for p in model.parameters())} parameters\")\n        train_model(model)\n    except Exception as e:\n        print(f\"Training failed with error: {e}\")\n        import traceback\n        traceback.print_exc()\n        raise e"
+        },
+        "Wayformer/wf_dataset.py": {
+          "path": "/home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/Wayformer/wf_dataset.py",
+          "sha256": "2bb7447e7b51a9959f647054b51fb9b44cc06c13234c386c1c766308867098cf",
+          "bytes": 14359,
+          "mtime_ns": 1784120554000000000,
+          "text": "import os\nimport numpy as np\nimport matplotlib.pyplot as plt\nimport pickle,random,multiprocessing as mp,zlib\n\nimport warnings\nwarnings.filterwarnings('ignore', category=RuntimeWarning, message='invalid value encountered in cast')\n\nfrom tqdm import tqdm\nfrom .utils import *\nfrom .wayformer_config import config\nfrom utils.common_utils import (\n    get_scenario_map,\n    get_filter_parameters\n)\nfrom einops import rearrange\n\nfrom nuplan.planning.utils.multithreading.worker_parallel import SingleMachineParallelExecutor\nfrom nuplan.planning.scenario_builder.scenario_filter import ScenarioFilter\nfrom nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_builder import NuPlanScenarioBuilder\nfrom nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import ScenarioMapping\nfrom nuplan.common.actor_state.state_representation import Point2D\n\n\nVECTOR_PRE_X = 0\nVECTOR_PRE_Y = 1\nVECTOR_X = 2\nVECTOR_Y = 3\nCOMPRESS = {\"zlib\": (zlib.compress, zlib.decompress)}\ncompress, decompress = COMPRESS[\"zlib\"]\n\nclass data_processor(object):\n\n    def __init__(self,scenario):\n        \n        self.scenario = scenario\n        self.map_api = scenario.map_api\n\n        self.discrete_size       = config.DISCRETE_SIZE\n        self.past_time_horizon   = config.PAST_TIME_HORIZON\n        self.num_past_poses      = config.NUM_PAST_POSES\n        self.future_time_horizon = config.FUTURE_TIME_HORIZON\n        self.num_future_poses    = config.NUM_FUTURE_POSES\n        self.num_agents          = config.NUM_AGENTS\n        self.use_history         = config.USE_HISTORY\n\n        # name of map features to be extracted.\n        self._map_features = [\n            'LANE', \n            'ROUTE_LANES', \n            'CROSSWALK'\n        ] \n        \n        # maximum number of elements to extract per feature layer.\n        self._max_elements = {\n            'LANE'       : config.LANE_NUM, \n            'ROUTE_LANES': config.ROUTE_LANES_NUM, \n            'CROSSWALK'  : config.CROSSWALKS_NUM\n        } \n        \n        # maximum number of points per feature to extract per feature layer.\n        self._max_points = {\n            'LANE'       : config.LANE_POINTS_NUM, \n            'ROUTE_LANES': config.ROUTE_LANES_POINTS_NUM, \n            'CROSSWALK'  : config.CROSSWALKS_POINTS_NUM\n        } \n        \n        # [m] query radius scope relative to the current pose.\n        self._radius = config.QUERY_RADIUS \n        \n        self._interpolation_method = 'linear' # interpolation method for points in the map features.\n    \n    \n    def get_min_distance(self,polygon : np.ndarray) ->float:\n        \"\"\"\n        polygon: aray of [N,2]\n        \"\"\"\n        dists = polygon[:,0] ** 2 + polygon[:,1] ** 2\n        return np.min(dists)\n    \n    def sort_agents_hist_by_distance(self,agents_hist: torch.Tensor) -> torch.Tensor:\n\n        dist2 = (agents_hist[:, :, 0:2] ** 2).sum(dim=-1)\n\n        pad_mask = (agents_hist[:, :, 0] == 0) & (agents_hist[:, :, 1] == 0)\n        dist2[pad_mask] = 1e8\n\n        min_dist, _ = dist2.min(dim=1)        # [N]\n\n        order = min_dist.argsort()           \n        return agents_hist[order]             \n    \n    def get_map_features(self) -> np.ndarray:\n        \"\"\"\n        extract lanes close to ego car\n        \"\"\"\n        ego_state = self.scenario.initial_ego_state\n        ego_head = ego_state.rear_axle.heading\n        ego_rot = -ego_head + np.pi / 2.0     #rotate to +Y direction\n        ego_coords = Point2D(ego_state.rear_axle.x, ego_state.rear_axle.y)\n        route_roadblock_ids = self.scenario.get_route_roadblock_ids()\n        traffic_light_data = self.scenario.get_traffic_light_status_at_iteration(0)\n        vectors = list()\n        polyline_span = list()\n        sample_points = 20\n        \n        lane_polygons, lane_polygons_left, lane_polygons_right, tls_data = get_neighbor_lanes_polygon(\n            self.map_api,\n            self._map_features,\n            ego_coords,\n            ego_rot,\n            self._radius,\n            route_roadblock_ids,\n            sample_points,\n            traffic_light_data\n        )\n        # tls_data: green [1, 0, 0, 0] yellow [0, 1, 0, 0], red [0, 0, 1, 0], unknown [0, 0, 0, 1]\n        #print(f'lanes number:{len(lane_polygons)}, traffic light shape:{tls_data.shape}')\n        lane_polygons = sorted(lane_polygons,key=self.get_min_distance)\n        lane_polygons_left = sorted(lane_polygons_left,key=self.get_min_distance)\n        lane_polygons_right = sorted(lane_polygons_right,key=self.get_min_distance)\n        \n        for idx_polygon, polygon in enumerate(lane_polygons):\n            start = len(vectors)\n            poly_idx = idx_polygon\n            for i in range(1,len(polygon)):\n                    point_pre,point = polygon[i-1], polygon[i]\n                    vector = [0] * config.GRAPH_HIDDEN_SIZE\n                    vector[-1 - VECTOR_PRE_X], vector[-1 - VECTOR_PRE_Y] = point_pre[0],point_pre[1]\n                    vector[-1 - VECTOR_X], vector[-1 - VECTOR_Y] = point[0],point[1]\n                    vector[-5] = 1.0   #lane flag\n                    vector[-6] = i\n                    vector[-7] = poly_idx\n                    point_pre_pre = (2 * point_pre[0] - point[0], 2 * point_pre[1] - point[1])\n                    vector[-8] = tls_data[poly_idx][0]\n                    vector[-9] = tls_data[poly_idx][1]\n                    vector[-10] = tls_data[poly_idx][2]\n                    vector[-11] = tls_data[poly_idx][3]\n                    if(i >= 2):\n                      point_pre_pre = polygon[i-2]\n                    vector[-12] = lane_polygons_left[poly_idx][i][0]\n                    vector[-13] = lane_polygons_left[poly_idx][i][1]\n                    vector[-14] = lane_polygons_right[poly_idx][i][0]\n                    vector[-15] = lane_polygons_right[poly_idx][i][1]   #add left/right boundaries\n                    vector[-17] = point_pre_pre[0]\n                    vector[-18] = point_pre_pre[1]\n\n                    vectors.append(vector)\n            end = len(vectors)\n            if(start < end):\n                polyline_span.append([start, end])\n            if len(polyline_span) > self._max_elements['LANE']:\n                break\n        vectors = np.array(vectors, dtype=np.float32)\n        lane_count = len(polyline_span)\n        matrix = rearrange(vectors, '(S V) D -> S V D', V=20)\n\n        if lane_count > config.LANE_NUM:\n             matrix = matrix[:config.LANE_NUM]\n        return matrix\n    \n    def collect_agents(self):\n       \"\"\"\n       collect agents from scenario (history)s\n       returns a np array of shape (num_agents, 20, 7)\n       \"\"\"\n       initial_ego_state = self.scenario.initial_ego_state\n       angle = initial_ego_state.rear_axle.heading     \n       ego_x, ego_y = initial_ego_state.rear_axle.x, initial_ego_state.rear_axle.y\n       rot = -angle + np.pi / 2.0\n\n       past_tracked_objects = [\n            tracked_objects.tracked_objects\n            for tracked_objects in self.scenario.get_past_tracked_objects(\n                iteration=0, time_horizon=self.past_time_horizon, num_samples=self.num_past_poses\n            )\n        ]\n       past_tracked_ego = self.scenario.get_ego_past_trajectory(     #read ego past\n            iteration=0, \n            num_samples=self.num_past_poses, \n            time_horizon=self.past_time_horizon\n        )\n       past_timestamp = list(\n            self.scenario.get_past_timestamps(\n                iteration=0, num_samples=self.num_past_poses, time_horizon=self.past_time_horizon\n            )\n       )\n\n       sampled_past_observations = past_tracked_objects \n       agents_hist = sampled_tracked_objects_to_agents(sampled_past_observations, rot,ego_x,ego_y,past_timestamp)\n       ego_hist = sampled_tracked_ego_to_tensor(past_tracked_ego,rot,ego_x,ego_y,isPast=True, past_timestamps=past_timestamp)\n       agents_hist = self.sort_agents_hist_by_distance(agents_hist)\n       if(len(agents_hist) > config.NUM_AGENTS):\n           agents_hist = agents_hist[:config.NUM_AGENTS]    #[19,20,9]\n       \n       agents_list = torch.cat([ego_hist.unsqueeze(0),agents_hist],dim=0)     #concatenate ego and other agents to form a [20,20,9] array\n       agents = np.array(agents_list,dtype=np.float32)\n       return agents\n\n    def collect_future(self):\n       \"\"\"\n       collect ego's future trajectory, returns a np array of [num_future_poses, 2], in initial ego frame \n       \"\"\"\n       initial_ego_state = self.scenario.initial_ego_state   #absolute pose\n       angle = initial_ego_state.rear_axle.heading\n       ego_x, ego_y = initial_ego_state.rear_axle.x, initial_ego_state.rear_axle.y\n       rot = -angle + np.pi / 2.0\n       trajectory_absolute_states = self.scenario.get_ego_future_trajectory(\n            iteration=0, \n            num_samples=self.num_future_poses, \n            time_horizon=self.future_time_horizon\n        )\n\n       ego_future = sampled_tracked_ego_to_tensor(trajectory_absolute_states,rot,ego_x,ego_y,isPast=False,past_timestamps= None)                                                     \n       future = ego_future[:,:3]   #x,y,heading,no timestamp\n       return np.array(future, dtype=np.float32)\n\n    def build_mapping(self,debug=False):\n\n       agents = self.collect_agents()\n       matrix = self.get_map_features()\n       labels = self.collect_future()\n       \n       mapping = {\n           'agents': agents,\n           'matrix': matrix,     \n           'labels': labels,\n           'token' : self.scenario.token,\n           'map_api': self.map_api,\n       }\n       if debug:\n           self.plot_scenario(mapping)\n       return mapping\n    \n\nclass NuplanDataset(torch.utils.data.Dataset):\n    '''\n    extract and dump scenarios\n    '''\n    def __init__(self,\n                 config:config,\n                 mode:str='train',\n                 to_screen=True,\n                 shuffle:bool = False,\n                 reuse_cache: bool = True,\n                 num_workers : int = 4,\n                 val_ratio: float = 0.2):  \n        os.makedirs(config.temp_file_dir,exist_ok=True)\n        cache_file = os.path.join(config.temp_file_dir,f\"ex_list_nuplan_{mode}.pkl\")\n        if reuse_cache and os.path.exists(cache_file):\n            with open(cache_file,\"rb\") as f:\n                self.ex_list = pickle.load(f)\n            print(f\"Load cache Nuplan files,{len(self.ex_list)} in total.\")\n            return\n        scenario_mapping = ScenarioMapping(\n            scenario_map=get_scenario_map(),\n            subsample_ratio_override=0.5\n        )\n        print('Building scenarios...')\n        builder = NuPlanScenarioBuilder(\n            data_root=config.DATA_PATH,\n            map_root=config.MAP_PATH,\n            sensor_root=None,\n            db_files=None,\n            map_version=config.MAP_VERSION,\n            scenario_mapping=scenario_mapping\n        )\n        print('Filtering scenario...')\n        \n        if mode == 'val':\n            scenarios_per_type = max(1, int(config.SCENARIOS_PER_TYPE * val_ratio))\n            limit_total_scenarios = None\n        else:\n            scenarios_per_type = config.SCENARIOS_PER_TYPE\n            limit_total_scenarios = None\n            \n        scenario_filter = ScenarioFilter(\n            *get_filter_parameters(\n                scenarios_per_type,\n                limit_total_scenarios,\n                shuffle\n            )\n        )\n        #Enable parallel process\n        worker = SingleMachineParallelExecutor(use_process_pool=True)\n        scenarios = builder.get_scenarios(scenario_filter,worker)\n        print(f\"Processing {len(scenarios)} scenarios for {mode} mode...\")\n        queue_in,queue_out = mp.Queue(num_workers),mp.Queue()\n        def _worker(q_in, q_out):\n            while True:\n                sc = q_in.get()\n                if sc is None: break\n                try:\n                    mapping = data_processor(sc).build_mapping()\n                    q_out.put(compress(pickle.dumps(mapping)))\n                except Exception as e:\n                    print(f\"[Warn] skip scenario {sc.token}:{e}\")\n        \n        procs = [mp.Process(target=_worker,args=(queue_in,queue_out))\n                 for _ in range(num_workers)]\n        for p in procs : p.start()\n        for sc in scenarios : queue_in.put(sc)\n        for _ in procs : queue_in.put(None)    \n        \n        self.ex_list = []\n        pbar = tqdm(total=len(scenarios))\n        finished = 0\n        processed_count = 0\n        \n        while finished < len(scenarios):\n            try:\n                item = queue_out.get(timeout=30) \n                finished += 1\n                if item is not None:\n                    self.ex_list.append(item)\n                    processed_count += 1\n                pbar.update(1)\n            except Exception as e:\n                print(f\"Queue timeout or error: {e}\")\n                break\n                \n        pbar.close()\n        \n        for p in procs:\n            p.join(timeout=10)\n            if p.is_alive():\n                p.terminate()\n                p.join()\n                \n        print(f\"Processed {processed_count} valid scenarios for {mode} mode, dumping...\")\n        with open(cache_file,\"wb\") as f:\n            pickle.dump(self.ex_list,f)\n        \n    def __len__(self):\n        return len(self.ex_list)\n\n    def __getitem__(self, idx):\n\n        data_compress = self.ex_list[idx]\n        while True:\n            try:\n                instance = pickle.loads(decompress(data_compress))\n                if 'agents' in instance:\n                    agents = instance['agents']\n                    if np.isnan(agents).any() or np.isinf(agents).any():\n                        print(f\"Warning: NaN/Inf in agents data for sample {idx}\")\n                if 'matrix' in instance:\n                    matrix = instance['matrix'] \n                    if np.isnan(matrix).any() or np.isinf(matrix).any():\n                        print(f\"Warning: NaN/Inf in matrix data for sample {idx}\")\n                if 'labels' in instance:\n                    labels = instance['labels']\n                    if np.isnan(labels).any() or np.isinf(labels).any():\n                        print(f\"Warning: NaN/Inf in labels data for sample {idx}\")\n                break\n            except:\n                # print(f\"error {idx}\")\n                num = random.randint(0, idx)\n                data_compress = self.ex_list[num]\n        return instance\n\n\n    \n\n \n"
+        },
+        "Wayformer/wayformer_config.py": {
+          "path": "/home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/Wayformer/wayformer_config.py",
+          "sha256": "74e7f6f4c2ecc678a9aa09f97ad58840772067f3e198ed689bb46611a69c7875",
+          "bytes": 6135,
+          "mtime_ns": 1784381631000000000,
+          "text": "from dataclasses import dataclass\nfrom dataclasses_json import dataclass_json\nfrom typing import List,Tuple, Dict\n\nimport numpy as np\nimport os,time,math\neps = 1e-5\n\ndef rotate(x, y, angle):\n    res_x = x * math.cos(angle) - y * math.sin(angle)\n    res_y = x * math.sin(angle) + y * math.cos(angle)\n    return res_x, res_y\n\n\ndef get_unit_vector(point_a, point_b):\n    der_x = point_b[0] - point_a[0]\n    der_y = point_b[1] - point_a[1]\n    scale = 1 / math.sqrt(der_x ** 2 + der_y ** 2)\n    der_x *= scale\n    der_y *= scale\n    return (der_x, der_y)\n\n\ndef larger(a, b):\n    return a > b + eps\n\n\ndef get_dis(points: np.ndarray, point_label):\n    return np.sqrt(np.square((points[:, 0] - point_label[0])) + np.square((points[:, 1] - point_label[1])))\n\n\ndef get_angle(x, y):\n    return math.atan2(y, x)\n\n\ndef get_time():\n    return time.strftime(\"%Y-%m-%d-%H-%M-%S\", time.localtime())\n\n\ntime_begin = get_time()\n\n\ndef get_name(name: str = '', mode: str = 'train', append_time=False):\n    if name.endswith(time_begin):\n        return name\n    if mode == 'test' or mode == 'val':\n        prefix = f'{mode}.'\n    elif mode == 'train':\n        prefix = ''\n    else:\n        raise NotImplementedError\n    suffix = '.' + time_begin if append_time else ''\n    return prefix + str(name) + suffix\n\n\ndef get_from_mapping(mappings: List[Dict], key: str):\n    return [each_map[key] for each_map in mappings]\n\n\ndef load_config(config_path: str):\n    with open(config_path, 'r') as f:\n        args = config.from_json(f.read())\n    return args\n\n\ndef batch_list_to_batch_tensors(batch):\n    return [each for each in batch]\n\n@dataclass\nclass Metrics:\n   k:int\n   minADE: float    #Average displacement error\n   minFDE: float    #Final displacement error\n   missed: int\n\n@dataclass_json\n@dataclass\nclass BlockConfig:\n    option:str\n    dim_T : int\n    dim_S : int\n    dim_D : int\n    n_head : int\n    dim_feedforward : int\n    dropout: float = 0.1\n    latent_query : bool = False\n    lq_ratio : float = 0.5\n\n@dataclass_json\n@dataclass\nclass config:\n  exp_name: str\n  DATA_PATH = '/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini'\n  MAP_PATH = '/mnt/d/Wayformer-Nuplan-dataset/maps'\n  SAVE_PATH = '/home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/processed_data'\n  MAP_VERSION = \"nuplan-maps-v1.0\"\n  temp_file_dir: str = '/home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/config'\n  SCENARIOS_PER_TYPE = 100\n\n  DISCRETE_SIZE = 10\n  PAST_TIME_HORIZON = 2 # [seconds]\n  NUM_PAST_POSES = DISCRETE_SIZE * PAST_TIME_HORIZON \n  FUTURE_TIME_HORIZON = 3 # [seconds]\n  NUM_FUTURE_POSES = DISCRETE_SIZE * FUTURE_TIME_HORIZON\n  NUM_AGENTS :int = 19    # +1(ego)=20\n  NUM_HIST = 1   #ego's history trajectory\n  # encoding\n  OPTION : str = 'factorized'\n  HIDDEN_SIZE : int = 256 #dim_D, global hidden dimension for all input tokens\n  DIM_T : int =  20        #history window width\n  DIM_FEEDFORWARD :int = 512\n  DROPOUT : float = 0.1\n  LATENT_QUERY : bool = False\n  USE_HISTORY : bool = False\n  LQ_RATIO = 0.5\n  NUM_HEADS = 2\n  NUM_BLOCKS = 6    #number of encoder blocks\n  LANE_NUM = 60\n  ROUTE_LANES_NUM = 10\n  CROSSWALKS_NUM = 5\n  FACTORIZED : str = 'interleaved'\n\n  LANE_POINTS_NUM = 41\n  ROUTE_LANES_POINTS_NUM = 51\n  CROSSWALKS_POINTS_NUM = 31\n\n\n  QUERY_RADIUS:int = 100\n\n  GRAPH_HIDDEN_SIZE = 32\n  GRAPH_DEPTH = 1\n  GRAPH_HEADS : int = 4\n  GRAPH_DIM_FFN : int = 64\n\n  #history embedding\n  dim_D_h : int = 8\n\n  #interaction embedding\n  dim_D_i : int = 9 \n  \n  #decoding\n  radius:int = 50\n  k_components : int = 16\n  num_decoder_blocks : int = 4\n  pred_horizon : int = 30\n  output_dir: str = 'output'\n  \n  # Fourier embedding parameters\n  num_freq_bands: int = 64 \n\n  #training\n  batch_size : int = 16\n  do_test: bool = False\n  do_eval: bool = False\n  do_train: bool = True\n  learning_rate: float = 6e-4\n  num_gpu: int = 1\n  max_epochs: int = 70\n  data_workers: int = 8\n  log_period: int = 2\n\n  def __post_init__(self):   \n     output_dir = os.path.join(self.output_dir,self.exp_name)\n     if not os.path.exists(output_dir):\n        os.makedirs(output_dir)\n     if not os.path.exists(self.temp_file_dir):\n        os.makedirs(self.temp_file_dir)\n  \n  def get_block_config(self) -> List[BlockConfig] : \n      if self.OPTION == 'multi_axis':    # O(S^2 T^2)\n        blocks, lqs = self.get_multi_axis_blocks()\n      elif self.OPTION == 'factorized':   #O(S^2) + O(T^2)\n        blocks, lqs = self.get_factorized_blocks()\n      result = [BlockConfig(\n         option=opt,\n         dim_T=self.DIM_T,\n         dim_S=self.NUM_AGENTS + self.LANE_NUM + self.NUM_HIST,\n         dim_D=self.HIDDEN_SIZE,\n         n_head=self.NUM_HEADS,\n         dim_feedforward=self.DIM_FEEDFORWARD,\n         dropout=self.DROPOUT,\n         latent_query=lq,\n         lq_ratio=self.LQ_RATIO\n      ) for opt, lq in zip(blocks,lqs)]\n      return result\n  \n  def get_factorized_blocks(self) -> Tuple[List[str],List[bool]]:\n     assert self.NUM_BLOCKS > 1 and self.NUM_BLOCKS % 2 == 0\n     repeat = self.NUM_BLOCKS // 2\n     if self.FACTORIZED == 'sequential':\n        blocks = ['temporal'] * repeat + ['spacial'] * repeat\n     elif self.FACTORIZED == 'interleaved':   \n        blocks = ['temporal', 'spacial'] * repeat\n     else:\n        raise NotImplementedError(f'Unknown option {self.FACTORIZED}')\n     if self.LATENT_QUERY:\n        if self.FACTORIZED == 'sequential':\n           lqs = ([True] + [False] * (repeat - 1)) * 2\n        elif self.FACTORIZED == 'interleaved':\n           lqs = [True] * 2 + [False] * (self.NUM_BLOCKS - 2)\n        else:\n           raise NotImplementedError(f'Unknown option {self.FACTORIZED}')\n     else:\n        lqs = [False]* self.NUM_BLOCKS    \n     return blocks, lqs\n  \n\n  def get_multi_axis_blocks(self) -> Tuple[List[str],List[bool]]:\n     assert self.NUM_BLOCKS > 0\n     blocks = ['multi_axis'] * self.NUM_BLOCKS\n     if self.LATENT_QUERY: \n        lqs = [True] + [False] * (self.NUM_BLOCKS - 1)\n     else:\n        lqs = [False] * self.NUM_BLOCKS\n     return blocks, lqs\n  \n  def save_config(self, save_dir: str):\n        with open(os.path.join(save_dir, f'{self.exp_name}.json'), 'w') as f:\n            f.write(self.to_json(indent=2))"
+        },
+        "config/wayformer.1.json": {
+          "path": "/home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/config/wayformer.1.json",
+          "sha256": "f17e5ea747bc5fc35d420ba05d1d842452610b115d7f256ce3e67c2a5157ba9e",
+          "bytes": 749,
+          "mtime_ns": 1784366452000000000,
+          "text": "{\n  \"exp_name\": \"wayformer.1\",\n  \"temp_file_dir\": \"/home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/config\",\n  \"NUM_AGENTS\": 19,\n  \"OPTION\": \"factorized\",\n  \"HIDDEN_SIZE\": 256,\n  \"DIM_T\": 20,\n  \"DIM_FEEDFORWARD\": 512,\n  \"DROPOUT\": 0.1,\n  \"LATENT_QUERY\": false,\n  \"USE_HISTORY\": false,\n  \"FACTORIZED\": \"interleaved\",\n  \"QUERY_RADIUS\": 100,\n  \"GRAPH_HEADS\": 4,\n  \"GRAPH_DIM_FFN\": 64,\n  \"dim_D_h\": 8,\n  \"dim_D_i\": 9,\n  \"radius\": 50,\n  \"k_components\": 16,\n  \"num_decoder_blocks\": 4,\n  \"pred_horizon\": 30,\n  \"output_dir\": \"output\",\n  \"num_freq_bands\": 64,\n  \"batch_size\": 16,\n  \"do_test\": false,\n  \"do_eval\": false,\n  \"do_train\": true,\n  \"learning_rate\": 0.0006,\n  \"num_gpu\": 1,\n  \"max_epochs\": 70,\n  \"data_workers\": 8,\n  \"log_period\": 2\n}"
+        },
+        "output/wayformer.1/version_0/hparams.yaml": {
+          "path": "/home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/output/wayformer.1/version_0/hparams.yaml",
+          "sha256": "d52bc9bde59c8241b3960a70b981a3ef8865e2d2189280a18456855b8ab2afef",
+          "bytes": 702,
+          "mtime_ns": 1784390074000000000,
+          "text": "config: !!python/object:Wayformer.wayformer_config.config\n  DIM_FEEDFORWARD: 512\n  DIM_T: 20\n  DROPOUT: 0.1\n  FACTORIZED: interleaved\n  GRAPH_DIM_FFN: 64\n  GRAPH_HEADS: 4\n  HIDDEN_SIZE: 256\n  LATENT_QUERY: false\n  NUM_AGENTS: 19\n  OPTION: factorized\n  QUERY_RADIUS: 100\n  USE_HISTORY: false\n  batch_size: 16\n  data_workers: 8\n  dim_D_h: 8\n  dim_D_i: 9\n  do_eval: false\n  do_test: false\n  do_train: true\n  exp_name: wayformer.1\n  k_components: 16\n  learning_rate: 0.0006\n  log_period: 2\n  max_epochs: 70\n  num_decoder_blocks: 4\n  num_freq_bands: 64\n  num_gpu: 1\n  output_dir: output\n  pred_horizon: 30\n  radius: 50\n  temp_file_dir: /home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/config\n"
+        },
+        "output/wayformer.1/version_0/checkpoints/last.ckpt": {
+          "path": "/home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/output/wayformer.1/version_0/checkpoints/last.ckpt",
+          "sha256": "8b3cabd563d821c6b4b32e20c3c74b6c3415e4ec2ac71e1cd02ffeb0b02a01b0",
+          "bytes": 93969669,
+          "mtime_ns": 1784477736000000000
+        },
+        "config/ex_list_nuplan_train.pkl": {
+          "path": "/home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/config/ex_list_nuplan_train.pkl",
+          "sha256": "5517fdb9d9a525b5de535a24b458cfc388e9ce03e5c30f68ebeb7948d9885ae5",
+          "bytes": 51306984,
+          "mtime_ns": 1784367207000000000
+        },
+        "config/ex_list_nuplan_val.pkl": {
+          "path": "/home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/config/ex_list_nuplan_val.pkl",
+          "sha256": "042e852fb8cf791bde83e29a6c7dd2cc01c66265f865a26cacf67e58748ea4c6",
+          "bytes": 11399311,
+          "mtime_ns": 1784367456000000000
+        }
+      }
+    },
+    "VAE": {
+      "root": "/home/thsxw/real-Skillformer-master/real-Skillformer-master",
+      "files": {
+        "train_wf.py": {
+          "path": "/home/thsxw/real-Skillformer-master/real-Skillformer-master/train_wf.py",
+          "sha256": "8305d229060bc898ba815a7aae5c18f6f396ae7eb054cf94f9f10463cefdb30a",
+          "bytes": 3521,
+          "mtime_ns": 1784968386499826864,
+          "text": "from argparse import ArgumentParser\nimport os\nimport pytorch_lightning as pl\nfrom pytorch_lightning.callbacks import LearningRateMonitor, ModelCheckpoint\nfrom pytorch_lightning.loggers import TensorBoardLogger\nimport torch\nfrom torch.utils.data import DataLoader\nfrom Wayformer.wayformer import WayformerPL\nimport Wayformer.wayformer_config as wf_cfg\nfrom Wayformer.wayformer_config import (\n    batch_list_to_batch_tensors,\n    config,\n    load_config,\n)\nfrom Wayformer.wf_dataset import NuplanDataset\n\ntorch.set_float32_matmul_precision('high')\n\n\ndef train_model(model: WayformerPL):\n  config = model.config\n  logger = TensorBoardLogger(\n      save_dir=f'{config.output_dir}', name=config.exp_name\n  )\n  callbacks = [\n      LearningRateMonitor(),\n      ModelCheckpoint(\n          filename='{epoch}-{val_loss:.4f}',\n          monitor='val_loss',\n          mode='min',\n          save_top_k=1,\n          save_last=True,\n      ),\n  ]\n  trainer = pl.Trainer(\n      accelerator='gpu',\n      devices=config.num_gpu,\n      logger=logger,\n      log_every_n_steps=config.log_period,\n      max_epochs=config.max_epochs,\n      gradient_clip_val=5.0,\n      gradient_clip_algorithm='norm',\n      callbacks=callbacks,\n      accumulate_grad_batches=1,\n      precision=32,\n      detect_anomaly=False,  # \u6539\u4e3a False \u9632\u5361\u987f\n  )\n  try:\n    # \u8bbe\u7f6e num_workers=2 \u542f\u52a8\u573a\u666f\u63d0\u53d6\uff0c\u5e76\u5f00\u542f reuse_cache=True\n    train_set = NuplanDataset(\n        config=config,\n        mode='train',\n        num_workers=2,\n        reuse_cache=True,\n        val_ratio=0.2,\n    )\n    val_set = NuplanDataset(\n        config=config, mode='val', num_workers=2, reuse_cache=True, val_ratio=0.2\n    )\n    print(\n        'Dataset loaded successfully:'\n        f' train={len(train_set)}, val={len(val_set)}'\n    )\n  except Exception as e:\n    print(f'Error loading dataset: {e}')\n    raise e\n\n  train_loader = DataLoader(\n      train_set,\n      batch_size=config.batch_size,\n      shuffle=True,\n      num_workers=min(2, config.data_workers),\n      collate_fn=batch_list_to_batch_tensors,\n      pin_memory=True,\n      persistent_workers=False,\n      drop_last=True,\n      prefetch_factor=2,\n  )\n  val_loader = DataLoader(\n      val_set,\n      batch_size=config.batch_size,\n      shuffle=False,\n      num_workers=min(2, config.data_workers),\n      collate_fn=batch_list_to_batch_tensors,\n      pin_memory=True,\n      persistent_workers=False,\n      drop_last=False,\n  )\n  trainer.fit(\n      model,\n      train_dataloaders=train_loader,\n      val_dataloaders=val_loader,\n  )\n\n\nif __name__ == '__main__':\n  os.environ.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')\n  os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'max_split_size_mb:128'\n\n  parser = ArgumentParser(description='Wayformer NuPlan training entry point')\n  parser.add_argument(\n      '--config_dir',\n      type=str,\n      default='/home/thsxw/real-Skillformer-master/real-Skillformer-master/config/wayformer.1.json',\n  )\n  args_run = parser.parse_args()\n  args: config = load_config(args_run.config_dir)\n\n  import time\n\n  seed = int(time.time()) % 10000\n  pl.seed_everything(seed, workers=False)\n  print(f'Using dynamic seed: {seed}')\n\n  torch.autograd.set_detect_anomaly(False)  # \u6539\u4e3a False\n\n  try:\n    model = WayformerPL(args)\n    print(\n        'Model initialized with'\n        f' {sum(p.numel() for p in model.parameters())} parameters'\n    )\n    train_model(model)\n  except Exception as e:\n    print(f'Training failed with error: {e}')\n    import traceback\n\n    traceback.print_exc()\n    raise e"
+        },
+        "train_VAE.py": {
+          "path": "/home/thsxw/real-Skillformer-master/real-Skillformer-master/train_VAE.py",
+          "sha256": "d804147cff306ec8bab881995cb8851bfa945ef6426a6545c81707e17b8fd85f",
+          "bytes": 30143,
+          "mtime_ns": 1783632920000000000,
+          "text": "\"\"\"\ntrain_VAE.py \u2014 Trajectory VAE \u9884\u8bad\u7ec3\n\n============================================================================\n\u8bbe\u8ba1\u76ee\u6807:\n  TrajectoryVAE \u5c06 Wayformer \u7684 ego-local \u672a\u6765\u8f68\u8ff9 [T, 2] \u7f16\u7801\u5230 8 \u7ef4\n  latent space, \u5e76\u4ece\u4e2d\u89e3\u7801\u8fd8\u539f\u3002VAE \u8bad\u7ec3\u72ec\u7acb\u4e8e Wayformer, \u4f46\u6570\u636e\u63d0\u53d6\n  \u590d\u7528 Wayformer \u7684 NuPlanDataset \u7ba1\u7ebf, \u786e\u4fdd\u5750\u6807\u7cfb\u3001\u573a\u666f\u5212\u5206\u5b8c\u5168\u4e00\u81f4\u3002\n\n============================================================================\n\u5750\u6807\u7cfb (\u4e0e Wayformer \u5b8c\u5168\u4e00\u81f4):\n  \u6570\u636e\u6765\u6e90: Wayformer.data_processor.collect_future()\n  \u5750\u6807\u7cfb:   initial ego frame, rot = -heading + \u03c0/2\n            +x = ego \u521d\u59cb\u524d\u8fdb\u65b9\u5411\u65cb\u8f6c\u540e\u7684\u5206\u91cf\n            +y = ego \u5de6\u4fa7\u65b9\u5411\u65cb\u8f6c\u540e\u7684\u5206\u91cf\n  \u6570\u636e\u683c\u5f0f: labels = [pred_horizon=30, 3]  \u2192  [x, y, heading]\n  \u53d6\u524d 2 \u7ef4\u4f5c\u4e3a VAE \u8bad\u7ec3\u6570\u636e: [30, 2]\n\n============================================================================\n\u4e0e Wayformer \u7684\u96c6\u6210\u63a5\u53e3 (\u672a\u6765\u5de5\u4f5c):\n\n  1. Wayformer regressor \u8f93\u51fa 8 \u7ef4 VAE latent (\u66ff\u4ee3\u539f\u6765\u7684 T*5=150 \u7ef4)\n     # \u539f\u6765: self.regressor = nn.Linear(256, 150)\n     # \u6539\u4e3a: self.regressor = nn.Linear(256, 8)\n\n  2. \u52a0\u8f7d\u9884\u8bad\u7ec3 VAE decoder, \u5c06 8 \u7ef4 latent \u2192 [T, 2] \u8f68\u8ff9\n     vae = TrajectoryVAE(latent_dim=8, traj_len=30)\n     vae.load_state_dict(torch.load('pth/trajectory_vae_8d.pth'))\n     vae.eval()\n\n  3. \u8f68\u8ff9\u53c2\u4e0e Wayformer \u7684 train/eval:\n     trajs = vae.decode(latent_weights)      # [B*k, T, 2]\n     loss = F.smooth_l1_loss(trajs, labels)   # labels also [..., 2]\n\n============================================================================\n\u6570\u636e\u63d0\u53d6\u65b9\u5f0f (\u2605 \u590d\u7528 Wayformer \u7ba1\u7ebf, \u800c\u975e\u72ec\u7acb\u5b9e\u73b0):\n  1. \u4f7f\u7528 Wayformer.wayformer_config \u7684 config \u548c load_config\n  2. \u4f7f\u7528 Wayformer.wf_dataset \u7684 NuplanDataset \u52a0\u8f7d\u5df2\u7f13\u5b58\u7684\u573a\u666f\u6570\u636e\n  3. \u4ece\u6bcf\u4e2a mapping \u4e2d\u63d0\u53d6 labels[:, :2] (\u4e0e\u8bad\u7ec3\u6807\u7b7e\u540c\u6e90)\n  4. \u4fdd\u5b58\u4e3a .npy \u4f9b VAE \u8bad\u7ec3\n\n\u8fd0\u884c\u65b9\u5f0f:\n  # \u5b8c\u6574\u6d41\u7a0b: \u4ece Wayformer \u7f13\u5b58\u63d0\u53d6 + \u8bad\u7ec3 (\u63a8\u8350)\n  python train_VAE.py --mode extract_and_train\n\n  # \u4ec5\u8bad\u7ec3 (\u4f7f\u7528\u5df2\u6709 .npy)\n  python train_VAE.py --mode train --npy_path traj_data/ego_trajs.npy\n\n  # \u4ec5\u63d0\u53d6\n  python train_VAE.py --mode extract\n============================================================================\n\"\"\"\n\nimport os\nimport sys\nimport argparse\nimport math\nimport pickle\nimport zlib\nimport numpy as np\nimport torch\nimport torch.nn as nn\nimport torch.optim as optim\nfrom torch.utils.data import Dataset, DataLoader\nfrom typing import Optional, List, Tuple\n\n# ===========================================================================\n# \u8def\u5f84\u8bbe\u7f6e\n# ===========================================================================\n_cur = os.path.dirname(os.path.abspath(__file__))\nif _cur not in sys.path:\n    sys.path.insert(0, _cur)\n\n# \u538b\u7f29/\u89e3\u538b \u2014 \u4e0e wf_dataset \u4e00\u81f4\nCOMPRESS = {\"zlib\": (zlib.compress, zlib.decompress)}\ncompress, decompress = COMPRESS[\"zlib\"]\n\n\n# ===========================================================================\n# 1. \u6570\u636e\u63d0\u53d6 \u2014 \u590d\u7528 Wayformer \u7684 NuPlanDataset \u7ba1\u7ebf\n# ===========================================================================\n\ndef extract_ego_trajectories_from_wayformer(\n    config_path: str = '/home/test/real-Skillformer-master/config/wayformer.1.json',# /home/test/real-Skillformer-master\n    output_npy: str = './traj_data/ego_trajs.npy',\n    modes: Tuple[str, ...] = ('train', 'val'),\n    val_ratio: float = 0.2,\n) -> str:\n    \"\"\"\n    \u2605 \u6838\u5fc3: \u4f7f\u7528 Wayformer \u7684 NuPlanDataset \u63d0\u53d6 ego-local \u672a\u6765\u8f68\u8ff9.\n\n    \u8fd9\u79cd\u65b9\u5f0f\u4e0e Wayformer \u8bad\u7ec3\u5b8c\u5168\u4e00\u81f4:\n      - \u76f8\u540c\u7684 config (\u8def\u5f84\u3001\u8d85\u53c2)\n      - \u76f8\u540c\u7684 ScenarioFilter (\u573a\u666f\u5212\u5206\u903b\u8f91)\n      - \u76f8\u540c\u7684 data_processor (\u5750\u6807\u53d8\u6362)\n      - \u76f8\u540c\u7684\u7f13\u5b58\u673a\u5236 (ex_list_nuplan_{mode}.pkl)\n\n    \u63d0\u53d6\u903b\u8f91:\n      \u5bf9 train/val \u6570\u636e\u96c6\u4e2d\u7684\u6bcf\u4e2a mapping:\n        1. mapping['labels'] \u5df2\u662f ego-local frame \u4e0b\u7684 [30, 3] = [x, y, heading]\n        2. \u53d6 labels[:, :2] \u4f5c\u4e3a VAE \u8bad\u7ec3\u6570\u636e\n        3. \u65e0\u9700\u989d\u5916\u5750\u6807\u53d8\u6362 (Wayformer \u5df2\u5728 data_processor \u4e2d\u5b8c\u6210)\n\n    Args:\n        config_path: Wayformer \u914d\u7f6e JSON \u8def\u5f84\n        output_npy:  \u8f93\u51fa .npy \u8def\u5f84\n        modes:       \u8981\u63d0\u53d6\u7684\u6570\u636e\u96c6\u6a21\u5f0f ('train', 'val')\n        val_ratio:   val \u96c6\u7684\u573a\u666f\u6bd4\u4f8b\n\n    Returns:\n        output_npy \u8def\u5f84\n    \"\"\"\n    from Wayformer.wayformer_config import config as WfConfig, load_config\n    from Wayformer.wf_dataset import NuplanDataset\n\n    os.makedirs(os.path.dirname(output_npy) or \".\", exist_ok=True)\n\n    print(f\"[Extract] \u52a0\u8f7d Wayformer \u914d\u7f6e: {config_path}\")\n    cfg: WfConfig = load_config(config_path)\n    print(f\"[Extract] DATA_PATH={cfg.DATA_PATH}\")\n    print(f\"[Extract] MAP_PATH={cfg.MAP_PATH}\")\n    print(f\"[Extract] temp_file_dir={cfg.temp_file_dir}\")\n    print(f\"[Extract] pred_horizon={cfg.pred_horizon}\")\n\n    all_trajs = []\n\n    for mode in modes:\n        print(f\"\\n[Extract] \u52a0\u8f7d NuplanDataset(mode='{mode}', val_ratio={val_ratio})...\")\n        try:\n            dataset = NuplanDataset(\n                config=cfg,\n                mode=mode,\n                reuse_cache=True,\n                num_workers=4,\n                val_ratio=val_ratio,\n            )\n        except Exception as e:\n            print(f\"[Extract] \u52a0\u8f7d {mode} \u6570\u636e\u96c6\u5931\u8d25: {e}\")\n            print(f\"[Extract] \u5c1d\u8bd5\u91cd\u65b0\u6784\u5efa\u7f13\u5b58 (reuse_cache=False)...\")\n            dataset = NuplanDataset(\n                config=cfg,\n                mode=mode,\n                reuse_cache=False,\n                num_workers=4,\n                val_ratio=val_ratio,\n            )\n\n        print(f\"[Extract] {mode} \u6570\u636e\u96c6\u5927\u5c0f: {len(dataset)}\")\n\n        # \u904d\u5386\u6570\u636e\u96c6, \u63d0\u53d6 ego-local \u672a\u6765\u8f68\u8ff9\n        for idx in range(len(dataset)):\n            try:\n                mapping = dataset[idx]\n                labels = mapping['labels']                # [30, 3] = [x, y, heading]\n                traj = labels[:, :2].astype(np.float32)   # [30, 2] = [x, y]\n                all_trajs.append(traj)\n            except Exception as e:\n                print(f\"[Extract] WARNING: \u8df3\u8fc7\u6837\u672c {idx} ({mode}): {e}\")\n                continue\n\n            if (idx + 1) % 500 == 0:\n                print(f\"  [Extract {mode}] {idx + 1}/{len(dataset)} ...\")\n\n        print(f\"[Extract] {mode} \u63d0\u53d6\u5b8c\u6210, \u7d2f\u8ba1\u8f68\u8ff9\u6570: {len(all_trajs)}\")\n\n    if not all_trajs:\n        raise RuntimeError(\n            \"[Extract] \u672a\u63d0\u53d6\u5230\u4efb\u4f55\u8f68\u8ff9! \"\n            \"\u8bf7\u786e\u8ba4 NuPlanDataset \u7f13\u5b58\u5b58\u5728\u6216 NuPlan \u6570\u636e\u8def\u5f84\u6b63\u786e.\"\n        )\n\n    # \u5806\u53e0\u5e76\u4fdd\u5b58\n    traj_array = np.stack(all_trajs, axis=0).astype(np.float32)\n    np.save(output_npy, traj_array)\n    print(f\"\\n[Extract] ========================================\")\n    print(f\"[Extract] \u5df2\u4fdd\u5b58 {traj_array.shape[0]} \u6761 ego-local \u8f68\u8ff9\u5230:\")\n    print(f\"[Extract]   {output_npy}\")\n    print(f\"[Extract] shape={traj_array.shape}, dtype={traj_array.dtype}\")\n    print(f\"[Extract] x range: [{traj_array[..., 0].min():.1f}, {traj_array[..., 0].max():.1f}]\")\n    print(f\"[Extract] y range: [{traj_array[..., 1].min():.1f}, {traj_array[..., 1].max():.1f}]\")\n    print(f\"[Extract] ========================================\")\n\n    return output_npy\n\n\n# ===========================================================================\n# 2. \u6570\u636e\u96c6\u5c01\u88c5 (\u72ec\u7acb\u4e8e Wayformer)\n# ===========================================================================\n\nclass TrajectoryDataset(Dataset):\n    \"\"\"\n    \u8f68\u8ff9\u6570\u636e\u96c6: \u4ece .npy \u6587\u4ef6\u52a0\u8f7d, \u8fd4\u56de [T, 2].\n\n    \u5b8c\u5168\u72ec\u7acb, \u4e0d\u4f9d\u8d56 Wayformer \u4efb\u4f55\u6a21\u5757.\n    \"\"\"\n    def __init__(self, npy_path: str):\n        data = np.load(npy_path)[..., :2].astype(np.float32)\n        self.data = torch.from_numpy(data)\n\n    def __len__(self) -> int:\n        return len(self.data)\n\n    def __getitem__(self, idx: int) -> torch.Tensor:\n        return self.data[idx]\n\n\ndef compute_global_stats(dataset: TrajectoryDataset) -> dict:\n    \"\"\"\n    \u8ba1\u7b97\u901f\u5ea6\u4e0e\u6a2a\u5411\u504f\u79fb\u7edf\u8ba1\u91cf, \u7528\u4e8e\u7269\u7406\u951a\u5b9a loss.\n\n    \u7edf\u8ba1\u91cf\u7528\u4e8e\u5c06 VAE latent \u7684\u524d 2 \u7ef4\u951a\u5b9a\u5230:\n      - dim 0: \u5e73\u5747\u901f\u5ea6 (speed)\n      - dim 1: \u6a2a\u5411\u603b\u504f\u79fb (lateral displacement)\n    \"\"\"\n    trajs = dataset.data\n    diffs = torch.diff(trajs, dim=1)                         # [N, T-1, 2]\n    speeds = torch.norm(diffs, dim=-1).mean(dim=1)           # [N] \u5e73\u5747\u901f\u5ea6\n    lat_disps = trajs[:, -1, 1] - trajs[:, 0, 1]            # [N] \u6a2a\u5411\u603b\u504f\u79fb\n    return {\n        'v_mean': speeds.mean().item(),\n        'v_std': speeds.std().item(),\n        'lat_mean': lat_disps.mean().item(),\n        'lat_std': lat_disps.std().item(),\n    }\n\n\ndef extract_physical_features(traj: torch.Tensor, stats: dict) -> torch.Tensor:\n    \"\"\"\n    \u63d0\u53d6\u5f52\u4e00\u5316\u7684\u7269\u7406\u7279\u5f81 [\u901f\u5ea6, \u6a2a\u5411\u504f\u79fb] \u2192 [B, 2].\n\n    \u8fd9\u4e9b\u7279\u5f81\u7528\u4f5c Anchor Loss \u7684 ground truth.\n    \"\"\"\n    diffs = torch.diff(traj, dim=1)\n    speeds = torch.norm(diffs, dim=-1).mean(dim=1)\n    lat_disps = traj[:, -1, 1] - traj[:, 0, 1]\n    v_norm = torch.clamp((speeds - stats['v_mean']) / (stats['v_std'] + 1e-6), -3, 3)\n    lat_norm = torch.clamp((lat_disps - stats['lat_mean']) / (stats['lat_std'] + 1e-6), -3, 3)\n    return torch.stack([v_norm, lat_norm], dim=1)\n\n\n# ===========================================================================\n# 3. TrajectoryVAE \u6a21\u578b (\u5b8c\u5168\u72ec\u7acb)\n# ===========================================================================\n\nclass TrajectoryVAE(nn.Module):\n    \"\"\"\n    Trajectory VAE: \u6574\u6761\u8f68\u8ff9 [T, 2] \u7f16\u7801\u5230 latent_dim \u7ef4, \u518d\u89e3\u7801\u8fd8\u539f.\n\n    Encoder: Flatten(T \u00d7 2) \u2192 MLP \u2192 mu + logvar (\u5404 latent_dim \u7ef4)\n    Decoder: latent \u2192 MLP \u2192 unflatten \u2192 [T, 2]\n\n    \u5168\u8fde\u63a5\u8bbe\u8ba1\u4e0d\u9884\u8bbe\u65f6\u5e8f\u7ed3\u6784, \u5b8c\u5168\u4ece\u6570\u636e\u4e2d\u5b66\u4e60\u8f68\u8ff9\u6d41\u5f62.\n\n    ============================================================================\n    \u2605\u2605\u2605 \u4e0e Wayformer \u7684\u96c6\u6210\u63a5\u53e3 \u2605\u2605\u2605\n\n    \u96c6\u6210\u65b9\u5f0f (\u5728 Wayformer \u4e2d):\n      # \u52a0\u8f7d\u9884\u8bad\u7ec3 VAE\n      vae = TrajectoryVAE(latent_dim=8, traj_len=30)\n      vae.load_state_dict(torch.load('pth/trajectory_vae_8d.pth'))\n      vae.eval()\n      for p in vae.parameters():\n          p.requires_grad = False\n\n      # Wayformer regressor \u8f93\u51fa 8 \u7ef4 latent\n      latent_weights = self.regressor(embeddings)  # [B, k, 8]\n      B, k, _ = latent_weights.shape\n      z = latent_weights.reshape(B * k, 8)\n      trajs = vae.decode(z)                        # [B*k, 30, 2]\n      trajs = trajs.reshape(B, k, 30, 2)\n    ============================================================================\n\n    Args:\n        latent_dim:  \u6f5c\u5728\u7a7a\u95f4\u7ef4\u5ea6 (\u2605 \u4e0e Wayformer regressor \u8f93\u51fa\u7ef4\u5ea6\u4e00\u81f4)\n        traj_len:    \u8f68\u8ff9\u5e27\u6570   (\u2605 \u4e0e Wayformer.pred_horizon \u4e00\u81f4)\n        feature_dim: \u6bcf\u5e27\u7279\u5f81\u6570, \u9ed8\u8ba4 2 (x, y)\n        hidden_dim:  MLP \u9690\u85cf\u5c42\u7ef4\u5ea6\n    \"\"\"\n    def __init__(self, latent_dim: int = 8, traj_len: int = 30, feature_dim: int = 2, hidden_dim: int = 128):\n        super().__init__()\n        self.latent_dim = latent_dim\n        self.traj_len = traj_len\n        self.feature_dim = feature_dim\n        self.input_dim = traj_len * feature_dim\n\n        # --- Encoder: [B, T*C=60] \u2192 [B, latent_dim*2=16] ---\n        self.encoder = nn.Sequential(\n            nn.Linear(self.input_dim, hidden_dim),\n            nn.LayerNorm(hidden_dim),\n            nn.ReLU(),\n            nn.Linear(hidden_dim, hidden_dim),\n            nn.LayerNorm(hidden_dim),\n            nn.ReLU(),\n            nn.Linear(hidden_dim, latent_dim * 2),\n        )\n\n        # --- Decoder: [B, latent_dim=8] \u2192 [B, T*C=60] \u2192 [B, T, C] ---\n        self.decoder = nn.Sequential(\n            nn.Linear(latent_dim, hidden_dim),\n            nn.LayerNorm(hidden_dim),\n            nn.ReLU(),\n            nn.Linear(hidden_dim, hidden_dim),\n            nn.LayerNorm(hidden_dim),\n            nn.ReLU(),\n            nn.Linear(hidden_dim, self.input_dim),\n        )\n\n    def encode(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:\n        \"\"\"\n        \u7f16\u7801\u8f68\u8ff9\u5230 latent space.\n\n        Args:\n            x: [B, T, C] \u8f68\u8ff9\n\n        Returns:\n            mu:    [B, latent_dim]\n            logvar: [B, latent_dim]\n        \"\"\"\n        x_flat = x.reshape(x.size(0), -1)\n        mu_logvar = self.encoder(x_flat)\n        mu, logvar = torch.chunk(mu_logvar, 2, dim=-1)\n        return mu, logvar\n\n    def reparameterize(self, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:\n        \"\"\"\n        \u91cd\u53c2\u6570\u5316: z = mu + \u03b5 \u00b7 \u03c3, \u5176\u4e2d \u03b5 ~ N(0, I).\n\n        \u4f7f\u91c7\u6837\u8fc7\u7a0b\u53ef\u5fae\u5206, \u68af\u5ea6\u901a\u8fc7 mu \u548c logvar \u56de\u4f20.\n        \"\"\"\n        std = torch.exp(0.5 * logvar)\n        eps = torch.randn_like(std)\n        return mu + eps * std\n\n    def decode(self, z: torch.Tensor) -> torch.Tensor:\n        \"\"\"\n        \u2605 \u6838\u5fc3\u63a5\u53e3: \u4ece latent vector \u89e3\u7801\u8f68\u8ff9.\n\n        \u8fd9\u662f Wayformer \u96c6\u6210\u7684\u4e3b\u8981\u5165\u53e3\u70b9.\n        Wayformer regressor \u2192 8 \u7ef4 latent \u2192 decode() \u2192 [T, 2] \u8f68\u8ff9.\n\n        Args:\n            z: [*, latent_dim] latent vectors\n\n        Returns:\n            trajectory: [*, T, C] \u91cd\u5efa\u8f68\u8ff9\n        \"\"\"\n        x_recon_flat = self.decoder(z)\n        return x_recon_flat.reshape(z.size(0), self.traj_len, self.feature_dim)\n\n    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:\n        \"\"\"\n        \u5b8c\u6574 VAE \u524d\u5411: encode \u2192 reparameterize \u2192 decode.\n\n        Args:\n            x: [B, T, C] \u8f93\u5165\u8f68\u8ff9\n\n        Returns:\n            x_recon: [B, T, C] \u91cd\u5efa\u8f68\u8ff9\n            mu:      [B, latent_dim]\n            logvar:  [B, latent_dim]\n            z:       [B, latent_dim] latent code\n        \"\"\"\n        mu, logvar = self.encode(x)\n        z = self.reparameterize(mu, logvar)\n        x_recon = self.decode(z)\n        return x_recon, mu, logvar, z\n\n\n# ===========================================================================\n# 4. Jacobian Loss \u2014 \u7ef4\u6301\u6f5c\u5728\u7a7a\u95f4\u7ed3\u6784\n# ===========================================================================\n\ndef compute_jacobian_loss(model: TrajectoryVAE, z: torch.Tensor, num_samples: int = 10) -> torch.Tensor:\n    \"\"\"\n    Jacobian \u6b63\u5219\u5316\u635f\u5931, \u7ea6\u675f latent \u81ea\u7531\u7ef4\u5ea6 (dim 2~7) \u7684\u884c\u4e3a:\n\n      l_ortho:  \u6b63\u4ea4\u6027 \u2014 \u4e0d\u540c latent \u7ef4\u5ea6\u5e94\u72ec\u7acb\u53d8\u5316\n      l_balance: \u5e73\u8861\u6027 \u2014 \u5404\u7ef4\u5ea6\u7684\u654f\u611f\u5ea6\u5e94\u5747\u5300, \u9632\u6b62\u67d0\u4e00\u7ef4\u4e3b\u5bfc\n      l_dead:   \u9632\u6b7b \u2014 \u60e9\u7f5a\u654f\u611f\u5ea6\u8fc7\u4f4e\u7684\u7ef4\u5ea6\n\n    \u524d 2 \u7ef4 (\u951a\u5b9a\u5230\u901f\u5ea6/\u6a2a\u5411\u504f\u79fb) \u4e0d\u53c2\u4e0e\u6b63\u4ea4\u6027\u7ea6\u675f,\n    \u56e0\u4e3a\u5b83\u4eec\u7684\u542b\u4e49\u5df2\u7531 Anchor Loss \u786e\u5b9a.\n\n    Args:\n        model:       TrajectoryVAE \u5b9e\u4f8b\n        z:           [B, latent_dim] latent code\n        num_samples: \u968f\u673a\u91c7\u6837\u70b9\u6570\n\n    Returns:\n        scalar loss\n    \"\"\"\n    B, latent_dim = z.shape\n    # \u5bf9 z \u6c42\u5bfc, \u4f46\u540c\u65f6\u4fdd\u7559\u8ba1\u7b97\u56fe\u7528\u4e8e loss \u56de\u4f20\n    z = z.clone().detach().requires_grad_(True)\n\n    x_recon = model.decode(z)                               # [B, T, C]\n    x_flat = x_recon.reshape(B, -1)                         # [B, T*C]\n    T_C = x_flat.shape[1]\n\n    # \u968f\u673a\u91c7\u6837 10 \u4e2a\u8f93\u51fa\u4f4d\u7f6e, \u8ba1\u7b97 Jacobian\n    sample_indices = torch.randint(0, T_C, (num_samples,), device=z.device)\n    x_sampled = x_flat[:, sample_indices]                    # [B, num_samples]\n\n    jacobians = []\n    for i in range(num_samples):\n        grads = torch.autograd.grad(\n            outputs=x_sampled[:, i].sum(),\n            inputs=z,\n            create_graph=True,\n            retain_graph=True,\n        )[0]                                                 # [B, latent_dim]\n        jacobians.append(grads.unsqueeze(1))\n\n    J = torch.cat(jacobians, dim=1)                         # [B, num_samples, latent_dim]\n    JTJ = torch.bmm(J.transpose(1, 2), J)                   # [B, latent_dim, latent_dim]\n\n    # \u6b63\u4ea4\u6027: \u975e\u5bf9\u89d2\u7ebf\u5143\u7d20 \u2192 0, \u4f46\u6392\u9664\u524d 2 \u7ef4 (\u7269\u7406\u951a\u5b9a)\n    mask = 1.0 - torch.eye(latent_dim, device=z.device)\n    mask[:, :2] = 0.0\n    mask[:2, :] = 0.0\n    l_ortho = (JTJ * mask).pow(2).mean()\n\n    # \u5e73\u8861\u6027: \u5404\u81ea\u7531\u7ef4\u5ea6\u654f\u611f\u5ea6\u5e94\u63a5\u8fd1\u5747\u503c\n    sensitivities = torch.norm(J, p=2, dim=1).mean(dim=0)   # [latent_dim]\n    free_sens = sensitivities[2:]\n    target_sens = free_sens.mean().detach() + 1e-3\n    l_balance = torch.mean((free_sens - target_sens) ** 2)\n\n    # \u9632\u6b7b: \u654f\u611f\u5ea6\u8fc7\u4f4e \u2192 \u6307\u6570\u60e9\u7f5a\n    l_dead = torch.exp(-free_sens * 5.0).mean()\n\n    return l_ortho + 0.5 * (l_balance + l_dead)\n\n\n# ===========================================================================\n# 5. \u8bad\u7ec3\u51fd\u6570\n# ===========================================================================\n\ndef train_trajectory_vae(\n    npy_path: str = './traj_data/ego_trajs.npy',\n    latent_dim: int = 8,\n    traj_len: int = 30,\n    batch_size: int = 128,\n    lr: float = 1e-3,\n    epochs: int = 400,\n    device: Optional[str] = None,\n    use_amp: bool = False,\n    save_dir: str = './pth',\n    save_name: str = 'trajectory_vae_{latent_dim}d.pth',\n) -> TrajectoryVAE:\n    \"\"\"\n    \u8bad\u7ec3 TrajectoryVAE.\n\n    \u635f\u5931\u7ec4\u6210 (\u6309\u6743\u91cd):\n      Reconstruction  (\u00d710):  MSE(x_recon, x)        \u2014 \u8f68\u8ff9\u91cd\u5efa\u4fdd\u771f\u5ea6\n      Anchor          (\u00d73):   MSE(mu[:2], phi_gt)     \u2014 \u524d 2 \u7ef4\u951a\u5b9a\u5230\u7269\u7406\u91cf\n      Jacobian        (\u00d70.2): ortho + balance + dead   \u2014 \u540e 6 \u7ef4\u7ed3\u6784\u5316\n      KL              (\u00d70.01): KL(mu, logvar)          \u2014 \u6b63\u5219\u5316\n\n    Args:\n        npy_path:   ego-local \u8f68\u8ff9 .npy \u6587\u4ef6 [N, T, 2]\n        latent_dim: \u6f5c\u5728\u7a7a\u95f4\u7ef4\u5ea6 (\u2605 8)\n        traj_len:   \u8f68\u8ff9\u5e27\u6570     (\u2605 30, = Wayformer.pred_horizon)\n        batch_size: \u6279\u6b21\u5927\u5c0f\n        lr:         \u5b66\u4e60\u7387\n        epochs:     \u8bad\u7ec3\u8f6e\u6570\n        device:     \"cuda\" / \"cpu\"\n        use_amp:    \u662f\u5426\u4f7f\u7528\u6df7\u5408\u7cbe\u5ea6\n        save_dir:   \u6743\u91cd\u4fdd\u5b58\u76ee\u5f55\n        save_name:  \u6743\u91cd\u6587\u4ef6\u540d\u6a21\u677f\n\n    Returns:\n        \u8bad\u7ec3\u597d\u7684 TrajectoryVAE \u6a21\u578b\n    \"\"\"\n    device = device or (\"cuda\" if torch.cuda.is_available() else \"cpu\")\n    print(f\"\\n{'='*60}\")\n    print(f\"[VAE Train] device={device}\")\n    print(f\"[VAE Train] npy={npy_path}\")\n    print(f\"[VAE Train] latent_dim={latent_dim}, traj_len={traj_len}\")\n    print(f\"[VAE Train] epochs={epochs}, batch_size={batch_size}, lr={lr}\")\n    print(f\"{'='*60}\")\n\n    # --- \u52a0\u8f7d\u6570\u636e ---\n    dataset = TrajectoryDataset(npy_path)\n    stats = compute_global_stats(dataset)\n    print(f\"[VAE Train] \u6570\u636e\u96c6\u5927\u5c0f: {len(dataset)}\")\n    print(f\"[VAE Train] speed:    mean={stats['v_mean']:.2f}, std={stats['v_std']:.2f}\")\n    print(f\"[VAE Train] lat_disp:  mean={stats['lat_mean']:.2f}, std={stats['lat_std']:.2f}\")\n\n    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True, pin_memory=True)\n\n    # --- \u521b\u5efa\u6a21\u578b ---\n    model = TrajectoryVAE(\n        latent_dim=latent_dim,\n        traj_len=traj_len,\n        feature_dim=2,\n    ).to(device)\n\n    optimizer = optim.Adam(model.parameters(), lr=lr)\n    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)\n\n    # --- \u8bad\u7ec3\u5faa\u73af ---\n    model.train()\n    loss_log = []\n    best_recon = float('inf')\n    best_epoch = -1\n    best_state = None\n    for epoch in range(epochs):\n        epoch_recon = 0.0\n        epoch_kl = 0.0\n        epoch_anchor = 0.0\n        epoch_jac = 0.0\n        n_batches = 0\n\n        for trajs in dataloader:\n            trajs = trajs.to(device)\n\n            optimizer.zero_grad()\n            with torch.cuda.amp.autocast(enabled=use_amp):\n                phi_gt = extract_physical_features(trajs, stats).to(device)\n                x_recon, mu, logvar, z = model(trajs)\n\n                # ---- \u56db\u9879\u635f\u5931 ----\n                l_recon = nn.MSELoss()(x_recon, trajs)\n                l_kl = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp()) / trajs.size(0)\n                l_anchor = nn.MSELoss()(mu[:, :2], phi_gt)\n                l_jac = compute_jacobian_loss(model, z)\n\n                loss = 10.0 * l_recon + 3.0 * l_anchor + 0.2 * l_jac + 0.01 * l_kl\n\n            if use_amp:\n                scaler.scale(loss).backward()\n                scaler.step(optimizer)\n                scaler.update()\n            else:\n                loss.backward()\n                optimizer.step()\n\n            epoch_recon += l_recon.item()\n            epoch_kl += l_kl.item()\n            epoch_anchor += l_anchor.item()\n            epoch_jac += l_jac.item()\n            n_batches += 1\n\n        epoch_r = epoch_recon / n_batches\n        epoch_k = epoch_kl / n_batches\n        epoch_a = epoch_anchor / n_batches\n        epoch_j = epoch_jac / n_batches\n\n        # \u2605 \u8ffd\u8e2a\u6700\u4f73\u6a21\u578b (\u6700\u4f4e reconstruction loss)\n        if epoch_r < best_recon:\n            best_recon = epoch_r\n            best_epoch = epoch\n            best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}\n\n        if epoch % 10 == 0:\n            flag = \" \u2605\" if epoch == best_epoch else \"\"\n            print(\n                f\"Epoch {epoch:03d}{flag} | \"\n                f\"Recon: {epoch_r:.4f} | \"\n                f\"KL: {epoch_k:.4f} | \"\n                f\"Anchor: {epoch_a:.4f} | \"\n                f\"Jac: {epoch_j:.4f}\"\n            )\n\n        # \u2605 \u8bb0\u5f55\u5230 CSV\n        loss_log.append({\n            'epoch': epoch,\n            'recon': epoch_r,\n            'kl': epoch_k,\n            'anchor': epoch_a,\n            'jac': epoch_j,\n        })\n\n    # --- \u4fdd\u5b58\u6743\u91cd ---\n    os.makedirs(save_dir, exist_ok=True)\n    save_name_filled = save_name.format(latent_dim=latent_dim)\n\n    # \u6700\u540e epoch \u7684\u6743\u91cd\n    last_path = os.path.join(save_dir, save_name_filled)\n    torch.save(model.state_dict(), last_path)\n    print(f\"[VAE Train] \u6700\u540e epoch ({epochs-1}) \u6743\u91cd\u5df2\u4fdd\u5b58\u81f3: {last_path}\")\n\n    # \u6700\u4f73 epoch \u7684\u6743\u91cd\n    if best_state is not None:\n        best_name = save_name_filled.replace('.pth', '_best.pth')\n        best_path = os.path.join(save_dir, best_name)\n        torch.save(best_state, best_path)\n        print(f\"[VAE Train] \u6700\u4f73 epoch ({best_epoch}) \u6743\u91cd\u5df2\u4fdd\u5b58\u81f3: {best_path}  (Recon={best_recon:.4f})\")\n\n    # \u2605 \u4fdd\u5b58 loss \u65e5\u5fd7\n    if loss_log:\n        import csv\n        log_path = os.path.join(save_dir, save_name_filled.replace('.pth', '_loss.csv'))\n        with open(log_path, 'w', newline='') as f:\n            writer = csv.DictWriter(f, fieldnames=['epoch', 'recon', 'kl', 'anchor', 'jac'])\n            writer.writeheader()\n            writer.writerows(loss_log)\n        print(f\"[VAE Train] Loss \u65e5\u5fd7\u5df2\u4fdd\u5b58\u81f3: {log_path}\")\n\n    return model\n\n\n# ===========================================================================\n# 6. VAEInterface \u2014 \u9762\u5411 Wayformer \u7684\u9ad8\u7ea7\u63a5\u53e3\n# ===========================================================================\n\nclass VAEInterface:\n    \"\"\"\n    \u2605 Wayformer \u96c6\u6210\u63a5\u53e3.\n\n    \u5c01\u88c5 VAE \u52a0\u8f7d\u3001\u63a8\u7406\u3001\u8f68\u8ff9\u751f\u6210. Wayformer \u53ea\u9700\u5b9e\u4f8b\u5316\u6b64\u7c7b.\n\n    \u4f7f\u7528\u65b9\u5f0f (\u5728 Wayformer \u4e2d):\n\n        # \u521d\u59cb\u5316 \u2014 \u52a0\u8f7d\u9884\u8bad\u7ec3 VAE\n        self.vae = VAEInterface(\n            weight_path='pth/trajectory_vae_8d.pth',\n            latent_dim=8,\n            traj_len=30,\n            device='cuda',\n        )\n\n        # Wayformer forward \u2014 \u5c06 regressor \u8f93\u51fa\u7684 8 \u7ef4 latent \u89e3\u7801\u4e3a\u8f68\u8ff9\n        # latent_weights: [B, k, 8] \u2190 \u6765\u81ea self.regressor(embeddings)\n        trajs = self.vae.decode_batch(latent_weights)   # \u2192 [B, k, 30, 2]\n\n        # \u8bad\u7ec3\u65f6: loss = F.smooth_l1_loss(trajs, labels[..., :2])\n        # \u8bc4\u4f30\u65f6: minADE / minFDE / missRate \u5747\u57fa\u4e8e trajs \u8ba1\u7b97\n    \"\"\"\n\n    def __init__(\n        self,\n        weight_path: str,\n        latent_dim: int = 8,\n        traj_len: int = 30,\n        device: str = 'cuda',\n    ):\n        self.latent_dim = latent_dim\n        self.traj_len = traj_len\n        self.device = device\n\n        self.model = TrajectoryVAE(\n            latent_dim=latent_dim,\n            traj_len=traj_len,\n            feature_dim=2,\n        ).to(device)\n\n        state_dict = torch.load(weight_path, map_location=device)\n        self.model.load_state_dict(state_dict)\n\n        # \u2605 \u51bb\u7ed3 VAE \u53c2\u6570 \u2014 \u53ea\u7528\u4e8e\u63a8\u7406\n        self.model.eval()\n        for p in self.model.parameters():\n            p.requires_grad = False\n\n        print(f\"[VAEInterface] \u5df2\u52a0\u8f7d VAE \u6743\u91cd: {weight_path}\")\n        print(f\"[VAEInterface] latent_dim={latent_dim}, traj_len={traj_len}\")\n        print(f\"[VAEInterface] \u53c2\u6570\u5df2\u51bb\u7ed3, \u4ec5\u7528\u4e8e\u63a8\u7406\")\n\n    @torch.no_grad()\n    def decode_single(self, z: torch.Tensor) -> torch.Tensor:\n        \"\"\"\n        \u5355\u4e2a latent vector \u2192 \u8f68\u8ff9.\n\n        Args:\n            z: [latent_dim] \u6216 [1, latent_dim]\n\n        Returns:\n            [traj_len, 2] numpy \u8f68\u8ff9\n        \"\"\"\n        if z.dim() == 1:\n            z = z.unsqueeze(0)\n        z = z.to(self.device)\n        traj = self.model.decode(z)\n        return traj.squeeze(0).cpu()\n\n    @torch.no_grad()\n    def decode_batch(self, z: torch.Tensor) -> torch.Tensor:\n        \"\"\"\n        \u2605 \u6838\u5fc3: \u6279\u91cf latent vectors \u2192 \u6279\u91cf\u8f68\u8ff9.\n\n        Wayformer \u96c6\u6210\u65f6\u6700\u5e38\u7528\u7684\u65b9\u6cd5.\n\n        Args:\n            z: [B, k, latent_dim] \u6216 [B, latent_dim]\n\n        Returns:\n            [B, k, traj_len, 2] \u6216 [B, traj_len, 2]\n        \"\"\"\n        z = z.to(self.device)\n\n        if z.dim() == 3:\n            B, k, D = z.shape\n            z_flat = z.reshape(B * k, D)\n            trajs = self.model.decode(z_flat)             # [B*k, T, 2]\n            return trajs.reshape(B, k, self.traj_len, 2)   # [B, k, T, 2]\n        elif z.dim() == 2:\n            return self.model.decode(z)                    # [B, T, 2]\n        else:\n            raise ValueError(f\"Unsupported z shape: {z.shape}\")\n\n    @torch.no_grad()\n    def encode(self, traj: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:\n        \"\"\"\n        \u8f68\u8ff9 \u2192 latent (\u7528\u4e8e\u5206\u6790/\u53ef\u89c6\u5316).\n\n        Args:\n            traj: [B, T, 2]\n\n        Returns:\n            mu:    [B, latent_dim]\n            logvar: [B, latent_dim]\n        \"\"\"\n        traj = traj.to(self.device)\n        return self.model.encode(traj)\n\n\n# ===========================================================================\n# 7. \u4e3b\u51fd\u6570\n# ===========================================================================\n\ndef main():\n    parser = argparse.ArgumentParser(\n        description=\"TrajectoryVAE \u9884\u8bad\u7ec3 \u2014 \u6570\u636e\u63d0\u53d6\u590d\u7528 Wayformer \u7ba1\u7ebf, \u8bad\u7ec3\u72ec\u7acb\"\n    )\n\n    # --- \u6a21\u5f0f ---\n    parser.add_argument(\n        \"--mode\", type=str, default=\"extract_and_train\",\n        choices=[\"train\", \"extract\", \"extract_and_train\"],\n        help=\"extract_and_train: \u63d0\u53d6+\u8bad\u7ec3 | extract: \u4ec5\u63d0\u53d6 | train: \u4ec5\u8bad\u7ec3\",\n    )\n\n    # --- Wayformer \u914d\u7f6e (extract \u6a21\u5f0f\u4f7f\u7528) ---\n    parser.add_argument(\n        \"--config_path\", type=str,\n        default=\"/home/test/real-Skillformer-master/config/wayformer.1.json\",\n        help=\"Wayformer \u914d\u7f6e JSON \u8def\u5f84 (\u7528\u4e8e NuPlanDataset \u521d\u59cb\u5316)\",\n    )\n    parser.add_argument(\n        \"--val_ratio\", type=float, default=0.2,\n        help=\"val \u96c6\u7684\u573a\u666f\u6bd4\u4f8b (\u4e0e train_wf.py \u4fdd\u6301\u4e00\u81f4)\",\n    )\n\n    # --- \u6570\u636e\u8def\u5f84 ---\n    parser.add_argument(\n        \"--npy_path\", type=str,\n        default=\"./traj_data/ego_trajs.npy\",\n        help=\"\u8bad\u7ec3\u7528 .npy \u8def\u5f84\",\n    )\n    parser.add_argument(\n        \"--output_npy\", type=str,\n        default=\"./traj_data/ego_trajs.npy\",\n        help=\"\u8f93\u51fa .npy \u8def\u5f84 (mode=extract \u65f6\u4f7f\u7528)\",\n    )\n\n    # --- VAE \u6a21\u578b\u53c2\u6570 ---\n    parser.add_argument(\"--latent_dim\", type=int, default=8,\n                        help=\"\u2605 \u6f5c\u5728\u7a7a\u95f4\u7ef4\u5ea6 (= Wayformer regressor \u8f93\u51fa\u7ef4\u5ea6)\")\n    parser.add_argument(\"--traj_len\", type=int, default=30,\n                        help=\"\u2605 \u8f68\u8ff9\u5e27\u6570 (= Wayformer.pred_horizon)\")\n\n    # --- \u8bad\u7ec3\u53c2\u6570 ---\n    parser.add_argument(\"--batch_size\", type=int, default=128)\n    parser.add_argument(\"--lr\", type=float, default=1e-3)\n    parser.add_argument(\"--epochs\", type=int, default=400)\n    parser.add_argument(\"--device\", type=str, default=None)\n    parser.add_argument(\"--use_amp\", action=\"store_true\")\n\n    # --- \u4fdd\u5b58\u53c2\u6570 ---\n    parser.add_argument(\"--save_dir\", type=str, default=\"./pth\")\n    parser.add_argument(\"--save_name\", type=str,\n                        default=\"trajectory_vae_{latent_dim}d.pth\")\n\n    args = parser.parse_args()\n\n    npy_to_train = args.npy_path\n    output_npy = args.output_npy\n\n    # ================================================================\n    # Extract\n    # ================================================================\n    if args.mode in (\"extract\", \"extract_and_train\"):\n        if args.mode == \"extract_and_train\" and os.path.exists(output_npy):\n            print(f\"[Skip Extract] {output_npy} \u5df2\u5b58\u5728, \u8df3\u8fc7\u63d0\u53d6.\")\n            print(f\"[Skip Extract] \u5220\u9664\u8be5\u6587\u4ef6\u6216\u4f7f\u7528 --mode extract \u5f3a\u5236\u91cd\u65b0\u63d0\u53d6.\")\n            npy_to_train = output_npy\n        else:\n            try:\n                npy_to_train = extract_ego_trajectories_from_wayformer(\n                    config_path=args.config_path,\n                    output_npy=output_npy,\n                    modes=('train', 'val'),\n                    val_ratio=args.val_ratio,\n                )\n            except Exception as e:\n                print(f\"[ERROR] \u63d0\u53d6\u5931\u8d25: {e}\")\n                import traceback\n                traceback.print_exc()\n                return\n\n        if args.mode == \"extract\":\n            print(f\"[Done] \u8f68\u8ff9\u5df2\u63d0\u53d6\u5230: {npy_to_train}\")\n            return\n\n    # ================================================================\n    # Train\n    # ================================================================\n    if args.mode in (\"train\", \"extract_and_train\"):\n        if not os.path.exists(npy_to_train):\n            print(f\"[ERROR] .npy \u6587\u4ef6\u4e0d\u5b58\u5728: {npy_to_train}\")\n            print(\"\u8bf7\u5148\u8fd0\u884c\u63d0\u53d6:\")\n            print(f\"  python train_VAE.py --mode extract\")\n            return\n\n        train_trajectory_vae(\n            npy_path=npy_to_train,\n            latent_dim=args.latent_dim,\n            traj_len=args.traj_len,\n            batch_size=args.batch_size,\n            lr=args.lr,\n            epochs=args.epochs,\n            device=args.device,\n            use_amp=args.use_amp,\n            save_dir=args.save_dir,\n            save_name=args.save_name,\n        )\n\n\nif __name__ == \"__main__\":\n    main()\n"
+        },
+        "Wayformer/wf_dataset.py": {
+          "path": "/home/thsxw/real-Skillformer-master/real-Skillformer-master/Wayformer/wf_dataset.py",
+          "sha256": "0a627b6bd8f1862a385030799dc6e542642c6ede5970fa0f5ffe0c227c7bf694",
+          "bytes": 15117,
+          "mtime_ns": 1786799134298313908,
+          "text": "import os\nimport numpy as np\nimport matplotlib.pyplot as plt\nimport pickle,random,multiprocessing as mp,zlib\n\nimport warnings\nwarnings.filterwarnings('ignore', category=RuntimeWarning, message='invalid value encountered in cast')\n\nfrom tqdm import tqdm\nfrom .utils import *\nfrom .wayformer_config import config\nfrom utils.common_utils import (\n    get_scenario_map,\n    get_filter_parameters\n)\nfrom einops import rearrange\n\nfrom nuplan.planning.utils.multithreading.worker_parallel import SingleMachineParallelExecutor\nfrom nuplan.planning.scenario_builder.scenario_filter import ScenarioFilter\nfrom nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_builder import NuPlanScenarioBuilder\nfrom nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import ScenarioMapping\nfrom nuplan.common.actor_state.state_representation import Point2D\n\n\nVECTOR_PRE_X = 0\nVECTOR_PRE_Y = 1\nVECTOR_X = 2\nVECTOR_Y = 3\nCOMPRESS = {\"zlib\": (zlib.compress, zlib.decompress)}\ncompress, decompress = COMPRESS[\"zlib\"]\n\nclass data_processor(object):\n\n    def __init__(self, scenario, iteration: int = 0):\n        \n        self.scenario = scenario\n        self.iteration = iteration\n        num_iterations = scenario.get_number_of_iterations()\n        if not 0 <= iteration < num_iterations:\n            raise IndexError(\n                f\"iteration must be in [0, {num_iterations - 1}], \"\n                f\"got {iteration}\"\n            )\n        self.map_api = scenario.map_api\n\n        self.discrete_size       = config.DISCRETE_SIZE\n        self.past_time_horizon   = config.PAST_TIME_HORIZON\n        self.num_past_poses      = config.NUM_PAST_POSES\n        self.future_time_horizon = config.FUTURE_TIME_HORIZON\n        self.num_future_poses    = config.NUM_FUTURE_POSES\n        self.num_agents          = config.NUM_AGENTS\n        self.use_history         = config.USE_HISTORY\n\n        # name of map features to be extracted.\n        self._map_features = [\n            'LANE', \n            'ROUTE_LANES', \n            'CROSSWALK'\n        ] \n        \n        # maximum number of elements to extract per feature layer.\n        self._max_elements = {\n            'LANE'       : config.LANE_NUM, \n            'ROUTE_LANES': config.ROUTE_LANES_NUM, \n            'CROSSWALK'  : config.CROSSWALKS_NUM\n        } \n        \n        # maximum number of points per feature to extract per feature layer.\n        self._max_points = {\n            'LANE'       : config.LANE_POINTS_NUM, \n            'ROUTE_LANES': config.ROUTE_LANES_POINTS_NUM, \n            'CROSSWALK'  : config.CROSSWALKS_POINTS_NUM\n        } \n        \n        # [m] query radius scope relative to the current pose.\n        self._radius = config.QUERY_RADIUS \n        \n        self._interpolation_method = 'linear' # interpolation method for points in the map features.\n    \n    \n    def get_min_distance(self,polygon : np.ndarray) ->float:\n        \"\"\"\n        polygon: aray of [N,2]\n        \"\"\"\n        dists = polygon[:,0] ** 2 + polygon[:,1] ** 2\n        return np.min(dists)\n\n    \n    def get_map_features(self) -> np.ndarray:\n        \"\"\"\n        extract lanes close to ego car\n        \"\"\"\n        ego_state = self.scenario.get_ego_state_at_iteration(self.iteration)\n        ego_head = ego_state.rear_axle.heading\n        ego_rot = -ego_head + np.pi / 2.0     #rotate to +Y direction\n        ego_coords = Point2D(ego_state.rear_axle.x, ego_state.rear_axle.y)\n        route_roadblock_ids = self.scenario.get_route_roadblock_ids()\n        traffic_light_data = self.scenario.get_traffic_light_status_at_iteration(\n            self.iteration\n        )\n        vectors = list()\n        polyline_span = list()\n        sample_points = 20\n        \n        lane_polygons, lane_polygons_left, lane_polygons_right, tls_data = get_neighbor_lanes_polygon(\n            self.map_api,\n            self._map_features,\n            ego_coords,\n            ego_rot,\n            self._radius,\n            route_roadblock_ids,\n            sample_points,\n            traffic_light_data\n        )\n        # tls_data: green [1, 0, 0, 0] yellow [0, 1, 0, 0], red [0, 0, 1, 0], unknown [0, 0, 0, 1]\n        #print(f'lanes number:{len(lane_polygons)}, traffic light shape:{tls_data.shape}')\n        lane_polygons = sorted(lane_polygons,key=self.get_min_distance)\n        lane_polygons_left = sorted(lane_polygons_left,key=self.get_min_distance)\n        lane_polygons_right = sorted(lane_polygons_right,key=self.get_min_distance)\n        \n        for idx_polygon, polygon in enumerate(lane_polygons):\n            start = len(vectors)\n            poly_idx = idx_polygon\n            for i in range(1,len(polygon)):\n                    point_pre,point = polygon[i-1], polygon[i]\n                    vector = [0] * config.GRAPH_HIDDEN_SIZE\n                    vector[-1 - VECTOR_PRE_X], vector[-1 - VECTOR_PRE_Y] = point_pre[0],point_pre[1]\n                    vector[-1 - VECTOR_X], vector[-1 - VECTOR_Y] = point[0],point[1]\n                    vector[-5] = 1.0   #lane flag\n                    vector[-6] = i\n                    vector[-7] = poly_idx\n                    point_pre_pre = (2 * point_pre[0] - point[0], 2 * point_pre[1] - point[1])\n                    vector[-8] = tls_data[poly_idx][0]\n                    vector[-9] = tls_data[poly_idx][1]\n                    vector[-10] = tls_data[poly_idx][2]\n                    vector[-11] = tls_data[poly_idx][3]\n                    if(i >= 2):\n                      point_pre_pre = polygon[i-2]\n                    vector[-12] = lane_polygons_left[poly_idx][i][0]\n                    vector[-13] = lane_polygons_left[poly_idx][i][1]\n                    vector[-14] = lane_polygons_right[poly_idx][i][0]\n                    vector[-15] = lane_polygons_right[poly_idx][i][1]   #add left/right boundaries\n                    vector[-17] = point_pre_pre[0]\n                    vector[-18] = point_pre_pre[1]\n\n                    vectors.append(vector)\n            end = len(vectors)\n            if(start < end):\n                polyline_span.append([start, end])\n            if len(polyline_span) > self._max_elements['LANE']:\n                break\n        vectors = np.array(vectors, dtype=np.float32)\n        lane_count = len(polyline_span)\n        matrix = rearrange(vectors, '(S V) D -> S V D', V=20)\n\n        if lane_count > config.LANE_NUM:\n             matrix = matrix[:config.LANE_NUM]\n        return matrix\n    \n    def collect_agents(self):\n        \"\"\"collect agents from scenario (history)s\n\n        returns a np array of shape (num_agents, 20, 9)\n        \"\"\"\n        initial_ego_state = self.scenario.get_ego_state_at_iteration(\n            self.iteration\n        )\n        angle = initial_ego_state.rear_axle.heading\n        ego_x, ego_y = (\n            initial_ego_state.rear_axle.x,\n            initial_ego_state.rear_axle.y,\n        )\n        rot = -angle + np.pi / 2.0\n\n        past_tracked_objects = [\n            tracked_objects.tracked_objects\n            for tracked_objects in self.scenario.get_past_tracked_objects(\n                iteration=self.iteration,\n                time_horizon=self.past_time_horizon,\n                num_samples=self.num_past_poses,\n            )\n        ]\n        past_tracked_ego = self.scenario.get_ego_past_trajectory(\n            iteration=self.iteration,\n            num_samples=self.num_past_poses,\n            time_horizon=self.past_time_horizon,\n        )\n        past_timestamp = list(\n            self.scenario.get_past_timestamps(\n                iteration=self.iteration,\n                num_samples=self.num_past_poses,\n                time_horizon=self.past_time_horizon,\n            )\n        )\n\n        sampled_past_observations = past_tracked_objects\n\n        # 1. \u63a5\u6536 Tensor \u4e0e raw_tokens\n        agents_hist, raw_tokens = sampled_tracked_objects_to_agents(\n            sampled_past_observations, rot, ego_x, ego_y, past_timestamp\n        )\n\n        # \u5f3a\u6821\u9a8c\uff1a\u786e\u4fdd Tensor \u7ef4\u5ea6\u4e0e Token \u6570\u91cf\u4e25\u683c\u540c\u9891\n        assert agents_hist.shape[0] == len(raw_tokens), \\\n            f\"Agent/token mismatch: {agents_hist.shape[0]} vs {len(raw_tokens)}\"\n\n        ego_hist = sampled_tracked_ego_to_tensor(\n            past_tracked_ego,\n            rot,\n            ego_x,\n            ego_y,\n            isPast=True,\n            past_timestamps=past_timestamp,\n        )\n\n        # 2. \u8ddd\u79bb\u8ba1\u7b97\u4e0e\u6392\u5e8f (\u5168\u7a0b\u7eaf Tensor \u64cd\u4f5c)\n        dist2 = (agents_hist[:, :, 0:2] ** 2).sum(dim=-1)\n        pad_mask = (agents_hist[:, :, 0] == 0) & (agents_hist[:, :, 1] == 0)\n        dist2[pad_mask] = 1e8\n        min_dist, _ = dist2.min(dim=1)\n\n        order = min_dist.argsort()\n        order_np = order.cpu().numpy()\n\n        # 3. \u4e25\u683c 1-to-1 \u6620\u5c04\u7d22\u5f15\u7f6e\u6362\n        agents_hist = agents_hist[order]\n        sorted_tokens = [raw_tokens[int(i)] for i in order_np]\n\n        # 4. \u622a\u65ad (\u7559\u51fa 1 \u4e2a\u4f4d\u7f6e\u7ed9 Ego)\n        max_agents = config.NUM_AGENTS - 1\n        agents_hist = agents_hist[:max_agents]\n        sorted_tokens = sorted_tokens[:max_agents]\n\n        # 5. \u4fdd\u5b58\u5e76\u5bf9\u9f50 agent_tokens \u5c5e\u6027\n        self.agent_tokens = [\"ego\"] + sorted_tokens\n\n        # 6. \u62fc\u63a5 Ego \u5386\u53f2\uff0c\u7edf\u4e00\u8f6c\u6210 NumPy \u8fd4\u56de\n        agents_list = torch.cat([ego_hist.unsqueeze(0), agents_hist], dim=0)\n\n        return agents_list.cpu().numpy()\n\n    def collect_future(self):\n        \"\"\"collect ego's future trajectory, returns a np array of [num_future_poses, 2], in initial ego frame\"\"\"\n        initial_ego_state = self.scenario.get_ego_state_at_iteration(\n            self.iteration\n        )\n        angle = initial_ego_state.rear_axle.heading\n        ego_x, ego_y = (\n            initial_ego_state.rear_axle.x,\n            initial_ego_state.rear_axle.y,\n        )\n        rot = -angle + np.pi / 2.0\n        trajectory_absolute_states = self.scenario.get_ego_future_trajectory(\n            iteration=self.iteration,\n            num_samples=self.num_future_poses,\n            time_horizon=self.future_time_horizon,\n        )\n\n        ego_future = sampled_tracked_ego_to_tensor(\n            trajectory_absolute_states,\n            rot,\n            ego_x,\n            ego_y,\n            isPast=False,\n            past_timestamps=None,\n        )\n        future = ego_future[:, :3]  # x, y, heading\n        return np.array(future, dtype=np.float32)\n\n    def build_mapping(self,debug=False):\n\n       agents = self.collect_agents()\n       matrix = self.get_map_features()\n       labels = self.collect_future()\n       ego_state = self.scenario.get_ego_state_at_iteration(self.iteration)\n\n       mapping = {\n           'agents': agents,\n           'matrix': matrix,\n           'labels': labels,\n           'token': self.scenario.token,\n           'agent_tokens': self.agent_tokens,  # <-- \u65b0\u589e\u6b64\u884c\n           'map_api': self.map_api,\n           'iteration': self.iteration,\n           'timestamp_us': self.scenario.get_time_point(\n               self.iteration\n           ).time_us,\n           'ego_global_pose': np.asarray(\n               [\n                   ego_state.rear_axle.x,\n                   ego_state.rear_axle.y,\n                   ego_state.rear_axle.heading,\n               ],\n               dtype=np.float64,\n           ),\n       }\n       if debug:\n           self.plot_scenario(mapping)\n       return mapping\n    \n\nclass NuplanDataset(torch.utils.data.Dataset):\n    '''\n    extract and dump scenarios\n    '''\n    def __init__(self,\n                 config:config,\n                 mode:str='train',\n                 to_screen=True,\n                 shuffle:bool = False,\n                 reuse_cache: bool = True,\n                 num_workers : int = 4,\n                 val_ratio: float = 0.2):  \n        os.makedirs(config.temp_file_dir,exist_ok=True)\n        cache_file = os.path.join(config.temp_file_dir,f\"ex_list_nuplan_{mode}.pkl\")\n        if reuse_cache and os.path.exists(cache_file):\n            with open(cache_file,\"rb\") as f:\n                self.ex_list = pickle.load(f)\n            print(f\"Load cache Nuplan files,{len(self.ex_list)} in total.\")\n            return\n        scenario_mapping = ScenarioMapping(\n            scenario_map=get_scenario_map(),\n            subsample_ratio_override=0.5\n        )\n        print('Building scenarios...')\n        builder = NuPlanScenarioBuilder(\n            data_root=config.DATA_PATH,\n            map_root=config.MAP_PATH,\n            sensor_root=None,\n            db_files=None,\n            map_version=config.MAP_VERSION,\n            scenario_mapping=scenario_mapping\n        )\n        print('Filtering scenario...')\n        \n        if mode == 'val':\n            scenarios_per_type = max(1, int(config.SCENARIOS_PER_TYPE * val_ratio))\n            limit_total_scenarios = None\n        else:\n            scenarios_per_type = config.SCENARIOS_PER_TYPE\n            limit_total_scenarios = None\n            \n        scenario_filter = ScenarioFilter(\n            *get_filter_parameters(\n                scenarios_per_type,\n                limit_total_scenarios,\n                shuffle\n            )\n        )\n        #Enable parallel process\n        # \u6539\u4e3a\u5355\u8fdb\u7a0b\u987a\u5e8f\u8bfb\u53d6\uff0c\u5f7b\u5e95\u89e3\u51b3 WSL \u591a\u8fdb\u7a0b\u6b7b\u9501\n        worker = SingleMachineParallelExecutor(use_process_pool=False)\n        scenarios = builder.get_scenarios(scenario_filter, worker)\n        print(f\"Processing {len(scenarios)} scenarios for {mode} mode...\")\n\n        self.ex_list = []\n        processed_count = 0\n\n        for sc in tqdm(scenarios, desc=f\"Building {mode} scenarios\"):\n            try:\n                mapping = data_processor(sc).build_mapping()\n                self.ex_list.append(compress(pickle.dumps(mapping)))\n                processed_count += 1\n            except Exception as e:\n                print(f\"[Warn] skip scenario {sc.token}:{e}\")\n                \n        print(f\"Processed {processed_count} valid scenarios for {mode} mode, dumping...\")\n        with open(cache_file,\"wb\") as f:\n            pickle.dump(self.ex_list,f)\n        \n    def __len__(self):\n        return len(self.ex_list)\n\n    def __getitem__(self, idx):\n\n        data_compress = self.ex_list[idx]\n        while True:\n            try:\n                instance = pickle.loads(decompress(data_compress))\n                if 'agents' in instance:\n                    agents = instance['agents']\n                    if np.isnan(agents).any() or np.isinf(agents).any():\n                        print(f\"Warning: NaN/Inf in agents data for sample {idx}\")\n                if 'matrix' in instance:\n                    matrix = instance['matrix'] \n                    if np.isnan(matrix).any() or np.isinf(matrix).any():\n                        print(f\"Warning: NaN/Inf in matrix data for sample {idx}\")\n                if 'labels' in instance:\n                    labels = instance['labels']\n                    if np.isnan(labels).any() or np.isinf(labels).any():\n                        print(f\"Warning: NaN/Inf in labels data for sample {idx}\")\n                break\n            except:\n                # print(f\"error {idx}\")\n                num = random.randint(0, idx)\n                data_compress = self.ex_list[num]\n        return instance\n\n\n    \n\n \n"
+        },
+        "Wayformer/wayformer_config.py": {
+          "path": "/home/thsxw/real-Skillformer-master/real-Skillformer-master/Wayformer/wayformer_config.py",
+          "sha256": "59cb8f95234360b35b62142e58b7c15094d1949f8cba611de25c22778af30caf",
+          "bytes": 6360,
+          "mtime_ns": 1784966588568787634,
+          "text": "from dataclasses import dataclass\nfrom dataclasses_json import dataclass_json\nfrom typing import List,Tuple, Dict\n\nimport numpy as np\nimport os,time,math\neps = 1e-5\n\ndef rotate(x, y, angle):\n    res_x = x * math.cos(angle) - y * math.sin(angle)\n    res_y = x * math.sin(angle) + y * math.cos(angle)\n    return res_x, res_y\n\n\ndef get_unit_vector(point_a, point_b):\n    der_x = point_b[0] - point_a[0]\n    der_y = point_b[1] - point_a[1]\n    scale = 1 / math.sqrt(der_x ** 2 + der_y ** 2)\n    der_x *= scale\n    der_y *= scale\n    return (der_x, der_y)\n\n\ndef larger(a, b):\n    return a > b + eps\n\n\ndef get_dis(points: np.ndarray, point_label):\n    return np.sqrt(np.square((points[:, 0] - point_label[0])) + np.square((points[:, 1] - point_label[1])))\n\n\ndef get_angle(x, y):\n    return math.atan2(y, x)\n\n\ndef get_time():\n    return time.strftime(\"%Y-%m-%d-%H-%M-%S\", time.localtime())\n\n\ntime_begin = get_time()\n\n\ndef get_name(name: str = '', mode: str = 'train', append_time=False):\n    if name.endswith(time_begin):\n        return name\n    if mode == 'test' or mode == 'val':\n        prefix = f'{mode}.'\n    elif mode == 'train':\n        prefix = ''\n    else:\n        raise NotImplementedError\n    suffix = '.' + time_begin if append_time else ''\n    return prefix + str(name) + suffix\n\n\ndef get_from_mapping(mappings: List[Dict], key: str):\n    return [each_map[key] for each_map in mappings]\n\n\ndef load_config(config_path: str):\n    with open(config_path, 'r') as f:\n        args = config.from_json(f.read())\n    return args\n\n\ndef batch_list_to_batch_tensors(batch):\n    return [each for each in batch]\n\n@dataclass\nclass Metrics:\n   ADE: float       # Average displacement error\n   FDE: float       # Final displacement error\n   missed: int\n\n@dataclass_json\n@dataclass\nclass BlockConfig:\n    option:str\n    dim_T : int\n    dim_S : int\n    dim_D : int\n    n_head : int\n    dim_feedforward : int\n    dropout: float = 0.1\n    latent_query : bool = False\n    lq_ratio : float = 0.5\n\n\n@dataclass_json\n@dataclass\nclass config:\n  exp_name: str\n  DATA_PATH = '/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini' # /home/test/pluto_epi/nuPlan_mini/nuplan-v1.1/splits\n  MAP_PATH  = '/home/thsxw/Wayformer-Nuplan-dataset/maps' # /home/test/real-Skillformer-master/processed_data\n  SAVE_PATH = '/home/test/real-Skillformer-master/processed_data/'\n  MAP_VERSION = \"nuplan-maps-v1.0\"\n  temp_file_dir : str = '/home/test/real-Skillformer-master/config'\n  SCENARIOS_PER_TYPE = 100\n\n  DISCRETE_SIZE = 10\n  PAST_TIME_HORIZON = 2 # [seconds]\n  NUM_PAST_POSES = DISCRETE_SIZE * PAST_TIME_HORIZON \n  FUTURE_TIME_HORIZON = 3 # [seconds]\n  NUM_FUTURE_POSES = DISCRETE_SIZE * FUTURE_TIME_HORIZON\n  NUM_AGENTS :int = 19    # +1(ego)=20\n  NUM_HIST = 1   #ego's history trajectory\n  # encoding\n  OPTION : str = 'factorized'\n  HIDDEN_SIZE : int = 256 #dim_D, global hidden dimension for all input tokens\n  DIM_T : int =  20        #history window width\n  DIM_FEEDFORWARD :int = 512\n  DROPOUT : float = 0.1\n  LATENT_QUERY : bool = False\n  USE_HISTORY : bool = False\n  LQ_RATIO = 0.5\n  NUM_HEADS = 2\n  NUM_BLOCKS = 6    #number of encoder blocks\n  LANE_NUM = 60\n  ROUTE_LANES_NUM = 10\n  CROSSWALKS_NUM = 5\n  FACTORIZED : str = 'interleaved'\n\n  LANE_POINTS_NUM = 41\n  ROUTE_LANES_POINTS_NUM = 51\n  CROSSWALKS_POINTS_NUM = 31\n\n\n  QUERY_RADIUS:int = 100\n\n  GRAPH_HIDDEN_SIZE = 32\n  GRAPH_DEPTH = 1\n  GRAPH_HEADS : int = 4\n  GRAPH_DIM_FFN : int = 64\n\n  #history embedding\n  dim_D_h : int = 8\n\n  #interaction embedding\n  dim_D_i : int = 9 \n  \n  #decoding\n  radius:int = 50\n  num_decoder_blocks : int = 4\n  pred_horizon : int = 30\n  output_dir: str = 'output'\n  \n  # Fourier embedding parameters\n  num_freq_bands: int = 64 \n\n  #training\n  batch_size : int = 16\n  do_test: bool = False\n  do_eval: bool = False\n  do_train: bool = True\n  learning_rate: float = 3e-4\n  num_gpu: int = 1\n  max_epochs: int = 70\n  data_workers: int = 8\n  log_period: int = 2\n\n  # VAE integration\n  vae_weight_path: str = 'pth/trajectory_vae_8d_best.pth'\n  vae_latent_dim: int = 8\n\n  # skill head supervision\n  use_z_norm: bool = False\n  z_stats_path: str = 'z_stats.pt'\n\n  def __post_init__(self):   \n     output_dir = os.path.join(self.output_dir,self.exp_name)\n     if not os.path.exists(output_dir):\n        os.makedirs(output_dir)\n     if not os.path.exists(self.temp_file_dir):\n        os.makedirs(self.temp_file_dir)\n  \n  def get_block_config(self) -> List[BlockConfig] : \n      if self.OPTION == 'multi_axis':    # O(S^2 T^2)\n        blocks, lqs = self.get_multi_axis_blocks()\n      elif self.OPTION == 'factorized':   #O(S^2) + O(T^2)\n        blocks, lqs = self.get_factorized_blocks()\n      result = [BlockConfig(\n         option=opt,\n         dim_T=self.DIM_T,\n         dim_S=self.NUM_AGENTS + self.LANE_NUM + self.NUM_HIST,\n         dim_D=self.HIDDEN_SIZE,\n         n_head=self.NUM_HEADS,\n         dim_feedforward=self.DIM_FEEDFORWARD,\n         dropout=self.DROPOUT,\n         latent_query=lq,\n         lq_ratio=self.LQ_RATIO\n      ) for opt, lq in zip(blocks,lqs)]\n      return result\n  \n  def get_factorized_blocks(self) -> Tuple[List[str],List[bool]]:\n     assert self.NUM_BLOCKS > 1 and self.NUM_BLOCKS % 2 == 0\n     repeat = self.NUM_BLOCKS // 2\n     if self.FACTORIZED == 'sequential':\n        blocks = ['temporal'] * repeat + ['spacial'] * repeat\n     elif self.FACTORIZED == 'interleaved':   \n        blocks = ['temporal', 'spacial'] * repeat\n     else:\n        raise NotImplementedError(f'Unknown option {self.FACTORIZED}')\n     if self.LATENT_QUERY:\n        if self.FACTORIZED == 'sequential':\n           lqs = ([True] + [False] * (repeat - 1)) * 2\n        elif self.FACTORIZED == 'interleaved':\n           lqs = [True] * 2 + [False] * (self.NUM_BLOCKS - 2)\n        else:\n           raise NotImplementedError(f'Unknown option {self.FACTORIZED}')\n     else:\n        lqs = [False]* self.NUM_BLOCKS    \n     return blocks, lqs\n  \n\n  def get_multi_axis_blocks(self) -> Tuple[List[str],List[bool]]:\n     assert self.NUM_BLOCKS > 0\n     blocks = ['multi_axis'] * self.NUM_BLOCKS\n     if self.LATENT_QUERY: \n        lqs = [True] + [False] * (self.NUM_BLOCKS - 1)\n     else:\n        lqs = [False] * self.NUM_BLOCKS\n     return blocks, lqs\n  \n  def save_config(self, save_dir: str):\n        with open(os.path.join(save_dir, f'{self.exp_name}.json'), 'w') as f:\n            f.write(self.to_json(indent=2))\n"
+        },
+        "config/wayformer.1.json": {
+          "path": "/home/thsxw/real-Skillformer-master/real-Skillformer-master/config/wayformer.1.json",
+          "sha256": "9535bcee51f9e9dddc026e1c8bd5b68f59ff19d72b135106e0bda593622c3000",
+          "bytes": 872,
+          "mtime_ns": 1785840881892091546,
+          "text": "{\n  \"exp_name\": \"wayformer.skill_only\",\n  \"temp_file_dir\": \"temp_config\",\n  \"NUM_AGENTS\": 19,\n  \"OPTION\": \"factorized\",\n  \"HIDDEN_SIZE\": 256,\n  \"DIM_T\": 20,\n  \"DIM_FEEDFORWARD\": 512,\n  \"DROPOUT\": 0.1,\n  \"LATENT_QUERY\": false,\n  \"USE_HISTORY\": false,\n  \"FACTORIZED\": \"interleaved\",\n  \"QUERY_RADIUS\": 100,\n  \"GRAPH_HEADS\": 4,\n  \"GRAPH_DIM_FFN\": 64,\n  \"dim_D_h\": 8,\n  \"dim_D_i\": 9,\n  \"radius\": 50,\n  \"num_decoder_blocks\": 4,\n  \"pred_horizon\": 30,\n  \"output_dir\": \"output\",\n  \"num_freq_bands\": 64,\n  \"batch_size\": 16,\n  \"do_test\": false,\n  \"do_eval\": false,\n  \"do_train\": true,\n  \"learning_rate\": 0.0003,\n  \"num_gpu\": 1,\n  \"max_epochs\": 70,\n  \"data_workers\": 8,\n  \"log_period\": 2,\n  \"use_z_norm\": true,\n  \"z_stats_path\": \"z_stats.pt\",\n  \"vae_ckpt_path\": \"/home/thsxw/real-Skillformer-master/real-Skillformer-master/pth/trajectory_vae_8d_best.pth\",\n  \"traj_loss_weight\": 2.0\n}\n"
+        },
+        "output/wayformer.1/version_0/hparams.yaml": {
+          "path": "/home/thsxw/real-Skillformer-master/real-Skillformer-master/output/wayformer.1/version_0/hparams.yaml",
+          "sha256": "3a3b2d9120df736277b185bfdac3b6ad666ce3be2c3ef9144b855fd29334b389",
+          "bytes": 766,
+          "mtime_ns": 1783633768000000000,
+          "text": "config:\n  exp_name: wayformer.1\n  temp_file_dir: /home/test/real-Skillformer-master/config\n  NUM_AGENTS: 19\n  OPTION: factorized\n  HIDDEN_SIZE: 256\n  DIM_T: 20\n  DIM_FEEDFORWARD: 512\n  DROPOUT: 0.1\n  LATENT_QUERY: false\n  USE_HISTORY: false\n  FACTORIZED: interleaved\n  QUERY_RADIUS: 100\n  GRAPH_HEADS: 4\n  GRAPH_DIM_FFN: 64\n  dim_D_h: 8\n  dim_D_i: 9\n  radius: 50\n  k_components: 16\n  num_decoder_blocks: 4\n  pred_horizon: 30\n  output_dir: output\n  num_freq_bands: 64\n  batch_size: 16\n  do_test: false\n  do_eval: false\n  do_train: true\n  learning_rate: 0.0006\n  num_gpu: 1\n  max_epochs: 70\n  data_workers: 8\n  log_period: 2\n  vae_weight_path: pth/trajectory_vae_8d_best.pth\n  vae_latent_dim: 8\n  use_z_norm: true\n  z_stats_path: z_stats.pt\n  skill_loss_weight: 0.002\n"
+        },
+        "output/wayformer.1/version_0/checkpoints/last.ckpt": {
+          "path": "/home/thsxw/real-Skillformer-master/real-Skillformer-master/output/wayformer.1/version_0/checkpoints/last.ckpt",
+          "sha256": "74b69ddd077eb6915fcc46e2043d094ad08d66c7fc7feb8bdaf85faea10d9514",
+          "bytes": 93751129,
+          "mtime_ns": 1783652142000000000
+        },
+        "pth/trajectory_vae_8d_best.pth": {
+          "path": "/home/thsxw/real-Skillformer-master/real-Skillformer-master/pth/trajectory_vae_8d_best.pth",
+          "sha256": "2006c18213da648f06d0cca11e6dda80844906ab33a054d2ca5b4129dc2f0d30",
+          "bytes": 218221,
+          "mtime_ns": 1783633732000000000
+        },
+        "z_stats.pt": {
+          "path": "/home/thsxw/real-Skillformer-master/real-Skillformer-master/z_stats.pt",
+          "sha256": "13edb8f53390f02a9aae2d5d3186dce0ef8666d9a6f501853ef5447d1fa7a2b9",
+          "bytes": 999,
+          "mtime_ns": 1783059142000000000
+        },
+        "traj_data/ego_trajs.npy": {
+          "path": "/home/thsxw/real-Skillformer-master/real-Skillformer-master/traj_data/ego_trajs.npy",
+          "sha256": "209f27948cf6a90f3266744ccc45cd16a4a71b17bd6bdf8374b3106773d06773",
+          "bytes": 350528,
+          "mtime_ns": 1783633694000000000
+        },
+        "pth/trajectory_vae_8d_loss.csv": {
+          "path": "/home/thsxw/real-Skillformer-master/real-Skillformer-master/pth/trajectory_vae_8d_loss.csv",
+          "sha256": "52c27bd6d31a8f04582950cac3c00fbf8062135a598d07872ac7768b5dfd9400",
+          "bytes": 33278,
+          "mtime_ns": 1783633732000000000
+        }
+      }
+    },
+    "alternate_SF": {
+      "root": "/home/thsxw/real-Skillformer",
+      "files": {
+        "train_wf.py": {
+          "path": "/home/thsxw/real-Skillformer/train_wf.py",
+          "sha256": "c9fab19a5112d37de5283d300a4acc520b4600bdbe07c20fdbe5edb71fb4c816",
+          "bytes": 3550,
+          "mtime_ns": 1784729284087421957,
+          "text": "import torch\nimport pytorch_lightning as pl\nimport Wayformer.wayformer_config as wf_cfg\nfrom pytorch_lightning.callbacks import LearningRateMonitor, ModelCheckpoint\nfrom pytorch_lightning.loggers import TensorBoardLogger\nfrom torch.utils.data import DataLoader\nfrom argparse import ArgumentParser\nimport os\nimport sys\n\n# \u5f3a\u5236\u5b9e\u65f6\u8f93\u51fa\u7ec8\u7aef\u65e5\u5fd7\uff0c\u9632\u6b62\u65e5\u5fd7\u88ab\u7f13\u5b58\nsys.stdout.reconfigure(line_buffering=True)\n\nfrom Wayformer.wayformer_config import config, load_config, batch_list_to_batch_tensors\nfrom Wayformer.wayformer import WayformerPL\nfrom Wayformer.wf_dataset import NuplanDataset\n\ntorch.set_float32_matmul_precision('high')\n\n\ndef train_model(model: WayformerPL):\n    config = model.config\n    logger = TensorBoardLogger(save_dir=f'{config.output_dir}', name=config.exp_name)\n    callbacks = [\n        LearningRateMonitor(),\n        ModelCheckpoint(\n            filename='{epoch}-{val_loss:.4f}',\n            monitor='val_loss',\n            mode='min',\n            save_top_k=1,\n            save_last=True\n        ),\n    ]\n    trainer = pl.Trainer(\n        accelerator=\"gpu\",\n        devices=config.num_gpu,\n        logger=logger,\n        log_every_n_steps=config.log_period,\n        max_epochs=config.max_epochs,\n        gradient_clip_val=5.0,\n        gradient_clip_algorithm=\"norm\",\n        callbacks=callbacks,\n        accumulate_grad_batches=1,\n        precision=32,\n        detect_anomaly=True,\n    )\n    try:\n        # 1. \u4fee\u6b63\uff1a\u5c06 num_workers \u6539\u4e3a 0\uff0c\u9632\u6b62\u6570\u636e\u96c6\u521d\u59cb\u5316\u65f6\u591a\u8fdb\u7a0b\u6b7b\u9501\n        train_set = NuplanDataset(config=config, mode='train', num_workers=0, reuse_cache=False, val_ratio=0.2)\n        val_set = NuplanDataset(config=config, mode='val', num_workers=0, reuse_cache=False, val_ratio=0.2)\n        print(f\"Dataset loaded successfully: train={len(train_set)}, val={len(val_set)}\")\n    except Exception as e:\n        print(f\"Error loading dataset: {e}\")\n        raise e\n\n    # 2. \u4fee\u6b63 DataLoader \u7684\u7ebf\u7a0b\u8bbe\u7f6e\uff0c\u5355\u8fdb\u7a0b\u4e0b\u7981\u7528 persistent_workers \u548c prefetch_factor\n    train_loader = DataLoader(\n        train_set,\n        batch_size=config.batch_size,\n        shuffle=True,\n        num_workers=0,\n        collate_fn=batch_list_to_batch_tensors,\n        pin_memory=True,\n        drop_last=True\n    )\n    val_loader = DataLoader(\n        val_set,\n        batch_size=config.batch_size,\n        shuffle=False,\n        num_workers=0,\n        collate_fn=batch_list_to_batch_tensors,\n        pin_memory=True,\n        drop_last=False\n    )\n    trainer.fit(\n        model,\n        train_dataloaders=train_loader,\n        val_dataloaders=val_loader\n    )\n\n\nif __name__ == \"__main__\":\n    os.environ.setdefault(\"CUDA_DEVICE_ORDER\", \"PCI_BUS_ID\")\n    os.environ[\"PYTORCH_CUDA_ALLOC_CONF\"] = \"max_split_size_mb:128\"\n\n    parser = ArgumentParser(description=\"Wayformer NuPlan training entry point\")\n    parser.add_argument('--config_dir', type=str, default='/home/thsxw/real-Skillformer/config/wayformer.1.json')\n    args_run = parser.parse_args()\n    args: config = load_config(args_run.config_dir)\n\n    import time\n\n    seed = int(time.time()) % 10000\n    pl.seed_everything(seed, workers=False)\n    print(f\"Using dynamic seed: {seed}\")\n\n    torch.autograd.set_detect_anomaly(True)\n\n    try:\n        model = WayformerPL(args)\n        print(f\"Model initialized with {sum(p.numel() for p in model.parameters())} parameters\")\n        train_model(model)\n    except Exception as e:\n        print(f\"Training failed with error: {e}\")\n        import traceback\n\n        traceback.print_exc()\n        raise e"
+        },
+        "train_VAE.py": {
+          "path": "/home/thsxw/real-Skillformer/train_VAE.py",
+          "sha256": "4b7c401308220083166fe630301c7ad914a3de2a705698170f5198d50a92b09c",
+          "bytes": 30109,
+          "mtime_ns": 1784645446000000000,
+          "text": "\"\"\"\ntrain_VAE.py \u2014 Trajectory VAE \u9884\u8bad\u7ec3\n\n============================================================================\n\u8bbe\u8ba1\u76ee\u6807:\n  TrajectoryVAE \u5c06 Wayformer \u7684 ego-local \u672a\u6765\u8f68\u8ff9 [T, 2] \u7f16\u7801\u5230 8 \u7ef4\n  latent space, \u5e76\u4ece\u4e2d\u89e3\u7801\u8fd8\u539f\u3002VAE \u8bad\u7ec3\u72ec\u7acb\u4e8e Wayformer, \u4f46\u6570\u636e\u63d0\u53d6\n  \u590d\u7528 Wayformer \u7684 NuPlanDataset \u7ba1\u7ebf, \u786e\u4fdd\u5750\u6807\u7cfb\u3001\u573a\u666f\u5212\u5206\u5b8c\u5168\u4e00\u81f4\u3002\n\n============================================================================\n\u5750\u6807\u7cfb (\u4e0e Wayformer \u5b8c\u5168\u4e00\u81f4):\n  \u6570\u636e\u6765\u6e90: Wayformer.data_processor.collect_future()\n  \u5750\u6807\u7cfb:   initial ego frame, rot = -heading + \u03c0/2\n            +x = ego \u521d\u59cb\u524d\u8fdb\u65b9\u5411\u65cb\u8f6c\u540e\u7684\u5206\u91cf\n            +y = ego \u5de6\u4fa7\u65b9\u5411\u65cb\u8f6c\u540e\u7684\u5206\u91cf\n  \u6570\u636e\u683c\u5f0f: labels = [pred_horizon=30, 3]  \u2192  [x, y, heading]\n  \u53d6\u524d 2 \u7ef4\u4f5c\u4e3a VAE \u8bad\u7ec3\u6570\u636e: [30, 2]\n\n============================================================================\n\u4e0e Wayformer \u7684\u96c6\u6210\u63a5\u53e3 (\u672a\u6765\u5de5\u4f5c):\n\n  1. Wayformer regressor \u8f93\u51fa 8 \u7ef4 VAE latent (\u66ff\u4ee3\u539f\u6765\u7684 T*5=150 \u7ef4)\n     # \u539f\u6765: self.regressor = nn.Linear(256, 150)\n     # \u6539\u4e3a: self.regressor = nn.Linear(256, 8)\n\n  2. \u52a0\u8f7d\u9884\u8bad\u7ec3 VAE decoder, \u5c06 8 \u7ef4 latent \u2192 [T, 2] \u8f68\u8ff9\n     vae = TrajectoryVAE(latent_dim=8, traj_len=30)\n     vae.load_state_dict(torch.load('pth/trajectory_vae_8d.pth'))\n     vae.eval()\n\n  3. \u8f68\u8ff9\u53c2\u4e0e Wayformer \u7684 train/eval:\n     trajs = vae.decode(latent_weights)      # [B*k, T, 2]\n     loss = F.smooth_l1_loss(trajs, labels)   # labels also [..., 2]\n\n============================================================================\n\u6570\u636e\u63d0\u53d6\u65b9\u5f0f (\u2605 \u590d\u7528 Wayformer \u7ba1\u7ebf, \u800c\u975e\u72ec\u7acb\u5b9e\u73b0):\n  1. \u4f7f\u7528 Wayformer.wayformer_config \u7684 config \u548c load_config\n  2. \u4f7f\u7528 Wayformer.wf_dataset \u7684 NuplanDataset \u52a0\u8f7d\u5df2\u7f13\u5b58\u7684\u573a\u666f\u6570\u636e\n  3. \u4ece\u6bcf\u4e2a mapping \u4e2d\u63d0\u53d6 labels[:, :2] (\u4e0e\u8bad\u7ec3\u6807\u7b7e\u540c\u6e90)\n  4. \u4fdd\u5b58\u4e3a .npy \u4f9b VAE \u8bad\u7ec3\n\n\u8fd0\u884c\u65b9\u5f0f:\n  # \u5b8c\u6574\u6d41\u7a0b: \u4ece Wayformer \u7f13\u5b58\u63d0\u53d6 + \u8bad\u7ec3 (\u63a8\u8350)\n  python train_VAE.py --mode extract_and_train\n\n  # \u4ec5\u8bad\u7ec3 (\u4f7f\u7528\u5df2\u6709 .npy)\n  python train_VAE.py --mode train --npy_path traj_data/ego_trajs.npy\n\n  # \u4ec5\u63d0\u53d6\n  python train_VAE.py --mode extract\n============================================================================\n\"\"\"\n\nimport os\nimport sys\nimport argparse\nimport math\nimport pickle\nimport zlib\nimport numpy as np\nimport torch\nimport torch.nn as nn\nimport torch.optim as optim\nfrom torch.utils.data import Dataset, DataLoader\nfrom typing import Optional, List, Tuple\n\n# ===========================================================================\n# \u8def\u5f84\u8bbe\u7f6e\n# ===========================================================================\n_cur = os.path.dirname(os.path.abspath(__file__))\nif _cur not in sys.path:\n    sys.path.insert(0, _cur)\n\n# \u538b\u7f29/\u89e3\u538b \u2014 \u4e0e wf_dataset \u4e00\u81f4\nCOMPRESS = {\"zlib\": (zlib.compress, zlib.decompress)}\ncompress, decompress = COMPRESS[\"zlib\"]\n\n\n# ===========================================================================\n# 1. \u6570\u636e\u63d0\u53d6 \u2014 \u590d\u7528 Wayformer \u7684 NuPlanDataset \u7ba1\u7ebf\n# ===========================================================================\n\ndef extract_ego_trajectories_from_wayformer(\n    config_path: str = '/home/perfectdoll/project/Wayformer/config/wayformer.1.json',\n    output_npy: str = './traj_data/ego_trajs.npy',\n    modes: Tuple[str, ...] = ('train', 'val'),\n    val_ratio: float = 0.2,\n) -> str:\n    \"\"\"\n    \u2605 \u6838\u5fc3: \u4f7f\u7528 Wayformer \u7684 NuPlanDataset \u63d0\u53d6 ego-local \u672a\u6765\u8f68\u8ff9.\n\n    \u8fd9\u79cd\u65b9\u5f0f\u4e0e Wayformer \u8bad\u7ec3\u5b8c\u5168\u4e00\u81f4:\n      - \u76f8\u540c\u7684 config (\u8def\u5f84\u3001\u8d85\u53c2)\n      - \u76f8\u540c\u7684 ScenarioFilter (\u573a\u666f\u5212\u5206\u903b\u8f91)\n      - \u76f8\u540c\u7684 data_processor (\u5750\u6807\u53d8\u6362)\n      - \u76f8\u540c\u7684\u7f13\u5b58\u673a\u5236 (ex_list_nuplan_{mode}.pkl)\n\n    \u63d0\u53d6\u903b\u8f91:\n      \u5bf9 train/val \u6570\u636e\u96c6\u4e2d\u7684\u6bcf\u4e2a mapping:\n        1. mapping['labels'] \u5df2\u662f ego-local frame \u4e0b\u7684 [30, 3] = [x, y, heading]\n        2. \u53d6 labels[:, :2] \u4f5c\u4e3a VAE \u8bad\u7ec3\u6570\u636e\n        3. \u65e0\u9700\u989d\u5916\u5750\u6807\u53d8\u6362 (Wayformer \u5df2\u5728 data_processor \u4e2d\u5b8c\u6210)\n\n    Args:\n        config_path: Wayformer \u914d\u7f6e JSON \u8def\u5f84\n        output_npy:  \u8f93\u51fa .npy \u8def\u5f84\n        modes:       \u8981\u63d0\u53d6\u7684\u6570\u636e\u96c6\u6a21\u5f0f ('train', 'val')\n        val_ratio:   val \u96c6\u7684\u573a\u666f\u6bd4\u4f8b\n\n    Returns:\n        output_npy \u8def\u5f84\n    \"\"\"\n    from Wayformer.wayformer_config import config as WfConfig, load_config\n    from Wayformer.wf_dataset import NuplanDataset\n\n    os.makedirs(os.path.dirname(output_npy) or \".\", exist_ok=True)\n\n    print(f\"[Extract] \u52a0\u8f7d Wayformer \u914d\u7f6e: {config_path}\")\n    cfg: WfConfig = load_config(config_path)\n    print(f\"[Extract] DATA_PATH={cfg.DATA_PATH}\")\n    print(f\"[Extract] MAP_PATH={cfg.MAP_PATH}\")\n    print(f\"[Extract] temp_file_dir={cfg.temp_file_dir}\")\n    print(f\"[Extract] pred_horizon={cfg.pred_horizon}\")\n\n    all_trajs = []\n\n    for mode in modes:\n        print(f\"\\n[Extract] \u52a0\u8f7d NuplanDataset(mode='{mode}', val_ratio={val_ratio})...\")\n        try:\n            dataset = NuplanDataset(\n                config=cfg,\n                mode=mode,\n                reuse_cache=True,\n                num_workers=4,\n                val_ratio=val_ratio,\n            )\n        except Exception as e:\n            print(f\"[Extract] \u52a0\u8f7d {mode} \u6570\u636e\u96c6\u5931\u8d25: {e}\")\n            print(f\"[Extract] \u5c1d\u8bd5\u91cd\u65b0\u6784\u5efa\u7f13\u5b58 (reuse_cache=False)...\")\n            dataset = NuplanDataset(\n                config=cfg,\n                mode=mode,\n                reuse_cache=False,\n                num_workers=4,\n                val_ratio=val_ratio,\n            )\n\n        print(f\"[Extract] {mode} \u6570\u636e\u96c6\u5927\u5c0f: {len(dataset)}\")\n\n        # \u904d\u5386\u6570\u636e\u96c6, \u63d0\u53d6 ego-local \u672a\u6765\u8f68\u8ff9\n        for idx in range(len(dataset)):\n            try:\n                mapping = dataset[idx]\n                labels = mapping['labels']                # [30, 3] = [x, y, heading]\n                traj = labels[:, :2].astype(np.float32)   # [30, 2] = [x, y]\n                all_trajs.append(traj)\n            except Exception as e:\n                print(f\"[Extract] WARNING: \u8df3\u8fc7\u6837\u672c {idx} ({mode}): {e}\")\n                continue\n\n            if (idx + 1) % 500 == 0:\n                print(f\"  [Extract {mode}] {idx + 1}/{len(dataset)} ...\")\n\n        print(f\"[Extract] {mode} \u63d0\u53d6\u5b8c\u6210, \u7d2f\u8ba1\u8f68\u8ff9\u6570: {len(all_trajs)}\")\n\n    if not all_trajs:\n        raise RuntimeError(\n            \"[Extract] \u672a\u63d0\u53d6\u5230\u4efb\u4f55\u8f68\u8ff9! \"\n            \"\u8bf7\u786e\u8ba4 NuPlanDataset \u7f13\u5b58\u5b58\u5728\u6216 NuPlan \u6570\u636e\u8def\u5f84\u6b63\u786e.\"\n        )\n\n    # \u5806\u53e0\u5e76\u4fdd\u5b58\n    traj_array = np.stack(all_trajs, axis=0).astype(np.float32)\n    np.save(output_npy, traj_array)\n    print(f\"\\n[Extract] ========================================\")\n    print(f\"[Extract] \u5df2\u4fdd\u5b58 {traj_array.shape[0]} \u6761 ego-local \u8f68\u8ff9\u5230:\")\n    print(f\"[Extract]   {output_npy}\")\n    print(f\"[Extract] shape={traj_array.shape}, dtype={traj_array.dtype}\")\n    print(f\"[Extract] x range: [{traj_array[..., 0].min():.1f}, {traj_array[..., 0].max():.1f}]\")\n    print(f\"[Extract] y range: [{traj_array[..., 1].min():.1f}, {traj_array[..., 1].max():.1f}]\")\n    print(f\"[Extract] ========================================\")\n\n    return output_npy\n\n\n# ===========================================================================\n# 2. \u6570\u636e\u96c6\u5c01\u88c5 (\u72ec\u7acb\u4e8e Wayformer)\n# ===========================================================================\n\nclass TrajectoryDataset(Dataset):\n    \"\"\"\n    \u8f68\u8ff9\u6570\u636e\u96c6: \u4ece .npy \u6587\u4ef6\u52a0\u8f7d, \u8fd4\u56de [T, 2].\n\n    \u5b8c\u5168\u72ec\u7acb, \u4e0d\u4f9d\u8d56 Wayformer \u4efb\u4f55\u6a21\u5757.\n    \"\"\"\n    def __init__(self, npy_path: str):\n        data = np.load(npy_path)[..., :2].astype(np.float32)\n        self.data = torch.from_numpy(data)\n\n    def __len__(self) -> int:\n        return len(self.data)\n\n    def __getitem__(self, idx: int) -> torch.Tensor:\n        return self.data[idx]\n\n\ndef compute_global_stats(dataset: TrajectoryDataset) -> dict:\n    \"\"\"\n    \u8ba1\u7b97\u901f\u5ea6\u4e0e\u6a2a\u5411\u504f\u79fb\u7edf\u8ba1\u91cf, \u7528\u4e8e\u7269\u7406\u951a\u5b9a loss.\n\n    \u7edf\u8ba1\u91cf\u7528\u4e8e\u5c06 VAE latent \u7684\u524d 2 \u7ef4\u951a\u5b9a\u5230:\n      - dim 0: \u5e73\u5747\u901f\u5ea6 (speed)\n      - dim 1: \u6a2a\u5411\u603b\u504f\u79fb (lateral displacement)\n    \"\"\"\n    trajs = dataset.data\n    diffs = torch.diff(trajs, dim=1)                         # [N, T-1, 2]\n    speeds = torch.norm(diffs, dim=-1).mean(dim=1)           # [N] \u5e73\u5747\u901f\u5ea6\n    lat_disps = trajs[:, -1, 1] - trajs[:, 0, 1]            # [N] \u6a2a\u5411\u603b\u504f\u79fb\n    return {\n        'v_mean': speeds.mean().item(),\n        'v_std': speeds.std().item(),\n        'lat_mean': lat_disps.mean().item(),\n        'lat_std': lat_disps.std().item(),\n    }\n\n\ndef extract_physical_features(traj: torch.Tensor, stats: dict) -> torch.Tensor:\n    \"\"\"\n    \u63d0\u53d6\u5f52\u4e00\u5316\u7684\u7269\u7406\u7279\u5f81 [\u901f\u5ea6, \u6a2a\u5411\u504f\u79fb] \u2192 [B, 2].\n\n    \u8fd9\u4e9b\u7279\u5f81\u7528\u4f5c Anchor Loss \u7684 ground truth.\n    \"\"\"\n    diffs = torch.diff(traj, dim=1)\n    speeds = torch.norm(diffs, dim=-1).mean(dim=1)\n    lat_disps = traj[:, -1, 1] - traj[:, 0, 1]\n    v_norm = torch.clamp((speeds - stats['v_mean']) / (stats['v_std'] + 1e-6), -3, 3)\n    lat_norm = torch.clamp((lat_disps - stats['lat_mean']) / (stats['lat_std'] + 1e-6), -3, 3)\n    return torch.stack([v_norm, lat_norm], dim=1)\n\n\n# ===========================================================================\n# 3. TrajectoryVAE \u6a21\u578b (\u5b8c\u5168\u72ec\u7acb)\n# ===========================================================================\n\nclass TrajectoryVAE(nn.Module):\n    \"\"\"\n    Trajectory VAE: \u6574\u6761\u8f68\u8ff9 [T, 2] \u7f16\u7801\u5230 latent_dim \u7ef4, \u518d\u89e3\u7801\u8fd8\u539f.\n\n    Encoder: Flatten(T \u00d7 2) \u2192 MLP \u2192 mu + logvar (\u5404 latent_dim \u7ef4)\n    Decoder: latent \u2192 MLP \u2192 unflatten \u2192 [T, 2]\n\n    \u5168\u8fde\u63a5\u8bbe\u8ba1\u4e0d\u9884\u8bbe\u65f6\u5e8f\u7ed3\u6784, \u5b8c\u5168\u4ece\u6570\u636e\u4e2d\u5b66\u4e60\u8f68\u8ff9\u6d41\u5f62.\n\n    ============================================================================\n    \u2605\u2605\u2605 \u4e0e Wayformer \u7684\u96c6\u6210\u63a5\u53e3 \u2605\u2605\u2605\n\n    \u96c6\u6210\u65b9\u5f0f (\u5728 Wayformer \u4e2d):\n      # \u52a0\u8f7d\u9884\u8bad\u7ec3 VAE\n      vae = TrajectoryVAE(latent_dim=8, traj_len=30)\n      vae.load_state_dict(torch.load('pth/trajectory_vae_8d.pth'))\n      vae.eval()\n      for p in vae.parameters():\n          p.requires_grad = False\n\n      # Wayformer regressor \u8f93\u51fa 8 \u7ef4 latent\n      latent_weights = self.regressor(embeddings)  # [B, k, 8]\n      B, k, _ = latent_weights.shape\n      z = latent_weights.reshape(B * k, 8)\n      trajs = vae.decode(z)                        # [B*k, 30, 2]\n      trajs = trajs.reshape(B, k, 30, 2)\n    ============================================================================\n\n    Args:\n        latent_dim:  \u6f5c\u5728\u7a7a\u95f4\u7ef4\u5ea6 (\u2605 \u4e0e Wayformer regressor \u8f93\u51fa\u7ef4\u5ea6\u4e00\u81f4)\n        traj_len:    \u8f68\u8ff9\u5e27\u6570   (\u2605 \u4e0e Wayformer.pred_horizon \u4e00\u81f4)\n        feature_dim: \u6bcf\u5e27\u7279\u5f81\u6570, \u9ed8\u8ba4 2 (x, y)\n        hidden_dim:  MLP \u9690\u85cf\u5c42\u7ef4\u5ea6\n    \"\"\"\n    def __init__(self, latent_dim: int = 8, traj_len: int = 30, feature_dim: int = 2, hidden_dim: int = 128):\n        super().__init__()\n        self.latent_dim = latent_dim\n        self.traj_len = traj_len\n        self.feature_dim = feature_dim\n        self.input_dim = traj_len * feature_dim\n\n        # --- Encoder: [B, T*C=60] \u2192 [B, latent_dim*2=16] ---\n        self.encoder = nn.Sequential(\n            nn.Linear(self.input_dim, hidden_dim),\n            nn.LayerNorm(hidden_dim),\n            nn.ReLU(),\n            nn.Linear(hidden_dim, hidden_dim),\n            nn.LayerNorm(hidden_dim),\n            nn.ReLU(),\n            nn.Linear(hidden_dim, latent_dim * 2),\n        )\n\n        # --- Decoder: [B, latent_dim=8] \u2192 [B, T*C=60] \u2192 [B, T, C] ---\n        self.decoder = nn.Sequential(\n            nn.Linear(latent_dim, hidden_dim),\n            nn.LayerNorm(hidden_dim),\n            nn.ReLU(),\n            nn.Linear(hidden_dim, hidden_dim),\n            nn.LayerNorm(hidden_dim),\n            nn.ReLU(),\n            nn.Linear(hidden_dim, self.input_dim),\n        )\n\n    def encode(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:\n        \"\"\"\n        \u7f16\u7801\u8f68\u8ff9\u5230 latent space.\n\n        Args:\n            x: [B, T, C] \u8f68\u8ff9\n\n        Returns:\n            mu:    [B, latent_dim]\n            logvar: [B, latent_dim]\n        \"\"\"\n        x_flat = x.reshape(x.size(0), -1)\n        mu_logvar = self.encoder(x_flat)\n        mu, logvar = torch.chunk(mu_logvar, 2, dim=-1)\n        return mu, logvar\n\n    def reparameterize(self, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:\n        \"\"\"\n        \u91cd\u53c2\u6570\u5316: z = mu + \u03b5 \u00b7 \u03c3, \u5176\u4e2d \u03b5 ~ N(0, I).\n\n        \u4f7f\u91c7\u6837\u8fc7\u7a0b\u53ef\u5fae\u5206, \u68af\u5ea6\u901a\u8fc7 mu \u548c logvar \u56de\u4f20.\n        \"\"\"\n        std = torch.exp(0.5 * logvar)\n        eps = torch.randn_like(std)\n        return mu + eps * std\n\n    def decode(self, z: torch.Tensor) -> torch.Tensor:\n        \"\"\"\n        \u2605 \u6838\u5fc3\u63a5\u53e3: \u4ece latent vector \u89e3\u7801\u8f68\u8ff9.\n\n        \u8fd9\u662f Wayformer \u96c6\u6210\u7684\u4e3b\u8981\u5165\u53e3\u70b9.\n        Wayformer regressor \u2192 8 \u7ef4 latent \u2192 decode() \u2192 [T, 2] \u8f68\u8ff9.\n\n        Args:\n            z: [*, latent_dim] latent vectors\n\n        Returns:\n            trajectory: [*, T, C] \u91cd\u5efa\u8f68\u8ff9\n        \"\"\"\n        x_recon_flat = self.decoder(z)\n        return x_recon_flat.reshape(z.size(0), self.traj_len, self.feature_dim)\n\n    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:\n        \"\"\"\n        \u5b8c\u6574 VAE \u524d\u5411: encode \u2192 reparameterize \u2192 decode.\n\n        Args:\n            x: [B, T, C] \u8f93\u5165\u8f68\u8ff9\n\n        Returns:\n            x_recon: [B, T, C] \u91cd\u5efa\u8f68\u8ff9\n            mu:      [B, latent_dim]\n            logvar:  [B, latent_dim]\n            z:       [B, latent_dim] latent code\n        \"\"\"\n        mu, logvar = self.encode(x)\n        z = self.reparameterize(mu, logvar)\n        x_recon = self.decode(z)\n        return x_recon, mu, logvar, z\n\n\n# ===========================================================================\n# 4. Jacobian Loss \u2014 \u7ef4\u6301\u6f5c\u5728\u7a7a\u95f4\u7ed3\u6784\n# ===========================================================================\n\ndef compute_jacobian_loss(model: TrajectoryVAE, z: torch.Tensor, num_samples: int = 10) -> torch.Tensor:\n    \"\"\"\n    Jacobian \u6b63\u5219\u5316\u635f\u5931, \u7ea6\u675f latent \u81ea\u7531\u7ef4\u5ea6 (dim 2~7) \u7684\u884c\u4e3a:\n\n      l_ortho:  \u6b63\u4ea4\u6027 \u2014 \u4e0d\u540c latent \u7ef4\u5ea6\u5e94\u72ec\u7acb\u53d8\u5316\n      l_balance: \u5e73\u8861\u6027 \u2014 \u5404\u7ef4\u5ea6\u7684\u654f\u611f\u5ea6\u5e94\u5747\u5300, \u9632\u6b62\u67d0\u4e00\u7ef4\u4e3b\u5bfc\n      l_dead:   \u9632\u6b7b \u2014 \u60e9\u7f5a\u654f\u611f\u5ea6\u8fc7\u4f4e\u7684\u7ef4\u5ea6\n\n    \u524d 2 \u7ef4 (\u951a\u5b9a\u5230\u901f\u5ea6/\u6a2a\u5411\u504f\u79fb) \u4e0d\u53c2\u4e0e\u6b63\u4ea4\u6027\u7ea6\u675f,\n    \u56e0\u4e3a\u5b83\u4eec\u7684\u542b\u4e49\u5df2\u7531 Anchor Loss \u786e\u5b9a.\n\n    Args:\n        model:       TrajectoryVAE \u5b9e\u4f8b\n        z:           [B, latent_dim] latent code\n        num_samples: \u968f\u673a\u91c7\u6837\u70b9\u6570\n\n    Returns:\n        scalar loss\n    \"\"\"\n    B, latent_dim = z.shape\n    # \u5bf9 z \u6c42\u5bfc, \u4f46\u540c\u65f6\u4fdd\u7559\u8ba1\u7b97\u56fe\u7528\u4e8e loss \u56de\u4f20\n    z = z.clone().detach().requires_grad_(True)\n\n    x_recon = model.decode(z)                               # [B, T, C]\n    x_flat = x_recon.reshape(B, -1)                         # [B, T*C]\n    T_C = x_flat.shape[1]\n\n    # \u968f\u673a\u91c7\u6837 10 \u4e2a\u8f93\u51fa\u4f4d\u7f6e, \u8ba1\u7b97 Jacobian\n    sample_indices = torch.randint(0, T_C, (num_samples,), device=z.device)\n    x_sampled = x_flat[:, sample_indices]                    # [B, num_samples]\n\n    jacobians = []\n    for i in range(num_samples):\n        grads = torch.autograd.grad(\n            outputs=x_sampled[:, i].sum(),\n            inputs=z,\n            create_graph=True,\n            retain_graph=True,\n        )[0]                                                 # [B, latent_dim]\n        jacobians.append(grads.unsqueeze(1))\n\n    J = torch.cat(jacobians, dim=1)                         # [B, num_samples, latent_dim]\n    JTJ = torch.bmm(J.transpose(1, 2), J)                   # [B, latent_dim, latent_dim]\n\n    # \u6b63\u4ea4\u6027: \u975e\u5bf9\u89d2\u7ebf\u5143\u7d20 \u2192 0, \u4f46\u6392\u9664\u524d 2 \u7ef4 (\u7269\u7406\u951a\u5b9a)\n    mask = 1.0 - torch.eye(latent_dim, device=z.device)\n    mask[:, :2] = 0.0\n    mask[:2, :] = 0.0\n    l_ortho = (JTJ * mask).pow(2).mean()\n\n    # \u5e73\u8861\u6027: \u5404\u81ea\u7531\u7ef4\u5ea6\u654f\u611f\u5ea6\u5e94\u63a5\u8fd1\u5747\u503c\n    sensitivities = torch.norm(J, p=2, dim=1).mean(dim=0)   # [latent_dim]\n    free_sens = sensitivities[2:]\n    target_sens = free_sens.mean().detach() + 1e-3\n    l_balance = torch.mean((free_sens - target_sens) ** 2)\n\n    # \u9632\u6b7b: \u654f\u611f\u5ea6\u8fc7\u4f4e \u2192 \u6307\u6570\u60e9\u7f5a\n    l_dead = torch.exp(-free_sens * 5.0).mean()\n\n    return l_ortho + 0.5 * (l_balance + l_dead)\n\n\n# ===========================================================================\n# 5. \u8bad\u7ec3\u51fd\u6570\n# ===========================================================================\n\ndef train_trajectory_vae(\n    npy_path: str = './traj_data/ego_trajs.npy',\n    latent_dim: int = 8,\n    traj_len: int = 30,\n    batch_size: int = 128,\n    lr: float = 1e-3,\n    epochs: int = 400,\n    device: Optional[str] = None,\n    use_amp: bool = False,\n    save_dir: str = './pth',\n    save_name: str = 'trajectory_vae_{latent_dim}d.pth',\n) -> TrajectoryVAE:\n    \"\"\"\n    \u8bad\u7ec3 TrajectoryVAE.\n\n    \u635f\u5931\u7ec4\u6210 (\u6309\u6743\u91cd):\n      Reconstruction  (\u00d710):  MSE(x_recon, x)        \u2014 \u8f68\u8ff9\u91cd\u5efa\u4fdd\u771f\u5ea6\n      Anchor          (\u00d73):   MSE(mu[:2], phi_gt)     \u2014 \u524d 2 \u7ef4\u951a\u5b9a\u5230\u7269\u7406\u91cf\n      Jacobian        (\u00d70.2): ortho + balance + dead   \u2014 \u540e 6 \u7ef4\u7ed3\u6784\u5316\n      KL              (\u00d70.01): KL(mu, logvar)          \u2014 \u6b63\u5219\u5316\n\n    Args:\n        npy_path:   ego-local \u8f68\u8ff9 .npy \u6587\u4ef6 [N, T, 2]\n        latent_dim: \u6f5c\u5728\u7a7a\u95f4\u7ef4\u5ea6 (\u2605 8)\n        traj_len:   \u8f68\u8ff9\u5e27\u6570     (\u2605 30, = Wayformer.pred_horizon)\n        batch_size: \u6279\u6b21\u5927\u5c0f\n        lr:         \u5b66\u4e60\u7387\n        epochs:     \u8bad\u7ec3\u8f6e\u6570\n        device:     \"cuda\" / \"cpu\"\n        use_amp:    \u662f\u5426\u4f7f\u7528\u6df7\u5408\u7cbe\u5ea6\n        save_dir:   \u6743\u91cd\u4fdd\u5b58\u76ee\u5f55\n        save_name:  \u6743\u91cd\u6587\u4ef6\u540d\u6a21\u677f\n\n    Returns:\n        \u8bad\u7ec3\u597d\u7684 TrajectoryVAE \u6a21\u578b\n    \"\"\"\n    device = device or (\"cuda\" if torch.cuda.is_available() else \"cpu\")\n    print(f\"\\n{'='*60}\")\n    print(f\"[VAE Train] device={device}\")\n    print(f\"[VAE Train] npy={npy_path}\")\n    print(f\"[VAE Train] latent_dim={latent_dim}, traj_len={traj_len}\")\n    print(f\"[VAE Train] epochs={epochs}, batch_size={batch_size}, lr={lr}\")\n    print(f\"{'='*60}\")\n\n    # --- \u52a0\u8f7d\u6570\u636e ---\n    dataset = TrajectoryDataset(npy_path)\n    stats = compute_global_stats(dataset)\n    print(f\"[VAE Train] \u6570\u636e\u96c6\u5927\u5c0f: {len(dataset)}\")\n    print(f\"[VAE Train] speed:    mean={stats['v_mean']:.2f}, std={stats['v_std']:.2f}\")\n    print(f\"[VAE Train] lat_disp:  mean={stats['lat_mean']:.2f}, std={stats['lat_std']:.2f}\")\n\n    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True, pin_memory=True)\n\n    # --- \u521b\u5efa\u6a21\u578b ---\n    model = TrajectoryVAE(\n        latent_dim=latent_dim,\n        traj_len=traj_len,\n        feature_dim=2,\n    ).to(device)\n\n    optimizer = optim.Adam(model.parameters(), lr=lr)\n    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)\n\n    # --- \u8bad\u7ec3\u5faa\u73af ---\n    model.train()\n    loss_log = []\n    best_recon = float('inf')\n    best_epoch = -1\n    best_state = None\n    for epoch in range(epochs):\n        epoch_recon = 0.0\n        epoch_kl = 0.0\n        epoch_anchor = 0.0\n        epoch_jac = 0.0\n        n_batches = 0\n\n        for trajs in dataloader:\n            trajs = trajs.to(device)\n\n            optimizer.zero_grad()\n            with torch.cuda.amp.autocast(enabled=use_amp):\n                phi_gt = extract_physical_features(trajs, stats).to(device)\n                x_recon, mu, logvar, z = model(trajs)\n\n                # ---- \u56db\u9879\u635f\u5931 ----\n                l_recon = nn.MSELoss()(x_recon, trajs)\n                l_kl = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp()) / trajs.size(0)\n                l_anchor = nn.MSELoss()(mu[:, :2], phi_gt)\n                l_jac = compute_jacobian_loss(model, z)\n\n                loss = 10.0 * l_recon + 3.0 * l_anchor + 0.2 * l_jac + 0.01 * l_kl\n\n            if use_amp:\n                scaler.scale(loss).backward()\n                scaler.step(optimizer)\n                scaler.update()\n            else:\n                loss.backward()\n                optimizer.step()\n\n            epoch_recon += l_recon.item()\n            epoch_kl += l_kl.item()\n            epoch_anchor += l_anchor.item()\n            epoch_jac += l_jac.item()\n            n_batches += 1\n\n        epoch_r = epoch_recon / n_batches\n        epoch_k = epoch_kl / n_batches\n        epoch_a = epoch_anchor / n_batches\n        epoch_j = epoch_jac / n_batches\n\n        # \u2605 \u8ffd\u8e2a\u6700\u4f73\u6a21\u578b (\u6700\u4f4e reconstruction loss)\n        if epoch_r < best_recon:\n            best_recon = epoch_r\n            best_epoch = epoch\n            best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}\n\n        if epoch % 10 == 0:\n            flag = \" \u2605\" if epoch == best_epoch else \"\"\n            print(\n                f\"Epoch {epoch:03d}{flag} | \"\n                f\"Recon: {epoch_r:.4f} | \"\n                f\"KL: {epoch_k:.4f} | \"\n                f\"Anchor: {epoch_a:.4f} | \"\n                f\"Jac: {epoch_j:.4f}\"\n            )\n\n        # \u2605 \u8bb0\u5f55\u5230 CSV\n        loss_log.append({\n            'epoch': epoch,\n            'recon': epoch_r,\n            'kl': epoch_k,\n            'anchor': epoch_a,\n            'jac': epoch_j,\n        })\n\n    # --- \u4fdd\u5b58\u6743\u91cd ---\n    os.makedirs(save_dir, exist_ok=True)\n    save_name_filled = save_name.format(latent_dim=latent_dim)\n\n    # \u6700\u540e epoch \u7684\u6743\u91cd\n    last_path = os.path.join(save_dir, save_name_filled)\n    torch.save(model.state_dict(), last_path)\n    print(f\"[VAE Train] \u6700\u540e epoch ({epochs-1}) \u6743\u91cd\u5df2\u4fdd\u5b58\u81f3: {last_path}\")\n\n    # \u6700\u4f73 epoch \u7684\u6743\u91cd\n    if best_state is not None:\n        best_name = save_name_filled.replace('.pth', '_best.pth')\n        best_path = os.path.join(save_dir, best_name)\n        torch.save(best_state, best_path)\n        print(f\"[VAE Train] \u6700\u4f73 epoch ({best_epoch}) \u6743\u91cd\u5df2\u4fdd\u5b58\u81f3: {best_path}  (Recon={best_recon:.4f})\")\n\n    # \u2605 \u4fdd\u5b58 loss \u65e5\u5fd7\n    if loss_log:\n        import csv\n        log_path = os.path.join(save_dir, save_name_filled.replace('.pth', '_loss.csv'))\n        with open(log_path, 'w', newline='') as f:\n            writer = csv.DictWriter(f, fieldnames=['epoch', 'recon', 'kl', 'anchor', 'jac'])\n            writer.writeheader()\n            writer.writerows(loss_log)\n        print(f\"[VAE Train] Loss \u65e5\u5fd7\u5df2\u4fdd\u5b58\u81f3: {log_path}\")\n\n    return model\n\n\n# ===========================================================================\n# 6. VAEInterface \u2014 \u9762\u5411 Wayformer \u7684\u9ad8\u7ea7\u63a5\u53e3\n# ===========================================================================\n\nclass VAEInterface:\n    \"\"\"\n    \u2605 Wayformer \u96c6\u6210\u63a5\u53e3.\n\n    \u5c01\u88c5 VAE \u52a0\u8f7d\u3001\u63a8\u7406\u3001\u8f68\u8ff9\u751f\u6210. Wayformer \u53ea\u9700\u5b9e\u4f8b\u5316\u6b64\u7c7b.\n\n    \u4f7f\u7528\u65b9\u5f0f (\u5728 Wayformer \u4e2d):\n\n        # \u521d\u59cb\u5316 \u2014 \u52a0\u8f7d\u9884\u8bad\u7ec3 VAE\n        self.vae = VAEInterface(\n            weight_path='pth/trajectory_vae_8d.pth',\n            latent_dim=8,\n            traj_len=30,\n            device='cuda',\n        )\n\n        # Wayformer forward \u2014 \u5c06 regressor \u8f93\u51fa\u7684 8 \u7ef4 latent \u89e3\u7801\u4e3a\u8f68\u8ff9\n        # latent_weights: [B, k, 8] \u2190 \u6765\u81ea self.regressor(embeddings)\n        trajs = self.vae.decode_batch(latent_weights)   # \u2192 [B, k, 30, 2]\n\n        # \u8bad\u7ec3\u65f6: loss = F.smooth_l1_loss(trajs, labels[..., :2])\n        # \u8bc4\u4f30\u65f6: minADE / minFDE / missRate \u5747\u57fa\u4e8e trajs \u8ba1\u7b97\n    \"\"\"\n\n    def __init__(\n        self,\n        weight_path: str,\n        latent_dim: int = 8,\n        traj_len: int = 30,\n        device: str = 'cuda',\n    ):\n        self.latent_dim = latent_dim\n        self.traj_len = traj_len\n        self.device = device\n\n        self.model = TrajectoryVAE(\n            latent_dim=latent_dim,\n            traj_len=traj_len,\n            feature_dim=2,\n        ).to(device)\n\n        state_dict = torch.load(weight_path, map_location=device)\n        self.model.load_state_dict(state_dict)\n\n        # \u2605 \u51bb\u7ed3 VAE \u53c2\u6570 \u2014 \u53ea\u7528\u4e8e\u63a8\u7406\n        self.model.eval()\n        for p in self.model.parameters():\n            p.requires_grad = False\n\n        print(f\"[VAEInterface] \u5df2\u52a0\u8f7d VAE \u6743\u91cd: {weight_path}\")\n        print(f\"[VAEInterface] latent_dim={latent_dim}, traj_len={traj_len}\")\n        print(f\"[VAEInterface] \u53c2\u6570\u5df2\u51bb\u7ed3, \u4ec5\u7528\u4e8e\u63a8\u7406\")\n\n    @torch.no_grad()\n    def decode_single(self, z: torch.Tensor) -> torch.Tensor:\n        \"\"\"\n        \u5355\u4e2a latent vector \u2192 \u8f68\u8ff9.\n\n        Args:\n            z: [latent_dim] \u6216 [1, latent_dim]\n\n        Returns:\n            [traj_len, 2] numpy \u8f68\u8ff9\n        \"\"\"\n        if z.dim() == 1:\n            z = z.unsqueeze(0)\n        z = z.to(self.device)\n        traj = self.model.decode(z)\n        return traj.squeeze(0).cpu()\n\n    @torch.no_grad()\n    def decode_batch(self, z: torch.Tensor) -> torch.Tensor:\n        \"\"\"\n        \u2605 \u6838\u5fc3: \u6279\u91cf latent vectors \u2192 \u6279\u91cf\u8f68\u8ff9.\n\n        Wayformer \u96c6\u6210\u65f6\u6700\u5e38\u7528\u7684\u65b9\u6cd5.\n\n        Args:\n            z: [B, k, latent_dim] \u6216 [B, latent_dim]\n\n        Returns:\n            [B, k, traj_len, 2] \u6216 [B, traj_len, 2]\n        \"\"\"\n        z = z.to(self.device)\n\n        if z.dim() == 3:\n            B, k, D = z.shape\n            z_flat = z.reshape(B * k, D)\n            trajs = self.model.decode(z_flat)             # [B*k, T, 2]\n            return trajs.reshape(B, k, self.traj_len, 2)   # [B, k, T, 2]\n        elif z.dim() == 2:\n            return self.model.decode(z)                    # [B, T, 2]\n        else:\n            raise ValueError(f\"Unsupported z shape: {z.shape}\")\n\n    @torch.no_grad()\n    def encode(self, traj: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:\n        \"\"\"\n        \u8f68\u8ff9 \u2192 latent (\u7528\u4e8e\u5206\u6790/\u53ef\u89c6\u5316).\n\n        Args:\n            traj: [B, T, 2]\n\n        Returns:\n            mu:    [B, latent_dim]\n            logvar: [B, latent_dim]\n        \"\"\"\n        traj = traj.to(self.device)\n        return self.model.encode(traj)\n\n\n# ===========================================================================\n# 7. \u4e3b\u51fd\u6570\n# ===========================================================================\n\ndef main():\n    parser = argparse.ArgumentParser(\n        description=\"TrajectoryVAE \u9884\u8bad\u7ec3 \u2014 \u6570\u636e\u63d0\u53d6\u590d\u7528 Wayformer \u7ba1\u7ebf, \u8bad\u7ec3\u72ec\u7acb\"\n    )\n\n    # --- \u6a21\u5f0f ---\n    parser.add_argument(\n        \"--mode\", type=str, default=\"extract_and_train\",\n        choices=[\"train\", \"extract\", \"extract_and_train\"],\n        help=\"extract_and_train: \u63d0\u53d6+\u8bad\u7ec3 | extract: \u4ec5\u63d0\u53d6 | train: \u4ec5\u8bad\u7ec3\",\n    )\n\n    # --- Wayformer \u914d\u7f6e (extract \u6a21\u5f0f\u4f7f\u7528) ---\n    parser.add_argument(\n        \"--config_path\", type=str,\n        default=\"/home/perfectdoll/project/Wayformer/config/wayformer.1.json\",\n        help=\"Wayformer \u914d\u7f6e JSON \u8def\u5f84 (\u7528\u4e8e NuPlanDataset \u521d\u59cb\u5316)\",\n    )\n    parser.add_argument(\n        \"--val_ratio\", type=float, default=0.2,\n        help=\"val \u96c6\u7684\u573a\u666f\u6bd4\u4f8b (\u4e0e train_wf.py \u4fdd\u6301\u4e00\u81f4)\",\n    )\n\n    # --- \u6570\u636e\u8def\u5f84 ---\n    parser.add_argument(\n        \"--npy_path\", type=str,\n        default=\"./traj_data/ego_trajs.npy\",\n        help=\"\u8bad\u7ec3\u7528 .npy \u8def\u5f84\",\n    )\n    parser.add_argument(\n        \"--output_npy\", type=str,\n        default=\"./traj_data/ego_trajs.npy\",\n        help=\"\u8f93\u51fa .npy \u8def\u5f84 (mode=extract \u65f6\u4f7f\u7528)\",\n    )\n\n    # --- VAE \u6a21\u578b\u53c2\u6570 ---\n    parser.add_argument(\"--latent_dim\", type=int, default=8,\n                        help=\"\u2605 \u6f5c\u5728\u7a7a\u95f4\u7ef4\u5ea6 (= Wayformer regressor \u8f93\u51fa\u7ef4\u5ea6)\")\n    parser.add_argument(\"--traj_len\", type=int, default=30,\n                        help=\"\u2605 \u8f68\u8ff9\u5e27\u6570 (= Wayformer.pred_horizon)\")\n\n    # --- \u8bad\u7ec3\u53c2\u6570 ---\n    parser.add_argument(\"--batch_size\", type=int, default=128)\n    parser.add_argument(\"--lr\", type=float, default=1e-3)\n    parser.add_argument(\"--epochs\", type=int, default=400)\n    parser.add_argument(\"--device\", type=str, default=None)\n    parser.add_argument(\"--use_amp\", action=\"store_true\")\n\n    # --- \u4fdd\u5b58\u53c2\u6570 ---\n    parser.add_argument(\"--save_dir\", type=str, default=\"./pth\")\n    parser.add_argument(\"--save_name\", type=str,\n                        default=\"trajectory_vae_{latent_dim}d.pth\")\n\n    args = parser.parse_args()\n\n    npy_to_train = args.npy_path\n    output_npy = args.output_npy\n\n    # ================================================================\n    # Extract\n    # ================================================================\n    if args.mode in (\"extract\", \"extract_and_train\"):\n        if args.mode == \"extract_and_train\" and os.path.exists(output_npy):\n            print(f\"[Skip Extract] {output_npy} \u5df2\u5b58\u5728, \u8df3\u8fc7\u63d0\u53d6.\")\n            print(f\"[Skip Extract] \u5220\u9664\u8be5\u6587\u4ef6\u6216\u4f7f\u7528 --mode extract \u5f3a\u5236\u91cd\u65b0\u63d0\u53d6.\")\n            npy_to_train = output_npy\n        else:\n            try:\n                npy_to_train = extract_ego_trajectories_from_wayformer(\n                    config_path=args.config_path,\n                    output_npy=output_npy,\n                    modes=('train', 'val'),\n                    val_ratio=args.val_ratio,\n                )\n            except Exception as e:\n                print(f\"[ERROR] \u63d0\u53d6\u5931\u8d25: {e}\")\n                import traceback\n                traceback.print_exc()\n                return\n\n        if args.mode == \"extract\":\n            print(f\"[Done] \u8f68\u8ff9\u5df2\u63d0\u53d6\u5230: {npy_to_train}\")\n            return\n\n    # ================================================================\n    # Train\n    # ================================================================\n    if args.mode in (\"train\", \"extract_and_train\"):\n        if not os.path.exists(npy_to_train):\n            print(f\"[ERROR] .npy \u6587\u4ef6\u4e0d\u5b58\u5728: {npy_to_train}\")\n            print(\"\u8bf7\u5148\u8fd0\u884c\u63d0\u53d6:\")\n            print(f\"  python train_VAE.py --mode extract\")\n            return\n\n        train_trajectory_vae(\n            npy_path=npy_to_train,\n            latent_dim=args.latent_dim,\n            traj_len=args.traj_len,\n            batch_size=args.batch_size,\n            lr=args.lr,\n            epochs=args.epochs,\n            device=args.device,\n            use_amp=args.use_amp,\n            save_dir=args.save_dir,\n            save_name=args.save_name,\n        )\n\n\nif __name__ == \"__main__\":\n    main()\n"
+        },
+        "Wayformer/wf_dataset.py": {
+          "path": "/home/thsxw/real-Skillformer/Wayformer/wf_dataset.py",
+          "sha256": "885404151ed381a0337ca4254ed193b54143b2bc38ff4abd907cd7c538708cad",
+          "bytes": 13096,
+          "mtime_ns": 1784731458233065102,
+          "text": "import os\nimport numpy as np\nimport matplotlib.pyplot as plt\nimport pickle, random, multiprocessing as mp, zlib\n\nimport warnings\n\nwarnings.filterwarnings('ignore', category=RuntimeWarning, message='invalid value encountered in cast')\n\nfrom tqdm import tqdm\nfrom .utils import *\nfrom .wayformer_config import config\nfrom utils.common_utils import (\n    get_scenario_map,\n    get_filter_parameters\n)\nfrom einops import rearrange\n\nfrom nuplan.planning.utils.multithreading.worker_parallel import SingleMachineParallelExecutor\nfrom nuplan.planning.scenario_builder.scenario_filter import ScenarioFilter\nfrom nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_builder import NuPlanScenarioBuilder\nfrom nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import ScenarioMapping\nfrom nuplan.common.actor_state.state_representation import Point2D\n\nVECTOR_PRE_X = 0\nVECTOR_PRE_Y = 1\nVECTOR_X = 2\nVECTOR_Y = 3\nCOMPRESS = {\"zlib\": (zlib.compress, zlib.decompress)}\ncompress, decompress = COMPRESS[\"zlib\"]\n\n\nclass data_processor(object):\n\n    def __init__(self, scenario):\n\n        self.scenario = scenario\n        self.map_api = scenario.map_api\n\n        self.discrete_size = config.DISCRETE_SIZE\n        self.past_time_horizon = config.PAST_TIME_HORIZON\n        self.num_past_poses = config.NUM_PAST_POSES\n        self.future_time_horizon = config.FUTURE_TIME_HORIZON\n        self.num_future_poses = config.NUM_FUTURE_POSES\n        self.num_agents = config.NUM_AGENTS\n        self.use_history = config.USE_HISTORY\n\n        # name of map features to be extracted.\n        self._map_features = [\n            'LANE',\n            'ROUTE_LANES',\n            'CROSSWALK'\n        ]\n\n        # maximum number of elements to extract per feature layer.\n        self._max_elements = {\n            'LANE': config.LANE_NUM,\n            'ROUTE_LANES': config.ROUTE_LANES_NUM,\n            'CROSSWALK': config.CROSSWALKS_NUM\n        }\n\n        # maximum number of points per feature to extract per feature layer.\n        self._max_points = {\n            'LANE': config.LANE_POINTS_NUM,\n            'ROUTE_LANES': config.ROUTE_LANES_POINTS_NUM,\n            'CROSSWALK': config.CROSSWALKS_POINTS_NUM\n        }\n\n        # [m] query radius scope relative to the current pose.\n        self._radius = config.QUERY_RADIUS\n\n        self._interpolation_method = 'linear'  # interpolation method for points in the map features.\n\n    def get_min_distance(self, polygon: np.ndarray) -> float:\n        \"\"\"\n        polygon: aray of [N,2]\n        \"\"\"\n        dists = polygon[:, 0] ** 2 + polygon[:, 1] ** 2\n        return np.min(dists)\n\n    def sort_agents_hist_by_distance(self, agents_hist: torch.Tensor) -> torch.Tensor:\n\n        dist2 = (agents_hist[:, :, 0:2] ** 2).sum(dim=-1)\n\n        pad_mask = (agents_hist[:, :, 0] == 0) & (agents_hist[:, :, 1] == 0)\n        dist2[pad_mask] = 1e8\n\n        min_dist, _ = dist2.min(dim=1)  # [N]\n\n        order = min_dist.argsort()\n        return agents_hist[order]\n\n    def get_map_features(self) -> np.ndarray:\n        \"\"\"\n        extract lanes close to ego car\n        \"\"\"\n        ego_state = self.scenario.initial_ego_state\n        ego_head = ego_state.rear_axle.heading\n        ego_rot = -ego_head + np.pi / 2.0  # rotate to +Y direction\n        ego_coords = Point2D(ego_state.rear_axle.x, ego_state.rear_axle.y)\n        route_roadblock_ids = self.scenario.get_route_roadblock_ids()\n        traffic_light_data = self.scenario.get_traffic_light_status_at_iteration(0)\n        vectors = list()\n        polyline_span = list()\n        sample_points = 20\n\n        lane_polygons, lane_polygons_left, lane_polygons_right, tls_data = get_neighbor_lanes_polygon(\n            self.map_api,\n            self._map_features,\n            ego_coords,\n            ego_rot,\n            self._radius,\n            route_roadblock_ids,\n            sample_points,\n            traffic_light_data\n        )\n        lane_polygons = sorted(lane_polygons, key=self.get_min_distance)\n        lane_polygons_left = sorted(lane_polygons_left, key=self.get_min_distance)\n        lane_polygons_right = sorted(lane_polygons_right, key=self.get_min_distance)\n\n        for idx_polygon, polygon in enumerate(lane_polygons):\n            start = len(vectors)\n            poly_idx = idx_polygon\n            for i in range(1, len(polygon)):\n                point_pre, point = polygon[i - 1], polygon[i]\n                vector = [0] * config.GRAPH_HIDDEN_SIZE\n                vector[-1 - VECTOR_PRE_X], vector[-1 - VECTOR_PRE_Y] = point_pre[0], point_pre[1]\n                vector[-1 - VECTOR_X], vector[-1 - VECTOR_Y] = point[0], point[1]\n                vector[-5] = 1.0  # lane flag\n                vector[-6] = i\n                vector[-7] = poly_idx\n                point_pre_pre = (2 * point_pre[0] - point[0], 2 * point_pre[1] - point[1])\n                vector[-8] = tls_data[poly_idx][0]\n                vector[-9] = tls_data[poly_idx][1]\n                vector[-10] = tls_data[poly_idx][2]\n                vector[-11] = tls_data[poly_idx][3]\n                if (i >= 2):\n                    point_pre_pre = polygon[i - 2]\n                vector[-12] = lane_polygons_left[poly_idx][i][0]\n                vector[-13] = lane_polygons_left[poly_idx][i][1]\n                vector[-14] = lane_polygons_right[poly_idx][i][0]\n                vector[-15] = lane_polygons_right[poly_idx][i][1]  # add left/right boundaries\n                vector[-17] = point_pre_pre[0]\n                vector[-18] = point_pre_pre[1]\n\n                vectors.append(vector)\n            end = len(vectors)\n            if (start < end):\n                polyline_span.append([start, end])\n            if len(polyline_span) > self._max_elements['LANE']:\n                break\n        vectors = np.array(vectors, dtype=np.float32)\n        lane_count = len(polyline_span)\n        matrix = rearrange(vectors, '(S V) D -> S V D', V=20)\n\n        if lane_count > config.LANE_NUM:\n            matrix = matrix[:config.LANE_NUM]\n        return matrix\n\n    def collect_agents(self):\n        \"\"\"\n        collect agents from scenario (history)s\n        returns a np array of shape (num_agents, 20, 7)\n        \"\"\"\n        initial_ego_state = self.scenario.initial_ego_state\n        angle = initial_ego_state.rear_axle.heading\n        ego_x, ego_y = initial_ego_state.rear_axle.x, initial_ego_state.rear_axle.y\n        rot = -angle + np.pi / 2.0\n\n        past_tracked_objects = [\n            tracked_objects.tracked_objects\n            for tracked_objects in self.scenario.get_past_tracked_objects(\n                iteration=0, time_horizon=self.past_time_horizon, num_samples=self.num_past_poses\n            )\n        ]\n        past_tracked_ego = self.scenario.get_ego_past_trajectory(  # read ego past\n            iteration=0,\n            num_samples=self.num_past_poses,\n            time_horizon=self.past_time_horizon\n        )\n        past_timestamp = list(\n            self.scenario.get_past_timestamps(\n                iteration=0, num_samples=self.num_past_poses, time_horizon=self.past_time_horizon\n            )\n        )\n\n        sampled_past_observations = past_tracked_objects\n        agents_hist = sampled_tracked_objects_to_agents(sampled_past_observations, rot, ego_x, ego_y, past_timestamp)\n        ego_hist = sampled_tracked_ego_to_tensor(past_tracked_ego, rot, ego_x, ego_y, isPast=True,\n                                                 past_timestamps=past_timestamp)\n        agents_hist = self.sort_agents_hist_by_distance(agents_hist)\n        if (len(agents_hist) > config.NUM_AGENTS):\n            agents_hist = agents_hist[:config.NUM_AGENTS]  # [19,20,9]\n\n        agents_list = torch.cat([ego_hist.unsqueeze(0), agents_hist],\n                                dim=0)  # concatenate ego and other agents to form a [20,20,9] array\n        agents = np.array(agents_list, dtype=np.float32)\n        return agents\n\n    def collect_future(self):\n        \"\"\"\n        collect ego's future trajectory, returns a np array of [num_future_poses, 2], in initial ego frame\n        \"\"\"\n        initial_ego_state = self.scenario.initial_ego_state  # absolute pose\n        angle = initial_ego_state.rear_axle.heading\n        ego_x, ego_y = initial_ego_state.rear_axle.x, initial_ego_state.rear_axle.y\n        rot = -angle + np.pi / 2.0\n        trajectory_absolute_states = self.scenario.get_ego_future_trajectory(\n            iteration=0,\n            num_samples=self.num_future_poses,\n            time_horizon=self.future_time_horizon\n        )\n\n        ego_future = sampled_tracked_ego_to_tensor(trajectory_absolute_states, rot, ego_x, ego_y, isPast=False,\n                                                   past_timestamps=None)\n        future = ego_future[:, :3]  # x,y,heading,no timestamp\n        return np.array(future, dtype=np.float32)\n\n    def build_mapping(self, debug=False):\n\n        agents = self.collect_agents()\n        matrix = self.get_map_features()\n        labels = self.collect_future()\n\n        mapping = {\n            'agents': agents,\n            'matrix': matrix,\n            'labels': labels,\n            'token': self.scenario.token,\n            'map_api': self.map_api,\n        }\n        if debug:\n            self.plot_scenario(mapping)\n        return mapping\n\n\nclass NuplanDataset(torch.utils.data.Dataset):\n    '''\n    extract and dump scenarios\n    '''\n\n    def __init__(self,\n                 config: config,\n                 mode: str = 'train',\n                 to_screen=True,\n                 shuffle: bool = False,\n                 reuse_cache: bool = True,\n                 num_workers: int = 0,\n                 val_ratio: float = 0.2):\n        os.makedirs(config.temp_file_dir, exist_ok=True)\n        cache_file = os.path.join(config.temp_file_dir, f\"ex_list_nuplan_{mode}.pkl\")\n        if reuse_cache and os.path.exists(cache_file):\n            with open(cache_file, \"rb\") as f:\n                self.ex_list = pickle.load(f)\n            print(f\"Load cache Nuplan files, {len(self.ex_list)} in total.\")\n            return\n        scenario_mapping = ScenarioMapping(\n            scenario_map=get_scenario_map(),\n            subsample_ratio_override=0.5\n        )\n        print('Building scenarios...')\n        builder = NuPlanScenarioBuilder(\n            data_root=config.DATA_PATH,\n            map_root=config.MAP_PATH,\n            sensor_root=None,\n            db_files=None,\n            map_version=config.MAP_VERSION,\n            scenario_mapping=scenario_mapping\n        )\n        print('Filtering scenario...')\n\n        if mode == 'val':\n            scenarios_per_type = max(1, int(config.SCENARIOS_PER_TYPE * val_ratio))\n            limit_total_scenarios = None\n        else:\n            scenarios_per_type = config.SCENARIOS_PER_TYPE\n            limit_total_scenarios = None\n\n        scenario_filter = ScenarioFilter(\n            *get_filter_parameters(\n                scenarios_per_type,\n                limit_total_scenarios,\n                shuffle\n            )\n        )\n\n        # \u4f7f\u7528\u5355\u7ebf\u7a0b Worker\n        worker = SingleMachineParallelExecutor(use_process_pool=False, max_workers=1)\n        scenarios = builder.get_scenarios(scenario_filter, worker)\n\n        print(f\"Processing {len(scenarios)} scenarios for {mode} mode...\")\n        self.ex_list = []\n        processed_count = 0\n        pbar = tqdm(total=len(scenarios))\n\n        # \u7eaf\u5355\u7ebf\u7a0b\u987a\u5e8f\u63d0\u53d6\u573a\u666f\n        for sc in scenarios:\n            try:\n                mapping = data_processor(sc).build_mapping()\n                compressed_item = compress(pickle.dumps(mapping))\n                self.ex_list.append(compressed_item)\n                processed_count += 1\n            except Exception as e:\n                print(f\"[Warn] skip scenario {sc.token}:{e}\")\n            pbar.update(1)\n\n        pbar.close()\n\n        print(f\"Processed {processed_count} valid scenarios for {mode} mode, dumping...\")\n        with open(cache_file, \"wb\") as f:\n            pickle.dump(self.ex_list, f)\n\n    def __len__(self):\n        return len(self.ex_list)\n\n    def __getitem__(self, idx):\n\n        data_compress = self.ex_list[idx]\n        while True:\n            try:\n                instance = pickle.loads(decompress(data_compress))\n                if 'agents' in instance:\n                    agents = instance['agents']\n                    if np.isnan(agents).any() or np.isinf(agents).any():\n                        print(f\"Warning: NaN/Inf in agents data for sample {idx}\")\n                if 'matrix' in instance:\n                    matrix = instance['matrix']\n                    if np.isnan(matrix).any() or np.isinf(matrix).any():\n                        print(f\"Warning: NaN/Inf in matrix data for sample {idx}\")\n                if 'labels' in instance:\n                    labels = instance['labels']\n                    if np.isnan(labels).any() or np.isinf(labels).any():\n                        print(f\"Warning: NaN/Inf in labels data for sample {idx}\")\n                break\n            except:\n                num = random.randint(0, idx)\n                data_compress = self.ex_list[num]\n        return instance"
+        },
+        "Wayformer/wayformer_config.py": {
+          "path": "/home/thsxw/real-Skillformer/Wayformer/wayformer_config.py",
+          "sha256": "2ed5b64616be35bbe72bac5cdab47e8dcb8f7ac204d67b69907e86939f49a1ad",
+          "bytes": 6304,
+          "mtime_ns": 1784727073980283034,
+          "text": "from dataclasses import dataclass\nfrom dataclasses_json import dataclass_json\nfrom typing import List,Tuple, Dict\n\nimport numpy as np\nimport os,time,math\neps = 1e-5\n\ndef rotate(x, y, angle):\n    res_x = x * math.cos(angle) - y * math.sin(angle)\n    res_y = x * math.sin(angle) + y * math.cos(angle)\n    return res_x, res_y\n\n\ndef get_unit_vector(point_a, point_b):\n    der_x = point_b[0] - point_a[0]\n    der_y = point_b[1] - point_a[1]\n    scale = 1 / math.sqrt(der_x ** 2 + der_y ** 2)\n    der_x *= scale\n    der_y *= scale\n    return (der_x, der_y)\n\n\ndef larger(a, b):\n    return a > b + eps\n\n\ndef get_dis(points: np.ndarray, point_label):\n    return np.sqrt(np.square((points[:, 0] - point_label[0])) + np.square((points[:, 1] - point_label[1])))\n\n\ndef get_angle(x, y):\n    return math.atan2(y, x)\n\n\ndef get_time():\n    return time.strftime(\"%Y-%m-%d-%H-%M-%S\", time.localtime())\n\n\ntime_begin = get_time()\n\n\ndef get_name(name: str = '', mode: str = 'train', append_time=False):\n    if name.endswith(time_begin):\n        return name\n    if mode == 'test' or mode == 'val':\n        prefix = f'{mode}.'\n    elif mode == 'train':\n        prefix = ''\n    else:\n        raise NotImplementedError\n    suffix = '.' + time_begin if append_time else ''\n    return prefix + str(name) + suffix\n\n\ndef get_from_mapping(mappings: List[Dict], key: str):\n    return [each_map[key] for each_map in mappings]\n\n\ndef load_config(config_path: str):\n    with open(config_path, 'r') as f:\n        args = config.from_json(f.read())\n    return args\n\n\ndef batch_list_to_batch_tensors(batch):\n    return [each for each in batch]\n\n@dataclass\nclass Metrics:\n   k:int\n   minADE: float    #Average displacement error\n   minFDE: float    #Final displacement error\n   missed: int\n\n@dataclass_json\n@dataclass\nclass BlockConfig:\n    option:str\n    dim_T : int\n    dim_S : int\n    dim_D : int\n    n_head : int\n    dim_feedforward : int\n    dropout: float = 0.1\n    latent_query : bool = False\n    lq_ratio : float = 0.5\n\n\n@dataclass_json\n@dataclass\nclass config:\n  exp_name: str\n  DATA_PATH = '/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini'\n  MAP_PATH = '/home/thsxw/Wayformer-Nuplan-dataset/maps'\n  SAVE_PATH = '/home/thsxw/real-Skillformer/processed_data'\n  MAP_VERSION = \"nuplan-maps-v1.0\"\n  temp_file_dir: str = '/home/thsxw/real-Skillformer/config'\n  SCENARIOS_PER_TYPE = 100\n\n  DISCRETE_SIZE = 10\n  PAST_TIME_HORIZON = 2 # [seconds]\n  NUM_PAST_POSES = DISCRETE_SIZE * PAST_TIME_HORIZON \n  FUTURE_TIME_HORIZON = 3 # [seconds]\n  NUM_FUTURE_POSES = DISCRETE_SIZE * FUTURE_TIME_HORIZON\n  NUM_AGENTS :int = 19    # +1(ego)=20\n  NUM_HIST = 1   #ego's history trajectory\n  # encoding\n  OPTION : str = 'factorized'\n  HIDDEN_SIZE : int = 256 #dim_D, global hidden dimension for all input tokens\n  DIM_T : int =  20        #history window width\n  DIM_FEEDFORWARD :int = 512\n  DROPOUT : float = 0.1\n  LATENT_QUERY : bool = False\n  USE_HISTORY : bool = False\n  LQ_RATIO = 0.5\n  NUM_HEADS = 2\n  NUM_BLOCKS = 6    #number of encoder blocks\n  LANE_NUM = 60\n  ROUTE_LANES_NUM = 10\n  CROSSWALKS_NUM = 5\n  FACTORIZED : str = 'interleaved'\n\n  LANE_POINTS_NUM = 41\n  ROUTE_LANES_POINTS_NUM = 51\n  CROSSWALKS_POINTS_NUM = 31\n\n\n  QUERY_RADIUS:int = 100\n\n  GRAPH_HIDDEN_SIZE = 32\n  GRAPH_DEPTH = 1\n  GRAPH_HEADS : int = 4\n  GRAPH_DIM_FFN : int = 64\n\n  #history embedding\n  dim_D_h : int = 8\n\n  #interaction embedding\n  dim_D_i : int = 9 \n  \n  #decoding\n  radius:int = 50\n  k_components : int = 16\n  num_decoder_blocks : int = 4\n  pred_horizon : int = 30\n  output_dir: str = 'output'\n  \n  # Fourier embedding parameters\n  num_freq_bands: int = 64 \n\n  #training\n  batch_size : int = 16\n  do_test: bool = False\n  do_eval: bool = False\n  do_train: bool = True\n  learning_rate: float = 6e-4\n  num_gpu: int = 1\n  max_epochs: int = 70\n  data_workers: int = 8\n  log_period: int = 2\n\n  # VAE integration\n  vae_weight_path: str = 'pth/trajectory_vae_8d_best.pth'\n  vae_latent_dim: int = 8\n\n  # skill head supervision\n  use_z_norm: bool = False\n  z_stats_path: str = 'z_stats.pt'\n  skill_loss_weight: float = 0.1\n\n  def __post_init__(self):   \n     output_dir = os.path.join(self.output_dir,self.exp_name)\n     if not os.path.exists(output_dir):\n        os.makedirs(output_dir)\n     if not os.path.exists(self.temp_file_dir):\n        os.makedirs(self.temp_file_dir)\n  \n  def get_block_config(self) -> List[BlockConfig] : \n      if self.OPTION == 'multi_axis':    # O(S^2 T^2)\n        blocks, lqs = self.get_multi_axis_blocks()\n      elif self.OPTION == 'factorized':   #O(S^2) + O(T^2)\n        blocks, lqs = self.get_factorized_blocks()\n      result = [BlockConfig(\n         option=opt,\n         dim_T=self.DIM_T,\n         dim_S=self.NUM_AGENTS + self.LANE_NUM + self.NUM_HIST,\n         dim_D=self.HIDDEN_SIZE,\n         n_head=self.NUM_HEADS,\n         dim_feedforward=self.DIM_FEEDFORWARD,\n         dropout=self.DROPOUT,\n         latent_query=lq,\n         lq_ratio=self.LQ_RATIO\n      ) for opt, lq in zip(blocks,lqs)]\n      return result\n  \n  def get_factorized_blocks(self) -> Tuple[List[str],List[bool]]:\n     assert self.NUM_BLOCKS > 1 and self.NUM_BLOCKS % 2 == 0\n     repeat = self.NUM_BLOCKS // 2\n     if self.FACTORIZED == 'sequential':\n        blocks = ['temporal'] * repeat + ['spacial'] * repeat\n     elif self.FACTORIZED == 'interleaved':   \n        blocks = ['temporal', 'spacial'] * repeat\n     else:\n        raise NotImplementedError(f'Unknown option {self.FACTORIZED}')\n     if self.LATENT_QUERY:\n        if self.FACTORIZED == 'sequential':\n           lqs = ([True] + [False] * (repeat - 1)) * 2\n        elif self.FACTORIZED == 'interleaved':\n           lqs = [True] * 2 + [False] * (self.NUM_BLOCKS - 2)\n        else:\n           raise NotImplementedError(f'Unknown option {self.FACTORIZED}')\n     else:\n        lqs = [False]* self.NUM_BLOCKS    \n     return blocks, lqs\n  \n\n  def get_multi_axis_blocks(self) -> Tuple[List[str],List[bool]]:\n     assert self.NUM_BLOCKS > 0\n     blocks = ['multi_axis'] * self.NUM_BLOCKS\n     if self.LATENT_QUERY: \n        lqs = [True] + [False] * (self.NUM_BLOCKS - 1)\n     else:\n        lqs = [False] * self.NUM_BLOCKS\n     return blocks, lqs\n  \n  def save_config(self, save_dir: str):\n        with open(os.path.join(save_dir, f'{self.exp_name}.json'), 'w') as f:\n            f.write(self.to_json(indent=2))"
+        },
+        "config/wayformer.1.json": {
+          "path": "/home/thsxw/real-Skillformer/config/wayformer.1.json",
+          "sha256": "7a63c4d7ad1de9a760910648da83f30cfe969a6a6ddf58a0ae893c02f8a0f511",
+          "bytes": 133,
+          "mtime_ns": 1784727132362781489,
+          "text": "{\n    \"exp_name\": \"wayformer_test\",\n    \"data_workers\": 8,\n    \"batch_size\": 16,\n    \"learning_rate\": 0.0006,\n    \"max_epochs\": 70\n}\n"
+        },
+        "pth/trajectory_vae_8d_best.pth": {
+          "path": "/home/thsxw/real-Skillformer/pth/trajectory_vae_8d_best.pth",
+          "sha256": "9918138beece445613918bc2c2e9528df3ef8837844347a47e8f15dff96300a9",
+          "bytes": 217331,
+          "mtime_ns": 1784645446000000000
+        },
+        "z_stats.pt": {
+          "path": "/home/thsxw/real-Skillformer/z_stats.pt",
+          "sha256": "13edb8f53390f02a9aae2d5d3186dce0ef8666d9a6f501853ef5447d1fa7a2b9",
+          "bytes": 999,
+          "mtime_ns": 1784645446000000000
+        },
+        "config/ex_list_nuplan_train.pkl": {
+          "path": "/home/thsxw/real-Skillformer/config/ex_list_nuplan_train.pkl",
+          "sha256": "25b86254d5d04be54f4124ec73f500c3367accf8b408b47c892190d48230eaff",
+          "bytes": 51567291,
+          "mtime_ns": 1784731754588630207
+        },
+        "config/ex_list_nuplan_val.pkl": {
+          "path": "/home/thsxw/real-Skillformer/config/ex_list_nuplan_val.pkl",
+          "sha256": "02f52b112201f15a47a3ad35f0c6fede023f3743cab34d9bc01ce2d1e44216f6",
+          "bytes": 11401162,
+          "mtime_ns": 1784731812428597468
+        }
+      }
+    }
+  },
+  "raw_inventory": [
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.28.16.29.11_veh-38_01415_01821.db",
+      "group": "2021.06.28.16.29.11_veh-38",
+      "bytes": 275554304,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.08.24.13.12.55_veh-45_00386_00472.db",
+      "group": "2021.08.24.13.12.55_veh-45",
+      "bytes": 11481088,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.16.18.06.21_veh-38_04933_05307.db",
+      "group": "2021.07.16.18.06.21_veh-38",
+      "bytes": 354758656,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.14.16.48.02_veh-12_04978_05337.db",
+      "group": "2021.06.14.16.48.02_veh-12",
+      "bytes": 218017792,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.23.15.56.12_veh-16_00839_01285.db",
+      "group": "2021.06.23.15.56.12_veh-16",
+      "bytes": 242876416,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.11.02.57.41_veh-50_01522_02088.db",
+      "group": "2021.10.11.02.57.41_veh-50",
+      "bytes": 55070720,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.24.20.37.45_veh-17_00015_00375.db",
+      "group": "2021.07.24.20.37.45_veh-17",
+      "bytes": 247468032,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.01.19.16.42_veh-28_02011_02410.db",
+      "group": "2021.10.01.19.16.42_veh-28",
+      "bytes": 155787264,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.05.12.23.36.44_veh-35_00152_00504.db",
+      "group": "2021.05.12.23.36.44_veh-35",
+      "bytes": 241618944,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.09.16.15.12.03_veh-42_01037_01434.db",
+      "group": "2021.09.16.15.12.03_veh-42",
+      "bytes": 64180224,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.09.20.59.12_veh-38_01208_01692.db",
+      "group": "2021.07.09.20.59.12_veh-38",
+      "bytes": 296345600,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.17.37.09_veh-12_00404_00864.db",
+      "group": "2021.06.09.17.37.09_veh-12",
+      "bytes": 348061696,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.23.17.31.36_veh-16_00016_00377.db",
+      "group": "2021.06.23.17.31.36_veh-16",
+      "bytes": 218189824,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.06.07.26.10_veh-52_00006_00398.db",
+      "group": "2021.10.06.07.26.10_veh-52",
+      "bytes": 47915008,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.08.14.35.24_veh-26_02555_03004.db",
+      "group": "2021.06.08.14.35.24_veh-26",
+      "bytes": 188420096,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.05.12.22.28.35_veh-35_00620_01164.db",
+      "group": "2021.05.12.22.28.35_veh-35",
+      "bytes": 344469504,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.03.13.55.17_veh-35_00073_00426.db",
+      "group": "2021.06.03.13.55.17_veh-35",
+      "bytes": 253247488,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.11.54.15_veh-12_04366_04810.db",
+      "group": "2021.06.09.11.54.15_veh-12",
+      "bytes": 222048256,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.07.12.54.00_veh-35_01843_02314.db",
+      "group": "2021.06.07.12.54.00_veh-35",
+      "bytes": 289275904,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.11.08.31.07_veh-50_01750_01948.db",
+      "group": "2021.10.11.08.31.07_veh-50",
+      "bytes": 23302144,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.11.02.57.41_veh-50_00352_00535.db",
+      "group": "2021.10.11.02.57.41_veh-50",
+      "bytes": 27058176,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.08.16.31.33_veh-38_01589_02072.db",
+      "group": "2021.06.08.16.31.33_veh-38",
+      "bytes": 348114944,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.14.18.33.41_veh-35_03901_04264.db",
+      "group": "2021.06.14.18.33.41_veh-35",
+      "bytes": 192028672,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.01.19.16.42_veh-28_03307_03808.db",
+      "group": "2021.10.01.19.16.42_veh-28",
+      "bytes": 167301120,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.14.03.17_veh-12_02584_02970.db",
+      "group": "2021.06.09.14.03.17_veh-12",
+      "bytes": 307163136,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.12.39.51_veh-26_01943_02303.db",
+      "group": "2021.06.09.12.39.51_veh-26",
+      "bytes": 177565696,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.16.20.45.29_veh-35_00600_01084.db",
+      "group": "2021.07.16.20.45.29_veh-35",
+      "bytes": 412368896,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.08.17.16.57.11_veh-08_01200_01636.db",
+      "group": "2021.08.17.16.57.11_veh-08",
+      "bytes": 66789376,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.28.15.02.02_veh-38_02398_02848.db",
+      "group": "2021.06.28.15.02.02_veh-38",
+      "bytes": 196005888,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.14.17.26.26_veh-38_04544_04920.db",
+      "group": "2021.06.14.17.26.26_veh-38",
+      "bytes": 299728896,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.08.17.18.54.02_veh-45_00665_01065.db",
+      "group": "2021.08.17.18.54.02_veh-45",
+      "bytes": 64446464,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.08.12.54.54_veh-26_04262_04732.db",
+      "group": "2021.06.08.12.54.54_veh-26",
+      "bytes": 331657216,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.05.25.14.16.10_veh-35_01690_02183.db",
+      "group": "2021.05.25.14.16.10_veh-35",
+      "bytes": 345374720,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.24.23.50.16_veh-17_01696_02071.db",
+      "group": "2021.07.24.23.50.16_veh-17",
+      "bytes": 282546176,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.12.39.51_veh-26_05620_06003.db",
+      "group": "2021.06.09.12.39.51_veh-26",
+      "bytes": 273944576,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.16.18.06.21_veh-38_03231_03712.db",
+      "group": "2021.07.16.18.06.21_veh-38",
+      "bytes": 302292992,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.14.16.32.09_veh-35_05038_05402.db",
+      "group": "2021.06.14.16.32.09_veh-35",
+      "bytes": 334794752,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.08.17.17.17.01_veh-45_02314_02798.db",
+      "group": "2021.08.17.17.17.01_veh-45",
+      "bytes": 99004416,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.14.58.55_veh-35_01095_01484.db",
+      "group": "2021.06.09.14.58.55_veh-35",
+      "bytes": 328765440,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.05.12.22.00.38_veh-35_01008_01518.db",
+      "group": "2021.05.12.22.00.38_veh-35",
+      "bytes": 336044032,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.28.16.29.11_veh-38_03263_03766.db",
+      "group": "2021.06.28.16.29.11_veh-38",
+      "bytes": 260046848,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.08.09.17.55.59_veh-28_00021_00307.db",
+      "group": "2021.08.09.17.55.59_veh-28",
+      "bytes": 62267392,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.05.12.23.36.44_veh-35_02035_02387.db",
+      "group": "2021.05.12.23.36.44_veh-35",
+      "bytes": 257826816,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.17.23.18_veh-38_02526_03027.db",
+      "group": "2021.06.09.17.23.18_veh-38",
+      "bytes": 367718400,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.09.17.06.37_veh-35_00258_00748.db",
+      "group": "2021.07.09.17.06.37_veh-35",
+      "bytes": 270643200,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.14.16.48.02_veh-12_04057_04438.db",
+      "group": "2021.06.14.16.48.02_veh-12",
+      "bytes": 261627904,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.16.20.45.29_veh-35_01095_01486.db",
+      "group": "2021.07.16.20.45.29_veh-35",
+      "bytes": 192548864,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.14.58.55_veh-35_01894_02311.db",
+      "group": "2021.06.09.14.58.55_veh-35",
+      "bytes": 241778688,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.03.12.02.06_veh-35_00233_00609.db",
+      "group": "2021.06.03.12.02.06_veh-35",
+      "bytes": 173629440,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.14.19.22.11_veh-38_01480_01860.db",
+      "group": "2021.06.14.19.22.11_veh-38",
+      "bytes": 226721792,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.28.16.57.59_veh-26_00016_00484.db",
+      "group": "2021.06.28.16.57.59_veh-26",
+      "bytes": 263745536,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.05.07.10.04_veh-52_01442_01802.db",
+      "group": "2021.10.05.07.10.04_veh-52",
+      "bytes": 27725824,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.16.00.51.05_veh-17_01352_01901.db",
+      "group": "2021.07.16.00.51.05_veh-17",
+      "bytes": 431718400,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.14.18.42.45_veh-12_03445_03902.db",
+      "group": "2021.06.14.18.42.45_veh-12",
+      "bytes": 305487872,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.07.18.53.26_veh-26_00005_00427.db",
+      "group": "2021.06.07.18.53.26_veh-26",
+      "bytes": 284086272,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.23.20.43.31_veh-16_03607_04007.db",
+      "group": "2021.06.23.20.43.31_veh-16",
+      "bytes": 336478208,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.16.18.06.21_veh-38_04471_04922.db",
+      "group": "2021.07.16.18.06.21_veh-38",
+      "bytes": 258076672,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.17.23.18_veh-38_00773_01140.db",
+      "group": "2021.06.09.17.23.18_veh-38",
+      "bytes": 204587008,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.23.16.54.19_veh-35_00808_01256.db",
+      "group": "2021.06.23.16.54.19_veh-35",
+      "bytes": 265089024,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.06.17.43.07_veh-28_00508_00877.db",
+      "group": "2021.10.06.17.43.07_veh-28",
+      "bytes": 58200064,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.11.07.12.18_veh-50_00211_00304.db",
+      "group": "2021.10.11.07.12.18_veh-50",
+      "bytes": 6393856,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.05.12.23.36.44_veh-35_01133_01535.db",
+      "group": "2021.05.12.23.36.44_veh-35",
+      "bytes": 195244032,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.08.30.14.54.34_veh-40_00439_00835.db",
+      "group": "2021.08.30.14.54.34_veh-40",
+      "bytes": 112365568,
+      "raw_content_read": false
+    },
+    {
+      "path": "/home/thsxw/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.16.18.19.22_veh-35_00440_00858.db",
+      "group": "2021.07.16.18.19.22_veh-35",
+      "bytes": 296091648,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.05.12.22.00.38_veh-35_01008_01518.db",
+      "group": "2021.05.12.22.00.38_veh-35",
+      "bytes": 336044032,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.05.12.22.28.35_veh-35_00620_01164.db",
+      "group": "2021.05.12.22.28.35_veh-35",
+      "bytes": 344469504,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.05.12.23.36.44_veh-35_00152_00504.db",
+      "group": "2021.05.12.23.36.44_veh-35",
+      "bytes": 241618944,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.05.12.23.36.44_veh-35_01133_01535.db",
+      "group": "2021.05.12.23.36.44_veh-35",
+      "bytes": 195244032,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.05.12.23.36.44_veh-35_02035_02387.db",
+      "group": "2021.05.12.23.36.44_veh-35",
+      "bytes": 257826816,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.05.25.14.16.10_veh-35_01690_02183.db",
+      "group": "2021.05.25.14.16.10_veh-35",
+      "bytes": 345374720,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.03.12.02.06_veh-35_00233_00609.db",
+      "group": "2021.06.03.12.02.06_veh-35",
+      "bytes": 173629440,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.03.13.55.17_veh-35_00073_00426.db",
+      "group": "2021.06.03.13.55.17_veh-35",
+      "bytes": 253247488,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.07.12.54.00_veh-35_01843_02314.db",
+      "group": "2021.06.07.12.54.00_veh-35",
+      "bytes": 289275904,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.07.18.53.26_veh-26_00005_00427.db",
+      "group": "2021.06.07.18.53.26_veh-26",
+      "bytes": 284086272,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.08.12.54.54_veh-26_04262_04732.db",
+      "group": "2021.06.08.12.54.54_veh-26",
+      "bytes": 331657216,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.08.14.35.24_veh-26_02555_03004.db",
+      "group": "2021.06.08.14.35.24_veh-26",
+      "bytes": 188420096,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.08.16.31.33_veh-38_01589_02072.db",
+      "group": "2021.06.08.16.31.33_veh-38",
+      "bytes": 348114944,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.11.54.15_veh-12_04366_04810.db",
+      "group": "2021.06.09.11.54.15_veh-12",
+      "bytes": 222048256,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.12.39.51_veh-26_01943_02303.db",
+      "group": "2021.06.09.12.39.51_veh-26",
+      "bytes": 177565696,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.12.39.51_veh-26_05620_06003.db",
+      "group": "2021.06.09.12.39.51_veh-26",
+      "bytes": 273944576,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.14.03.17_veh-12_02584_02970.db",
+      "group": "2021.06.09.14.03.17_veh-12",
+      "bytes": 307163136,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.14.58.55_veh-35_01095_01484.db",
+      "group": "2021.06.09.14.58.55_veh-35",
+      "bytes": 328765440,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.14.58.55_veh-35_01894_02311.db",
+      "group": "2021.06.09.14.58.55_veh-35",
+      "bytes": 241778688,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.17.23.18_veh-38_00773_01140.db",
+      "group": "2021.06.09.17.23.18_veh-38",
+      "bytes": 204587008,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.17.23.18_veh-38_02526_03027.db",
+      "group": "2021.06.09.17.23.18_veh-38",
+      "bytes": 367718400,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.09.17.37.09_veh-12_00404_00864.db",
+      "group": "2021.06.09.17.37.09_veh-12",
+      "bytes": 348061696,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.14.16.32.09_veh-35_05038_05402.db",
+      "group": "2021.06.14.16.32.09_veh-35",
+      "bytes": 334794752,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.14.16.48.02_veh-12_04057_04438.db",
+      "group": "2021.06.14.16.48.02_veh-12",
+      "bytes": 261627904,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.14.16.48.02_veh-12_04978_05337.db",
+      "group": "2021.06.14.16.48.02_veh-12",
+      "bytes": 218017792,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.14.17.26.26_veh-38_04544_04920.db",
+      "group": "2021.06.14.17.26.26_veh-38",
+      "bytes": 299728896,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.14.18.33.41_veh-35_03901_04264.db",
+      "group": "2021.06.14.18.33.41_veh-35",
+      "bytes": 192028672,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.14.18.42.45_veh-12_03445_03902.db",
+      "group": "2021.06.14.18.42.45_veh-12",
+      "bytes": 305487872,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.14.19.22.11_veh-38_01480_01860.db",
+      "group": "2021.06.14.19.22.11_veh-38",
+      "bytes": 226721792,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.23.15.56.12_veh-16_00839_01285.db",
+      "group": "2021.06.23.15.56.12_veh-16",
+      "bytes": 242876416,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.23.16.54.19_veh-35_00808_01256.db",
+      "group": "2021.06.23.16.54.19_veh-35",
+      "bytes": 265089024,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.23.17.31.36_veh-16_00016_00377.db",
+      "group": "2021.06.23.17.31.36_veh-16",
+      "bytes": 218189824,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.23.20.43.31_veh-16_03607_04007.db",
+      "group": "2021.06.23.20.43.31_veh-16",
+      "bytes": 336478208,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.28.15.02.02_veh-38_02398_02848.db",
+      "group": "2021.06.28.15.02.02_veh-38",
+      "bytes": 196005888,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.28.16.29.11_veh-38_01415_01821.db",
+      "group": "2021.06.28.16.29.11_veh-38",
+      "bytes": 275554304,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.28.16.29.11_veh-38_03263_03766.db",
+      "group": "2021.06.28.16.29.11_veh-38",
+      "bytes": 260046848,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.06.28.16.57.59_veh-26_00016_00484.db",
+      "group": "2021.06.28.16.57.59_veh-26",
+      "bytes": 263745536,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.09.17.06.37_veh-35_00258_00748.db",
+      "group": "2021.07.09.17.06.37_veh-35",
+      "bytes": 270643200,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.09.20.59.12_veh-38_01208_01692.db",
+      "group": "2021.07.09.20.59.12_veh-38",
+      "bytes": 296345600,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.16.00.51.05_veh-17_01352_01901.db",
+      "group": "2021.07.16.00.51.05_veh-17",
+      "bytes": 431718400,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.16.18.06.21_veh-38_03231_03712.db",
+      "group": "2021.07.16.18.06.21_veh-38",
+      "bytes": 302292992,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.16.18.06.21_veh-38_04471_04922.db",
+      "group": "2021.07.16.18.06.21_veh-38",
+      "bytes": 258076672,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.16.18.06.21_veh-38_04933_05307.db",
+      "group": "2021.07.16.18.06.21_veh-38",
+      "bytes": 354758656,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.16.18.19.22_veh-35_00440_00858.db",
+      "group": "2021.07.16.18.19.22_veh-35",
+      "bytes": 296091648,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.16.20.45.29_veh-35_00600_01084.db",
+      "group": "2021.07.16.20.45.29_veh-35",
+      "bytes": 412368896,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.16.20.45.29_veh-35_01095_01486.db",
+      "group": "2021.07.16.20.45.29_veh-35",
+      "bytes": 192548864,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.24.20.37.45_veh-17_00015_00375.db",
+      "group": "2021.07.24.20.37.45_veh-17",
+      "bytes": 247468032,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.07.24.23.50.16_veh-17_01696_02071.db",
+      "group": "2021.07.24.23.50.16_veh-17",
+      "bytes": 282546176,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.08.09.17.55.59_veh-28_00021_00307.db",
+      "group": "2021.08.09.17.55.59_veh-28",
+      "bytes": 62267392,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.08.17.16.57.11_veh-08_01200_01636.db",
+      "group": "2021.08.17.16.57.11_veh-08",
+      "bytes": 66789376,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.08.17.17.17.01_veh-45_02314_02798.db",
+      "group": "2021.08.17.17.17.01_veh-45",
+      "bytes": 99004416,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.08.17.18.54.02_veh-45_00665_01065.db",
+      "group": "2021.08.17.18.54.02_veh-45",
+      "bytes": 64446464,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.08.24.13.12.55_veh-45_00386_00472.db",
+      "group": "2021.08.24.13.12.55_veh-45",
+      "bytes": 11481088,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.08.30.14.54.34_veh-40_00439_00835.db",
+      "group": "2021.08.30.14.54.34_veh-40",
+      "bytes": 112365568,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.09.16.15.12.03_veh-42_01037_01434.db",
+      "group": "2021.09.16.15.12.03_veh-42",
+      "bytes": 64180224,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.01.19.16.42_veh-28_02011_02410.db",
+      "group": "2021.10.01.19.16.42_veh-28",
+      "bytes": 155787264,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.01.19.16.42_veh-28_03307_03808.db",
+      "group": "2021.10.01.19.16.42_veh-28",
+      "bytes": 167301120,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.05.07.10.04_veh-52_01442_01802.db",
+      "group": "2021.10.05.07.10.04_veh-52",
+      "bytes": 27725824,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.06.07.26.10_veh-52_00006_00398.db",
+      "group": "2021.10.06.07.26.10_veh-52",
+      "bytes": 47915008,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.06.17.43.07_veh-28_00508_00877.db",
+      "group": "2021.10.06.17.43.07_veh-28",
+      "bytes": 58200064,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.11.02.57.41_veh-50_00352_00535.db",
+      "group": "2021.10.11.02.57.41_veh-50",
+      "bytes": 27058176,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.11.02.57.41_veh-50_01522_02088.db",
+      "group": "2021.10.11.02.57.41_veh-50",
+      "bytes": 55070720,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.11.07.12.18_veh-50_00211_00304.db",
+      "group": "2021.10.11.07.12.18_veh-50",
+      "bytes": 6393856,
+      "raw_content_read": false
+    },
+    {
+      "path": "/mnt/d/Wayformer-Nuplan-dataset/nuplan-v1.1/mini/2021.10.11.08.31.07_veh-50_01750_01948.db",
+      "group": "2021.10.11.08.31.07_veh-50",
+      "bytes": 23302144,
+      "raw_content_read": false
+    }
+  ],
+  "unique_raw_recordings": 52,
+  "labels_read_from_new100": false,
+  "model_forward": false,
+  "historical_checkpoint_to_actual_input_hash_binding_not_inferred": true,
+  "UTC": "2026-10-11T09:25:29Z"
+}

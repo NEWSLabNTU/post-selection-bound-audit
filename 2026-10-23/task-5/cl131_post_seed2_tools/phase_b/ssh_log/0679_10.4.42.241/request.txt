@@ -1,0 +1,37 @@
+nvidia-smi --query-gpu=index,memory.free --format=csv,noheader
+# CL308 w1r2 bounded wait (at most 45 min; returns early on r_20261006.rc, a STOP or a YIELD record).
+# Training protection no longer applies (dispatch resume-2 item 8).  I/O (item 9 / ruling 0025 item 4): when no other
+# own task (/home/thsxw/cl131/* other than cl308, or womd_training) runs, the current CL308 worker still in the idle
+# class is moved to best-effort level 7 with `ionice -c2 -n7 -p`; before/after readings go to ctl/IONICE_w1r2.log.
+T=/home/thsxw/cl131/cl308_womd_noise_w1; S=$T/work/status; L=$T/ctl/IONICE_w1r2.log
+io() {
+  WP=""; for p in $(pgrep -u thsxw -f "python -I -B $T/code/cl308_(cpu|gpu).py"); do case "$(cat /proc/$p/comm 2>/dev/null)" in python*) WP=$p;; esac; done
+  [ -z "$WP" ] && return
+  OTHER=$(ps -o pid=,args= -u thsxw | grep -E "/home/thsxw/cl131/|womd_training" | grep -v -E "cl308_womd_noise_w1|grep" | cut -c1-160)
+  CUR=$(ionice -p "$WP" 2>&1)
+  case "$CUR" in
+    idle*)
+      if [ -z "$OTHER" ]; then
+        ionice -c2 -n7 -p "$WP"; RC=$?
+        echo "$(date -Ins) pid $WP args [$(tr '\0' ' ' < /proc/$WP/cmdline | cut -c1-120)] before [$CUR] rc $RC after [$(ionice -p "$WP" 2>&1)]" >> "$L"
+      else
+        echo "$(date -Ins) pid $WP stays [$CUR]: other own task running: $(echo "$OTHER" | head -n 2 | tr '\n' ';')" >> "$L"
+      fi;;
+  esac
+}
+for i in $(seq 1 45); do
+  if [ -e "$S/r_20261006.rc" ] || ls "$S"/STOP* >/dev/null 2>&1 || [ -e "$S/YIELD" ]; then break; fi
+  io
+  echo "hb $(date +%H:%M:%S) $(wc -l < $(ls -t $T/work/ktest/*/*/*/INDEX.jsonl 2>/dev/null | head -1) 2>/dev/null)"
+  sleep 60
+done
+date -Ins; cat /proc/loadavg
+tail -n 6 "$S/stages.log"; ls "$S"; cat "$S/YIELD" 2>/dev/null
+tail -n 4 "$L" 2>/dev/null
+for f in "$T"/work/logs/reh_pos_*.log "$T"/work/logs/r_2026100*.log "$T"/work/logs/v_2026100*.log; do [ -e "$f" ] && { echo "== $f"; grep -E "\] (K |start|done|PSEUDO|pseudo)" "$f" | tail -n 22 | cut -c1-160; tail -n 2 "$f" | cut -c1-300; }; done
+ps -o pid,ni,stat,etimes,time,args -u thsxw --no-headers | grep -E "cl308_(cpu|gpu)" | grep -v -E "bwrap|grep" | cut -c1-140
+for p in $(pgrep -u thsxw -f "python -I -B $T/code/cl308_"); do echo "ionice $p $(cat /proc/$p/comm): $(ionice -p $p)"; done
+for d in $(find "$T/work/ktest" -name INDEX.jsonl 2>/dev/null | sort | tail -n 1); do echo "$d $(wc -l < "$d") $(stat -c %y "$d")"; done
+df -B1 /home | tail -1
+nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader
+echo === end

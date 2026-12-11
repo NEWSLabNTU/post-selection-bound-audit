@@ -1,0 +1,9 @@
+# 第4项独立Claude复审：真实读取二catalog未完成模板
+
+请核manifest后审prepare_partial_read2_catalog_v1.py、CATALOG_SOURCES/SNAPSHOT_ORIGINS与原ledger终态/回执pins、输出catalog/status。允许读已存回执元数据；不连接服务器、打开真实数组/manifest内容/排除/DB、不用GPU、不改真实policy、init/open条目；v0b04禁令继续有效。
+
+重点：只能纳入固定snapshot时ledger已ENGINEERING_ACCEPTED且终态回执SHA一致者；284份=D0 173+V0 66+A45，完整352父scope；首历史D0及剩余67 V0的path/SHA都null，RUNNING不算完成；A全枚举进入原因计数范围且标input-only候选，不改读取二D1的D0/V0-only范围。原catalog精确schema不变；status单独SHA绑定、永远UNFINISHED_NOT_EXECUTABLE，不能因模板生成就生成真实执行请求。
+
+复跑test_partial_catalog_v1.py：正例、receipt SHA、duplicate、B、unknown state均走真实CLI。原证据test-evidence/RC1_98295be4另含将真实catalog送原prepare_read2_bundle_v1的exit2及无bundle创建证据；别把这个预期拒绝当工具故障。若重新生成真实快照会遇v0b04推进，请用已固定source pins，不用最新状态覆盖旧证据。
+
+请另存CLAUDE_REVIEW_RESPONSE_V1.md，给PASS/BLOCK、blocking/non-blocking、实际复跑/核对路径、身份/实际模型家族/cross-family/fresh。此请求不是独立审查结论或实际读取批准。

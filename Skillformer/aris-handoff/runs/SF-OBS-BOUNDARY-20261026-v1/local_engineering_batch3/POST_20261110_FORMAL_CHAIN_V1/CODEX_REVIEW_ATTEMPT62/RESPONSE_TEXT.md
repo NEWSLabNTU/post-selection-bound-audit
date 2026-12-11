@@ -1,0 +1,20 @@
+VERDICT: BLOCK
+REVIEWED_INPUT_SHA256: e8671e3706f34f8bdc2b5205af27b641590a1730bb9695d15fc7e9f5438cde02
+
+## BLOCKING
+
+1. The timing trace misses the deadline that stopped the b3 worker. PACKAGE2J_V64_CAP_DESIGN_V1.md lines 47–49 and 93–97 direct the test through formal_training_run_v17.run() and compare cleanup with the scheduler's guard. Batch E actually enters a4_remote_stage_v20.py lines 483–501 and 512–514. After checking the authorization and supervised time remaining, run_one passes its hard deadline directly to supervise_and_accept. The worker subtracts 600 s from both the monotonic deadline and UTC expiry and uses those soft limits for training checks (formal_training_run_v17.py lines 96–110, 314–332 and 576–583). Correct the table and exercise this path with a fixed clock. With sufficient authorization and supervised time, assert that the 64,800 s request yields a hard deadline at start + 64,800 and a worker cutoff at start + 64,200, with soft UTC expiry 600 s before authorization expiry. Also exercise refusal on insufficient time at admission or run-one entry. The 660 s admission guard is a separate check (a4_remote_stage_v20.py lines 181–183 and 712–727).
+
+2. The proposed Q2a walk cannot reach its injected launch refusal from the specified live-state copies. PACKAGE2J_V64_CAP_DESIGN_V1.md lines 99–109 supply the Q1c proceed record but omit the E-det prerequisite. I checked the frozen generator read-only with eight ordered Q2a main rows, the genuine proceed record and one lane. It stopped with “E-det is PENDING: no Q2 batch at any lane count”. prepare_step2_v2c.py lines 296–305 computes the triple from the ledger histories and E-det report. edet_triple_state_v1.py lines 138–147 requires COMPLETE_VALID even for one lane. Specify a test-only ledger and matching report that yield COMPLETE_VALID through the real check, and retain the pending case as a refusal check. For the eventual live batches, identify E-det completion as a prerequisite alongside Q1c.
+
+3. The old-schema tests target functions that do not validate schemas. PACKAGE2J_V64_CAP_DESIGN_V1.md lines 60–68 and 82–92 require both cap helpers to reject a v2c schema or legacy key. In the frozen design, prepare_step2_v2c.py lines 144–146 and 315 check the exact key set and schema before cap_rule runs at line 334. The cap helpers inspect the seconds, segment, updates and pin (prepare_step2_v2c.py lines 172–190 and a4_action_common_v26i.py lines 364–390). A valid new pin and cap with only the old schema would pass both isolated helpers. Test schema and key rejection through prepare.build and common.task_config, which regenerates controls through prepare (a4_action_common_v26i.py lines 273–277 and 302–314). Keep the 64,799/64,800/64,801 and pin tests at the cap helpers. This preserves the existing validation responsibilities.
+
+## NON-BLOCKING
+
+1. The proposed cap values, amendment digest and Q2a head pairing agree with confirmed v6.4 V2. Eight main rows at minimum W give a 538,080 s action window. Use W = 14,400 s for that walk. Its predecessor supplies 3,600 s (walk_s2ei_v1.py lines 182–188), which would exercise a different planning window.
+
+2. Make the prepare import swap explicit in bindings as well as common. bindings_s2_v2i.py lines 82–88 calls prepare v2c before common validates the plan. The derived regression fixture also needs the new schema, default seconds, config key and amendment file (p2i_fixture_v1.py lines 117–142). Otherwise the fixture will fail before reaching the behavior the suite covers.
+
+3. Keeping the supervisor and remote filenames and bytes is sound. The bundle carries supervisor v17i and remote v18i invokes that filename (a4_action_common_v26i.py lines 224–240 and a4_detached_remote_v18i.py lines 305–308). The shared filename removes the version-name mismatch. Ownership still depends on the authorized batch identity. The executor supplies own_root for a target readback and refuses an unrelated process under the project root (execute_delegated_action_v16i.py lines 392–409 and 712–720).
+
+REVIEWER_MODEL: gpt-6.2-astra

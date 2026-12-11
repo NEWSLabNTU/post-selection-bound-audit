@@ -1,0 +1,263 @@
+1: """CL578 N-only shell with explicit --resume. Candidate/scientific code unchanged."""
+2: from pathlib import Path
+3: import argparse,base64,copy,datetime,hashlib,io,json,os,re,shlex,shutil,subprocess,sys,tarfile,time,uuid,contextlib
+4: from p14_resume_state import Journal,StopResume,write_new,sha,execute_step
+5: from p14_resume_transport import query,collect,launch_once,unique,parse
+6: from p14_retry import run_retry
+7: C=Path(__file__).resolve().parent;B=C.parent
+8: def load(p):return json.loads(Path(p).read_bytes())
+9: def gate(path,starting=False):
+10:     a=load(path);plan=load(C/'n_payload/PLAN.json');cfg=load(C/'n_payload/production_config.json')
+11:     assert os.name=='nt' and a.get('approved') is True and a.get('cl308_window_released') is True
+12:     assert plan['cases']==['N'] and a['training_watch']==cfg['training_watch']
+13:     assert re.fullmatch('[0-9a-f]{64}',a['launch_ruling_sha256'])
+14:     for key,name in (('driver_sha256','p14_native_driver.py'),('uploader_sha256','p14_upload_n.py'),('lock_holder_sha256','p14_lock_holder.py'),('payload_manifest_sha256','n_payload/PAYLOAD_MANIFEST.json')):assert a[key]==sha(C/name)
+15:     assert a['local_helpers_manifest_sha256']==sha(C/'LOCAL_HELPERS.json')
+16:     required=load(C/'LOCAL_HELPERS.json');assert set(a['local_helpers'])==set(required)
+17:     for name,h in required.items():assert sha(C/name)==h==a['local_helpers'][name]
+18:     for name,h in load(C/'n_payload/PAYLOAD_MANIFEST.json').items():assert sha(C/'n_payload'/name)==h
+19:     if starting:
+20:         now=datetime.datetime.now(datetime.timezone.utc);assert datetime.datetime.fromisoformat(a['not_before_utc'])<=now<datetime.datetime.fromisoformat(a['expires_at_utc'])
+21:     assert not (C/'STOP_AFTER_CURRENT').exists() and shutil.disk_usage(B).free>=80000000000
+22:     return a,plan
+23: @contextlib.contextmanager
+24: def desktop_owner():
+25:     import ctypes
+26:     kernel=ctypes.WinDLL('kernel32',use_last_error=True);kernel.CreateMutexW.restype=ctypes.c_void_p
+27:     kernel.CreateMutexW.argtypes=[ctypes.c_void_p,ctypes.c_int,ctypes.c_wchar_p];kernel.CloseHandle.argtypes=[ctypes.c_void_p]
+28:     handle=kernel.CreateMutexW(None,False,'Local\\CL578_'+hashlib.sha256(str(C).encode()).hexdigest())
+29:     if not handle:raise ctypes.WinError(ctypes.get_last_error())
+30:     try:
+31:         if ctypes.get_last_error()==183:raise StopResume('another r2 desktop driver owns this package')
+32:         yield
+33:     finally:kernel.CloseHandle(handle)
+34: class Driver:
+35:     def __init__(self,approval,resume):
+36:         self.approval=Path(approval).resolve();self.a,self.plan=gate(self.approval)
+37:         self.state=C/'n_resume_records_cl579a'
+38:         if not resume and self.state.exists():raise StopResume('use --resume for existing disk state')
+39:         self.state.mkdir(exist_ok=True);self.j=Journal(self.state/'stages');self.rec=unique(self.state,'invocation')
+40:         self.root=Path(self.plan['local_roots']['N']);self.task=self.root/'task';self.remote=self.plan['remote_root'];self.remote_state=None
+41:         self.ssh=[self.plan['desktop_ssh'],'-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=30',self.plan['target']]
+42:         self.info=self.j.get('prepared_info');self.CT=None
+43:     def cmd(self,path,args=()):
+44:         return self.ssh+[shlex.join(['nice','-n','19','ionice','-c2','-n7','env','OMP_NUM_THREADS=1','OPENBLAS_NUM_THREADS=1','MKL_NUM_THREADS=1','CL286_P14_BUNDLE='+self.remote,'CL286_P14_APPROVAL_SHA='+sha(self.approval),self.plan['server_python'],'-B',path]+list(args))]
+45:     def stdin(self,source,args=()):return [sys.executable,'-B',str(C/'p14_stdin_ssh.py'),str(C/source)]+self.cmd('-',args)
+46:     def control(self,comparison=False):
+47:         path=self.remote+('/comparison' if comparison else '')+'/p14_prepare_control.py'
+48:         return lambda op:self.cmd(path,[op,'N']+(['N'] if op=='launch' else []))
+49:     def remote_snapshot(self):
+50:         return query(self.stdin('p14_inventory_remote.py'),self.rec,'inventory','P14_INVENTORY ')
+51:     def local_state(self):return {name:self.j.has(name) for name in ('upload_intent','prepare_intent','local_ready','first_intent','continue_intent','raw_before','validated','negative1_intent','negative1','negative2_intent','negative2','compare_intent')}
+52:     def context(self):
+53:         if self.CT is None:
+54:             sys.path.insert(0,str(self.task/'amendment04'));import cl286_controller as CT
+55:             assert Path(CT.__file__).resolve()==(self.task/'amendment04/cl286_controller.py').resolve();self.CT=CT
+56:         return self.CT
+57:     def remember(self,event,value):
+58:         if self.j.has(event):
+59:             if self.j.get(event)!=value:raise StopResume('stage value conflicts: '+event)
+60:             return value
+61:         return self.j.put(event,value)
+62:     def recover_through47(self):
+63:         CT=self.context();log=self.root/'cl149_seed2_usability_gate/DEV_TRUTH_ACCESS_LOG.md'
+64:         CT.inspect_journal(log,recover=True)  # production recovery only, never reimplemented
+65:         raw=log.read_bytes();starts=list(re.finditer(r'\n##[ \t]*第[ \t]*([0-9]+)[ \t]*条'.encode('utf-8'),raw))
+66:         following=[m.start() for m in starts if int(m[1])==48]
+67:         if len(following)>1:raise StopResume('ambiguous entry 48')
+68:         end=following[0] if following else len(raw);prefix=raw[:end];tail=raw[end:]
+69:         assert CT.last_number(prefix)==47
+70:         timeout=self.j.get('timeout');receipt=timeout['receipts'][0]['receipt']['payload'];ack=CT.existing_receipt(prefix,receipt)
+71:         assert ack['number']==47 and ack['before_sha256']==self.a['formal_log_sha256'] and ack['after_sha256']==hashlib.sha256(prefix).hexdigest()
+72:         data=dict(entry48_offset=following[0] if following else None,prefix_sha256=hashlib.sha256(prefix).hexdigest(),tail_sha256=hashlib.sha256(tail).hexdigest(),prefix_bytes=len(prefix),journal_sha256=hashlib.sha256(raw).hexdigest())
+73:         print('P14_THROUGH47 '+json.dumps(data),flush=True)
+74:         old=self.j.get('through47')
+75:         if old:
+76:             assert sha(old['path'])==data['prefix_sha256'];return Path(old['path'])
+77:         dest=self.rec/('through47_'+uuid.uuid4().hex+'.bin')
+78:         with dest.open('xb') as f:f.write(prefix);f.flush();os.fsync(f.fileno())
+79:         self.j.put('through47',dict(data,path=str(dest)));return dest
+80:     def materialize(self,info):
+81:         raw=base64.b64decode(info['archive_base64'],validate=True);assert hashlib.sha256(raw).hexdigest()==info['archive_sha256']
+82:         if self.root.exists():
+83:             # Directory publication happens only after every initial file is fsynced.
+84:             assert load(self.root/'PREPARED.json')==info
+85:             for name,h in info['members'].items():
+86:                 if name!='REPORT_CL286.md':assert sha(self.task/name)==h
+87:             return
+88:         staging=self.root.with_name(self.root.name+'_stage_'+uuid.uuid4().hex);staging.mkdir();task=staging/'task';task.mkdir()
+89:         write_new(self.rec/('materialize_'+uuid.uuid4().hex+'.json'),dict(staging=str(staging),destination=str(self.root),policy='preserve abandoned staging; never reuse partial files'))
+90:         with tarfile.open(fileobj=io.BytesIO(raw),mode='r:') as tar:
+91:             assert {m.name for m in tar.getmembers()}==set(info['members'])
+92:             for m in tar.getmembers():
+93:                 dest=task/m.name;assert m.isfile() and dest.resolve().is_relative_to(task.resolve());body=tar.extractfile(m).read();assert hashlib.sha256(body).hexdigest()==info['members'][m.name]
+94:                 dest.parent.mkdir(parents=True,exist_ok=True)
+95:                 with dest.open('xb') as f:f.write(body);f.flush();os.fsync(f.fileno())
+96:         formal=Path(self.plan['formal_log']);assert sha(formal)==self.a['formal_log_sha256'];log=staging/'cl149_seed2_usability_gate/DEV_TRUTH_ACCESS_LOG.md';log.parent.mkdir()
+97:         with log.open('xb') as f:f.write(formal.read_bytes());f.flush();os.fsync(f.fileno())
+98:         write_new(staging/'PREPARED.json',info)
+99:         import ctypes
+100:         move=ctypes.WinDLL('kernel32',use_last_error=True).MoveFileExW;move.argtypes=[ctypes.c_wchar_p,ctypes.c_wchar_p,ctypes.c_uint32]
+101:         assert staging.resolve().parent==self.root.resolve().parent==B.resolve()
+102:         if not move(str(staging),str(self.root),8):raise ctypes.WinError(ctypes.get_last_error())  # WRITE_THROUGH, no replace
+103:     def controller(self,action,hold):
+104:         CT=self.context();original=CT.ShortConnections.call;ack=CT.acknowledge_snapshot
+105:         calls=[];self.controller_calls=calls;info=self.info
+106:         def call(conn,argv,label):
+107:             argv=list(argv)
+108:             if label in ('launch','poll','reconcile','ack'):
+109:                 parts=shlex.split(argv[-1]);assert parts[2]==conn.package+'/cl286_truth.py';parts[2]=info['root']+'/p14_entry.py'
+110:                 argv[-1]=shlex.join(['nice','-n','19','ionice','-c2','-n7','env','OMP_NUM_THREADS=1','OPENBLAS_NUM_THREADS=1','MKL_NUM_THREADS=1','CL286_P14_BUNDLE='+self.remote,'CL286_P14_APPROVAL_SHA='+sha(self.approval)]+parts)
+111:             calls.append(dict(label=label,argv=argv,at=time.time()));return original(conn,argv,label)
+112:         def observed(snapshot,*args,**kwargs):
+113:             write_new(self.rec/('snapshot_'+uuid.uuid4().hex+'.json'),snapshot)
+114:             value=copy.deepcopy(snapshot)
+115:             if hold:value['receipts']=[r for r in value['receipts'] if r['receipt']['sequence']<5]
+116:             return ack(value,*args,**kwargs)
+117:         CT.ShortConnections.call=call;CT.acknowledge_snapshot=observed
+118:         args=['--freeze-sha',info['freeze_sha256'],'--bindings-sha',info['bindings_sha256'],'--remote-bindings',info['bindings_path']]
+119:         if action!='launch':args+=['--'+action,'truth_run_01']
+120:         try:rc=CT.main(args)
+121:         finally:
+122:             CT.ShortConnections.call=original;CT.acknowledge_snapshot=ack;write_new(self.rec/('controller_calls_'+uuid.uuid4().hex+'.json'),calls)
+123:         if rc!=(1 if hold else 0):raise StopResume('controller rc differs: '+str(rc))
+124:         remote=self.remote_snapshot()
+125:         expected=(1,'ack_timeout') if action=='launch' or hold else (2,'completed')
+126:         observed=(remote.get('generation'),remote.get('terminal'))
+127:         write_new(self.rec/('controller_post_'+uuid.uuid4().hex+'.json'),dict(action=action,hold=hold,expected=expected,observed=observed))
+128:         if observed!=expected:raise StopResume('controller post-state differs: '+str(observed)+' expected '+str(expected))
+129:         return rc
+130:     def rpc_snapshot(self):
+131:         CT=self.context();cfg=load(self.task/'amendment04/config.json');info=self.info
+132:         conn=CT.ShortConnections(CT.desktop_environment(cfg),cfg['launch']['python'],info['root']+'/amendment04',(info['root']+'/CODE_FREEZE_CL286_AMENDMENT_04.md',info['freeze_sha256'],info['bindings_path'],info['bindings_sha256']),unique(self.rec,'read_connection'),cfg['transport'])
+133:         # Build the production poll request and route it through the same external entry.
+134:         identity=dict(run_id='truth_run_01',freeze_sha256=info['freeze_sha256'],bindings_sha256=info['bindings_sha256'],mode='truth')
+135:         args=[]
+136:         for k,v in zip(('freeze','freeze-sha','bindings','bindings-sha'),conn.auth):args+=['--'+k,v]
+137:         args+=['--transport-op','poll','--request-json',base64.b64encode(json.dumps(identity).encode()).decode()]
+138:         return query(self.cmd(info['root']+'/p14_entry.py',args),self.rec,'truth_poll','CL286_RPC ')
+139:     def timeout_snapshot(self):
+140:         if self.j.has('timeout'):return self.j.get('timeout')
+141:         snap=self.rpc_snapshot();assert snap['launch']['generation']==1 and snap['terminal']['status']=='ack_timeout'
+142:         assert [r['receipt']['role'] for r in snap['receipts']]==['A1','A2','A3','B1','C1'] and snap['receipts'][-1]['ack'] is None
+143:         return self.j.put('timeout',snap)
+144:     def raw_capture(self,label):
+145:         return query(self.cmd(self.info['root']+'/p14_capture.py'),self.rec,label,'P14_RAW_IDENTITY ')
+146:     def selected_session(self):
+147:         base=self.task/'truth_run_01';folders=[base]+sorted((base/'controller_sessions').glob('*'));valid=[];pubs=[]
+148:         for p in folders:
+149:             publication=p/'publication.json'
+150:             if publication.exists():pubs.append(p)
+151:             paths=[p/'controller_session.json',p/'remote_final_status.json']
+152:             if not all(q.exists() for q in paths):continue
+153:             try:session,final=[load(q) for q in paths]
+154:             except (ValueError,UnicodeError) as exc:
+155:                 write_new(self.rec/('incomplete_session_'+uuid.uuid4().hex+'.json'),dict(paths=[str(q) for q in paths],error=str(exc),policy='preserved; fresh controller session required'));continue
+156:             if session['action'] not in ('launch','attach','continue'):raise StopResume('unknown controller action')
+157:             if final.get('launch',{}).get('generation')==2 and final.get('terminal',{}).get('status')=='completed' and len(final.get('receipts',[]))==15 and final['receipts'][4]['ack'] is not None:valid.append((p,session,final))
+158:         if not pubs:return None
+159:         if len(pubs)!=1:raise StopResume('publication must exist in exactly one session')
+160:         matches=[r for r in valid if r[0]==pubs[0]]
+161:         if len(matches)!=1:raise StopResume('publication is not in C1-acknowledged completed generation 2 session')
+162:         p,session,final=matches[0];publication=load(p/'publication.json')
+163:         assert publication['appended'] in (True,False) and publication['sha256']==sha(p/'REPORT_CL286.md')
+164:         marker=('\n<!-- CL286 amendment04 report '+publication['sha256']+' -->\n').encode();section=marker+(p/'REPORT_CL286.md').read_bytes()+b'\n<!-- /CL286 amendment04 report -->\n'
+165:         taskbody=(self.task/'REPORT_CL286.md').read_bytes();assert taskbody.count(b'<!-- CL286 amendment04 report ')==1 and taskbody.count(section)==1
+166:         return p,session,final
+167:     def validate(self):
+168:         CT=self.context();selected=self.selected_session()
+169:         if selected is None:
+170:             self.controller('attach',False);selected=self.selected_session()
+171:         if selected is None:raise StopResume('completed session has no publication')
+172:         p,session,final=selected;initial=self.j.get('timeout');assert initial
+173:         assert final['run_id']==initial['run_id']=='truth_run_01' and final['launch']['generation']==2
+174:         assert [r['receipt']['payload'] for r in final['receipts'][:5]]==[r['receipt']['payload'] for r in initial['receipts']]
+175:         assert final['terminal']['status']=='completed' and len(final['receipts'])==15
+176:         log=self.root/'cl149_seed2_usability_gate/DEV_TRUTH_ACCESS_LOG.md';CT.inspect_journal(log,recover=True)
+177:         assert CT.last_number(log.read_bytes())==61 and [r['ack']['acknowledgement']['number'] for r in final['receipts']]==list(range(47,62))
+178:         after=self.raw_capture('raw_after');assert after==self.j.get('raw_before')
+179:         self.remember('raw_after',after);self.recover_through47()
+180:         self.j.put('validated',dict(session=str(p),action=session['action'],final=final,publication=load(p/'publication.json')))
+181:     def negative(self,number):
+182:         CT=self.context();cfg=load(self.task/'amendment04/config.json');info=self.info;final=self.j.get('validated')['final'];name='negative'+str(number)
+183:         folder=self.root/name;folder.mkdir();log=folder/'log.md';identity={k:final[k] for k in ('run_id','freeze_sha256','bindings_sha256','mode')};one=copy.deepcopy(final);one['receipts']=one['receipts'][:1]
+184:         conn=CT.ShortConnections(CT.desktop_environment(cfg),cfg['launch']['python'],info['root']+'/amendment04',(info['root']+'/CODE_FREEZE_CL286_AMENDMENT_04.md',info['freeze_sha256'],info['bindings_path'],info['bindings_sha256']),folder/'connections',cfg['transport'])
+185:         # An unexpected RPC is itself a failed negative; never send it to the server.
+186:         rpc_calls=[]
+187:         def forbidden(*args,**kwargs):rpc_calls.append(args);raise AssertionError('negative unexpectedly attempted acknowledgement RPC')
+188:         conn.rpc=forbidden;before=self.a['formal_log_sha256'];desktop=Path(self.j.get('validated')['session'])/'desktop.json'
+189:         if number==1:
+190:             with log.open('xb') as f:f.write(Path(self.j.get('through47')['path']).read_bytes()+b'\nP14 foreign bytes\n');f.flush();os.fsync(f.fileno())
+191:             caught=None
+192:             try:CT.acknowledge_snapshot(one,conn,identity,log,before,desktop,folder)
+193:             except ValueError as exc:caught=str(exc)
+194:             assert caught=='same receipt key has different authoritative content' and not rpc_calls
+195:             result=dict(foreign_error=caught,ack_rpcs=0)
+196:         else:
+197:             formal=Path(self.plan['formal_log']);assert sha(formal)==before;body=formal.read_bytes()
+198:             with log.open('xb') as f:f.write(body);f.flush();os.fsync(f.fileno())
+199:             ready=folder/'locked.json';one['receipts'][0]['ack']=None
+200:             with (folder/'lock.stdout.txt').open('xb') as out,(folder/'lock.stderr.txt').open('xb') as err:
+201:                 child=subprocess.Popen([sys.executable,'-B',str(C/'p14_lock_holder.py'),str(self.root),str(log),str(ready)],stdout=out,stderr=err,creationflags=subprocess.CREATE_NO_WINDOW)
+202:                 deadline=time.monotonic()+15
+203:                 while not ready.exists() and child.poll() is None and time.monotonic()<deadline:time.sleep(.05)
+204:                 assert ready.exists();caught=None;start=time.monotonic()
+205:                 try:CT.acknowledge_snapshot(one,conn,identity,log,before,desktop,folder)
+206:                 except OSError as exc:caught=dict(winerror=exc.winerror,message=str(exc))
+207:                 elapsed=time.monotonic()-start;rc=child.wait(timeout=10)
+208:             assert caught and caught['winerror']==32 and not rpc_calls and rc==0 and log.read_bytes()==body
+209:             result=dict(lock_error=caught,wait_seconds=elapsed,holder_seconds=4,ack_rpcs=0)
+210:         self.j.put(name,result)
+211:     def perform(self,action):
+212:         gate(self.approval,starting=action in ('upload','prepare_launch','first_launch'))
+213:         if action=='upload':
+214:             self.j.put('upload_intent',{});launch_once(self.stdin('p14_upload_n.py',[base64.b64encode(self.approval.read_bytes()).decode()]),self.rec)
+215:         elif action=='prepare_launch':self.j.put('prepare_intent',{});launch_once(self.control()('launch'),self.rec)
+216:         elif action in ('prepare_poll','compare_poll'):
+217:             state=query(self.control(action=='compare_poll')('poll'),self.rec,action)
+218:             if state['state']=='failed':raise StopResume(str(state))
+219:             time.sleep(30)
+220:         elif action=='prepare_fetch_local_case':
+221:             infos,where=collect(self.control(),self.rec);assert len(infos)==1 and infos[0]['case']=='N';self.info=self.remember('prepared_info',infos[0]);self.materialize(self.info);self.j.put('local_ready',dict(root=str(self.root)))
+222:         elif action=='first_launch':self.j.put('first_intent',{});self.controller('launch',True)
+223:         elif action in ('attach_first_pending','attach_hold_c1'):self.controller('attach',True)
+224:         elif action=='capture_before':
+225:             self.timeout_snapshot();before=self.raw_capture('raw_before')
+226:             # Read again after capture: generation 2 must still be absent before commit.
+227:             assert self.remote_snapshot()['generation']==1;self.j.put('raw_before',before)
+228:         elif action=='continue_once':self.timeout_snapshot();self.j.put('continue_intent',{});self.controller('continue',False)
+229:         elif action=='attach_continue_pending':
+230:             # Do not attach with normal acknowledgements to an unresolved gen-1 launch.
+231:             for unused in range(10):
+232:                 if self.remote_snapshot()['generation']==2:return
+233:                 time.sleep(30)
+234:             raise StopResume('continue intent exists but generation 2 is unconfirmed; no resend')
+235:         elif action=='attach_second':self.controller('attach',False)
+236:         elif action=='validate_completed':self.validate()
+237:         elif action in ('negative1','negative2'):self.j.put(action+'_intent',{});self.negative(int(action[-1]))
+238:         elif action=='compare_launch':self.j.put('compare_intent',{});launch_once(self.control(True)('launch'),self.rec)
+239:         elif action=='compare_fetch_finalize':
+240:             infos,where=collect(self.control(True),self.rec);assert len(infos)==1 and infos[0]['passed'] is True
+241:             formal=Path(self.plan['formal_log']);assert sha(formal)==self.a['formal_log_sha256']
+242:             result=dict(passed=True,case='N',result=infos[0],formal_unchanged=True,comparison_evidence=str(where),session=self.j.get('validated')['session'])
+243:             self.j.put('completed',result);write_new(self.rec/'NATIVE_RESULT.json',result)
+244:         else:raise StopResume('unknown next action')
+245:     def run(self):
+246:         run_retry(self.ssh+['nvidia-smi'],'00_nvidia_smi',self.rec,60,10)
+247:         for unused in range(100000):
+248:             gate(self.approval)
+249:             if self.j.has('completed'):
+250:                 # If power failed after stage fsync, publish a new result, never overwrite.
+251:                 if not (self.rec/'NATIVE_RESULT.json').exists():write_new(self.rec/'NATIVE_RESULT.json',self.j.get('completed'))
+252:                 return
+253:             remote=self.remote_snapshot();self.remote_state=remote;local=self.local_state()
+254:             write_new(self.rec/('decision_'+uuid.uuid4().hex+'.json'),dict(remote=remote,local=local))
+255:             execute_step(remote,local,self)
+256:         raise StopResume('bounded stage loop exhausted; remote left untouched')
+257: def main():
+258:     p=argparse.ArgumentParser();p.add_argument('--approval',required=True);p.add_argument('--resume',action='store_true');a=p.parse_args()
+259:     with desktop_owner():
+260:         driver=Driver(a.approval,a.resume)
+261:         try:driver.run()
+262:         except BaseException as exc:write_new(driver.rec/('STOP_'+uuid.uuid4().hex+'.json'),dict(error=repr(exc),remote_untouched=True));raise
+263: if __name__=='__main__':main()

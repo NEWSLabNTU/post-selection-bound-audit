@@ -1,0 +1,9 @@
+nvidia-smi
+set -eu
+python3 - <<'PY'
+import pathlib,base64
+p=pathlib.Path('/mnt/evo/thsxw/womd_train/cl211_logs/code/continue_stage1.sh')
+with p.open('xb') as f:f.write(base64.b64decode('bnZpZGlhLXNtaQpzZXQgLWV1Ckw9L21udC9ldm8vdGhzeHcvd29tZF90cmFpbi9jbDIxMV9sb2dzCndoaWxlIHRlc3QgISAtZiAiJEwvcmVwaWxvdF9hL3BpcGVsaW5lX2V4aXQuanNvbiI7IGRvIHNsZWVwIDMwOyBkb25lCnB5dGhvbjMgLWMgJ2ltcG9ydCBqc29uOyBhc3NlcnQganNvbi5sb2FkKG9wZW4oIi9tbnQvZXZvL3Roc3h3L3dvbWRfdHJhaW4vY2wyMTFfbG9ncy9yZXBpbG90X2EvcGlwZWxpbmVfZXhpdC5qc29uIikpWyJleGl0X2NvZGUiXT09MCcKZXhwb3J0IENMMjExX1JVTj1yZXBpbG90X2IKYmFzaCAiJEwvY29kZS9ydW5fcmVwaWxvdC5zaCIKZXhwb3J0IE9NUF9OVU1fVEhSRUFEUz0xIE1LTF9OVU1fVEhSRUFEUz0xIE9QRU5CTEFTX05VTV9USFJFQURTPTEgUFlUSE9OSEFTSFNFRUQ9MAovbW50L2V2by90aHN4dy91bml0cmFqX2F2Ml92MS9lbnYvbWluaWZvcmdlMy9lbnZzL3VuaXRyYWpfY3UxMjgvYmluL3B5dGhvbiAtQiAiJEwvY29kZS9jb21wYXJlX3JlcGlsb3QucHkiCg=='))
+PY
+nohup setsid nice -n 19 bash /mnt/evo/thsxw/womd_train/cl211_logs/code/continue_stage1.sh > /mnt/evo/thsxw/womd_train/cl211_logs/stage1_console.log 2>&1 < /dev/null &
+printf 'PID %s\n' "$!"

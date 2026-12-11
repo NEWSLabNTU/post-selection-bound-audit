@@ -1,0 +1,22 @@
+nvidia-smi -L >/dev/null
+base64 -d > /home/thsxw/wf_train/tools/timing.py <<'B64EOF'
+IiIiQ0w0NzE6IHBlci1zdGVwIG1lYW5zIGZyb20gdGhlIGVudHJ5J3MgdGltaW5nX3JhbmswLmpz
+b25sIChiZWZvcmVfYmF0Y2hfcyA9IHRpbWUgc2luY2UgdGhlIHByZXZpb3VzIGJhdGNoIGVuZGVk
+LCBiYXRjaF9zID0gdGhlIHN0ZXApLCBmaXJzdCAyMCBkcm9wcGVkLiIiIgppbXBvcnQgZ2xvYiwg
+anNvbiwgc3RhdGlzdGljcyBhcyBzdCwgc3lzCmZvciByb290IGluIHN5cy5hcmd2WzE6XToKICAg
+IGYgPSBnbG9iLmdsb2Iocm9vdCArICcvcnVucy8qL3RpbWluZ19yYW5rMC5qc29ubCcpWzBdCiAg
+ICByb3dzID0gW2pzb24ubG9hZHMobCkgZm9yIGwgaW4gb3BlbihmKV0KICAgIHQgPSByb3dzWzIw
+Ol0KICAgIGl0ID0gW3JbJ2JlZm9yZV9iYXRjaF9zJ10gKyByWydiYXRjaF9zJ10gZm9yIHIgaW4g
+dF0KICAgIHByaW50KCdUSU1JTkcgJyArIGpzb24uZHVtcHMoeydyb290Jzogcm9vdCwgJ3N0ZXBz
+JzogbGVuKHJvd3MpLCAnbWVhbl9pdGVyX3NfYWZ0ZXIyMCc6IHN0Lm1lYW4oaXQpLCAnbWVkaWFu
+X2l0ZXJfc19hZnRlcjIwJzogc3QubWVkaWFuKGl0KSwKICAgICAgICAgICdtZWFuX2JlZm9yZV9i
+YXRjaF9zJzogc3QubWVhbihyWydiZWZvcmVfYmF0Y2hfcyddIGZvciByIGluIHQpLCAnbWVhbl9i
+YXRjaF9zJzogc3QubWVhbihyWydiYXRjaF9zJ10gZm9yIHIgaW4gdCksCiAgICAgICAgICAnd2Fp
+dHNfb3Zlcl8wcDUnOiBzdW0oMSBmb3IgciBpbiB0IGlmIHJbJ2JlZm9yZV9iYXRjaF9zJ10gPiAw
+LjUpLCAnd2FpdHNfb3Zlcl8wcDVfc3VtX3MnOiBzdW0oclsnYmVmb3JlX2JhdGNoX3MnXSBmb3Ig
+ciBpbiB0IGlmIHJbJ2JlZm9yZV9iYXRjaF9zJ10gPiAwLjUpfSkpCg==
+B64EOF
+for k in $(seq 1 50); do grep -q "=== gate2_s1_pin end" /home/thsxw/wf_train/logs/run_gate2.log && break; sleep 10; done
+grep -a -E "^===|entry rc|GATE" /home/thsxw/wf_train/logs/run_gate2.log | cut -c1-1200
+/home/thsxw/cl464/venv310/bin/python -B /home/thsxw/wf_train/tools/timing.py /tmp3/thsxw_wf/gates/gate1_s1_nopin /tmp3/thsxw_wf/gates/gate2_s1_pin
+uptime

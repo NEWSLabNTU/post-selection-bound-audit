@@ -1,0 +1,7 @@
+# Complete CPU scan after the transport deadline
+
+The original 241 wrapper records `rc=timeout` from 15:58:49 to 16:58:49 (its own timestamp). Its retained stdout contains 32 full shard progress rows, no reported CL211-only identity and no stderr. The read-only completion probe subsequently confirms original PID 2799073 absent and both final output files absent. The one-hour SSH envelope was an executor estimate, insufficient for the complete identity scan. It is not a scientific segment boundary or a dataset-size limit.
+
+The 243 wrapper likewise records `rc=timeout`, with five completed batch progress rows and an exact staged spec digest. Its original PID was still present at the first completion probe, so no duplicate is launched while it runs. The recovery launcher requires that PID absent and the original output directory absent before any replacement scan.
+
+For each host, permit one full retry of this diagnosed transport failure under CL829 section 5 and discipline E. Keep the exact bound WOMD script bytes, both identity fields, all 100 WOMD shards / 20 nuPlan batches, all population expectations, all mapping checks, CPU priority and frozen ordering policy. Use a six-hour communication envelope and new task-owned control logs. The source's complete stdout, stderr and exit receipt are saved on the server before being returned over SSH. No scientific threshold, sample set, comparison or planned GPU segment changes. Preserve the original requests, partial stdout, stderr, metadata and read-only diagnostics.

@@ -1,0 +1,43 @@
+# nuPlan 留出录制第二轮登记 v1.1 版本页（候选 r2，未冻结）
+
+级别 3 - 本页冻结之后是 7b 引用的版本凭据；写错的代价是 7b 绑定的组成文件或修订项有误。本件自身不冻结任何文本：冻结要等负责人的冻结裁定。
+Action: none
+写于 2026-12-05 00:12（UTC+08:00），统筹会话「科研（2）」。底稿是审查会话「模态翻转做强」的版本页草稿 [C01]，按负责人 12-05 00:00 的答复改了第 2、4 节；r2 改为绑定补充文本的候选稿 r5。[N01]
+
+## 1 组成
+
+留出登记 v1.1 由两个文件组成，v1.0 原件保留、不改一字：[N02]
+
+1. 留出登记 v1.0 冻结件 [C02]。
+2. 位移份额补充文本的冻结版。它的内容取自冻结候选稿 r5 [C03]；冻结版的文件名与完整摘要在冻结时填入本页的冻结说明。[N02]
+
+## 2 修订日志（v1.0 → v1.1）
+
+v1.1 相对 v1.0 的全部变动都是新增，列在下面四类里；v1.0 的臂、终点、读法、已登记的带及其目录、随机流、显示与缺带规则都不变。[N02]
+
+1. 新增描述量（标“看过 dev 收益之后设计的次要描述”）：两种位移 D′ 与 D″；两个大位移组及其权重份额与位移份额；超比例量 V′、V″ 与 V；选择出手的窗对 S − N6 的贡献 C_x；各组与出手集合每毫米位移的收益；两条约束的违反数；出手集合上的四格附表；安慰剂假组的带外比例。定义见补充文本第 2、4、5、6 节。[N02]
+2. 带的点名范围新增三项：V′、V″ 与 C_x，各给两条名义 98.75% 带，另作一次批调用，不进入 v1.0 的十二项目录。V 与其余新增量只报点值。见补充文本第 3 节。[N02]
+3. 接入标签之前的封存项新增：S 所选动作的账本行号，S 与 N6 的出手标志，逐窗的 D′ 与 D″，两个分点，两个组的成员，四个份额，四格两个指标的逐窗取值，安慰剂的随机种子与假组成员，标签之前三项核对的结果；以及这些封存件与窗口键、账本摘要、录制－车日－城市映射的绑定。见补充文本第 2 节封存段与第 6 节。[N02]
+4. 新增七项核对（标签之前三项，标签之后四项）及其在 7b 之前跑通的要求。见补充文本第 6 节。[N02]
+
+英文句子没有在 v1.1 里固定；登记固定的是中文含义、判读规则与门槛。[N02]
+
+## 3 7b 怎么引用
+
+本页与补充文本冻结、打时间戳之后，7b 引用本页的完整摘要，并核对第 1 节两个组成文件的完整摘要。冻结件第 11.14 节凭据清单第 1 项所说的“登记冻结版本、摘要与修订日志” [C04]，对 v1.1 即指本页。[N02]
+
+## 4 复审与裁定
+
+补充文本经跨家族终审一轮，结论为修订后可冻结 [C05]；终审意见的处置与 r3 的确认见统筹的两份记录 [C06][C07]。负责人 12-05 00:00 的答复：第二种位移在代价不大的前提下登记；论文英文句子先不定；同意以 v1.1 的形式冻结。[N01]
+
+```claims
+C01 | sha | T5\cl917_heldout_supplement_displacement_r3\HELDOUT_ROUND2_REGISTRATION_v1_1_VERSION_PAGE_DRAFT.md | d78498ce57af8d3a946611992c2c11079f77343e8c0d15f79509744ca8a44127
+C02 | sha | T5\cl413_rulings_1635_freeze_heldout\HELDOUT_ROUND2_REGISTRATION_v1_0_FROZEN.md | 739332491b7586da4264cdf5fd6f9c10e7c02ea8f970c4970641c2283de76d87
+C03 | sha | T5\cl920_keyan2_heldout_supplement_candidate_r5\CANDIDATE_CL920_HELDOUT_SUPPLEMENT_DISPLACEMENT_r5.md | 5f279456e6ca423921acaa8a6c88f60f9c087693b5a25c9fa1838dfa53732d1a
+C04 | line | T5\cl413_rulings_1635_freeze_heldout\HELDOUT_ROUND2_REGISTRATION_v1_0_FROZEN.md | 288 | contains "登记冻结版本、摘要与修订日志"
+C05 | sha | T5\cl915_autobot_independent_review\REVIEW_CL915_HELDOUT_SUPPLEMENT.md | f5b943374eab4c4015a72882f0deedfce89892e93571aa090e4ba64d02586721
+C06 | sha | T5\cl916_keyan2_gate_review_heldout_supplement\GATE_CL916_REVIEW_HELDOUT_SUPPLEMENT.md | 4d1393c95b2010f73641e2c812ee9f31b72d1a06716f1360dfa2c02590b82fa9
+C07 | sha | T5\cl918_keyan2_confirm_heldout_supplement_r3\CONFIRM_CL918_HELDOUT_SUPPLEMENT_r3.md | 0c1bbc5b29981d88d0b9b05d98dc76c79907c8cf7ea24d9ff23b5ec7f181ffe9
+N01 | nocode | 本页的状态、底稿、复审与裁定的出处；不是对代码行为的断言
+N02 | nocode | v1.1 的组成、修订日志与 7b 的引用方式；候选，未冻结
+```

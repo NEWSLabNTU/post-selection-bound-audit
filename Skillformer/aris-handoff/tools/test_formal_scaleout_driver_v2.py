@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+import formal_extraction_ledger_v2 as ledger_v2
+import formal_scaleout_driver_v2 as target
+
+
+HEADER = ("role", "recording_id", "vehicle_day", "city", "pool", "archive",
+          "db_shards", "frames", "grid_points", "valid_anchors_provisional",
+          "metadata_verified")
+P1 = "2021.09.01.01.01.01_veh-01"
+P2 = "2021.09.02.02.02.02_veh-02"
+P3 = "2021.09.03.03.03.03_veh-03"
+NOW = datetime(2026, 10, 31, 4, 0, 0, tzinfo=timezone.utc)
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def put(path, value, *, indented=False):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = ((json.dumps(value, sort_keys=True, indent=2) + "\n").encode("utf-8")
+           if indented else target.canonical(value))
+    path.write_bytes(raw)
+    return {"path": str(path.resolve()), "sha256": sha(path)}
+
+
+class FakeClock:
+    def __init__(self, start=NOW):
+        self.value = start
+        self.sleeps = []
+
+    def now(self):
+        return self.value
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.value += timedelta(seconds=seconds)
+
+
+def gate_samples():
+    return [
+        {"at_utc": NOW.isoformat(), "load1": 1.0,
+         "mem_available_kib": 16 * 1024 * 1024,
+         "io_some_avg60": 0.5, "io_full_avg60": 0.25,
+         "hard_pass": True, "conservative_pass": True},
+        {"at_utc": (NOW + timedelta(seconds=30)).isoformat(), "load1": 1.0,
+         "mem_available_kib": 16 * 1024 * 1024,
+         "io_some_avg60": 0.5, "io_full_avg60": 0.25,
+         "hard_pass": True, "conservative_pass": True},
+    ]
+
+
+class Context:
+    def __init__(self, root, parents=(P1, P2), role="D0", policy_open=True,
+                 deadline_seconds=7200, mainline_seconds=10800, ledger_parents=None):
+        self.root = Path(root)
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.parents_path = self.work / "controls" / "parents.csv"
+        self.parents_path.parent.mkdir()
+        rows = [
+            ("D0", P1, "2021.09.01_veh-01", "boston", "d0", "train_boston", 1, 1000, 100, 90, "True"),
+            ("D0", P2, "2021.09.02_veh-02", "boston", "d0", "train_boston", 2, 2000, 200, 180, "True"),
+            ("V0", P3, "2021.09.03_veh-03", "las_vegas", "v0", "train_vegas_1", 1, 1500, 150, 130, "True"),
+        ]
+        text = ",".join(HEADER) + "\n" + "".join(",".join(map(str, row)) + "\n" for row in rows)
+        self.parents_path.write_bytes(text.encode("utf-8"))
+        self.parents_pin = {"path": str(self.parents_path.resolve()), "sha256": sha(self.parents_path)}
+        identities = {
+            P1: {"role": "D0", "archive": "train_boston", "city": "boston",
+                 "shard_count": 1, "total_size_bytes": 1000},
+            P2: {"role": "D0", "archive": "train_boston", "city": "boston",
+                 "shard_count": 2, "total_size_bytes": 2000},
+            P3: {"role": "V0", "archive": "train_vegas_1", "city": "las_vegas",
+                 "shard_count": 1, "total_size_bytes": 1500},
+        }
+        stat_parents = []
+        for parent, item in identities.items():
+            sizes = [item["total_size_bytes"]] if item["shard_count"] == 1 else [800, 1200]
+            files = [{"path": str(self.work / "db" / (parent + "_%d.db" % i)),
+                      "size_bytes": size, "mtime_ns": 10 + i, "ctime_ns": 20 + i,
+                      "device": 1, "inode": 100 + i, "hard_links": 1,
+                      "regular_file": True, "symlink": False}
+                     for i, size in enumerate(sizes)]
+            stat_parents.append({**item, "parent_log": parent, "db_files": files})
+        maps = [
+            {"path": str(self.work / "maps" / "us-ma-boston" / "9.12.1817" / "map.gpkg"),
+             "size_bytes": 3000, "mtime_ns": 30, "ctime_ns": 31, "device": 1,
+             "inode": 200, "hard_links": 1, "regular_file": True, "symlink": False,
+             "location": "us-ma-boston", "version": "9.12.1817",
+             "approved_sha256": "1" * 64, "sha256_recomputed_this_run": False},
+            {"path": str(self.work / "maps" / "us-nv-las-vegas-strip" / "9.15.1915" / "map.gpkg"),
+             "size_bytes": 4000, "mtime_ns": 40, "ctime_ns": 41, "device": 1,
+             "inode": 201, "hard_links": 1, "regular_file": True, "symlink": False,
+             "location": "us-nv-las-vegas-strip", "version": "9.15.1915",
+             "approved_sha256": "2" * 64, "sha256_recomputed_this_run": False},
+        ]
+        stat = {"schema": "skillformer_parent_shard_stat_report_v3",
+                "contract_id": target.CONTRACT, "parents_csv": self.parents_pin,
+                "parents": sorted(stat_parents, key=lambda row: row["parent_log"]),
+                "map_files": maps, "db_file_count": 4, "db_total_size_bytes": 4500,
+                "data_opened": False, "map_content_opened": False, "directory_listed": False,
+                "scope": "synthetic metadata-only", "request_sha256": "3" * 64,
+                "script_sha256": "4" * 64}
+        self.stat_pin = put(self.work / "evidence" / "stat.json", stat)
+        map_reports = {}
+        for city, location, version, size, parent in (
+                ("boston", "us-ma-boston", "9.12.1817", 3000, P1),
+                ("las_vegas", "us-nv-las-vegas-strip", "9.15.1915", 4000, P3)):
+            report = {"schema": "skillformer_server_parent_map_report_v4",
+                      "contract_id": target.CONTRACT, "role": "D0", "city": city,
+                      "parent_log": parent, "parents_csv": self.parents_pin,
+                      "aligned_by_precommitted_rule": True,
+                      "map": {"location": location, "version": version, "size_bytes": size}}
+            # Match verify_server_parent_map_v4.py's real writer.
+            map_reports[city] = put(self.work / "evidence" / (city + "_map.json"),
+                                    report, indented=True)
+        full_role = sorted([P1, P2] if role == "D0" else [P3])
+        ledger_set = sorted(ledger_parents if ledger_parents is not None else full_role)
+        ledger_dir = self.work / "ledgers" / role
+        ledger_dir.mkdir(parents=True)
+        ledger_plan = {"schema": "skillformer_extraction_ledger_plan_v2",
+                       "contract_id": target.CONTRACT, "role": role,
+                       "freeze_sha256": "e" * 64,
+                       "parents_sha256": self.parents_pin["sha256"],
+                       "parents": ledger_set, "created_at_utc": NOW.isoformat()}
+        ledger_plan_pin = put(ledger_dir / "ledger_plan.json", ledger_plan)
+        self.ledger_path = ledger_dir / "ledger_revision_000000.json"
+        ledger_v2.init(ledger_plan_pin["path"], ledger_plan_pin["sha256"],
+                       str(self.ledger_path.resolve()))
+        self.ledger_pin = {"path": str(self.ledger_path.resolve()), "sha256": sha(self.ledger_path)}
+        bin_dir = self.work / "bin"
+        bin_dir.mkdir()
+        self.ssh = bin_dir / "ssh"
+        self.ssh.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        os.chmod(self.ssh, 0o700)
+        jobs = []
+        for index, parent in enumerate(parents, 1):
+            jobs.append({
+                "parent_log": parent, "attempt_id": "attempt-%d" % index,
+                "request_sha256": ("a" if index == 1 else "b") * 64,
+                "policy_sha256": ("c" if index == 1 else "d") * 64,
+                "worker_argv": [str(self.ssh.resolve()), "synthetic-host", "/remote/python",
+                                "-E", "-s", "-B", "/remote/formal_scaleout_remote_worker_v1.py",
+                                "--parent-log", "{parent_log}", "--attempt-id", "{attempt_id}",
+                                "--max-records", "{max_records}", "--fsize-bytes", "{fsize_bytes}",
+                                "--output-cap-bytes", "{output_cap_bytes}",
+                                "--read-bytes-limit", "{read_bytes_limit}",
+                                "--rchar-limit", "{rchar_limit}",
+                                "--shard-bytes", "{shard_bytes}", "--map-bytes", "{map_bytes}"],
+            })
+        self.plan = {"schema": "skillformer_scaleout_batch_plan_v2",
+                     "contract_id": target.CONTRACT, "role": role,
+                     "work_root": str(self.work.resolve()), "parents_csv": self.parents_pin,
+                     "freeze_sha256": "e" * 64, "stat_report": self.stat_pin,
+                     "map_reports": map_reports, "role_ledger": self.ledger_pin,
+                     "jobs": jobs, "gates": target.GATE_VALUES,
+                     "start_deadline_utc": (NOW + timedelta(seconds=deadline_seconds)).isoformat(),
+                     "next_mainline_action_utc": (NOW + timedelta(seconds=mainline_seconds)).isoformat(),
+                     "disk_reserve_bytes": 8 * target.GIB, "created_at_utc": NOW.isoformat()}
+        self.plan_pin = put(self.work / "controls" / "plan.json", self.plan)
+        entry = {"batch_driver_execution_authorized": policy_open,
+                 "formal_extraction_authorized": policy_open,
+                 "real_data_read_authorized": policy_open,
+                 "server_write_authorized": policy_open,
+                 "execution_forbidden": not policy_open,
+                 "approved_plan_sha256": self.plan_pin["sha256"],
+                 "approved_driver_sha256": sha(target.__file__),
+                 "approved_ledger_v2_sha256": sha(ledger_v2.__file__),
+                 "approved_role": role, "B_access_authorized": False,
+                 "mini_read_authorized": False, "installation_authorized": False,
+                 "gpu_authorized": False, "loader_execution_authorized": False,
+                 "model_execution_authorized": False, "scientific_analysis_authorized": False,
+                 "automatic_retry_authorized": False, "automatic_cleanup_authorized": False}
+        self.policy_path = self.work / "controls" / "execution_policy.json"
+        self.policy_path.write_bytes(json.dumps({"batch": entry}, sort_keys=True, indent=2).encode() + b"\n")
+        self.policy_sha = sha(self.policy_path)
+        self.output = self.work / "runs" / "batch_attempt1"
+        self.output.parent.mkdir(parents=True)
+
+    def run(self, clock, worker):
+        return target.run_batch(
+            self.plan_pin["path"], self.plan_pin["sha256"], str(self.policy_path.resolve()),
+            self.policy_sha, "batch", str(self.output.resolve()), now_fn=clock.now,
+            sleep_fn=clock.sleep, worker_fn=worker)
+
+
+def success_worker(clock, calls, mutate=None, invalid_gates=False):
+    def run(argv, stdout_path, stderr_path, timeout):
+        parent = argv[argv.index("--parent-log") + 1]
+        attempt = argv[argv.index("--attempt-id") + 1]
+        calls.append(parent)
+        request_sha = "a" * 64 if attempt == "attempt-1" else "b" * 64
+        policy_sha = "c" * 64 if attempt == "attempt-1" else "d" * 64
+        receipt = {"schema": "skillformer_parent_engineering_receipt_v2",
+                   "status": "ENGINEERING_ACCEPTED", "role": "D0",
+                   "parent_log": parent, "attempt_id": attempt,
+                   "control_sha256": {"request": request_sha, "policy": policy_sha},
+                   "stderr_disposition": "EMPTY"}
+        receipt_raw = target.receipt_v2.canonical(receipt)
+        samples = gate_samples()
+        if invalid_gates:
+            samples[-1]["conservative_pass"] = False
+        result = {"schema": "skillformer_scaleout_worker_result_v2",
+                  "contract_id": target.CONTRACT, "role": "D0", "parent_log": parent,
+                  "attempt_id": attempt, "status": "ENGINEERING_ACCEPTED",
+                  "receipt_b64": base64.b64encode(receipt_raw).decode("ascii"),
+                  "receipt_sha256": hashlib.sha256(receipt_raw).hexdigest(),
+                  "server_gate_samples": samples,
+                  "stderr_validation": {"disposition": "EMPTY", "warning_repetitions": 0,
+                                        "whitelist_sha256": "f" * 64},
+                  "ssh_connections": 1, "retry_performed": False,
+                  "cleanup_performed": False}
+        Path(stdout_path).write_bytes(target.canonical(result))
+        Path(stderr_path).write_bytes(b"")
+        clock.sleep(1)
+        if mutate is not None:
+            mutate(len(calls))
+        return 0, False, None
+    return run
+
+
+class ScaleoutDriverV2Tests(unittest.TestCase):
+    def test_limit_formulas_remain_exact_and_output_cap_scales_per_parent(self):
+        small = target.derive_limits("D0", 100, 1000, 3000)
+        large = target.derive_limits("D0", 1000, 1000, 3000)
+        self.assertEqual(small["max_records"], 108)
+        self.assertEqual(small["read_bytes_limit"], 4000 + 2 * target.GIB)
+        self.assertEqual(small["rchar_limit"], 4 * 4000 + 512 * target.MIB)
+        self.assertGreater(large["output_cap_bytes"], small["output_cap_bytes"])
+
+    def test_map_fixture_uses_real_indented_writer_and_is_accepted_by_sha(self):
+        with tempfile.TemporaryDirectory() as root:
+            context = Context(root, parents=(P1,))
+            raw = Path(context.plan["map_reports"]["boston"]["path"]).read_bytes()
+            self.assertNotEqual(raw, target.canonical(json.loads(raw)))
+            result = context.run(FakeClock(), success_worker(FakeClock(), []))
+            self.assertEqual(result["status"], "COMPLETE_ALL_PLANNED_PARENTS_ENGINEERING_ACCEPTED")
+
+    def test_full_role_ledger_persists_across_subset_batch(self):
+        with tempfile.TemporaryDirectory() as root:
+            context = Context(root, parents=(P1,))
+            clock, calls = FakeClock(), []
+            result = context.run(clock, success_worker(clock, calls))
+            ledger = ledger_v2.validate_ledger_chain(result["final_ledger"]["path"],
+                                                     result["final_ledger"]["sha256"])
+            states = {row["parent_log"]: row["state"] for row in ledger["entries"]}
+            self.assertEqual(states, {P1: "ENGINEERING_ACCEPTED", P2: "NOT_STARTED"})
+            self.assertEqual(calls, [P1])
+
+    def test_subset_ledger_is_refused_before_output(self):
+        with tempfile.TemporaryDirectory() as root:
+            context = Context(root, parents=(P1,), ledger_parents=(P1,))
+            with self.assertRaisesRegex(target.Refused, "single complete frozen-role ledger"):
+                context.run(FakeClock(), lambda *args: (0, False, None))
+            self.assertFalse(context.output.exists())
+
+    def test_non_not_started_parent_is_refused_by_stale_plan(self):
+        with tempfile.TemporaryDirectory() as root:
+            context = Context(root, parents=(P1,))
+            clock = FakeClock()
+            first = context.run(clock, success_worker(clock, []))
+            context.plan["role_ledger"] = first["final_ledger"]
+            context.output = context.work / "runs" / "batch_attempt2"
+            context.plan_pin = put(context.work / "controls" / "plan2.json", context.plan)
+            policy = json.loads(context.policy_path.read_bytes())
+            policy["batch"]["approved_plan_sha256"] = context.plan_pin["sha256"]
+            context.policy_path.write_bytes(json.dumps(policy, sort_keys=True, indent=2).encode() + b"\n")
+            context.policy_sha = sha(context.policy_path)
+            with self.assertRaisesRegex(target.Refused, "not NOT_STARTED"):
+                context.run(clock, success_worker(clock, []))
+
+    def test_two_parents_are_sequential_and_cool_for_sixty_seconds(self):
+        with tempfile.TemporaryDirectory() as root:
+            context = Context(root)
+            clock, calls = FakeClock(), []
+            result = context.run(clock, success_worker(clock, calls))
+            self.assertEqual(result["status"], "COMPLETE_ALL_PLANNED_PARENTS_ENGINEERING_ACCEPTED")
+            self.assertEqual(calls, [P1, P2])
+            self.assertGreaterEqual(sum(clock.sleeps), 60)
+            self.assertEqual(result["events"][1]["local_cooldown_seconds"], 60)
+
+    def test_invalid_remote_gate_result_stops_batch(self):
+        with tempfile.TemporaryDirectory() as root:
+            context = Context(root, parents=(P1,))
+            clock = FakeClock()
+            result = context.run(clock, success_worker(clock, [], invalid_gates=True))
+            self.assertEqual(result["status"], "STOPPED_PARENT_FAILURE")
+            self.assertIn("conservative gate", result["reason"])
+
+    def test_nonempty_ssh_transport_stderr_stops_batch(self):
+        with tempfile.TemporaryDirectory() as root:
+            context = Context(root, parents=(P1,))
+            def worker(_argv, stdout, stderr, _timeout):
+                Path(stdout).write_bytes(b"{}\n")
+                Path(stderr).write_bytes(b"unexpected ssh warning\n")
+                return 0, False, None
+            result = context.run(FakeClock(), worker)
+            self.assertEqual(result["status"], "STOPPED_PARENT_FAILURE")
+            self.assertIn("transport stderr", result["reason"])
+
+    def test_timeout_cleanup_timeout_becomes_bounded_failure_record(self):
+        class NeverWaits:
+            pid = 424242
+            returncode = None
+            def wait(self, timeout):
+                raise subprocess.TimeoutExpired(["ssh"], timeout)
+            def poll(self):
+                return None
+        with tempfile.TemporaryDirectory() as root:
+            stdout, stderr = Path(root) / "stdout", Path(root) / "stderr"
+            with mock.patch.object(target.subprocess, "Popen", return_value=NeverWaits()), \
+                    mock.patch.object(target.os, "killpg", return_value=None):
+                code, timed_out, error = target.run_worker(
+                    ["/usr/bin/ssh", "host"], stdout, stderr, 0.01)
+            self.assertIsNone(code)
+            self.assertTrue(timed_out)
+            self.assertIn("remained alive", error)
+
+    def test_default_runner_launches_one_shell_false_ssh_process_and_accepts_stdout_envelope(self):
+        with tempfile.TemporaryDirectory() as root:
+            context = Context(root, parents=(P1,))
+            context.ssh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import base64,hashlib,json,sys\n"
+                "a=sys.argv; parent=a[a.index('--parent-log')+1]; attempt=a[a.index('--attempt-id')+1]\n"
+                "canon=lambda v:(json.dumps(v,sort_keys=True,separators=(',',':'))+'\\n').encode()\n"
+                "receipt={'schema':'skillformer_parent_engineering_receipt_v2','status':'ENGINEERING_ACCEPTED','role':'D0','parent_log':parent,'attempt_id':attempt,'control_sha256':{'request':'a'*64,'policy':'c'*64},'stderr_disposition':'EMPTY'}\n"
+                "raw=canon(receipt); sample={'at_utc':'2026-10-31T04:00:00+00:00','load1':1.0,'mem_available_kib':16777216,'io_some_avg60':0.5,'io_full_avg60':0.25,'hard_pass':True,'conservative_pass':True}\n"
+                "result={'schema':'skillformer_scaleout_worker_result_v2','contract_id':'SF-OBS-BOUNDARY-20261026-v1','role':'D0','parent_log':parent,'attempt_id':attempt,'status':'ENGINEERING_ACCEPTED','receipt_b64':base64.b64encode(raw).decode(),'receipt_sha256':hashlib.sha256(raw).hexdigest(),'server_gate_samples':[sample,sample],'stderr_validation':{'disposition':'EMPTY','warning_repetitions':0,'whitelist_sha256':'f'*64},'ssh_connections':1,'retry_performed':False,'cleanup_performed':False}\n"
+                "sys.stdout.buffer.write(canon(result))\n",
+                encoding="utf-8")
+            os.chmod(context.ssh, 0o700)
+            result = context.run(FakeClock(), target.run_worker)
+            self.assertEqual(result["status"], "COMPLETE_ALL_PLANNED_PARENTS_ENGINEERING_ACCEPTED")
+            self.assertEqual(len(result["events"]), 1)
+
+    def test_policy_change_stops_before_second_ssh(self):
+        with tempfile.TemporaryDirectory() as root:
+            context = Context(root)
+            clock, calls = FakeClock(), []
+            def mutate(count):
+                if count == 1:
+                    value = json.loads(context.policy_path.read_bytes())
+                    value["batch"]["batch_driver_execution_authorized"] = False
+                    context.policy_path.write_bytes(json.dumps(value, sort_keys=True, indent=2).encode() + b"\n")
+            result = context.run(clock, success_worker(clock, calls, mutate))
+            self.assertEqual(result["status"], "STOPPED_DRIVER_ERROR")
+            self.assertEqual(calls, [P1])
+
+    def test_closed_policy_refuses_before_output(self):
+        with tempfile.TemporaryDirectory() as root:
+            context = Context(root, parents=(P1,), policy_open=False)
+            with self.assertRaisesRegex(target.Refused, "policy switch is closed"):
+                context.run(FakeClock(), lambda *args: (0, False, None))
+            self.assertFalse(context.output.exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

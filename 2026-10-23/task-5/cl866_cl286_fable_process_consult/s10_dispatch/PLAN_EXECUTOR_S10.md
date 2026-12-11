@@ -1,0 +1,20 @@
+# S10 executor plan and user-forwarding record
+
+The user forwarded SUPPLEMENT_CL849_S10_ATTENDED_F4_CONTINUATION.md and SHA a5b713ebcd49037faf7c7ac9d9604021407546e8bcdeb8c3c92ccec7bd7ec53c in the current chat. This is the dispatch's sending condition; it is not an inferred approval from preparation. The exact rollout event is retained by local_records/scan_calls.py.
+
+Run step0_s10.py once before run_s10.ps1. Step-zero script SHA: 0c330dd81ccdd4470d238c0f070b7b517882153622eef561acf8b4df7b62dcbb. Its expected identities come from the forwarded dispatch and S9's accepted records. It compares the original active journal with saved generation one, original launch and capacity-refused A1/A2 prefix, open original window, absent new destinations, and unchanged candidate/entry pins. Any mismatch stops before activation. Preserve the original trees in a pre-run snapshot.
+
+| Property | Executable and SHA source | Positive observation and origin | Negative disposition |
+|---|---|---|---|
+| Exact authority, scope and window | step0_s10.py, S10 bound activation/wrapper, S9 driver_contract pinned by LOCAL_CONTINUATION_S9.json | Forwarded dispatch, adjacent PASS, pending-to-active exact serialization and both windows open | Changed identity, occupied new output or expiry refuses |
+| Current host and preserved first generation | S9 fresh_probe.py and check_fresh, exact pins inherited from LOCAL_CONTINUATION_S9.json | First nvidia-smi, then unchanged prepared/occupied identities and final exit fields false | Changed prior record, live/unknown process, resource refusal stops before next role |
+| Adopt rather than replay | S9 continuation_entry.py/f4_check.py, same pin record | F4a generation two with baseline 2 and original nonce history; current controller args --continue truth_run_01 | Initial restart rejected, as already verified in S9 entry controls |
+| Recovery and accounting | S9 f4_check.py/f4_predicates.py, same pin record | Original case schedule, unchanged completed prefix, identity/nonce/journal order and prescribed terminal, from original EXPECTED and governing S9 plan | Applicable inherited single-field controls reject at their intended predicates on each new saved witness |
+| Later case order and final result | Same entry/checker and original F4main payload bound by S7 manifest | Accepted F4a then F4b/F4c/F4d/F4e/F4old/F4main; final comparison and publication evidence | Failed prior case blocks next, old-version continuation denied, main witness original controls retained |
+| Preservation and ownership | Post-run saved evidence inspection and closeout, pinned before use | Prior immutable files unchanged; intended journal/reconnect/publication/new records separately enumerated; owned terminal/witness findings reported | Changed immutable member or missing disposition prevents full acceptance |
+
+The complete S9 property rows, expected values, origins and single-field controls are retained in S9 ACK_CONTRACT_PLAN.md, ACCEPTANCE_PLAN.md, CONTINUATION_PLAN.md and records/ACK_CONTRACT_RESULT.json and CONTINUATION_CONTROLS.json. Credit those accepted local checks without rerunning them. The live chain uses its pinned per-case controls with new witnesses. Syntax, input identities and preserved history do not establish remote behavior.
+
+Invoke the supplied wrapper once with -UserForwarded and the received dispatch digest. Preserve its activation/entry stdout, stderr and exits, and all native raw evidence. No retry or repair-and-send after an unexpected refusal. Observe any already-started owned generation through its original terminal/accounting path, without inventing a new launch/attach. Expiry stops new starts; it does not authorize abandonment. Current remote facts come from the first approved probe, not a new preliminary SSH.
+
+No private prior, production journal, real HDF5, server root enumeration, upload, root reset, candidate installation or full N run is part of this task. Local writing remains within the S10 dispatch and explicitly authorized state paths. The report will separate known historical exit from a current observation.

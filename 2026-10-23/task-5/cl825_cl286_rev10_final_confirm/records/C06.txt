@@ -1,0 +1,75 @@
+   1 """Isolated parent-side protocol checks using the candidate's exact function bodies."""
+   2 import ast
+   3 import hashlib
+   4 import json
+   5 import sys
+   6 from pathlib import Path
+   7 from types import SimpleNamespace
+   8 from unittest.mock import Mock
+   9 
+  10 ROOT = Path(__file__).resolve().parents[1]
+  11 BASE = ROOT.parents[1] / 'amendment04_revision09_candidate_r1' / 'amendment04'
+  12 AUTH = ('freeze', 'f' * 64, 'binding', 'b' * 64)
+  13 CASES = {
+  14     'match': 'completed', 'one_byte_whitespace': 'stopped',
+  15     'restored_bytes': 'completed', 'missing': 'stopped', 'disk_stopped': 'stopped',
+  16     'pipe_stopped': 'stopped', 'eof': 'stopped', 'role': 'stopped',
+  17     'seed': 'stopped', 'epsilon': 'stopped', 'freeze_sha256': 'stopped',
+  18     'source_sha256': 'stopped',
+  19 }
+  20 
+  21 def functions(root):
+  22     names = {'cl286_truth.py': {'child_role', 'document_bytes'}, 'cl286_runtime.py': {'digest'}}
+  23     ns = dict(hashlib=hashlib, json=json, Path=Path, run_role=None)
+  24     for file, selected in names.items():
+  25         tree = ast.parse((root / file).read_bytes())
+  26         tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in selected]
+  27         assert {node.name for node in tree.body} == selected
+  28         exec(compile(tree, str(root / file), 'exec'), ns)
+  29     return ns
+  30 
+  31 def check(ns, directory, case, rc):
+  32     directory.mkdir()
+  33     receipt = dict(status='completed', role='A1', seed=7, epsilon=None,
+  34                    freeze_sha256=AUTH[1], source_sha256=AUTH[3], opens=1)
+  35     if case in ('role', 'seed', 'epsilon', 'freeze_sha256', 'source_sha256'):
+  36         receipt[case] = {'role':'A2', 'seed':8, 'epsilon':0.1}.get(case, '0'*64)
+  37     if case == 'pipe_stopped':
+  38         receipt['status'] = 'stopped'
+  39     body = ns['document_bytes'](receipt)
+  40     path = directory / 'A1.actual.json'
+  41     if case != 'missing':
+  42         if case == 'disk_stopped':
+  43             path.write_bytes(ns['document_bytes'](dict(receipt, status='stopped')))
+  44         elif case in ('one_byte_whitespace', 'restored_bytes'):
+  45             path.write_bytes(body[:-1] + b' ')
+  46             if case == 'restored_bytes':
+  47                 path.write_bytes(body)
+  48         else:
+  49             path.write_bytes(body)
+  50     pipe = Mock()
+  51     pipe.recv.return_value = (dict(receipt), ['synthetic'])
+  52     if case == 'eof':
+  53         pipe.recv.side_effect = EOFError
+  54     ns['interrupted_receipt'] = lambda *args: dict(receipt)
+  55     ctx = Mock()
+  56     ctx.Pipe.return_value = (pipe, Mock())
+  57     ctx.Process.return_value.exitcode = rc
+  58     ns['multiprocessing'] = SimpleNamespace(get_context=lambda _:ctx)
+  59     returned, result = ns['child_role'](AUTH, None, 'A1', 7, None, directory)
+  60     ctx.Process.return_value.join.assert_called_once()
+  61     return returned, result
+  62 
+  63 if __name__ == '__main__':
+  64     folder = Path(sys.argv[1])
+  65     folder.mkdir()
+  66     current, previous = functions(ROOT), functions(BASE)
+  67     for case, expected in CASES.items():
+  68         receipt, _ = check(current, folder / (case + '_nonzero'), case, 1)
+  69         print(case, 'rc=1 expected=', expected, 'observed=', receipt['status'], 'exit=', receipt.get('child_exitcode'), flush=True)
+  70         assert receipt['status'] == expected and receipt['child_exitcode'] == 1
+  71         old = check(previous, folder / (case + '_old_zero'), case, 0)
+  72         new = check(current, folder / (case + '_new_zero'), case, 0)
+  73         same = current['document_bytes'](old) == current['document_bytes'](new)
+  74         print(case, 'rc=0 expected identical observed=', same, flush=True)
+  75         assert same

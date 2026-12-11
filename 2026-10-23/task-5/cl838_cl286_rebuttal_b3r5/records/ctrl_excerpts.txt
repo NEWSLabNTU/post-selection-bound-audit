@@ -1,0 +1,126 @@
+  96 def append_receipt(path, receipt, idempotent=False, existing_ack=None):
+  97     with exclusive_writer(path) as stream:
+  98         previous = recover_pending_append(path, stream)
+  99         before = hashlib.sha256(previous).hexdigest()
+ 100         number = last_number(previous) + 1
+ 101         key = f"CL286-amendment04/{receipt['freeze_sha256']}/{receipt['role']}"
+ 102         if key.encode() in previous:
+ 103             if not idempotent:
+ 104                 raise ValueError(f'duplicate access receipt {key}')
+ 105             found = existing_receipt(previous, receipt)
+ 106             if existing_ack is not None and existing_ack != found:
+ 107                 raise ValueError('remote acknowledgement differs from authoritative entry')
+ 108             return found
+ 109         if existing_ack is not None:
+ 110             raise ValueError('remote acknowledgement has no matching authoritative entry')
+ 111         local_time = now()
+ 112         entry = receipt_entry(previous, number, receipt, local_time if idempotent else None)
+ 113         pending = dict(original_length=len(previous), original_sha256=before, number=number,
+ 114                        local_time=local_time, entry_base64=base64.b64encode(entry).decode('ascii'),
+ 115                        entry_sha256=hashlib.sha256(entry).hexdigest())
+ 116         durable_local_record(pending_directory(path) / ('%06d.json' % number), pending)
+ 117         stream.seek(len(previous))
+ 118         stream.write(entry)
+ 119         stream.flush()
+ 120         os.fsync(stream.fileno())
+ 121         return {'role': receipt['role'], 'number': number, 'before_sha256': before,
+ 122                 'after_sha256': hashlib.sha256(previous + entry).hexdigest(), 'local_time': local_time}
+ 162 def recover_pending_append(path, stream):
+ 163     """Called with the native writer lock; only a uniquely proved missing suffix is appended."""
+ 164     stream.seek(0)
+ 165     data = stream.read()
+ 166     folder = pending_directory(path)
+ 167     for record in sorted(folder.glob('*.json')):
+ 168         pending = load(record)
+ 169         offset = pending['original_length']
+ 170         entry = base64.b64decode(pending['entry_base64'], validate=True)
+ 171         if (type(offset) is not int or offset < 0 or offset > len(data) or
+ 172                 hashlib.sha256(data[:offset]).hexdigest() != pending['original_sha256'] or
+ 173                 hashlib.sha256(entry).hexdigest() != pending['entry_sha256'] or
+ 174                 record.name != '%06d.json' % pending['number'] or
+ 175                 last_number(data[:offset]) + 1 != pending['number']):
+ 176             raise ValueError('pending journal prefix/identity conflict; no bytes changed')
+ 177         tail = data[offset:offset + len(entry)]
+ 178         if not entry.startswith(tail):
+ 179             raise ValueError('pending journal tail conflict; no bytes changed')
+ 180         if len(tail) < len(entry):
+ 181             stream.seek(len(data))
+ 182             stream.write(entry[len(tail):])
+ 183             stream.flush()
+ 184             os.fsync(stream.fileno())
+ 185             data += entry[len(tail):]
+ 186     return data
+ 465 def acknowledge_snapshot(snapshot, connection, identity, log, initial_sha, desktop, evidence):
+ 466     roles = ['A1', 'A2', 'A3'] + [r + str(i) for i in range(1, 7) for r in ('B', 'C')]
+ 467     for index, item in enumerate(snapshot['receipts'], 1):
+ 468         envelope = item['receipt']
+ 469         if any(envelope.get(k) != v for k, v in identity.items()):
+ 470             raise ValueError('receipt belongs to another run/freeze/binding')
+ 471         role = 'PREFLIGHT' if identity['mode'] == 'preflight' else roles[index - 1] if index <= 15 else None
+ 472         if envelope['sequence'] != index or envelope['role'] != role or item['stem'] != '%03d_%s' % (index, role):
+ 473             raise ValueError('receipt sequence/role differs')
+ 474         payload = envelope['payload']
+ 475         raw = (json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2) + '\n').encode('utf-8')
+ 476         if hashlib.sha256(raw).hexdigest() != envelope['payload_sha256']:
+ 477             raise ValueError('receipt payload digest differs')
+ 492         else:
+ 493             if payload.get('freeze_sha256') != identity['freeze_sha256'] or payload.get('source_sha256') != identity['bindings_sha256']:
+ 494                 raise ValueError('access payload is not from this freeze/binding')
+ 495             ack = append_receipt(log, payload, idempotent=True, existing_ack=old_ack)
+ 496             local_record(Path(evidence) / (role + '.json'), ack)
+ 497         response = dict((k, envelope[k]) for k in keys)
+ 498         response['acknowledgement'] = ack
+ 499         proof = Path(evidence) / (item['stem'] + '.ack_confirmed.json')
+ 500         if remote_ack == response and proof.exists():
+ 501             if load(proof)['ack'] != response:
+ 502                 raise ValueError('local acknowledgement proof differs')
+ 503             continue
+ 504         actual = connection.rpc('ack', dict(identity, stem=item['stem'], ack=response))
+ 505         body = (json.dumps(response, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2) + '\n').encode('utf-8')
+ 506         if actual.get('ack') != response or actual.get('sha256') != hashlib.sha256(body).hexdigest():
+ 507             raise ValueError('acknowledgement was not durably confirmed')
+ 583         request = dict(identity, request=uuid.uuid4().hex, journal_sha256=initial['sha256'], **{'continue': bool(a.continue_id)})
+ 584         fetched = {}
+ 585         status = None
+ 586         startup_deadline = time.monotonic() + 60
+ 587         try:
+ 588             if reconnect_id:
+ 589                 previous = connection.rpc('reconcile', identity)
+ 590                 acknowledge_snapshot(previous, connection, identity, log, initial['sha256'], evidence / 'desktop.json', evidence)
+ 591                 if a.continue_id and previous.get('state') in ('running', 'starting'):
+ 592                     raise ValueError('cannot continue while the original run is alive or starting; published accesses reconciled')
+ 593             if not a.attach:
+ 594                 try:
+ 599             while True:
+ 600                 status = connection.rpc('poll', identity)
+ 601                 if status.get('state') == 'exited':
+ 602                     status = connection.rpc('reconcile', identity)
+ 603                 if any(status.get(k) != v for k, v in identity.items()):
+ 604                     raise ValueError('remote run identity differs')
+ 605                 launch = status.get('launch')
+ 606                 if not a.attach and (launch is None or launch.get('request') != request['request']):
+ 607                     # A continue launch can still expose the prior generation's terminal record.
+ 608                     # Wait for this request's process before accepting any launch or completion.
+ 609                     if status['state'] == 'absent' or time.monotonic() >= startup_deadline:
+ 610                         raise ValueError('requested launch did not publish its launch record')
+ 611                     time.sleep(transport['poll_seconds'])
+ 612                     continue
+ 613                 if launch is not None:
+ 614                     if any(launch.get(k) != v for k, v in identity.items()):
+ 615                         raise ValueError('launch identity differs')
+ 616                     if a.preflight and launch.get('journal_sha256') != initial['sha256']:
+ 617                         raise ValueError('authoritative journal differs from original launch')
+ 618                     local_record(evidence / 'remote_launch.json', launch)
+ 619                 heartbeat = status.get('heartbeat')
+ 620                 if heartbeat is not None and any(heartbeat.get(k) != v for k, v in identity.items()):
+ 621                     raise ValueError('heartbeat identity differs')
+ 622                 acknowledge_snapshot(status, connection, identity, log, initial['sha256'], evidence / 'desktop.json', evidence)
+ 623                 if status.get('terminal') is not None:
+ 624                     rc = status['terminal']['rc']
+ 625                     break
+ 626                 if status['state'] in ('absent', 'exited') or status['state'] == 'starting' and time.monotonic() >= startup_deadline:
+ 627                     rc = 1
+ 628                     break
+ 629                 time.sleep(transport['poll_seconds'])
+ 630             write_json(evidence / 'remote_final_status.json', status)
+ 631             fetched = fetch_reports(ssh, py, remote_dir, evidence, a.preflight,

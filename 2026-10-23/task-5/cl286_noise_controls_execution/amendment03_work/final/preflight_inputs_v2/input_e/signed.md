@@ -1,0 +1,4 @@
+Synthetic fixture
+```json
+{"manifest_sha256": "2bd0203ff21841761b1ed611b98599af0db25b775d3b5dd2fe7c98097216a1ad", "package_sha256": "a51ef77c7ac6e2b2bd3f1083730612371346420064e9094874132651c34f4712"}
+```

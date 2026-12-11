@@ -1,0 +1,4 @@
+LOCAL SYNTHETIC AUTHENTICATION ONLY
+```json
+{"manifest_sha256": "36a1d829eb27e4c23ed3d2423e9028dec93173ca8ca2d4abdafdc6fd042d6c29", "package_sha256": "be145440f2329ba50881ac02b00e8d45c7a97bddd64d53532b653c601f89555e"}
+```

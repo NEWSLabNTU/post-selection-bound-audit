@@ -1,0 +1,14 @@
+set -u
+export LC_ALL=C
+D=/tmp3/thsxw_wf/womd_v1/receipts/root_record
+date '+%F %T %z'
+ls -la $D
+cd $D
+sha256sum ACCEPTANCE_BASIS_v2.txt PRETRAIN_BINDING_TABLE_WAYFORMER_WOMD_20261208_FOR_CHECK_r2.md ROOT_RECORD_WOMD_LZF_v2.json SEGMENT_INDICES_v1.json
+printf '%s\n' \
+'a240c5bc3144407f9cf1191be371ec1e6b180c1252549a70a2ee2315f58f6bb1  ACCEPTANCE_BASIS_v2.txt' \
+'d20b954031c9bcb6eafb4efe9adaa25f9d679f5a1200346b9a1949cb33581d6e  PRETRAIN_BINDING_TABLE_WAYFORMER_WOMD_20261208_FOR_CHECK_r2.md' \
+'7ae5385b62eda772748e4eb21315edbbf546c1d257528d4b4f779187fbe2c350  ROOT_RECORD_WOMD_LZF_v2.json' \
+'8f2515b8edfdeb4d0521c03880866adda047a318b2de7cbec6dc7ac088057013  SEGMENT_INDICES_v1.json' | sha256sum -c -
+echo "check exit $?"
+date '+%F %T %z'

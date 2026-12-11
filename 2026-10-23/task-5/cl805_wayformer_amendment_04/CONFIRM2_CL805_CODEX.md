@@ -1,0 +1,9 @@
+REVISE
+
+**MUST 1 — Resolved in the amendment. One conflict remains in the design page.** Amendment 04 r5:30–31 applies the frozen reader separately to S and R. A missing search band yields numbers only. After the retest premise passes, a defined negative upper limit still yields its witness even if another band is missing. An undefined required resample makes the paired band NA while preserving a defined point difference. These dispositions agree with noise addendum 03:11,33,43 and plan v1.0:274.
+
+Design r5:17–20 now distinguishes sentence-set disagreement and the two premise failures correctly. Adding those rows changed the referent of “the last two regions” at DESIGN_WAYFORMER_AMENDMENT04_SLOT_ORDER_20261130_r5.md:22. Line 19 permits an S retest sentence when only R fails. Line 20 requires a stop with no retest sentence when S fails. For example, a qualifying negative witness on S must be reported in the first case, whereas a failed S premise precludes that sentence in the second. Line 22 therefore contradicts the table and Amendment 04 r5:30. Replace the positional reference with the actual rule: when both premises pass, S determines the primary retest sentences regardless of whether R would yield the same sentence set. The separate failure rules at lines 19–20 then stand.
+
+**MUST 4 — Resolved.** Design r5:7 identifies S as the Wayformer input and the registered inputs as the AutoBot inputs. Its equivalence claim concerns AutoBot's output in exact arithmetic, as supported by the architecture.
+
+The clarification at Amendment 04 r5:7,16,18 fixes both target embedding entries consistently with the adapter mapping: entry 0 is the prepended target and entry 1 corresponds to cache slot 0. I found no further conflict, post-label choice or unsupported claim in the changed text.

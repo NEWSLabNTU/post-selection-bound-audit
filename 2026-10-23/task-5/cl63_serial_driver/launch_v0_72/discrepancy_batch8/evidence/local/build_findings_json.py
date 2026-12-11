@@ -1,0 +1,137 @@
+"""Builds ../../FINDINGS.json from the evidence files (local, read-only on its inputs).  Values are taken from the
+worker output and the local counts; the fixed strings repeat what FINDINGS.md cites."""
+import hashlib
+import json
+from pathlib import Path
+
+D = Path(__file__).resolve().parents[2]
+
+
+def sha(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def main():
+    w = json.loads((D / 'evidence/server/worker_stdout.json').read_text(encoding='utf-8').strip().splitlines()[-1])
+    exp = json.loads((D / 'evidence/local/ego_exposure_count.json').read_text(encoding='utf-8'))
+    ego_row = next(r for r in w['filter']['captured']['rows'] if r['track_id'] == 'ego')
+    F = {
+        'schema': 'cl73-batch8-discrepancy-findings-v1',
+        'time_convention': {'zone': 'CST Asia/Taipei UTC+08:00 (server /etc/timezone, date +%z)',
+                            'clock': 'server system clock', 'local_minus_server_seconds': [235.35, 236.17],
+                            'server_ntp_synchronized': False},
+        'anchor': {'recording_id': '2021.05.26.17.38.48_veh-47', 'actual_anchor_timestamp_us': 1622065746000411,
+                   'scenario_id': 'ee974e47c43b5421'},
+        'ssh': {'count': 1, 'server_cst': ['2026-10-28 10:06:29', '2026-10-28 10:08:23'], 'exit_code': 0, 'stderr_bytes': 0,
+                'stdin_sha256': 'b58075b61a2a32b23d69858b4d10ca1035eaa286b48adabb1daa800ac7d68617',
+                'shell_unit': 'h5-cl73-readonly-c5998452',
+                'plan_sha256': '39a8e924a7ae40f1f54fb49f37cf11a8fd9a3b28e42bcf289c244ee06d0bfea5',
+                'worker_sha256': '22f0de7640eaa7a6ed2e102c366cde8fa4ea6738b9ff55104d07e8064f9ae2c1',
+                'landlock_writable': ['/tmp', '/dev/shm', '/dev/null'], 'worker_exit': 0, 'worker_ru_oublock': 0,
+                'exit_proof_ok': True, 'server_disk_files_written_by_our_scripts': 0, 'precheck_all_match': True},
+        'items': {
+            '1.1_scene_file': {'label': '已核', 'sha256': '107a84ba222a294792b9addb50a3776e3f789924207db7142ec9f90f51f9bea0',
+                               'mapping_rel': '../recordings/000020/scenarios', 'stable': True},
+            '1.2_scene_ego': {'label': '已核', 'sdc_id': 'ego', 'type': 'VEHICLE',
+                              'position': {'dtype': 'float64', 'shape': [81, 3]},
+                              'valid': {'dtype': 'float64', 'shape': [81], 'all_one': True},
+                              'has_tracks_to_predict': False, 'ts_count': 81, 'first_position': [0.0, 0.0, 0.0],
+                              'z_all_zero': True, 'tracks': 94},
+            '1.3_get_object_summary': {'label': '已核',
+                                       'module_sha256': 'f4b440f479bd022e22f69f4dba19ba66d01d0559f1892147e18ec391ceacacdf',
+                                       'stored': w['scene']['ego']['stored_object_summary'],
+                                       'recomputed': w['object_summary']['ego_recomputed'],
+                                       'stored_vs_recomputed_tracks_differing': 2,
+                                       'difference_size': 'last binary digit (2 pedestrians)'},
+            '1.4_trajectory_filter': {'label': '已核',
+                                      'base_dataset_sha256': 'c190bd89a2dfbe9f278f4bfbd3b906810d5f37ff4bb8c66ba7ff2fa9de9701d3',
+                                      'source_lines': [993, 1033],
+                                      'source_segment_sha256': 'c73174f44eed0a770272e621f69aad39a5f6c8ca33aeaedaf3a9db0f1ca55623',
+                                      'current_time_index': 20, 'ego_selected': True,
+                                      'ego_branches': ego_row['branches_in_filter_order'],
+                                      'ego_values': {'type': 'VEHICLE', 'valid_ratio': '1.0',
+                                                     'moving_distance': '2.1571641685245444', 'valid_at_current_idx': '1.0'},
+                                      'operators': {'type': 'not in [VEHICLE,PEDESTRIAN,CYCLIST] (L1004)',
+                                                    'valid_ratio': '< 0.5 (L1006)',
+                                                    'moving_distance': '< 2.0 and VEHICLE (L1008)',
+                                                    'current_idx': '> 0 (L1009)'},
+                                      'branch_prediction_matches_return': True, 'dev_filter_confirm_verdict': 'EGO_KEPT'},
+            '1.5_all_tracks_vs_h5': {'label': '已核', 'filter_returned': 32,
+                                     'filter_vehicle_ids': w['filter']['filter_returned_vehicle_ids'],
+                                     'h5_checker_identities_at_anchor': 11, 'equal_sets': True,
+                                     'checker_source_sha256': 'd4b65d102f5c2dcc42deccf56bc500095f46001ceaab3f2eaee2544ee9282ca1'},
+            '2.1_A_chain': {'label': '已核',
+                            'code_sha256': {'eligibility_v1_0_1.py': '0de573016638ddb4315b7961d1611565926fba933c0290946f9846e9f2727945',
+                                            'scan_training_candidates_v1_0_1.py': '3f8d6b7b7540e06dbf2b81ed3b012c0b5fddffc06b2aa1a05276aa892848db0f',
+                                            'scan_training_candidates_v1_0_2.py': 'c81c59b071b5e3f91fdbecedc4c77eb58866f918b4cbd94e8c2dcf57cf822dca',
+                                            'base_dataset (A binding)': 'dbb15c61d89fbf167f6fd229a5b953cf485b6ac91a9e96eec02bf6fe19c91907'},
+                            'position_source': 'ego_pose.x,y,z via lidar_pc.ego_pose_token (scan v1.0.1 L220-224, L264)',
+                            'frames': 'MergedPointCloud lidar_pc; raw[idx-40:idx+121][::2] -> 81; sampled[20] = anchor (L101-107, L146, L166-173)',
+                            'dtype': 'float64 (81,3)',
+                            'displacement': 'MetaDrive get_object_summary L363-365: sum of xy norms of consecutive valid points',
+                            'filter': 'BaseDataset.trajectory_filter dbb15c61 L991-1031 (body identical to c190bd89 L993-1033)',
+                            'current_idx': 20},
+            '2.2_A_cache_ego': {'label': '已核',
+                                'target_exclusions_sha256': 'c68bc38adb8e844ee04bb832f89be732d2ce6dc0a5406f6b3ff5e36824748efe',
+                                'row': exp['anchor']['exclusion_row'],
+                                'eligibility_cache': {'sha256': '1e9633eabed49845488e8869474bd33ed528039715a57bb2166affc7d455c2f1',
+                                                      'anchor_eligible': 1, 'eligible_vehicle_target_count': 10,
+                                                      'contains_ego': False, 'stores_distance': False}},
+            '2.3_parallel': {'label': '已核', 'differs': ['position_source', 'moving_distance_value', 'verdict'],
+                             'same': ['dtype', 'displacement_definition', 'valid_ratio', 'threshold_operators',
+                                      'current_idx_validity'],
+                             'cannot_judge': ['frame-by-frame identity of scene ego frames with A frames'],
+                             'moving_distance': {'A': '1.746163617828528', 'writer': '2.1571641685245444',
+                                                 'difference': '0.4110005506960164'},
+                             'per_track_A_vs_scene': {'tracks': 94, 'with_both_distances': 84, 'agree_within_4.4e-16': 83,
+                                                      'differ': ['ego'], 'membership_disagreements': ['ego']}},
+            '3.1_exposure': {'label': '部分已核，部分无法统计', 'band_m': [1.8, 2.2],
+                             'train_69149': exp['train_69149'], 'batch8_3617': exp['batch8_3617'],
+                             'countable': '[1.8,2.0) among A-excluded egos: 162 (train), 6 (batch 8)',
+                             'not_countable': '[2.0,2.2]: A stores no distance for included tracks'},
+            '3.2_clauses': {'label': '未找到',
+                            'files_sha256': {'EXPERIMENT_PROTOCOL_AND_DATA_BOUNDARY_V1_2.md': '9e69eb484969e2f9bf224880da41befdcbb4d35f8c71eeacc8a0110b504c9583',
+                                             'STAT_INFERENCE_REGISTRATION_V1.md': 'a7cbd8224031560805994ebc0d566ac164a5eb42b26d05e2a95c79493cfac2ca',
+                                             'task_A/REPORT.md': '0f3269f6db53eebe356fbcfaee1f135f1cedea21ad8406b411370a3b184d2d76',
+                                             'task_A/docs/USAGE.md': 'a78c56c3c08a68baa7762e08f2919b6f53f84433a775598849d790476d86202d',
+                                             'task_A/docs/ERRATUM_2026-10-23_AT_LEAST_ONE_TARGET.md': '59779de2c9a1265bbea146c69d4e0be96874b85f748b9572bbf7d54b4da54066'},
+                            'related_lines': {'protocol': [20, 22, 51, 59, 61, 75], 'REPORT': [48, 57, 79],
+                                              'USAGE': [12, 27, 29], 'ERRATUM': [3, 9, 21], 'STAT': []}},
+            '3.3_residual': {'label': '已核（artifact 行：无法判断）',
+                             'dir': '/mnt/disk1/thsxw/unitraj_av2_v1/data/h5/train-s02-batch-0008-autobot-full',
+                             'files': 12, 'listing_equal_to_v0_72': True,
+                             'sha256': {'0.h5': '1ed3a76415789c4c9e6076250f359c291c4a6f20c70e3a0e84342df97b208e68',
+                                        'provenance.jsonl': 'd56943a1a20d47eeae0d468b12bc44c43c87a115e42e204702c9b5539498ad75'},
+                             'ledger_rpc': {'token': 'b7e7505aaaf54087aa1aa77c625496bf', 'state': 'CLOSED_RESIDUAL',
+                                            'reserved_bytes': 29266132992, 'actual_written_bytes': 23024943104,
+                                            'non_terminal': ['973eb53b HELD']},
+                             'ledger_sqlite_immutable_main_file': {'reservation_rows': 0, 'artifact_rows': 0, 'event_rows': 0,
+                                                                   'wal_bytes': 4148872,
+                                                                   'wal_mtime_cst': '2026-10-28 02:11:14.85',
+                                                                   'main_mtime_cst': '2026-10-26 09:11:26',
+                                                                   'label': '无法判断（immutable=1 不读 WAL）'},
+                             'close_held_response_v0_72': {'artifact_id': 'b10cc092cc834d278c25f4f6de75e642',
+                                                           'committed_residual_bytes': 23024943104,
+                                                           'released_unused_bytes': 6241189888, 'file_count': 12,
+                                                           'tree_state_sha256': '096c41814e9b7b49ee30a7cede055bfd5adf2575dccccadd13c8cfbf2765a5da',
+                                                           'files_modified_or_deleted': False}}},
+        'errata_v0_72_report': {'server_time_labels_were_utc': True, 'local_utc_labels_are_local_clock': True,
+                                'cst': {'preflight_approx': '00:39:17-00:41:50', 'launch_approx': '00:43:53-00:44:01',
+                                        'driver_start': '2026-10-28 00:43:56', 'batch7_end': '01:35:06',
+                                        'poll1_server_row': '01:14:24', 'poll2_timeout_approx': '01:44:24',
+                                        'batch8_write_end': '02:11:12', 'batch8_end_driver_stop': '02:11:14',
+                                        'poll15_approx': '08:17:43', 'poll16_server_row': '08:47:59',
+                                        'final_retrieval_server_rows': '08:51:31-08:51:32'}},
+        'not_examined_or_cannot_judge': ['C conversion upstream source of ego position', 'frame identity scene vs A for ego',
+                                         'A per-frame ego coordinates (not cached; DB not read)',
+                                         'writer-chain ego distance at other anchors', '[2.0,2.2] band count',
+                                         'ledger artifact row in SQLite (WAL not read)',
+                                         'contents of metadata.ego_vehicle_parameters / ego_velocity_convention / scenario_extraction_info'],
+        'evidence_sha256': {p.relative_to(D).as_posix(): sha(p) for p in sorted((D / 'evidence').rglob('*'))
+                            if p.is_file() and p.name != 'build_findings_json.py'},
+    }
+    (D / 'FINDINGS.json').write_text(json.dumps(F, indent=1, ensure_ascii=False, sort_keys=True) + '\n', encoding='utf-8')
+    print('FINDINGS.json written;', len(F['evidence_sha256']), 'evidence files hashed')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,75 @@
+def persist_raw_gains(directory, role, seed, roles, cfg, auth, synthetic_root=None):
+    """Optional Top-1 gain artifact; an ordinary write failure cannot invalidate a role."""
+    temporary, created = None, False
+    try:
+        import io
+        import numpy as np
+        root = Path(cfg['paths']['data']).resolve()
+        if synthetic_root is not None:
+            attempt = Path(directory)
+            work = Path(cfg['launch']['work']).resolve()
+            root = Path(synthetic_root)
+            relative = attempt.resolve().relative_to(work / 'preflight_runs')
+            if (attempt != attempt.resolve() or root != attempt or
+                    len(relative.parts) != 4 or relative.parts[1] != 'h_attempts' or
+                    relative.parts[3] != 'rehearsal' or
+                    any(p.is_symlink() for p in (attempt, *attempt.parents)) or
+                    not (attempt / 'SYNTHETIC_NOT_RESULTS.txt').is_file()):
+                raise ValueError('synthetic raw gains must use the current preflight attempt')
+        token = hashlib.sha256(document_bytes(dict(directory=str(Path(directory).resolve()), freeze=auth[1], binding=auth[3]))).hexdigest()
+        target = root / 'raw_gains' / token / (role + '.npz')
+        if not re.fullmatch(r'A[123]', role):
+            raise ValueError('raw gains require a bound A role')
+        if (not target.resolve().is_relative_to(root) or
+                any(p.is_symlink() for p in (root/'raw_gains', target.parent, target)) or
+                any('confirmation' in part.casefold() or 'sealed' in part.casefold() for part in target.parent.parts)):
+            raise ValueError('raw gain destination outside allowed DATA identity')
+        if target.exists():
+            raise FileExistsError('raw gain destination already exists')
+        raw = roles.raw_gains
+        windows = raw['windows']
+        arrays, shares = {}, []
+        for (method, index), value in raw['shares'].items():
+            key = method + '_' + str(index)
+            gains = np.concatenate(value['chunks'])
+            offsets = np.asarray(value['offsets'], dtype=np.int64)
+            if (gains.dtype != np.dtype('float64') or gains.ndim != 1 or
+                    len(offsets) != len(windows) + 1 or offsets[0] != 0 or
+                    offsets[-1] != len(gains) or np.any(offsets[1:] < offsets[:-1])):
+                raise ValueError('invalid raw gain array or offset shape')
+            arrays[key + '_gains'] = gains
+            arrays[key + '_offsets'] = offsets
+            shares.append(dict(method=method, amplitude_index=index, amplitude=value['amplitude'],
+                               draws=int(len(gains)), gains_key=key + '_gains', offsets_key=key + '_offsets'))
+        metadata = dict(schema=1, metric='Top-1 ADE gain', units='mm', role=role, seed=seed,
+                        freeze_sha256=auth[1], bindings_sha256=auth[3], shares=shares,
+                        window_order='positive-L_w windows in UTF-8 window_id order',
+                        draw_order='score_draws score[1] in original ascending q order; values are not sorted')
+        arrays['window_ids_utf8'] = np.frombuffer(json.dumps(windows, ensure_ascii=False).encode('utf-8'), dtype=np.uint8)
+        arrays['metadata_utf8'] = np.frombuffer(json.dumps(metadata, ensure_ascii=False, sort_keys=True).encode('utf-8'), dtype=np.uint8)
+        buffer = io.BytesIO()
+        np.savez(buffer, **arrays)
+        body = buffer.getbuffer()
+        needed = len(body)
+        available = shutil.disk_usage(root).free
+        if available - needed < cfg['free_bytes']:
+            return dict(status='not_written', reason='insufficient free space for raw gains: available=' + str(available) + '; pending=' + str(needed) + '; threshold=' + str(cfg['free_bytes']))
+        success = dict(status='written', path=str(target), bytes=needed, sha256=hashlib.sha256(body).hexdigest())
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name('.' + target.name + '.' + uuid.uuid4().hex + '.tmp')
+        with temporary.open('xb') as stream:
+            created = True
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.rename(temporary, target)
+        temporary = None
+        return success
+    except Exception as exc:
+        reason = type(exc).__name__ + ': ' + str(exc)
+        if created and temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except Exception as cleanup:
+                reason += '; temporary cleanup failed: ' + type(cleanup).__name__ + ': ' + str(cleanup)
+        return dict(status='not_written', reason=reason)

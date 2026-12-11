@@ -1,0 +1,22 @@
+nvidia_smi_output=$(nvidia-smi 2>&1)
+nvidia_smi_rc=$?
+printf '%s\n' "$nvidia_smi_output" >&2
+printf 'FIRST_NVIDIA_SMI_EXIT observed=%s\n' "$nvidia_smi_rc" >&2
+if [ "$nvidia_smi_rc" -ne 0 ]; then
+    if [ "$nvidia_smi_rc" -ne 14 ] ||
+       [ "$(printf '%s\n' "$nvidia_smi_output" | awk '/^(WARNING|ERROR|Failed)/ { print }')" != 'WARNING: infoROM is corrupted at gpu 0000:01:00.0' ]; then
+        exit "$nvidia_smi_rc"
+    fi
+fi
+python3 -I -S -B - <<'CL829_ARCHIVE'
+import base64, hashlib
+from pathlib import Path
+path = Path('/home/thsxw/mtr_formal_241/womd_accept_20261202_01/archive_requests/epoch=002-bbb77d0b8f4ad4793.ckpt.archive_request.json')
+if path.resolve(strict=True) != path or not path.is_file():
+    raise ValueError('Pending request is not a canonical regular file')
+raw = path.read_bytes()
+if hashlib.sha256(raw).hexdigest() != '1ec5578778362c2dc747223349b4e0a7c7931f521960f5fa518ec1e0215933e2':
+    raise ValueError('Pending request digest changed')
+print(base64.b64encode(raw).decode())
+
+CL829_ARCHIVE

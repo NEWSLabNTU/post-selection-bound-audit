@@ -1,0 +1,7 @@
+# CL770 A4 acceptance before sending
+
+For each of M_Y and M_X, the recorded NumPy initialization and every per-root shuffle must match the replay of the registered training file lists. The canonical ordered sample manifest must equal the frozen-membership replay. Compare every recorded exposure row against the deterministic `shuffle=False`, `drop_last=False`, batch-128 loader for 100 epochs. Require correct epoch, batch, rank, global step, and ordered indices. Expect M_Y 411,100 rows and 52,620,600 sample occurrences, and M_X 413,700 rows and 52,949,800 occurrences. Keep counts and digests in the SSH receipt. If any comparison fails, retain the original refusal and record the affected scope.
+
+Before the one read, exercise the request's own batch function locally with two fabricated epochs, five samples each and a trailing two-sample batch. Expect four rows and ten occurrences. Swapping the two indices in the second row must fail order. Editing rank or global step in that row must fail placement. Removing the final row must fail coverage. The live check additionally rejects a manifest identity absent from the frozen set, and an input with a different pinned SHA before decoding it.
+
+The request opens the two named run records and their enrolled training-only identity inputs. It records no sample identities, opens no H5 and writes no remote files. GPU1 snapshots are for the separate A2 precondition.

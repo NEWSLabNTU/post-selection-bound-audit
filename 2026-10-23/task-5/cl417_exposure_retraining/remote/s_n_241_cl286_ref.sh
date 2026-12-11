@@ -1,0 +1,2 @@
+grep -hoE '[A-Za-z0-9_./-]*womd_train[A-Za-z0-9_./-]*' /home/thsxw/cl131/cl286_noise_controls_execution/amendment0*/config.json /home/thsxw/cl131/cl286_noise_controls_execution/amendment0*/tests/prepare_release.py /home/thsxw/cl131/cl307_womd_recompute/code_v6/sup_formal.json /home/thsxw/cl131/cl307_womd_recompute/work_v7/ref_config.json 2>/dev/null | sort | uniq -c
+ls -d /home/thsxw/cl131/cl286* 2>/dev/null; ls /home/thsxw/cl131/cl286_rehearsal241_01 2>/dev/null | head

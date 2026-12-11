@@ -1,0 +1,9 @@
+# CL820 local preflight corrections
+
+The first Windows acceptance fixture rejected its positive P5 example. The local diagnostic recorded the WindowsPath backslashes that the checker passed to PurePosixPath. The revised checker converts remote paths to POSIX text before classifying permissions and comparing serialized receipts. The revised plan binds that checker. Both versions use the same hosts, roots, loader settings, row counts, bindings, warm-control rule, iteration matrix, and one-field rejection cases. The benchmark script and remote behavior are identical.
+
+The first relay invocation supplied a 63-character source-script SHA-256. The second supplied a 63-character receiver-script SHA-256. Both stopped before creating a relay log or launching SSH. The owner approved continuing after all arguments were checked together. The authorized launch wrapper checks all four saved 64-character digests in one pass and supplies the actual validated strings directly to the relay. The relay and endpoint code, read scope, comparison rule, and one-stream transfer carry forward. Plan r3 corrects the receiver digest transcribed in the P4 evidence citation and uses the same checker as r2 against the r3 plan filename.
+
+The original fixture stdout is records/acceptance_preflight.txt. The raw Windows diagnosis is records/local_preflight_diagnosis.jsonl. The transcript scan indexes the first fixture and relay failures with their original outputs. The diff and revised fixture result are saved separately. These issues occurred before any timed read.
+
+The benchmark launch wrapper's local freeze caught a missing character in the benchmark script digest cited by plan r3. Plan r4 generates every cited script digest from the corresponding saved bytes. The revised launcher verifies the citations, executes the same cases and freezes the plan and script digest manifest before the SSH launch. The benchmark source and P1–P5 expectations carry forward.

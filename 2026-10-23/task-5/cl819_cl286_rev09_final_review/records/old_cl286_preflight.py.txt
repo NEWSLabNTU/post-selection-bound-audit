@@ -1,0 +1,606 @@
+cl286_noise_controls_execution\amendment03\cl286_preflight.py
+   1  """Truth-free readiness checks and isolated, explicitly synthetic rehearsal. No model forwards."""
+   2  import contextlib
+   3  import copy
+   4  import hashlib
+   5  import json
+   6  import os
+   7  from pathlib import Path
+   8  import re
+   9  import shutil
+  10  import subprocess
+  11  import sys
+  12  import time
+  13  import uuid
+  14  
+  15  from cl286_runtime import Access, authenticated, checked, csv_rows, digest, load, now, resolved, save_new, write_json
+  16  
+  17  
+  18  def assert_clean_environment():
+  19      for key in ('PYTHONPATH', 'CL286_TRACE'):
+  20          if os.environ.get(key):
+  21              raise ValueError('test environment forbidden: ' + key)
+  22      if 'sitecustomize' in sys.modules:
+  23          raise ValueError('sitecustomize is forbidden')
+  24  
+  25  
+  26  class TruthForbidden:
+  27      calls = 0
+  28      def __init__(self, *args, **kwargs):
+  29          TruthForbidden.calls += 1
+  30          raise AssertionError('development truth forbidden in preflight')
+  31  
+  32  
+  33  def nearest(path):
+  34      p = Path(path).resolve()
+  35      while not p.exists():
+  36          parent = p.parent
+  37          if parent == p:
+  38              raise ValueError('no existing parent: ' + str(path))
+  39          p = parent
+  40      return p
+  41  
+  42  
+  43  def capacity(paths, evidence, minimum):
+  44      evidence = Path(evidence).resolve()
+  45      probe = evidence / ('write_probe_' + uuid.uuid4().hex + '.tmp')
+  46      try:
+  47          with probe.open('xb') as stream:
+  48              stream.write(b'CL286 synthetic permission probe\n')
+  49              stream.flush()
+  50              os.fsync(stream.fileno())
+  51      finally:
+  52          if probe.exists():
+  53              probe.unlink()  # only the exact self-created file inside this exclusive directory
+  54      out = []
+  55      for target in paths:
+  56          parent = nearest(target)
+  57          st = parent.stat()
+  58          disk = shutil.disk_usage(parent)
+  59          sv = os.statvfs(parent) if hasattr(os, 'statvfs') else None
+  60          writable = os.access(parent, os.W_OK)
+  61          row = dict(target=str(target), existing=str(parent), filesystem=st.st_dev,
+  62                     free_bytes=disk.free, free_inodes=None if sv is None else sv.f_favail,
+  63                     writable=writable, probe_same_filesystem=st.st_dev == evidence.stat().st_dev,
+  64                     minimum_free_bytes=minimum, write_probe_directory=str(evidence),
+  65                     inode_note='statvfs f_favail' if sv is not None else 'not applicable: native Windows has no statvfs free-inode count')
+  66          out.append(row)
+  67          if disk.free < minimum or not writable or (sv is not None and sv.f_favail == 0):
+  68              raise ValueError('capacity/permission failed: ' + json.dumps(row))
+  69      return out
+  70  
+  71  
+  72  def desktop_checks(cfg, evidence, journal, report, query_power=True):
+  73      paths = [evidence, Path(journal).parent, report]
+  74      info = capacity(paths, evidence, cfg['desktop']['free_bytes'])
+  75      power = []
+  76      if query_power and os.name == 'nt':
+  77          exe = str(Path(os.environ['SystemRoot']) / 'System32' / 'powercfg.exe')
+  78          for args in (['/getactivescheme'], ['/query']):
+  79              done = subprocess.run([exe] + args, capture_output=True)
+  80              power.append(dict(command=[exe] + args, rc=done.returncode,
+  81                                stdout=done.stdout.decode('utf-8', errors='replace'),
+  82                                stderr=done.stderr.decode('utf-8', errors='replace')))
+  83              if done.returncode:
+  84                  raise ValueError('read-only power configuration query failed')
+  85      elif query_power:
+  86          power.append({'fixture': 'non-Windows harness; native power settings tested separately'})
+  87      return dict(g=info, j=power, power_changed=False,
+  88                  required_conditions='Stable power/network; no sleep, hibernate, reboot or unattended interruption during truth run.')
+  89  
+  90  
+  91  def validate_arrays(roles, arrays, side, wid, meta, noise=False, count=None, store=None):
+  92      import numpy as np
+  93      if side['window_id'] != wid:
+  94          raise ValueError(wid + ': side window identity')
+  95      traj, probs, top = (np.asarray(arrays[k]) for k in ('traj', 'probs', 'top1'))
+  96      n = len(probs)
+  97      if traj.dtype != np.dtype('float32') or probs.dtype != np.dtype('float32') or top.dtype != np.dtype('int16'):
+  98          raise ValueError(wid + ': prediction dtype')
+  99      if traj.ndim != 4 or traj.shape[:2] != (n, 6) or traj.shape[2] < 30 or traj.shape[3] < 2 or probs.shape != (n, 6) or top.shape != (n,):
+ 100          raise ValueError(wid + ': prediction shape')
+ 101      if not np.isfinite(traj).all() or not np.isfinite(probs).all():
+ 102          raise ValueError(wid + ': nonfinite prediction')
+ 103      if not np.array_equal(np.argmax(probs, axis=1), top):
+ 104          raise ValueError(wid + ': Top-1 differs from argmax')
+ 105      if np.any(np.abs(np.sum(probs.astype(np.float64), axis=1) - 1) > 1e-6):
+ 106          raise ValueError(wid + ': probability sum')
+ 107      if noise:
+ 108          if n != count or traj.shape[2:] != (30, 2):
+ 109              raise ValueError(wid + ': noise draw count/shape')
+ 110          return
+ 111      if store not in ('full', 'xy30') or traj.shape[2:] != ((60,5) if store == 'full' else (30,2)):
+ 112          raise ValueError(wid + ': ledger store/shape')
+ 113      for key, dtype in (('a_type','int8'), ('o_slot','int16'), ('i_index','int32')):
+ 114          if np.asarray(arrays[key]).shape != (n,) or np.asarray(arrays[key]).dtype != np.dtype(dtype):
+ 115              raise ValueError(wid + ': action dtype/shape ' + key)
+ 116      if np.count_nonzero(arrays['a_type'] == 0) != 1:
+ 117          raise ValueError(wid + ': expected one S0')
+ 118      if side['slot_ids'] != meta['slot_ids'] or side['cand_ids'] != meta['cand_ids']:
+ 119          raise ValueError(wid + ': slot/candidate identity')
+ 120      from cl131 import semantics
+ 121      want = list(semantics.enumerate_actions(side['slot_ids'], side['cand_ids']))
+ 122      actual = list(zip(arrays['a_type'].tolist(), arrays['o_slot'].tolist(), arrays['i_index'].tolist()))
+ 123      if actual != want:
+ 124          raise ValueError(wid + ': action identity/order')
+ 125      if roles.cfg['split'] == 'dev':
+ 126          if side['n_actions'] != n or side['checks']['T4_actions'] != n or side['checks']['T1_s0_path'] is not True:
+ 127              raise ValueError(wid + ': ledger side counts/checks')
+ 128          if side['checks']['T2_writebacks'] != sum(t == 1 for t,_,_ in want):
+ 129              raise ValueError(wid + ': deletion side count')
+ 130          for key in ('tensor_sha256', 'post_ids_sha256'):
+ 131              if len(side[key]) != n or any(not re.fullmatch('[0-9a-f]{64}', x) for x in side[key]):
+ 132                  raise ValueError(wid + ': action side digests')
+ 133  
+ 134  
+ 135  def decode_all(roles):
+ 136      import cl286_analysis as AN
+ 137      import numpy as np
+ 138      cache = AN.keyed(roles.common.read_jsonl(Path(roles.cache) / 'WINDOWS.jsonl'), 'cache WINDOWS')
+ 139      reference = roles.roster(AN.SEEDS[0])
+ 140      if set(cache) != set(reference):
+ 141          raise ValueError('cache/registered roster mismatch')
+ 142      metas = {}
+ 143      for wid, crow in cache.items():
+ 144          meta, arrays = roles.CB.load_window(roles.cache, crow)
+ 145          if meta['window_id'] != wid or (roles.cfg['split'] == 'dev' and not meta.get('h5_group')):
+ 146              raise ValueError(wid + ': cache identity/h5_group missing')
+ 147          roles.D.structure(dict(window_id=wid, slot_ids=meta['slot_ids'], cand_ids=meta['cand_ids']), meta,
+ 148                            {k: arrays[k] for k in ('feat_dist_t0_m', 'feat_cur_valid')})
+ 149          metas[wid] = meta
+ 150      records = dict(formal=0, noise=0, n2=0, cache=len(cache))
+ 151      for seed in AN.SEEDS:
+ 152          roster = roles.roster(seed)
+ 153          order = sorted(roster, key=AN.utf8)
+ 154          formal = roles.seed(seed)['ledger']
+ 155          rows = AN.keyed(roles.common.read_jsonl(Path(formal) / 'LEDGER.jsonl'), str(formal))
+ 156          header = load(Path(formal) / 'HEADER.json')
+ 157          if header['split'] != roles.cfg['split']:
+ 158              raise ValueError('formal split mismatch')
+ 159          if rows.keys() != roster.keys():
+ 160              raise ValueError('formal roster mismatch')
+ 161          for wid in order:
+ 162              arr, side = roles.L.load_shard(formal, rows[wid])
+ 163              validate_arrays(roles, arr, side, wid, metas[wid], store=header.get('store'))
+ 164              if rows[wid]['n_actions'] != len(arr['a_type']):
+ 165                  raise ValueError(wid + ': formal index action count')
+ 166              records['formal'] += 1
+ 167          positive = {wid for wid in order if int(roster[wid]['L_w']) > 0}
+ 168          for method in AN.METHODS:
+ 169              for ai in range(len(roles.F.AMPS[method])):
+ 170                  directory = roles.data / method / seed / str(ai)
+ 171                  index = AN.keyed(roles.common.read_jsonl(directory / 'INDEX.jsonl'), str(directory))
+ 172                  if index.keys() != positive:
+ 173                      raise ValueError('noise index support mismatch')
+ 174                  for wi, wid in enumerate(order):
+ 175                      if wid not in positive:
+ 176                          continue
+ 177                      arr, side = roles.F.read_noise_shard(directory, index[wid])
+ 178                      k, lw = int(roster[wid]['n_occ']), int(roster[wid]['L_w'])
+ 179                      if (side['window_id'], str(side['seed']), side['method'], side['a'], side['w'], side['k'], side['L_w']) != (wid, seed, method, ai, wi, k, lw):
+ 180                          raise ValueError(wid + ': noise side identity')
+ 181                      validate_arrays(roles, arr, side, wid, metas[wid], True, k * lw)
+ 182                      records['noise'] += 1
+ 183          for eps in AN.EPS:
+ 184              ledger = roles.ledger_path(seed, eps)
+ 185              index = AN.keyed(roles.common.read_jsonl(ledger / 'LEDGER.jsonl'), str(ledger))
+ 186              header = load(ledger / 'HEADER.json')
+ 187              if index.keys() != roster.keys() or header['split'] != roles.cfg['split']:
+ 188                  raise ValueError('N2 roster/split mismatch')
+ 189              for wid in order:
+ 190                  arr, side = roles.L.load_shard(ledger, index[wid])
+ 191                  validate_arrays(roles, arr, side, wid, metas[wid], store=header.get('store'))
+ 192                  if index[wid]['n_actions'] != len(arr['a_type']):
+ 193                      raise ValueError(wid + ': N2 index action count')
+ 194                  records['n2'] += 1
+ 195      return records
+ 196  
+ 197  
+ 198  def synthetic_pair(roles, target, wid):
+ 199      import cl286_analysis as AN
+ 200      import numpy as np
+ 201      other = AN.SEEDS[(AN.SEEDS.index(target) + 1) % len(AN.SEEDS)]
+ 202      ledger = roles.seed(other)['ledger']
+ 203      if not hasattr(roles, '_teacher_indexes'):
+ 204          roles._teacher_indexes = {}
+ 205      if other not in roles._teacher_indexes:
+ 206          roles._teacher_indexes[other] = roles.L._ledger_rows(ledger)
+ 207      rows = roles._teacher_indexes[other]
+ 208      arr, _ = roles.L.load_shard(ledger, rows[wid])
+ 209      s0 = np.flatnonzero(arr['a_type'] == 0)
+ 210      if len(s0) != 1:
+ 211          raise ValueError('synthetic teacher needs one formal S0')
+ 212      j = int(s0[0])
+ 213      return arr['traj'][j, int(arr['top1'][j]), :30, :2].copy(), np.ones(30, dtype=bool)
+ 214  
+ 215  
+ 216  def scoring_parity(roles):
+ 217      import cl286_analysis as AN
+ 218      import numpy as np
+ 219      evidence = {}
+ 220      for seed in AN.SEEDS:
+ 221          formal = roles.seed(seed)['ledger']
+ 222          index = roles.L._ledger_rows(formal)
+ 223          maximum, n = 0., 0
+ 224          for wid, window in roles.roster(seed).items():
+ 225              if not int(window['L_w']):
+ 226                  continue
+ 227              arrays, side = roles.L.load_shard(formal, index[wid])
+ 228              gt, mask = synthetic_pair(roles, seed, wid)
+ 229              s0 = int(np.flatnonzero(arrays['a_type'] == 0)[0])
+ 230              noise = {k: arrays[k][s0:s0+1] for k in ('traj', 'probs', 'top1')}
+ 231              # The comparison is J0 only; a single synthetic draw avoids evaluating eight full grids here.
+ 232              a = AN.score_draws(roles.ES, arrays, noise, gt, mask)[0]
+ 233              _, b = roles.SC.score_window(roles.ES, arrays, side, gt, mask)
+ 234              delta = abs(a - b['J_S0_mm'])
+ 235              maximum, n = max(maximum, delta), n + 1
+ 236              if not np.isfinite(delta) or delta > 1e-6:
+ 237                  raise ValueError(seed + ': synthetic scorer J0 disagreement')
+ 238          evidence[seed] = dict(windows=n, max_abs_difference_mm=maximum,
+ 239                                historical_scorer=roles.cfg.get('historical_scoring', {}).get(seed, '查不到'))
+ 240      return evidence
+ 241  
+ 242  
+ 243  def hdf5_probe(directory):
+ 244      import h5py
+ 245      import numpy as np
+ 246      path = Path(directory) / 'synthetic_handle.h5'
+ 247      with h5py.File(path, 'x') as f:
+ 248          f.create_dataset('synthetic_pattern', data=np.arange(32, dtype=np.int32))
+ 249      expected = digest(path)
+ 250      class Toy:
+ 251          def __init__(self):
+ 252              self.gate = {'split': 'synthetic'}
+ 253              self.f = h5py.File(path, 'r')
+ 254      receipt = dict(opens=0, gets=0, closes=0)
+ 255      access = Access(Toy, receipt, [], expected)
+ 256      try:
+ 257          access.acquire()
+ 258          access.finish()
+ 259      finally:
+ 260          access.close()
+ 261      return dict(expected=expected, observed=receipt['observed_h5_sha256'], h5py=h5py.__version__,
+ 262                  counts=receipt, scope='operator-created synthetic file; no research data')
+ 263  
+ 264  
+ 265  def module_identity(roles):
+ 266      D = roles.C.load_cl152(roles.paths['desc'])
+ 267      if D.SC is not roles.SC:
+ 268          raise ValueError('CL152 SC is not roles.SC')
+ 269      resolved(D.SC, Path(roles.paths['cl131_root']) / 'cl131/scoring.py')
+ 270      old = roles.SC.H5Truth
+ 271      try:
+ 272          roles.SC.H5Truth = TruthForbidden
+ 273          if D.SC.H5Truth is not TruthForbidden:
+ 274              raise ValueError('CL152 did not observe the sentinel')
+ 275      finally:
+ 276          roles.SC.H5Truth = old
+ 277      X = roles.W.load_original(roles.paths['cross'])
+ 278      cross_D = X.load_cl152(roles.paths['cross_desc'])
+ 279      if cross_D.SC is not roles.SC:
+ 280          raise ValueError('CL168 SC module identity')
+ 281      resolved(cross_D, roles.paths['cross_desc'])
+ 282      si = cross_D.load_stat_inference(roles.paths['cross_stat'])
+ 283      resolved(si, roles.paths['cross_stat'])
+ 284      from cl286_runtime import load_module
+ 285      old_reference = sys.modules['reference_predictors']
+ 286      try:
+ 287          load_module('reference_predictors', Path(roles.paths['cross_scorer']) / 'reference_predictors.py')
+ 288          scorer = cross_D.SC.load_ego_scorer(roles.paths['cross_scorer'])
+ 289          resolved(scorer, Path(roles.paths['cross_scorer']) / 'ego_scorer.py')
+ 290          resolved(sys.modules['reference_predictors'], Path(roles.paths['cross_scorer']) / 'reference_predictors.py')
+ 291          return dict(cl152_sc=D.SC.__file__, cross_desc=cross_D.__file__, cross_stat=si.__file__,
+ 292                      cross_scorer=scorer.__file__, reference=sys.modules['reference_predictors'].__file__)
+ 293      finally:
+ 294          sys.modules['reference_predictors'] = old_reference
+ 295  
+ 296  
+ 297  def remote_capacity(roles, directory):
+ 298      import cl286_analysis as AN
+ 299      paths = [roles.paths['run']]
+ 300      for seed in AN.SEEDS:
+ 301          for eps in AN.EPS:
+ 302              paths += [roles.share(seed, eps) / name for name in ('scoring', 'desc', 'staging', 'authorized-out', 'out')]
+ 303      return capacity(paths, directory, roles.cfg['free_bytes'])
+ 304  
+ 305  
+ 306  def training_epoch_check(cfg):
+ 307      watch = cfg.get('training_watch')
+ 308      if not watch:
+ 309          raise ValueError('training epoch monitor has no bound log/format')
+ 310      path = Path(watch['path'])
+ 311      # Only a bounded tail of a named timing log; no samples, losses, checkpoints or evaluation data.
+ 312      with path.open('rb') as stream:
+ 313          start = max(0, path.stat().st_size - 4 * 1024 * 1024)
+ 314          stream.seek(start)
+ 315          if start:
+ 316              stream.readline()
+ 317          text = stream.read().decode('utf-8')
+ 318      lines = text.splitlines()
+ 319      if text and not text.endswith('\n'):
+ 320          lines = lines[:-1]  # concurrent writer's incomplete final record
+ 321      rows = [json.loads(line) for line in lines if line.strip()]
+ 322      if not rows:
+ 323          raise ValueError('training epoch duration cannot be established')
+ 324      latest = max(r['epoch'] for r in rows)
+ 325      durations = {}
+ 326      finished = Path(watch['end_record']).exists()
+ 327      for epoch in (latest-1, latest):
+ 328          group = [r for r in rows if r['epoch'] == epoch]
+ 329          if not group:
+ 330              continue
+ 331          if group[0]['batch_idx'] != 0:
+ 332              if epoch == latest:
+ 333                  raise ValueError('current epoch start absent from bounded timing tail')
+ 334              continue
+ 335          begin = group[0]['end_s'] - group[0]['batch_s'] - group[0]['before_batch_s']
+ 336          end = max(r['end_s'] for r in group)
+ 337          if epoch == latest and not finished:
+ 338              end = max(end, time.monotonic())
+ 339          seconds = end - begin
+ 340          if seconds < 0 or seconds > 1800:
+ 341              raise ValueError(f'third-seed training epoch {epoch} exceeds 30 minutes or invalid clock: {seconds}s')
+ 342          durations[str(epoch)] = seconds
+ 343      return dict(path=str(path), epochs_seconds=durations, terminal_record_exists=finished,
+ 344                  sampled_at=now(), polling_interval_seconds=5)
+ 345  
+ 346  
+ 347  def preflight_journal(run_id):
+ 348      nonce = uuid.uuid4().hex
+ 349      print('CL286_PREFLIGHT ' + json.dumps(dict(id=run_id, nonce=nonce)), flush=True)
+ 350      ack = json.loads(sys.stdin.readline())
+ 351      if ack.get('id') != run_id or ack.get('nonce') != nonce or not re.fullmatch('[0-9a-f]{64}', ack.get('sha256', '')) or type(ack.get('last')) is not int:
+ 352          raise ValueError('invalid preflight desktop acknowledgement')
+ 353      if ack.get('desktop_checks_passed') is not True or not re.fullmatch('[0-9a-f]{64}', ack.get('desktop_sha256','')):
+ 354          raise ValueError('desktop capacity/power evidence acknowledgement missing')
+ 355      return ack
+ 356  
+ 357  
+ 358  def run_preflight(auth_args, run_id=None, create_roles=None, destination=None, journal=preflight_journal):
+ 359      import cl286_analysis as AN
+ 360      from cl286_roles import Roles
+ 361      create_roles = create_roles or Roles
+ 362      TruthForbidden.calls = 0
+ 363      run_id = run_id or time.strftime('%Y%m%dT%H%M%S') + '-' + str(time.time_ns())
+ 364      if not re.fullmatch('[A-Za-z0-9_-]+', run_id):
+ 365          raise ValueError('invalid preflight id')
+ 366      directory = Path(destination) if destination else Path(__file__).resolve().parent.parent / 'preflight_runs' / run_id
+ 367      directory.mkdir(parents=True, exist_ok=False)
+ 368      report = dict(kind='PRECHECK — SYNTHETIC, NOT STUDY RESULTS', id=run_id, started=now(),
+ 369                    development_h5_opens=0, development_gets=0, checks={}, passed=False)
+ 370      roles, old = None, None
+ 371      current = 'a'
+ 372      def step(key, call):
+ 373          nonlocal current
+ 374          current = key
+ 375          start = time.monotonic()
+ 376          result = call()
+ 377          report['checks'][key] = dict(status='通过', seconds=time.monotonic()-start, evidence=result)
+ 378          write_json(directory / (key + '.json'), report['checks'][key])
+ 379          return result
+ 380      try:
+ 381          cfg, binding, manifest = authenticated(*auth_args)
+ 382          if create_roles is Roles:
+ 383              if cfg['split'] != 'dev' or Path(cfg['launch']['python']).resolve() != Path(sys.executable).resolve():
+ 384                  raise ValueError('production preflight interpreter/split differs')
+ 385              resolved(AN, Path(__file__).with_name('cl286_analysis.py'))
+ 386          roles = create_roles(cfg, binding)
+ 387          old = roles.SC.H5Truth
+ 388          roles.SC.H5Truth = TruthForbidden
+ 389          roles.factory = TruthForbidden
+ 390          def prepare():
+ 391              roles.prepare()
+ 392              if shutil.disk_usage(directory).free < cfg['free_bytes']:
+ 393                  raise ValueError('insufficient free space before truth access')
+ 394              db = AN.DayBundle(roles.SI, roles.city, [r['vehicle_day'] for r in roles.roster(AN.SEEDS[0]).values()])
+ 395              gate = load(checked(cfg['gate_v']['path'], cfg['gate_v']['sha256']))
+ 396              if gate['passed'] is not True or gate['unequal_shards'] != 0:
+ 397                  raise ValueError('gate V failed')
+ 398              stat = os.stat(roles.paths['h5'])
+ 399              return dict(manifest=manifest, day_index_sha256=db.bundle.sha256,
+ 400                          development_h5_stat_only=dict(bytes=stat.st_size), gates='verified', seal='all files hashed')
+ 401          step('a', prepare)
+ 402          step('b', roles.late_checks)
+ 403          step('c', lambda: decode_all(roles))
+ 404          step('d', lambda: scoring_parity(roles))
+ 405          step('e', lambda: hdf5_probe(directory))
+ 406          step('f', lambda: module_identity(roles))
+ 407          step('g', lambda: remote_capacity(roles, directory))
+ 408          step('h', lambda: rehearsal(auth_args, cfg, binding, directory, create_roles))
+ 409          desktop = step('i', lambda: journal(run_id))
+ 410          if desktop.get('desktop_checks_passed') is not True or not re.fullmatch('[0-9a-f]{64}', desktop.get('desktop_sha256','')):
+ 411              current = 'j'
+ 412              raise ValueError('desktop evidence not confirmed')
+ 413          report['checks']['j'] = dict(status='通过', evidence=dict(file='desktop.json',sha256=desktop['desktop_sha256'],
+ 414                                             mode='controller read-only power query; no power changes',desktop_capacity='passed'))
+ 415          write_json(directory / 'j.json', report['checks']['j'])
+ 416          if TruthForbidden.calls:
+ 417              raise ValueError('truth sentinel was invoked')
+ 418          report['passed'] = True
+ 419      except BaseException as exc:
+ 420          report['checks'][current] = dict(status='失败', error=f'{type(exc).__name__}: {exc}')
+ 421          raise
+ 422      finally:
+ 423          if roles is not None and old is not None:
+ 424              roles.SC.H5Truth = old
+ 425          report['ended'] = now()
+ 426          report['truth_sentinel_calls'] = TruthForbidden.calls
+ 427          for key in 'abcdefghij':
+ 428              report['checks'].setdefault(key, dict(status='未执行：先前步骤停止'))
+ 429          write_json(directory / 'PREFLIGHT.json', report)
+ 430          save_new(directory / 'PREFLIGHT_REPORT_CL286.md', '# CL286 preflight — synthetic, not results\n\n' +
+ 431                   json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + '\n')
+ 432      return report
+ 433  
+ 434  
+ 435  def rehearsal_roles(cfg, binding, directory, create_roles, originals=None):
+ 436      """Only the truth source and isolated output/scalar inputs differ; prediction files stay read-only."""
+ 437      from types import SimpleNamespace
+ 438      import cl286_analysis as AN
+ 439      roles = create_roles(cfg, copy.deepcopy(binding))
+ 440      roles.output_data = Path(directory) / 'synthetic_outputs'
+ 441      roles.synthetic = True
+ 442      seed = AN.SEEDS[0]
+ 443      if originals is not None:
+ 444          roles.binding['seeds'][seed].update(originals)
+ 445      class SyntheticTruth:
+ 446          def __init__(inner, split, h5_path, cache, purpose='scoring', unlock=None):
+ 447              if (split, h5_path, cache, purpose) != (cfg['split'], roles.paths['h5'], roles.cache, 'scoring'):
+ 448                  raise ValueError('synthetic call arguments differ from production')
+ 449              inner.gate = roles.common.check_split(split, purpose, unlock)
+ 450              inner.f = SimpleNamespace(close=lambda: None)
+ 451          def synthetic_identity(inner):
+ 452              return cfg['h5_sha256']  # synthetic identity only, never measured against the development file
+ 453          def get(inner, wid):
+ 454              pair = synthetic_pair(roles, seed, wid)
+ 455              roles.latest = pair  # visible only to the constructed fixture's reuse oracle
+ 456              return pair
+ 457      roles.factory = SyntheticTruth
+ 458      return roles
+ 459  
+ 460  
+ 461  def synthetic_originals(roles, directory):
+ 462      import cl286_analysis as AN
+ 463      seed = AN.SEEDS[0]
+ 464      dest = Path(directory) / 'synthetic_original'
+ 465      teacher = roles.factory(*roles.open_args(seed))
+ 466      try:
+ 467          roles.SC.score_ledger(roles.seed(seed)['ledger'], roles.cache, teacher, roles.paths['scorer'], str(dest / 'score'))
+ 468      finally:
+ 469          teacher.f.close()
+ 470      # Real J_S0/H are not valid baselines for a synthetic teacher. Use the unchanged scorer/aggregator
+ 471      # to create disposable baseline scalar tables; they are never bound as research inputs or results.
+ 472      actions, windows = (dest / 'score' / (name + '.csv') for name in ('actions', 'windows'))
+ 473      rows = list(csv_rows(windows))
+ 474      for row in rows:
+ 475          row['H_w_mm'] = float(row['H_w_mm'])
+ 476          row['max_G_del_mm'] = max(0., float(row['max_G_del_mm'])) if int(row['L_w']) else 0.
+ 477      h = roles.D.agg(roles.ES, rows, 'H_w_mm')['total']
+ 478      hd = roles.D.agg(roles.ES, rows, 'max_G_del_mm')['total']
+ 479      t1 = dest / 'T1_B1.csv'
+ 480      save_new(t1, 'item,metric,stratum,stat,value\nH (oracle headroom),Top-1 ADE,all,day-equal mean,' + str(h) +
+ 481               '\nH^del (policy-legal deletion oracle),Top-1 ADE,all,day-equal mean,' + str(hd) + '\n')
+ 482      listing = dest / 'expected.txt'
+ 483      save_new(listing, ''.join(f'{digest(p)}  {p}\n' for p in (actions, windows)))
+ 484      return dict(actions=str(actions), windows=str(windows), t1=str(t1),
+ 485                  actions_spec=f'list::{listing}::{actions}', windows_spec=f'list::{listing}::{windows}')
+ 486  
+ 487  
+ 488  def rehearsal_worker(auth_args, directory, create_roles, kind, originals, pipe=None):
+ 489      """Fresh spawned process for each measured role, so ru_maxrss is a per-role high-water mark."""
+ 490      import functools
+ 491      import resource
+ 492      import cl286_analysis as AN
+ 493      from cl286_truth import run_role
+ 494      begin, result = time.monotonic(), {}
+ 495      def inventory():
+ 496          return sum(p.stat().st_size for p in Path(directory).rglob('*') if p.is_file())
+ 497      before = inventory()
+ 498      make = functools.partial(rehearsal_roles, directory=directory, create_roles=create_roles, originals=originals)
+ 499      try:
+ 500          if kind == 'baseline':
+ 501              cfg, binding, _ = authenticated(*auth_args)
+ 502              result = dict(originals=synthetic_originals(make(cfg, binding), directory), status='completed')
+ 503          elif kind == 'CL168':
+ 504              cfg, binding, _ = authenticated(*auth_args)
+ 505              roles = make(cfg, binding)
+ 506              base = roles.share(AN.SEEDS[0], AN.EPS[0])
+ 507              roles.cross_guard(roles.seed(AN.SEEDS[0]), base)
+ 508              if not (base / 'desc/T1_B1.csv').exists():
+ 509                  raise ValueError('CL168 not writable: synthetic CL152 pre-write stop left no T1')
+ 510              roles.cross(AN.SEEDS[0], AN.EPS[0])
+ 511              result = dict(status='completed', development_h5_opens=0, development_gets=0)
+ 512          else:
+ 513              class Collect:
+ 514                  def send(self, pair):
+ 515                      result.update(receipt=pair[0], status=pair[0]['status'])
+ 516                      pipe.send(pair)  # same full A result serialization/IPC as the production child
+ 517                  def close(self):
+ 518                      pipe.close()
+ 519              run_role(Collect(), auth_args, make, kind, AN.SEEDS[0], None if kind == 'A1' else AN.EPS[0], directory)
+ 520      except BaseException as exc:
+ 521          result.update(status='stopped', error=f'{type(exc).__name__}: {exc}')
+ 522      finally:
+ 523          if pipe is not None:
+ 524              pipe.close()
+ 525          result.update(seconds=time.monotonic()-begin, peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+ 526                        written_bytes=max(0, inventory()-before), kind='合成，不是结果', role=kind)
+ 527          write_json(Path(directory) / (kind + '.resources.json'), result)
+ 528  
+ 529  
+ 530  def rehearsal(auth_args, cfg, binding, directory, create_roles):
+ 531      import multiprocessing
+ 532      for key in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+ 533          if os.environ.get(key) != '1':
+ 534              raise ValueError('synthetic rehearsal needs single-thread BLAS: ' + key)
+ 535      if os.getpriority(os.PRIO_PROCESS, 0) < 19:
+ 536          raise ValueError('synthetic rehearsal needs nice 19')
+ 537      directory = Path(directory) / 'rehearsal'
+ 538      directory.mkdir(exist_ok=False)
+ 539      save_new(directory / 'SYNTHETIC_NOT_RESULTS.txt', '合成，不是结果。Other-seed S0 Top-1 teacher; no development truth.\n')
+ 540      ctx, results, originals, monitor = multiprocessing.get_context('spawn'), {}, None, []
+ 541      try:
+ 542          for kind in ('baseline', 'A1', 'B1', 'C1', 'CL168'):
+ 543              monitor.append(training_epoch_check(cfg))
+ 544              receive, send = ctx.Pipe(duplex=False) if kind in ('A1','B1','C1') else (None,None)
+ 545              process = ctx.Process(target=rehearsal_worker, args=(auth_args, directory, create_roles, kind, originals, send))
+ 546              process.start()
+ 547              if send is not None:
+ 548                  send.close()
+ 549              transferred, next_check = False, time.monotonic() + 5
+ 550              try:
+ 551                  while process.is_alive():
+ 552                      if receive is not None and not transferred and receive.poll(.1):
+ 553                          receipt, payload = receive.recv()
+ 554                          del payload
+ 555                          transferred = True
+ 556                      process.join(timeout=.1)
+ 557                      if time.monotonic() >= next_check:
+ 558                          monitor.append(training_epoch_check(cfg))
+ 559                          next_check = time.monotonic() + 5
+ 560                  if receive is not None and not transferred and receive.poll():
+ 561                      receipt, payload = receive.recv()
+ 562                      del payload
+ 563                      transferred = True
+ 564              except BaseException:
+ 565                  if process.is_alive():
+ 566                      process.terminate()  # Only this task's own synthetic child. Never signal the training process.
+ 567                  process.join()
+ 568                  raise
+ 569              finally:
+ 570                  if receive is not None:
+ 571                      receive.close()
+ 572              if receive is not None and not transferred:
+ 573                  raise ValueError('synthetic role receipt/result IPC missing: ' + kind)
+ 574              path = directory / (kind + '.resources.json')
+ 575              if process.exitcode or not path.exists():
+ 576                  raise ValueError(f'synthetic {kind} child exited {process.exitcode}')
+ 577              results[kind] = load(path)
+ 578              status = results[kind]['status']
+ 579              if kind == 'baseline':
+ 580                  originals = results[kind].get('originals')
+ 581              if status != 'completed':
+ 582                  error = results[kind].get('error', results[kind].get('receipt', {}).get('error', 'unknown'))
+ 583                  # Only explicit synthetic pre-write support stops are allowed by the dispatch.
+ 584                  allowed = ((kind == 'C1' and 'CL152 pre-write stop:' in error) or
+ 585                             (kind == 'CL168' and ('CL168 pre-write stop:' in error or 'synthetic CL152 pre-write stop' in error)))
+ 586                  if not allowed:
+ 587                      raise ValueError(f'synthetic {kind} failed: {error}')
+ 588                  results[kind]['allowed_synthetic_prewrite_stop'] = True
+ 589          complete = all(results[k]['status'] == 'completed' for k in ('A1', 'B1', 'C1', 'CL168'))
+ 590          estimate = sum(results[k]['seconds'] * n for k, n in (('A1', 3), ('B1', 6), ('C1', 6), ('CL168', 6)))
+ 591          import resource
+ 592          parent_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+ 593          return dict(roles=results, estimated_15_access_seconds=estimate if complete else None,
+ 594                      measured_extrapolation_lower_bound_seconds=estimate,
+ 595                      preflight_parent_peak_rss_bytes=parent_rss,
+ 596                      estimated_peak_rss_bytes=parent_rss + max(r['peak_rss_bytes'] for r in results.values()),
+ 597                      estimated_output_bytes=sum(results[k]['written_bytes']*n for k,n in (('A1',3),('B1',6),('C1',6),('CL168',6))),
+ 598                      estimate_limit='Synthetic teacher and CPU timings; no H5 latency; full estimate unavailable if a guard stops.',
+ 599                      development_h5_opens=0, development_gets=0,
+ 600                      teacher='cyclic next seed formal S0 Top-1 trajectory; mask all ones',
+ 601                      baseline_difference='Synthetic original scalar tables, using unchanged scoring/aggregation, replace truth-dependent J_S0/H/T1 for rehearsal only.')
+ 602      finally:
+ 603          files = [dict(path=str(p), bytes=p.stat().st_size) for p in sorted(directory.rglob('*')) if p.is_file()]
+ 604          write_json(directory / 'FILES_FOR_LATER_DELETION.json', files)
+ 605          write_json(directory / 'training_monitor.json', monitor)

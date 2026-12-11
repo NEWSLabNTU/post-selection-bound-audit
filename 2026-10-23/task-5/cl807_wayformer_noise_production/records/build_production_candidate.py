@@ -1,0 +1,130 @@
+"""Generate the future 06 production orchestration using the tested share worker."""
+import ast
+from hashlib import sha256
+from pathlib import Path
+import textwrap
+
+task=Path(__file__).resolve().parents[1]
+old=(task/'code/run_cl807_r2.py').read_text()
+tree=ast.parse(old)
+cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='Run')
+worker=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=='share_worker')
+source=textwrap.dedent('\n'.join(old.splitlines()[worker.lineno-1:worker.end_lineno]))
+source=source.replace("declared = share_plan('rehearsal')","declared = share_plan('production')")
+source=source.replace("'data_rehearsal'","'data_production'")
+source=source.replace("scope='rehearsal', windows_sha=self.rehearsal_sha)","scope='production', windows_sha=self.all_sha)")
+source=source.replace('for wid in self.selected:','for wid in self.wids:')
+source=source.replace('share = Share(dest, header)','header = {**header, **self.control_identity}\n    share = Share(dest, header)')
+prefix='''"""CL807 seed-06 production candidate. Preparation only until a separate release."""
+import argparse
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+SOURCE = Path('/tmp3/thsxw_wf/cl807/r4_scopefix_a03')
+WAVE_SHA = '46b3ad57e28ae9006cc328195465a5c5ebeda946e75d6938bf5c65d23afa3f7c'
+MANIFEST_SHA = 'cf19c196b68c41521d037c19abaa5f71982ff756860e10215fe757761ec1c8bf'
+def validate_release(doc, executable_sha, execute=False):
+    if doc['schema']!='cl807-production-release-v1' or doc['seed']!=20261006 or doc['scope']!='production':
+        raise ValueError('unsupported production identity')
+    if doc['entry_sha256']!=executable_sha or doc['source_wave_sha256']!=WAVE_SHA or doc['source_manifest_sha256']!=MANIFEST_SHA:
+        raise ValueError('entry or completed source binding differs')
+    target=Path(doc['destination'])
+    if target.parent!=SOURCE.parent or target==SOURCE or target.name!=doc['run_name']:
+        raise ValueError('production destination differs')
+    expected=[(m,a,v) for m,n in (('N1',4),('N1b',4),('N2',2)) for a in range(n) for v in ('R','S')]
+    if doc['shares']!=[list(r) for r in expected]:
+        raise ValueError('production shares differ')
+    if execute and (doc['status']!='approved' or not doc.get('approval_record') or not doc.get('approval_record_sha256')):
+        raise ValueError('separate production approval is required')
+    return target
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('release',type=Path)
+    p.add_argument('release_sha')
+    p.add_argument('op',choices=('template-check','plan','parent','share','manifest'),default='template-check',nargs='?')
+    p.add_argument('share',nargs='*')
+    args=p.parse_args()
+    raw=args.release.read_bytes()
+    if sha256(raw).hexdigest()!=args.release_sha:raise ValueError('release SHA differs')
+    doc=json.loads(raw)
+    executable_sha=sha256(Path(__file__).read_bytes()).hexdigest()
+    execute=args.op in ('parent','share','manifest')
+    target=validate_release(doc,executable_sha,execute)
+    if args.op=='template-check':
+        print('CL807_PRODUCTION_TEMPLATE_OK',json.dumps(dict(status=doc['status'],shares=len(doc['shares']),execution=False)))
+        return
+    # Import the already-verified numerical bundle only on the target host.
+    code=SOURCE/'bundle/cl807_wayformer_noise_production/code'
+    sys.path[:0]=[str(code),str(SOURCE/'bundle/cl471_wayformer_training/cl787_stage_a'),str(SOURCE/'bundle/cl788_wayformer_ledger_stage_b/code')]
+    import run_cl807_r2 as base
+    from cl807_artifacts import Share, disk_guard, prediction_manifest, require_remote_root, share_identity
+    from cl807_forward import Draws, Prepared
+    from wfledger.storage import canonical, file_sha, json_new, json_read
+    from cl807_gates import need
+    import time
+    event,share_plan,admit,name_share=base.event,base.share_plan,base.admit,base.name_share
+'''
+suffix='''
+    run=Production(SimpleNamespace(work=SOURCE,wave_sha=WAVE_SHA))
+    run.control_identity=dict(production_entry_sha256=executable_sha,production_release_sha256=args.release_sha)
+    run.root=target
+    # Gate receipts remain in the immutable completed source; new GPU receipts go to target/records.
+    admit(run.positive_receipts('rehearsal'),run.binding,run.rehearsal_sha,'rehearsal',share_plan('rehearsal'))
+    admit(run.positive_receipts('production'),run.binding,run.all_sha,'production',share_plan('production'))
+    if args.op=='plan':
+        event('CL807_PRODUCTION_PLAN',dict(seed=20261006,windows=len(run.wids),shares=doc['shares'],destination=str(target),execution=False))
+        return
+    approval=Path(doc['approval_record'])
+    need(file_sha(approval)==doc['approval_record_sha256'],'approval record bytes differ')
+    need(target.resolve()==target and target.parent.stat().st_dev==Path('/tmp3').stat().st_dev,'production volume differs')
+    disk_guard(target.parent)
+    if args.op=='parent':
+        if not target.exists():target.mkdir()
+        require_remote_root(target)
+        for name in ('records','tmp','cache','data_production'):(target/name).mkdir(exist_ok=True)
+        identity=target/'PRODUCTION_RELEASE.json'
+        if identity.exists():need(identity.read_bytes()==raw,'resume release bytes differ')
+        else:
+            with identity.open('xb') as f:f.write(raw)
+        command=[sys.executable,'-B',str(Path(__file__).resolve()),str(args.release.resolve()),args.release_sha]
+        for row in doc['shares']:subprocess.run(command+['share',*map(str,row)],check=True)
+        subprocess.run(command+['manifest'],check=True)
+    else:
+        require_remote_root(target)
+        need((target/'PRODUCTION_RELEASE.json').read_bytes()==raw,'parent release identity missing or different')
+        os.environ.update(TMPDIR=str(target/'tmp'),TEMP=str(target/'tmp'),TMP=str(target/'tmp'),
+            XDG_CACHE_HOME=str(target/'cache'),TORCH_HOME=str(target/'cache/torch'),
+            MPLCONFIGDIR=str(target/'cache/matplotlib'),CUDA_CACHE_PATH=str(target/'cache/cuda'))
+        if args.op=='share':
+            need(len(args.share)==3,'share CLI differs')
+            run.share_worker((args.share[0],int(args.share[1]),args.share[2]))
+        else:
+            planned=[]
+            for method,a,version in share_plan('production'):
+                header={**share_identity(run.binding,method,a,version,scope='production',windows_sha=run.all_sha),**run.control_identity}
+                dest=target/'data_production'/name_share((method,a,version))
+                need((dest/'INDEX.json').is_file(),'share is not committed')
+                obj=Share(dest,header)
+                keys=[wid for wid in run.wids if method=='N2' or run.meta[wid]['candidate_ids']]
+                planned.append((obj,keys))
+            result=prediction_manifest(target/'data_production',planned)
+            path=target/'records/PRODUCTION_PREDICTION_MANIFEST.json'
+            disk_guard(path.parent,len(canonical(result))+1)
+            if path.exists():need(json_read(path)==result,'existing manifest differs')
+            else:json_new(path,result)
+            event('CL807_PRODUCTION_MANIFEST',dict(files=len(result),sha256=file_sha(path)))
+
+if __name__=='__main__':main()
+'''
+# Preserve the actual worker's numerical loop; the modifications are scope/coverage/control identity.
+content=prefix+'\n    class Production(base.Run):\n'+textwrap.indent(source,'        ')+suffix
+path=task/'code/run_cl807_production_candidate.py'
+ast.parse(content)
+with path.open('x',encoding='utf-8',newline='\n') as f:f.write(content)
+print('PRODUCTION_CANDIDATE',sha256(path.read_bytes()).hexdigest())

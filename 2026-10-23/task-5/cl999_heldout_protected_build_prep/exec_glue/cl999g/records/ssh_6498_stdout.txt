@@ -1,0 +1,329 @@
+241 clock: 2026-12-08 17:47:37 +0800
+index, memory.used [MiB], utilization.gpu [%]
+0, 8943 MiB, 100 %
+1, 21178 MiB, 61 %
+               total        used        free      shared  buff/cache   available
+Mem:             125          27           3           2          94          94
+  220 actions.py
+   90 prejoin.py
+  138 prelabel.py
+  172 displacement.py
+  309 load_heldout.py
+  929 total
+32d8f4496c56ef0728e26a8839943ac29ef324251d21a8d4a49e88f7fcd9fbd4  actions.py
+48fb4c1fbadd5172b0792796f4836a63ce814f29bbf1de6821ace1dafdfa68d4  prejoin.py
+0bfe9ee2b4f6718274c8e59025fc780ffbac74933442b7b42d8838be8b6cbdb1  prelabel.py
+7dfaef9a6d42be31e958b0841d7e1cfe6d65cf1a658a63c186ead768827825e6  displacement.py
+04643ffdaae1e3637211c5c50b425969020e9542f7ab95dc3ca5f45a663a5300  load_heldout.py
+==FILE actions.py
+     1	"""Apply CL439 §6.3–6.6 to ordered, already-qualified label-free rows."""
+     2	
+     3	from collections import defaultdict
+     4	from dataclasses import dataclass
+     5	
+     6	import numpy as np
+     7	
+     8	from handoff import HandoffError, digest, validate_binding_values
+     9	
+    10	
+    11	@dataclass(frozen=True)
+    12	class Batch:
+    13	    keys: tuple
+    14	    recording: tuple
+    15	    day: tuple
+    16	    city: tuple
+    17	    vehicle: tuple
+    18	    date: tuple
+    19	    speed: np.ndarray
+    20	    excess: np.ndarray
+    21	
+    22	
+    23	def ridge(arrays, arm, features):
+    24	    normalized = (features - arrays[f'{arm}.mu']) / arrays[f'{arm}.safe_sd']
+    25	    normalized[:, arrays[f'{arm}.keep'] == 0] = 0.0
+    26	    return (arrays[f'{arm}.ybar'] + normalized @ arrays[f'{arm}.beta']).reshape(-1, 30, 2)
+    27	
+    28	
+    29	def cmed(arrays, speed):
+    30	    if not np.isfinite(speed).all():
+    31	        raise HandoffError('unavailable speed for required calibration')
+    32	    p10 = np.searchsorted(arrays['cmed.p10_cuts'], speed, side='right')
+    33	    p3 = np.searchsorted(arrays['cmed.p3_cuts'], speed, side='right')
+    34	    fallback = arrays['cmed.p10_occupied'][p10] == 0
+    35	    if np.any(fallback & (arrays['cmed.p3_occupied'][p3] == 0)):
+    36	        raise HandoffError('both calibration layers are empty')
+    37	    correction = arrays['cmed.p10_median'][p10].copy()
+    38	    correction[fallback] = arrays['cmed.p3_median'][p3[fallback]]
+    39	    if not np.isfinite(correction).all():
+    40	        raise HandoffError('unavailable calibration')
+    41	    return correction, p10, p3, fallback
+    42	
+    43	
+    44	def donor_map(first_donor, batch, p3, rhat):
+    45	    replaceable = batch.excess > 0
+    46	    speed_ok = np.isfinite(batch.speed)
+    47	    eligible = replaceable & speed_ok & np.isfinite(rhat).all(axis=(1, 2))
+    48	    day_names = list(dict.fromkeys(zip(batch.city, batch.day)))
+    49	    day_order = {key: i for i, key in enumerate(day_names)}
+    50	    day = [day_order[key] for key in zip(batch.city, batch.day)]
+    51	    args = (p3, day, batch.speed, batch.keys)
+    52	    # Every eligible donor already belongs to its own requested mask.
+    53	    mapping = first_donor(*args, eligible)
+    54	    for recipient in np.flatnonzero(replaceable & speed_ok & ~eligible):
+    55	        admissible = eligible.copy()
+    56	        admissible[recipient] = True
+    57	        mapping[recipient] = first_donor(*args, admissible)[recipient]
+    58	    _, usage = np.unique(mapping[mapping >= 0], return_counts=True)
+    59	    counts = {'unassigned': int(np.sum(replaceable & (mapping < 0))),
+    60	              'invalid_speed_unassigned': int(np.sum(replaceable & ~speed_ok)),
+    61	              'distinct_donors': len(usage), 'max_reuse': int(usage.max(initial=0))}
+    62	    return mapping, digest(mapping.astype('<i8', copy=False).tobytes()), counts
+    63	
+    64	
+    65	def matching(batch, scores, ungated, acted):
+    66	    pool = np.flatnonzero(ungated & np.isfinite(scores))
+    67	    order = sorted(pool, key=lambda i: (-float(scores[i]), batch.keys[i].encode('utf-8')))
+    68	    by_recording = defaultdict(list)
+    69	    for i in order:
+    70	        by_recording[batch.recording[i]].append(i)
+    71	    quotas = dict.fromkeys(batch.recording, 0)
+    72	    for i in np.flatnonzero(acted):
+    73	        quotas[batch.recording[i]] += 1
+    74	
+    75	    def choose(indices, requested):
+    76	        available = len(indices)
+    77	        deficit = max(0, requested - available)
+    78	        return {'requested': requested, 'available': available, 'shortfall': deficit,
+    79	                'selected': None if deficit else np.asarray(indices[:requested], dtype=np.int64)}
+    80	
+    81	    within = {rec: choose(by_recording[rec], n) for rec, n in quotas.items()}
+    82	    return {'pool': pool, 'system': choose(order, sum(quotas.values())), 'recordings': within,
+    83	            'recording_match_available': all(record['selected'] is not None for record in within.values())}
+    84	
+    85	
+    86	def quintiles(scores, excess):
+    87	    replaceable = excess > 0
+    88	    support = replaceable & np.isfinite(scores)
+    89	    q = np.full(len(scores), -1, dtype=np.int8)
+    90	    counts = np.zeros((5, 3), dtype=np.int64)
+    91	    band = np.where(replaceable, np.searchsorted([26, 52], excess, side='left'), -1)
+    92	    cuts = np.quantile(scores[support], [.2, .4, .6, .8], method='linear') if support.any() else None
+    93	    if cuts is not None:
+    94	        q[support] = np.searchsorted(cuts, scores[support], side='left') + 1
+    95	        np.add.at(counts, (q[support] - 1, band[support]), 1)
+    96	    return {'cuts': cuts, 'quintile': q, 'L_band': band, 'counts': counts,
+    97	            'unavailable': int(np.sum(replaceable & ~support)),
+    98	            'status': ('empty' if cuts is None else 'degenerate' if np.ptp(scores[support]) == 0 else 'defined')}
+    99	
+   100	
+   101	def pdiff_scores(arrays, features, pc):
+   102	    import torch
+   103	
+   104	    values = features[:, :20].copy()
+   105	    finite = np.isfinite(values).all(axis=1)
+   106	    constant = arrays['pdiff.const_mask'].astype(bool)
+   107	    standardizer = pc.Standardizer(arrays['pdiff.mean'], arrays['pdiff.sd'], constant)
+   108	    net = pc.make_net(20, 0)
+   109	    state = {key.removeprefix('pdiff.state.'): torch.from_numpy(value.copy())
+   110	             for key, value in arrays.items() if key.startswith('pdiff.state.')}
+   111	    net.load_state_dict(state, strict=True)
+   112	    net.eval()
+   113	    result = np.full(len(values), np.nan)
+   114	    with torch.inference_mode():
+   115	        result[finite] = net(torch.from_numpy(standardizer.transform(values[finite]))).numpy().astype(np.float64) * 100.0
+   116	    return result
+   117	
+   118	
+   119	def apply_system(batch, arrays, features, native, ledger, core, pc):
+   120	    """`ledger(i)` returns the window's bound action kinds, modes and probabilities."""
+   121	    validate_binding_values(arrays)
+   122	    n = len(batch.keys)
+   123	    repl = batch.excess > 0
+   124	    idx = np.flatnonzero(repl)
+   125	    for arm in ('n6', 's'):
+   126	        for name in ('mu', 'safe_sd', 'ybar', 'beta', 'alpha'):
+   127	            if not np.isfinite(arrays[f'{arm}.{name}']).all():
+   128	                raise HandoffError(f'nonfinite required parameter {arm}.{name}')
+   129	        if np.isnan(arrays[f'{arm}.tau'][0]):
+   130	            raise HandoffError(f'unavailable required gate {arm}.tau')
+   131	    for name in ('n6.kappa', 'n6.V', 'n6.b_mm', 's.lam', 'pdiff.mean', 'pdiff.sd'):
+   132	        if not np.isfinite(arrays[name]).all():
+   133	            raise HandoffError(f'nonfinite required parameter {name}')
+   134	
+   135	    correction, p10, p3, fallback = cmed(arrays, batch.speed)
+   136	    baseline = native - correction
+   137	    n6_rhat = np.full((n, 30, 2), np.nan)
+   138	    n6_rhat[idx] = ridge(arrays, 'n6', features)
+   139	    s_rhat = ridge(arrays, 's', features)
+   140	    axis = arrays['n6.V'][p10]
+   141	    has_axis = (arrays['n6.layer_occupied'][p10] != 0) & repl
+   142	    scale = arrays['n6.b_mm'][p10]
+   143	    kappa, tau = arrays['n6.kappa'][0], arrays['n6.tau'][0]
+   144	
+   145	    def projection(field, available):
+   146	        ip = core.n6_inner(field, axis)
+   147	        valid = available & np.isfinite(ip) & (ip != 0)
+   148	        c, score, _ = core.n6_corr(np.where(valid, ip, 0.0), axis, scale, valid, kappa)
+   149	        return c, score, valid, ip
+   150	
+   151	    n6_step, n6_gate, n6_ready, ip = projection(n6_rhat, has_axis)
+   152	    n6_acts = n6_ready & (n6_gate > tau)
+   153	    n6_output = baseline - np.where(n6_acts[:, None, None], n6_step, 0.0)
+   154	    one = None
+   155	    if arrays['n6_1se.defined'][0] == 1:
+   156	        on = n6_ready & (n6_gate > arrays['n6_1se.tau'][0])
+   157	        one = {'acted': on, 'output': baseline - np.where(on[:, None, None], n6_step, 0.0)}
+   158	    g = 1000.0 * np.linalg.norm(n6_rhat, axis=-1).mean(axis=-1)
+   159	    m1 = n6_step.copy()
+   160	    full_direction = n6_acts & (g > 0.0)
+   161	    m1[full_direction] = ((kappa * (scale[full_direction] / g[full_direction]))[:, None, None]
+   162	                          * n6_rhat[full_direction])
+   163	    m1_output = baseline - np.where(n6_acts[:, None, None], m1, 0.0)
+   164	
+   165	    mapping, map_sha, map_counts = donor_map(core.first_donor, batch, p3, n6_rhat)
+   166	    donor_step, donor_gate, donor_ready, _ = projection(n6_rhat[mapping], has_axis & (mapping >= 0))
+   167	    donor_acts = donor_ready & (donor_gate > tau)
+   168	    m2_output = baseline - np.where(donor_acts[:, None, None], donor_step, 0.0)
+   169	
+   170	    s_gate = np.full(n, np.nan)
+   171	    best_swap = np.full(n, -1, dtype=np.int64)
+   172	    s_modes = np.zeros((n, 6, 30, 2))
+   173	    s_probs = np.zeros((n, 6))
+   174	    s0_modes = np.empty_like(s_modes)
+   175	    s0_probs = np.empty_like(s_probs)
+   176	    menus = [np.empty(0, dtype=np.int64) for _ in range(n)]
+   177	    feature_position = dict(zip(idx, range(len(idx))))
+   178	    for i in range(n):
+   179	        kind, modes, probs = ledger(i)
+   180	        s0_modes[i], s0_probs[i] = modes[0], probs[0]
+   181	        if not repl[i]:
+   182	            continue
+   183	        j = feature_position[i]
+   184	        chosen = np.argmax(probs.astype(np.float64), axis=1)
+   185	        top1 = modes[np.arange(len(modes)), chosen].astype(np.float64)
+   186	        swaps = kind == core.C.A_REP
+   187	        modes_idx = np.flatnonzero(swaps)
+   188	        [(score, best)] = core.pick_dhat(top1, 0, swaps, s_rhat[j:j+1] * arrays['s.lam'][0])
+   189	        s_gate[i] = score[0]
+   190	        menus[i] = modes_idx
+   191	        if np.isfinite(score[0]):
+   192	            best_swap[i] = modes_idx[best[0]]
+   193	            s_modes[i], s_probs[i] = modes[best_swap[i]], probs[best_swap[i]]
+   194	    s_ready = repl & np.isfinite(s_gate)
+   195	    s_acts = s_ready & (s_gate > arrays['s.tau'][0])
+   196	    s_output = baseline.copy()
+   197	    i = np.flatnonzero(s_acts)
+   198	    s_output[i] += s_modes[i, np.argmax(s_probs[i], axis=1)] - native[i]
+   199	
+   200	    diff = np.full(n, np.nan)
+   201	    diff[idx] = pdiff_scores(arrays, features, pc)
+   202	    displacement = {'rows': np.where(s_acts, best_swap, -1), 'acted': s_acts, 'n6_acted': n6_acts,
+   203	                    'selected_modes': s_modes, 'selected_probs': s_probs, 's0_modes': s0_modes, 's0_probs': s0_probs,
+   204	                    's_output': s_output, 'n6_output': n6_output}
+   205	    private = {'S0': native, 'C_med': baseline, 'calibration_fallback': fallback,
+   206	               'N6': {'score': np.where(n6_ready, n6_gate, np.nan), 'ungated_step': n6_step,
+   207	                      'acted': n6_acts, 'output': n6_output},
+   208	               'N6_1se': one, 'M1': {'acted': n6_acts, 'output': m1_output},
+   209	               'M2': {'mapping': mapping, 'map_sha256': map_sha, 'counts': map_counts,
+   210	                      'score': np.where(donor_ready, donor_gate, np.nan), 'acted': donor_acts, 'output': m2_output},
+   211	               'S': {'score': s_gate, 'ungated_row': best_swap, 'acted': s_acts, 'output': s_output},
+   212	               'W_N6': matching(batch, diff, n6_ready, n6_acts), 'W_S': matching(batch, diff, s_ready, s_acts),
+   213	               'A_S': {'acted': s_acts, 'menus': [menus[i] if s_acts[i] else np.empty(0, dtype=np.int64) for i in range(n)]},
+   214	               'P_diff': diff, 'cells': quintiles(diff, batch.excess),
+   215	               'n6_pool_counts': {'all_replaceable': len(idx), 'empty_layer': int(np.sum(repl & ~has_axis)),
+   216	                                  'nonfinite': int(np.sum(has_axis & ~np.isfinite(ip))),
+   217	                                  'signed_zero': int(np.sum(has_axis & (ip == 0.0))),
+   218	                                  'finite_nonzero': int(n6_ready.sum())},
+   219	               's_nonfinite': int(np.sum(repl & ~s_ready))}
+   220	    return private, displacement
+==FILE prejoin.py
+     1	"""Stage 1 private outputs and frozen CL949 prelabel invocation."""
+     2	
+     3	import json
+     4	import math
+     5	import os
+     6	from collections import Counter
+     7	from datetime import datetime, timezone
+     8	
+     9	import numpy as np
+    10	
+    11	from handoff import digest
+    12	
+    13	
+    14	def windows_for(batch, windows_type):
+    15	    day_recording = list(zip(zip(batch.city, batch.day), batch.recording))
+    16	    windows_per_recording = Counter(day_recording)
+    17	    recordings_per_day = Counter(day for day, _ in windows_per_recording)
+    18	    denominator = np.array([len(recordings_per_day) * recordings_per_day[day] * windows_per_recording[day, rec]
+    19	                            for day, rec in day_recording], dtype=np.float64)
+    20	    return windows_type(batch.keys, 1.0 / denominator, batch.recording, batch.day, batch.city, batch.vehicle, batch.date)
+    21	
+    22	
+    23	def write_package(path, body):
+    24	    arrays = {}
+    25	
+    26	    def encode(value):
+    27	        if isinstance(value, np.ndarray):
+    28	            key = f'a{len(arrays)}'
+    29	            arrays[key] = value
+    30	            return {'array': key}
+    31	        if isinstance(value, np.generic):
+    32	            return encode(value.item())
+    33	        if isinstance(value, float) and not math.isfinite(value):
+    34	            return {'float': value.hex()}
+    35	        if isinstance(value, (tuple, list)):
+    36	            return [encode(entry) for entry in value]
+    37	        if isinstance(value, dict):
+    38	            return {key: encode(entry) for key, entry in value.items()}
+    39	        return value
+    40	
+    41	    metadata = json.dumps(encode(body), ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    42	    arrays['metadata'] = np.frombuffer(metadata.encode('utf-8'), dtype=np.uint8)
+    43	    with path.open('xb') as destination:
+    44	        np.savez(destination, **arrays)
+    45	    return digest(path.read_bytes())
+    46	
+    47	
+    48	def validate_m2(actions):
+    49	    m2 = actions['M2']
+    50	    if m2['map_sha256'] != digest(m2['mapping'].astype('<i8', copy=False).tobytes()):
+    51	        raise ValueError('M2 original-index digest mismatch')
+    52	
+    53	
+    54	def stage(batch, eligibility, exposure, systems, root, code_digests, prelabel, windows_type):
+    55	    """Write the rehearsal package; return only the joint prelabel bit."""
+    56	    if tuple(eligibility['keys']) != batch.keys or not eligibility['coverage_digest']:
+    57	        raise ValueError('common eligible keys and producer coverage receipt differ')
+    58	    if not all(name in exposure for name in ('daily_flags', 'tight_hit_keys', 'wide_hit_keys', 'pipeline_sha256')):
+    59	        raise ValueError('exposure binding is incomplete')
+    60	    if not set(exposure['tight_hit_keys']) <= set(exposure['wide_hit_keys']) <= set(batch.keys):
+    61	        raise ValueError('exposure keys are inconsistent with the common universe')
+    62	    windows = windows_for(batch, windows_type)
+    63	    day_keys = set(zip(batch.city, batch.day))
+    64	    if {tuple(flags['day']) for flags in exposure['daily_flags']} != day_keys:
+    65	        raise ValueError('exposure day coverage')
+    66	    common = {'schema': 'cl965-stage1-rehearsal-v1', 'keys': batch.keys, 'alpha': windows.alpha,
+    67	              'recording': batch.recording, 'day': batch.day, 'vehicle': batch.vehicle,
+    68	              'city': batch.city, 'date': batch.date, 'eligibility': eligibility, 'exposure': exposure,
+    69	              'codes': code_digests}
+    70	    manifest = {'common.npz': write_package(root / 'common.npz', common)}
+    71	    inputs = {}
+    72	    for system, entry in systems.items():
+    73	        validate_m2(entry['actions'])
+    74	        file = f'system_{system}.npz'
+    75	        manifest[file] = write_package(root / file, {name: entry[name] for name in ('actions', 'bindings', 'action_identity')})
+    76	        inputs[system] = (windows, entry['bindings']['ledger'], entry['displacement'])
+    77	    output = root / 'displacement'
+    78	    output.mkdir(mode=0o700)
+    79	    passed = prelabel.seal_prelabel(inputs, output, code_digests)
+    80	    checks = {}
+    81	    for system in systems:
+    82	        body = json.loads((output / f'{system}.json').read_bytes())
+    83	        checks[str(system)] = ('input_failure' if 'input_failure' in body['checks'] else
+    84	                               'pass' if all(body['checks'].values()) else 'check_failure')
+    85	    manifest['displacement/sha256.json'] = digest((output / 'sha256.json').read_bytes())
+    86	    index = {'artifacts': manifest, 'prelabel_status': checks, 'rehearsal_passed': passed,
+    87	             'staged_utc': datetime.now(timezone.utc).isoformat(timespec='seconds')}
+    88	    with (root / 'package.json').open('x', encoding='utf-8') as handle:
+    89	        json.dump(index, handle, sort_keys=True, separators=(',', ':'))
+    90	    return passed

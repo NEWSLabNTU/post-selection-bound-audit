@@ -1,0 +1,9 @@
+# S10 final call scope
+
+The exact S10 forwarding occurred at HQ line 12450. Through the captured cutoffs there were 17 direct calls: HQ 12 (tail 12543), tables 5 (tail 2350), remote zero (tail 2360), matrix zero (tail 1832). Each branch JSON identifies its source rollout and maps original call IDs to exact arguments and corresponding output positions. The snapshot includes its own invocation; its return, this note, the raw-line extraction and subsequent HQ reporting fall after the cutoff.
+
+HQ requested the pinned wrapper once at line 12506, call_e62ddd74961f41bd8a8fae9a4e45de93. At line 12508 the exec orchestration returned a script error from an inner CreateProcess rejection by automatic approval review. No shell process session ID or process exit code was issued. REJECTED_REQUEST.jsonl and REJECTION_RESPONSE.jsonl preserve the original two rollout lines byte-for-byte, including the actual error and its stated reasons. Their SHA-256 values are respectively 5cba1d54f88dd3560e2bbc42c34710e0b97ed1d5578ae70e1d71b758a2375e7c and 73ff3b6c6dfae98223257fdfd251cb43e4746ea13e274f6cdcad5b779741f962.
+
+Review cited remote state changes, authorization limited to S9, and an expired original approval. The observed user message forwards the S10 dispatch with its exact digest. The post-rejection clock returned 16:41:45 UTC, before the recorded 20:42:11 UTC expiry on December 1. The refusal remained effective. No retry or alternative invocation was captured.
+
+The 94 step-zero checks and 50 local closeout comparisons passed. The expected new activation and execution directories and files remained absent. S10 had no observed wrapper start, SSH return, activated authority or new generation result. This disposition covers S10 only and makes no live server-process assertion. The tool scanner is not a machine-wide audit.

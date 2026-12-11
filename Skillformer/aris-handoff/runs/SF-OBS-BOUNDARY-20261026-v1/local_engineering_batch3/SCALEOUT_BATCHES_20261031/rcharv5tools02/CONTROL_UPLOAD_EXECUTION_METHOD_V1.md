@@ -1,0 +1,22 @@
+# rcharv5tools02 control-upload 执行方式记录
+
+- 批准动作：`control-upload`，仅一次。
+- 固定 runner：`D:\Codex\Skillformer\aris-handoff\tools\scaleout_batch_runner_v5.py`
+- 固定 runner SHA-256：`a5ea0feb08d777d238444cae920f343eee6741ddaa652d9d797b957fe72e1576`
+- 固定参数（原样）：`rcharv5tools02 control-upload`
+- Python（原样）：`C:\Users\12254\AppData\Local\Programs\Python\Python39\python.exe -I -B`
+- 完整 runner 命令（原样）：`C:\Users\12254\AppData\Local\Programs\Python\Python39\python.exe -I -B D:\Codex\Skillformer\aris-handoff\tools\scaleout_batch_runner_v5.py rcharv5tools02 control-upload`
+- 网络权限：仅对上述 runner 命令申请宿主网络权限。
+- VPN 检查：动作 open 前，单独执行无参数 `rasdial`，只列出现有连接；不得用该命令重连。
+- 共存分支：截至本次批准和执行准备时没有收到 WK 已结束的通知，故如实使用 `running=true` 和 WK V2 决定。
+- 顺序：init → VPN check → open → runner once → close → evidence read → acceptance → record-result。
+- 失败规则：不重试、不清理、不自动重连；先 close；hold 保留。
+- VPN 检查实际时间：`2026-11-04T00:39:54–00:40:14+08:00`。
+- VPN 检查网络权限：已单独申请并获准，仅运行无参数 `rasdial`。
+- VPN 检查结果：exit 0，但输出为 `No connections`，不含 `NEWSLAB442`。
+- 安全处理：未 open gate，未启动 runner，未建立 SSH/服务器连接；`attempts_started=0`，条目保持全锁。
+- 首次 VPN 检查未通过时 runner 未启动；用户手动连接并明确“继续”后，第二次无参数 `rasdial` 输出包含 `NEWSLAB442`，VPN 检查通过。
+- gate open 后唯一一次 runner 启动；宿主网络权限仅授予该固定命令。
+- runner 本机 UTC：`2026-11-03T16:41:19.943131+00:00` 至 `2026-11-03T16:41:21.392782+00:00`。
+- runner 本机北京时间：`2026-11-04T00:41:19.943131+08:00` 至 `2026-11-04T00:41:21.392782+08:00`。
+- runner returncode：0；返回后已先 close，再读取证据。

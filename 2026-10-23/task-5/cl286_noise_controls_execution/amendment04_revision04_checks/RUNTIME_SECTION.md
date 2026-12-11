@@ -1,0 +1,433 @@
+## 运行位置与安装
+
+以下是后续获准发行后的运行合同，本次修订 03 不执行正式构建、冻结、安装或部署。
+
+**唯一桌面运行位置。** 控制器固定为 `D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution\amendment04\cl286_controller.py`，其解析后的任务根固定为 `D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution`。预检、真值阶段、`--attach`、`--continue` 以及每次桌面重启后的接续均使用这个绝对路径。代码的 `Path(__file__).resolve().parent.parent` 得到该任务根，`task.parent / 'cl149_seed2_usability_gate' / 'DEV_TRUTH_ACCESS_LOG.md'` 因而恰好指向正式日志 `D:\Codex\2026-10-23\task-5\cl149_seed2_usability_gate\DEV_TRUTH_ACCESS_LOG.md`；与当前工作目录或控制器会话时间戳无关。不得迁移任务根、日志或其解析目标，不得通过另一副本或新建链接替代这个位置。
+
+**安装前提与工具位置。** 原第 40–41 行的构建和核对命令都是安装前命令；第 41 行的 `--extract-new` 只用于首次创建核对树。先完成原文要求的独立审批、发行核对和全成员提取核对，确认没有其他本地安装、恢复或控制器进程并发使用这些路径。失败后必须运行下方恢复程序且成功，才能再运行任何控制器命令；不得用安装历史中的控制器充当启动器。远端分离进程正在等待时，只准使用该运行原来的同一冻结、同一绑定重新安装，且下方恢复程序须先在本次隔离测试中证明有效。安装和恢复均不停止、不重启、不发信号、不联系远端运行。
+
+首次安装前的原包含 reviewed builder/verifier。安装程序将精确核对过的 verifier 保存在 `D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution\release_tools\verify_release_revision01.py`，固定 SHA-256 `a3aa2e852f5f0d90cdbff2ed27a538ba39264f585dc97bc7cf11ac386b2526c4`；以后安装直接复用该副本。已有该文件但摘要不同即在任何写入前停止，不覆盖。后续构建的保留源码/工具根明确为 `D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution\installation_history\FIRST_INSTALL_ID_FROM_DISPATCH\originals`：builder 和 verifier 分别在其 `amendment04\tests\release_revision01.py`、`amendment04\tests\verify_release_revision01.py`。FIRST_INSTALL_ID 是首次归档含 tests 原包的安装 ID，不能猜最新 ID；先核对 builder SHA `133e343008946fc0c5b92344a931563fdf87446fed8b35b0e7fc18265a4468f4` 和上述 verifier SHA。后续构建须有新派发，重新确认该归档根的完整源码、依据、审批和输出位置；不能从不含 tests 的当前运行包推断工具路径，也不能直接照搬第 40 行的旧工具路径。
+
+**暂存、记录、替换。** 六个安装目标是 `amendment04/`、`amendment04_authority/` 及根目录的 `CODE_FREEZE_CL286_AMENDMENT_04.md`、`BINDINGS_CL286_TRUTH_v3.json`、`amendment04_deploy.tar`、`RELEASE_INPUTS.json`。第一步完成全部发行、核对树、摘要、原目标和 verifier 检查。程序逐个对词法路径组件使用不跟随链接的 lstat；仅 FileNotFoundError 代表缺失，任何重解析点（包括悬空项）都拒绝。供应根及全部祖先在 resolve 前检查，随后要求固定规范任务根、固定发行/核对目录和包含关系，明确拒绝 access_log_pending 内的目标。普通缺失根文件仍可安装。操作期间需保持这些路径无并发改动；程序不是对恶意并发替换路径的锁定协议。
+
+第二步在 `installation_history/<ID>/staging/` 复制全部新内容，逐一检查完整文件/目录集合与 SHA 并 fsync 文件，未成功前不移动生产目标。开始暂存前先持久保存只读用途的 `ORIGINAL_STATE.json`，记录六目标的原存在性、类型、全部文件摘要和目录集合；这不是开始移动的许可。暂存成功后才发布并 fsync `JOURNAL.json`，记录原状态、预期新状态、每项目标 moved_out/moved_in 和下一步 intent；首次 rename 前它必须存在。原目标逐一移到 `originals/`，对应暂存目标逐一移回规范位置；每次 rename 前写 intent、之后更新结果，更新以临时文件 flush/fsync 后原子替换。最终写 `INSTALLED_FILES.json` 并将日志标记 installed。已核对 verifier 也先复制到本安装历史并核对/同步，日志发布后、六目标首次 rename 前放到 release_tools。
+
+安装 ID 必须新建；四个摘要占位符必须来自后续独立派发。旧发行/核对树、v1/v2、运行记录和报告保留原位；旧六目标保存在本次 originals 中。`access_log_pending/` 与正式日志完全不属于安装/恢复清单，不创建、替换、移动、删除或读取其中内容。v3 本机副本不代表远端部署。
+
+```powershell
+$TaskRoot = 'D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution'
+$ReviewedRelease = Join-Path $TaskRoot 'amendment04_release_reviewed_01'
+$VerifiedTree = Join-Path $TaskRoot 'amendment04_release_verify_01'
+$InstallId = 'INSTALL_ID_FROM_DISPATCH'
+$ReleaseInputsSha = 'RELEASE_INPUTS_SHA_FROM_DISPATCH'
+$ManifestSha = 'MANIFEST_SHA_FROM_DISPATCH'
+$FreezeSha = 'FREEZE_SHA_FROM_DISPATCH'
+$BindingsV3Sha = 'BINDINGS_V3_SHA_FROM_DISPATCH'
+@'
+# CL286_INSTALL_SEQUENCE_BEGIN
+import hashlib, json, os, re, shutil, stat, sys
+from pathlib import Path, PurePosixPath
+
+CANONICAL_TASK = r'D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution'
+VERIFIER_SHA = 'a3aa2e852f5f0d90cdbff2ed27a538ba39264f585dc97bc7cf11ac386b2526c4'
+NAMES = ['amendment04', 'amendment04_authority', 'CODE_FREEZE_CL286_AMENDMENT_04.md',
+         'BINDINGS_CL286_TRUTH_v3.json', 'amendment04_deploy.tar', 'RELEASE_INPUTS.json']
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+def lexical(value):
+    path = Path(value)
+    require(path.is_absolute() and '..' not in path.parts, 'absolute lexical path required: ' + str(path))
+    for part in list(reversed(path.parents)) + [path]:
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        require(not (getattr(info, 'st_file_attributes', 0) & 1024) and not stat.S_ISLNK(info.st_mode),
+                'reparse entry: ' + str(part))
+    return path
+
+raw_task = lexical(sys.argv[1])
+canonical = lexical(CANONICAL_TASK).resolve(strict=True)
+task = raw_task.resolve(strict=True)
+require(task == canonical and task.is_dir(), 'noncanonical task root')
+pending = task / 'access_log_pending'
+
+def safe(value):
+    path = lexical(value)
+    resolved = path.resolve(strict=False)
+    require(resolved != task and resolved.is_relative_to(task), 'outside task: ' + str(path))
+    require(resolved != pending and not resolved.is_relative_to(pending), 'pending destination forbidden')
+    return path
+
+def present(path):
+    safe(path)
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+def sha(path):
+    safe(path)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def snapshot(path):
+    info = present(path)
+    if info is None:
+        return dict(exists=False)
+    if stat.S_ISREG(info.st_mode):
+        return dict(exists=True, kind='file', sha256=sha(path))
+    require(stat.S_ISDIR(info.st_mode), 'not a regular target: ' + str(path))
+    files, directories = {}, []
+    def walk(directory):
+        for child in sorted(directory.iterdir()):
+            item = present(child)
+            require(item is not None, 'entry disappeared')
+            relative = child.relative_to(path).as_posix()
+            if stat.S_ISDIR(item.st_mode):
+                directories.append(relative)
+                walk(child)
+            else:
+                require(stat.S_ISREG(item.st_mode), 'not a regular file')
+                files[relative] = sha(child)
+    walk(path)
+    return dict(exists=True, kind='directory', files=files, directories=sorted(directories))
+
+def durable(path, value):
+    safe(path)
+    temporary = safe(path.with_name(path.name + '.writing'))
+    with temporary.open('wb') as stream:
+        stream.write((json.dumps(value, sort_keys=True, indent=2) + '\n').encode('utf-8'))
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+def sync_files(path):
+    state = snapshot(path)
+    paths = [path] if state['kind'] == 'file' else [path / name for name in state['files']]
+    for member in paths:
+        with safe(member).open('r+b') as stream:
+            os.fsync(stream.fileno())
+
+def tag_path(tag):
+    require(re.fullmatch(r'[A-Za-z0-9_-]+', tag), 'invalid installation ID')
+    return safe(task / 'installation_history' / tag)
+
+require(len(sys.argv) == 9, 'task release tree ID inputs manifest freeze bindings required')
+release = lexical(sys.argv[2]).resolve(strict=True)
+tree = lexical(sys.argv[3]).resolve(strict=True)
+safe(release); safe(tree)
+require(release == task / 'amendment04_release_reviewed_01', 'unexpected reviewed release root')
+require(tree == task / 'amendment04_release_verify_01', 'unexpected verified tree root')
+tag, inputs_sha, manifest_sha, freeze_sha, bindings_sha = sys.argv[4:9]
+require(all(re.fullmatch(r'[0-9a-f]{64}', v) for v in (inputs_sha, manifest_sha, freeze_sha, bindings_sha)), 'dispatch SHA required')
+history = tag_path(tag)
+require(present(history) is None, 'installation ID already exists; restore it before using a new ID')
+history_root = safe(task / 'installation_history')
+if present(history_root) is not None:
+    for old in history_root.iterdir():
+        safe(old)
+        plan_path = safe(old / 'ORIGINAL_STATE.json')
+        if present(plan_path) is not None:
+            journal_path = safe(old / 'JOURNAL.json')
+            require(present(journal_path) is not None, 'unfinished installation: ' + old.name)
+            prior = json.loads(journal_path.read_bytes())
+            require(prior.get('phase') in ('installed', 'restored'), 'restore unfinished installation: ' + old.name)
+
+# All source, digest, target and tool guards finish before any mutation.
+require(sha(release / 'RELEASE_INPUTS.json') == inputs_sha, 'release inputs SHA')
+inputs = json.loads((release / 'RELEASE_INPUTS.json').read_bytes())
+members = inputs['members']
+require(isinstance(members, dict) and members, 'empty members')
+for name, digest in members.items():
+    parts = PurePosixPath(name).parts
+    require(parts and parts[0] in NAMES[:2] and len(parts) > 1 and '..' not in parts
+            and '\\' not in name and ':' not in name and not name.startswith('/')
+            and PurePosixPath(name).as_posix() == name, 'invalid member')
+    require(re.fullmatch(r'[0-9a-f]{64}', digest), 'invalid member SHA')
+require(members.get('amendment04/manifest.json') == manifest_sha, 'manifest member SHA')
+require(inputs['freeze_identity']['manifest_sha256'] == manifest_sha, 'manifest identity SHA')
+new = {}
+observed = {}
+for name in NAMES[:2]:
+    new[name] = snapshot(tree / name)
+    require(new[name].get('kind') == 'directory', 'missing package tree')
+    observed.update({name + '/' + k: v for k, v in new[name]['files'].items()})
+require(observed == members, 'verified member set/bytes differ')
+require(sha(release / 'manifest.json') == manifest_sha, 'release manifest SHA')
+roots = dict(zip(NAMES[2:], (freeze_sha, bindings_sha, inputs['freeze_identity']['package_sha256'], inputs_sha)))
+for name, digest in roots.items():
+    new[name] = snapshot(release / name)
+    require(new[name] == dict(exists=True, kind='file', sha256=digest), 'root file SHA: ' + name)
+before = {name: snapshot(task / name) for name in NAMES}
+stable = safe(task / 'release_tools' / 'verify_release_revision01.py')
+source_tool = stable if present(stable) is not None else safe(task / 'amendment04/tests/verify_release_revision01.py')
+require(snapshot(source_tool) == dict(exists=True, kind='file', sha256=VERIFIER_SHA), 'reviewed verifier SHA differs')
+for name in NAMES:
+    for folder in ('staging', 'originals', 'interrupted_new'):
+        safe(history / folder / name)
+
+history.mkdir(parents=True)
+plan = dict(version=1, task_root=str(task), installation_id=tag, before=before, new=new)
+# This immutable pre-staging inventory permits recovery if staging dies before JOURNAL exists.
+durable(history / 'ORIGINAL_STATE.json', plan)
+stage = safe(history / 'staging'); stage.mkdir()
+for name in NAMES:
+    destination = safe(stage / name)
+    if name in NAMES[:2]:
+        shutil.copytree(tree / name, destination)
+    else:
+        shutil.copyfile(release / name, destination)
+    require(snapshot(destination) == new[name], 'staged bytes differ: ' + name)
+    sync_files(destination)
+require({name: snapshot(task / name) for name in NAMES} == before, 'production changed while staging')
+if present(stable) is None:
+    temporary_tool = safe(history / 'reviewed_verifier.py')
+    shutil.copyfile(source_tool, temporary_tool)
+    require(sha(temporary_tool) == VERIFIER_SHA, 'copied verifier SHA')
+    sync_files(temporary_tool)
+(history / 'originals').mkdir()
+(history / 'interrupted_new').mkdir()
+journal = dict(plan, phase='staged', intent=None,
+               targets={n: dict(moved_out=False, moved_in=False, restored=False) for n in NAMES})
+durable(history / 'JOURNAL.json', journal)
+if present(stable) is None:
+    stable.parent.mkdir(parents=True, exist_ok=True)
+    # Windows rename refuses to overwrite an existing destination.
+    os.rename(temporary_tool, stable)
+require(sha(stable) == VERIFIER_SHA, 'stable verifier SHA')
+for name in NAMES:
+    target = safe(task / name)
+    archived = safe(history / 'originals' / name)
+    require(snapshot(target) == before[name], 'target changed before rename: ' + name)
+    if before[name]['exists']:
+        journal.update(phase='installing', intent=dict(action='move_out', target=name))
+        durable(history / 'JOURNAL.json', journal)
+        target.rename(archived)
+        journal['targets'][name]['moved_out'] = True
+        journal['intent'] = None
+        durable(history / 'JOURNAL.json', journal)
+        require(snapshot(archived) == before[name], 'archived bytes differ')
+    journal.update(phase='installing', intent=dict(action='move_in', target=name))
+    durable(history / 'JOURNAL.json', journal)
+    safe(stage / name).rename(target)
+    journal['targets'][name]['moved_in'] = True
+    journal['intent'] = None
+    durable(history / 'JOURNAL.json', journal)
+    require(snapshot(target) == new[name], 'installed bytes differ')
+require({name: snapshot(task / name) for name in NAMES} == new, 'installed set/bytes differ')
+durable(history / 'INSTALLED_FILES.json', dict(task_root=str(task), verified_members=members,
+        root_files=roots, preserved_before=before, installed=new, verifier_sha256=sha(stable)))
+journal.update(phase='installed', intent=None)
+durable(history / 'JOURNAL.json', journal)
+print(json.dumps(dict(installed=True, record=str(history / 'INSTALLED_FILES.json'))))
+# CL286_INSTALL_SEQUENCE_END
+'@ | & 'C:\Users\12254\AppData\Local\Programs\Python\Python39\python.exe' -B - $TaskRoot $ReviewedRelease $VerifiedTree $InstallId $ReleaseInputsSha $ManifestSha $FreezeSha $BindingsV3Sha
+if ($LASTEXITCODE -ne 0) { throw 'Installation failed; run restore successfully before any controller command' }
+```
+
+**失败后的恢复。** 使用失败那次的安装 ID。恢复先检查原始清单及日志的一致性，并检查所有实际目标/归档。若暂存中断而 JOURNAL 尚未发布，程序先确认六个生产目标仍与 ORIGINAL_STATE 完全一致，再据它建立恢复日志；此时没有开始过生产 rename。若已移动，按归档和实际目标核对 rename 是否已生效，不能仅信最后一次已提交的布尔值。把任何已放入的完整或部分新目标保留在同次历史的 `interrupted_new/`，将已归档原件移回，未移动过的原件保持原位，并逐一验证六目标的原存在性、原文件字节摘要及目录集合。保留暂存残片、原始清单及日志供审查，不清理 pending 或日志。恢复自己的每一步也先持久记 intent、再 rename、再更新；中断后可重新执行相同恢复命令，已完成的再次执行只核对、不改文件。没有开始暂存的极早中断也不触碰生产目标。恢复完成前禁止换 ID 绕过未完成安装；恢复成功后才可用新 ID 重试。
+
+```powershell
+$TaskRoot = 'D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution'
+$InstallId = 'FAILED_INSTALL_ID_FROM_DISPATCH'
+@'
+# CL286_RESTORE_SEQUENCE_BEGIN
+import hashlib, json, os, re, shutil, stat, sys
+from pathlib import Path, PurePosixPath
+
+CANONICAL_TASK = r'D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution'
+VERIFIER_SHA = 'a3aa2e852f5f0d90cdbff2ed27a538ba39264f585dc97bc7cf11ac386b2526c4'
+NAMES = ['amendment04', 'amendment04_authority', 'CODE_FREEZE_CL286_AMENDMENT_04.md',
+         'BINDINGS_CL286_TRUTH_v3.json', 'amendment04_deploy.tar', 'RELEASE_INPUTS.json']
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+def lexical(value):
+    path = Path(value)
+    require(path.is_absolute() and '..' not in path.parts, 'absolute lexical path required: ' + str(path))
+    for part in list(reversed(path.parents)) + [path]:
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        require(not (getattr(info, 'st_file_attributes', 0) & 1024) and not stat.S_ISLNK(info.st_mode),
+                'reparse entry: ' + str(part))
+    return path
+
+raw_task = lexical(sys.argv[1])
+canonical = lexical(CANONICAL_TASK).resolve(strict=True)
+task = raw_task.resolve(strict=True)
+require(task == canonical and task.is_dir(), 'noncanonical task root')
+pending = task / 'access_log_pending'
+
+def safe(value):
+    path = lexical(value)
+    resolved = path.resolve(strict=False)
+    require(resolved != task and resolved.is_relative_to(task), 'outside task: ' + str(path))
+    require(resolved != pending and not resolved.is_relative_to(pending), 'pending destination forbidden')
+    return path
+
+def present(path):
+    safe(path)
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+def sha(path):
+    safe(path)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def snapshot(path):
+    info = present(path)
+    if info is None:
+        return dict(exists=False)
+    if stat.S_ISREG(info.st_mode):
+        return dict(exists=True, kind='file', sha256=sha(path))
+    require(stat.S_ISDIR(info.st_mode), 'not a regular target: ' + str(path))
+    files, directories = {}, []
+    def walk(directory):
+        for child in sorted(directory.iterdir()):
+            item = present(child)
+            require(item is not None, 'entry disappeared')
+            relative = child.relative_to(path).as_posix()
+            if stat.S_ISDIR(item.st_mode):
+                directories.append(relative)
+                walk(child)
+            else:
+                require(stat.S_ISREG(item.st_mode), 'not a regular file')
+                files[relative] = sha(child)
+    walk(path)
+    return dict(exists=True, kind='directory', files=files, directories=sorted(directories))
+
+def durable(path, value):
+    safe(path)
+    temporary = safe(path.with_name(path.name + '.writing'))
+    with temporary.open('wb') as stream:
+        stream.write((json.dumps(value, sort_keys=True, indent=2) + '\n').encode('utf-8'))
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+def sync_files(path):
+    state = snapshot(path)
+    paths = [path] if state['kind'] == 'file' else [path / name for name in state['files']]
+    for member in paths:
+        with safe(member).open('r+b') as stream:
+            os.fsync(stream.fileno())
+
+def tag_path(tag):
+    require(re.fullmatch(r'[A-Za-z0-9_-]+', tag), 'invalid installation ID')
+    return safe(task / 'installation_history' / tag)
+
+require(len(sys.argv) == 3, 'task installation-ID required')
+tag = sys.argv[2]
+history = tag_path(tag)
+require(present(history) is not None, 'installation history missing')
+plan_path = safe(history / 'ORIGINAL_STATE.json')
+if present(plan_path) is None:
+    # No stage/rename can precede publication of ORIGINAL_STATE.
+    require(all(p.name == 'ORIGINAL_STATE.json.writing' for p in history.iterdir()), 'missing original inventory')
+    print(json.dumps(dict(restored=True, no_installation_started=True)))
+    sys.exit(0)
+plan = json.loads(plan_path.read_bytes())
+require(plan['version'] == 1 and plan['task_root'] == str(task) and plan['installation_id'] == tag, 'wrong original inventory')
+require(set(plan['before']) == set(NAMES) == set(plan['new']), 'wrong target set')
+before = plan['before']
+journal_path = safe(history / 'JOURNAL.json')
+if present(journal_path) is None:
+    # Staging was interrupted. No production rename is possible before durable JOURNAL.
+    require({n: snapshot(task / n) for n in NAMES} == before, 'unjournaled production change')
+    journal = dict(plan, phase='staging_interrupted', intent=None,
+                   targets={n: dict(moved_out=False, moved_in=False, restored=False) for n in NAMES})
+else:
+    journal = json.loads(journal_path.read_bytes())
+    require(all(journal[k] == plan[k] for k in plan), 'journal/inventory mismatch')
+    require(set(journal['targets']) == set(NAMES), 'journal target set')
+
+# Validate every path/tree before restore mutations; reconcile an interrupted rename
+# from the actual archive/target locations, not just the last committed boolean.
+for name in NAMES:
+    archived = safe(history / 'originals' / name)
+    actual = snapshot(archived)
+    target_state = snapshot(task / name)
+    snapshot(history / 'interrupted_new' / name)
+    if actual['exists']:
+        require(before[name]['exists'] and actual == before[name], 'original archive differs: ' + name)
+    elif before[name]['exists']:
+        require(target_state == before[name], 'original absent from both places: ' + name)
+    if actual['exists'] or not before[name]['exists']:
+        require(not (target_state['exists'] and present(history / 'interrupted_new' / name) is not None), 'preserved-new destination occupied')
+if journal['phase'] == 'restored':
+    require({n: snapshot(task / n) for n in NAMES} == before, 'restored state changed')
+    print(json.dumps(dict(restored=True, already_restored=True)))
+    sys.exit(0)
+safe(history / 'interrupted_new').mkdir(exist_ok=True)
+journal.update(phase='restoring', intent=None)
+durable(journal_path, journal)
+for name in NAMES:
+    target = safe(task / name)
+    archived = safe(history / 'originals' / name)
+    preserved = safe(history / 'interrupted_new' / name)
+    has_original = present(archived) is not None
+    if has_original or not before[name]['exists']:
+        if present(target) is not None:
+            journal['intent'] = dict(action='preserve_new', target=name)
+            durable(journal_path, journal)
+            target.rename(preserved)
+            journal['targets'][name]['moved_in'] = False
+            journal['intent'] = None
+            durable(journal_path, journal)
+        if has_original:
+            journal['intent'] = dict(action='restore_original', target=name)
+            durable(journal_path, journal)
+            archived.rename(target)
+            journal['targets'][name]['moved_out'] = False
+            journal['intent'] = None
+            durable(journal_path, journal)
+    require(snapshot(target) == before[name], 'restored bytes differ: ' + name)
+    journal['targets'][name].update(moved_out=False, moved_in=False, restored=True)
+    durable(journal_path, journal)
+require({n: snapshot(task / n) for n in NAMES} == before, 'final restored state differs')
+durable(history / 'RESTORED_FILES.json', dict(restored=before, original_inventory_sha256=sha(plan_path)))
+journal.update(phase='restored', intent=None)
+durable(journal_path, journal)
+print(json.dumps(dict(restored=True, record=str(history / 'RESTORED_FILES.json'))))
+# CL286_RESTORE_SEQUENCE_END
+'@ | & 'C:\Users\12254\AppData\Local\Programs\Python\Python39\python.exe' -B - $TaskRoot $InstallId
+if ($LASTEXITCODE -ne 0) { throw 'Restore failed; do not run any controller command' }
+```
+
+**安装后独立核对。** 安装成功且下列核对成功后，才可运行后面的任何控制器命令。若是失败恢复到原版，则须用原版自己的已批准发行/审批/快照/v2 与此相同命令形式核对原任务根，不得拿失败新发行去核对旧版。此处与第 41 行使用相同的固定 release、approval、snapshot、v2 及摘要；只改为保留 verifier，删除 `--extract-new`，把 `--tree` 设为规范任务根。本次测试只验证参数，不运行核对器。
+
+```powershell
+# CL286_POST_INSTALL_VERIFY
+& 'C:\Users\12254\AppData\Local\Programs\Python\Python39\python.exe' -B 'D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution\release_tools\verify_release_revision01.py' --release 'D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution\amendment04_release_reviewed_01' --approval 'D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution\RELEASE_APPROVAL.json' --approval-sha APPROVAL_SHA_FROM_DISPATCH --snapshot 'D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution\amendment04_revision02_checks\SOURCE_REVIEW_CANDIDATE.json' --snapshot-sha cc0cb9633e64b0e194f696147b09eef24aad61f53d34b64988eaf4db4ba6411a --v2 'D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution\BINDINGS_CL286_TRUTH_v2.json' --v2-sha a56f5ac16b18e63dc280e6129c90a448761ce69f7a59b1c188aa6e6244347c1f --tree 'D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution'
+if ($LASTEXITCODE -ne 0) { throw 'Installed verification failed; do not run any controller command' }
+```
+
+**四种模式的精确命令。** 后续派发给出 `FREEZE_SHA_FROM_DISPATCH`、`BINDINGS_V3_SHA_FROM_DISPATCH` 和接续用的 `RUN_ID_FROM_DISPATCH`。下列路径与已核对 config 的 desktop.python、launch.work 一致；真值运行 ID 为 `truth_run_01`，预检接续使用原预检 ID，`--attach`/`--continue` 会按 ID 自动区分。每次重启后仍使用同一控制器绝对路径和原身份；不得把接续改成一个新的默认启动。
+
+```powershell
+# CL286_MODE_PREFLIGHT
+& 'C:\Users\12254\AppData\Local\Programs\Python\Python39\python.exe' -B 'D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution\amendment04\cl286_controller.py' --freeze-sha FREEZE_SHA_FROM_DISPATCH --bindings-sha BINDINGS_V3_SHA_FROM_DISPATCH --remote-bindings '/home/thsxw/cl131/cl286_noise_controls_execution/BINDINGS_CL286_TRUTH_v3.json' --preflight
+# CL286_MODE_TRUTH
+& 'C:\Users\12254\AppData\Local\Programs\Python\Python39\python.exe' -B 'D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution\amendment04\cl286_controller.py' --freeze-sha FREEZE_SHA_FROM_DISPATCH --bindings-sha BINDINGS_V3_SHA_FROM_DISPATCH --remote-bindings '/home/thsxw/cl131/cl286_noise_controls_execution/BINDINGS_CL286_TRUTH_v3.json'
+# CL286_MODE_ATTACH
+& 'C:\Users\12254\AppData\Local\Programs\Python\Python39\python.exe' -B 'D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution\amendment04\cl286_controller.py' --freeze-sha FREEZE_SHA_FROM_DISPATCH --bindings-sha BINDINGS_V3_SHA_FROM_DISPATCH --remote-bindings '/home/thsxw/cl131/cl286_noise_controls_execution/BINDINGS_CL286_TRUTH_v3.json' --attach RUN_ID_FROM_DISPATCH
+# CL286_MODE_CONTINUE
+& 'C:\Users\12254\AppData\Local\Programs\Python\Python39\python.exe' -B 'D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution\amendment04\cl286_controller.py' --freeze-sha FREEZE_SHA_FROM_DISPATCH --bindings-sha BINDINGS_V3_SHA_FROM_DISPATCH --remote-bindings '/home/thsxw/cl131/cl286_noise_controls_execution/BINDINGS_CL286_TRUTH_v3.json' --continue RUN_ID_FROM_DISPATCH
+```
+
+**禁止其他运行副本。** 发行输出目录、验证提取目录、tests、安装历史及任何其他位置的控制器，一律不得对正式日志运行。代码并没有硬编码本生产目录的普遍拒绝开关；错根副本可能读错日志，也可能对同一日志使用另一待补目录，不能依赖其偶然报错来代替这个禁止条款。操作员在运行前核对解析后的控制器路径、任务根、冻结/绑定身份和下项键值，不符即停止。
+
+**运行核对清单。** 不导入控制器，按其第 88–89 行表达式计算：`hashlib.sha256(os.path.normcase(str(Path(r'D:\Codex\2026-10-23\task-5\cl149_seed2_usability_gate\DEV_TRUTH_ACCESS_LOG.md').resolve())).encode('utf-8')).hexdigest()[:16]`。本机重算结果为 `bab5f9d644f49b8a`；规范路径为 `d:\codex\2026-10-23\task-5\cl149_seed2_usability_gate\dev_truth_access_log.md`。每次安装、重启与接续记录该键，以及持久待补目录 `D:\Codex\2026-10-23\task-5\cl286_noise_controls_execution\access_log_pending\bab5f9d644f49b8a`。安装不清空它；存在正式待补事务时保留原字节，让同根真值阶段的对账恢复，预检只读并按现有规则停下。
+
+**停止后的操作员回报。** 按 2026-11-20 12:42 裁定，每条“不确定访问”消耗 15 次授权预算中的一个名额。物理打开次数仍为未知，不能为了记预算把 opens 改为 1，也不能把 null 当成 0；该名额不回收，该角色不替换、不补开、不重开。N 为此前消耗预算的访问加上每条不确定访问的一次，停止回报由操作员明确列出相关角色，并使用汇总行 `budget used: N of 15; physical opens: unknown for <roles>`。例如仅 A1 不确定时写 `budget used: 1 of 15; physical opens: unknown for A1`。此为人工回报约定，不改变生产代码、计数器或 15 次预算。
+
+

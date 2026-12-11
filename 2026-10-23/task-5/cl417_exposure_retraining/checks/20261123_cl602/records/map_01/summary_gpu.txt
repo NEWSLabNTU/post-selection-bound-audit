@@ -1,0 +1,144 @@
+#### gpu
+## Q: 1. Which payload/config fields bind the run to a card, and which code reads each one?
+Both arms are bound to 241's GPU 1 (bus 00000000:04:00.0). Six payload fields are checked by code at run time. Values are from M_Y's payload; M_X v2 is bound the same way (see open points).
+
+(a) **common.gpu_bus_id = "00000000:04:00.0".** It goes into the entry config, and check_gpu_bus reads it.
+- The check reads the PCI ids of the code constant GPU_ALLOCATOR_DEVICE = 0 (train_entry.py:365), which is logical device 0.
+- It logs a 'gpu_bus_checked' event (392), then refuses with EXIT_CONFIG (2) if the ids differ (393-394).
+- It is called at train_entry.py:693. That is after seed_all (690) and before the reservation (725).
+- It does nothing if accelerator is not 'gpu' or the field is null (385).
+
+(b) **runs[0].env CUDA_VISIBLE_DEVICES "1" and CUDA_DEVICE_ORDER "PCI_BUS_ID".** They reach the entry config as required_process_env (job_formal_local.py:383).
+- The job leaves these names out of the environment it passes to the launcher; it does not remove them from its own environment (923).
+- The launcher sets a name that is unset. It refuses a name already set to another value (entry_launcher.py:82-88).
+- The entry checks them against the launcher record and at its first line (entry_env.py:92-100; entry_determinism.py:43-45).
+
+(c) **runs[0].devices = [0].** This is a logical id, not a physical card.
+- It goes to the Trainer (train_entry.py:342) and sets the per-device batch, 128 // 
+-- open: Changes from the first reader:
+- 923 reworded. The job drops the bound names from the environment it hands to the launcher, not from its own environment.
+- Added the GPU_ALLOCATOR_DEVICE constant (train_entry.py:365). Added that the bus check runs after seed_all (690) and before the reservation (725).
+- Added evidence that the payload M_X v2 is running is the start_241.sh one. The SHA 6ea5b9af appears in the live job argv (query.stdout.txt:68), at start_241.sh:7664 and in CONFIG_DIFF_restart_r2.json:456.
+
+Still open:
+- The payload I read (decoded_01\job\job_payload.json; job.json -> b409de77) is M_Y's.
+- M_X v2's own payload is base64 at start_241.sh:4035-5031 and was not decoded. Its binding to 04:00.0 rests on these:
+  - start_241.sh:18;
+  - its folder name (make_payload_cl417.py:221);
+  - the v1->v2 diff having no card key;
+  - the live entry environment.
+- The 'gpu_bus_checked' event of M_X v1 or v2 (run_events.jsonl) is not in the named files.
+## Q: 2. The job's card gate: the 16,384 MiB rule, the own-process rule, the MPS rule, the wait limit. Do they apply to a replay?
+The gate lives only in job_formal_local.py. do_run calls wait_for_card (907) before the config, the reservation and the root are made. The gate looks only at the bound card (gpu_target.index; 239, 251). It ends in one of these states:
+- **Start ('free_enough'):** memory.total - memory.used >= corun.min_free_mib (16,384), and no end state (263, 303). Others on the card are not a reason to wait (lines 1-3).
+- **Wait ('free_short_wait'):** less than 16,384 MiB free. The card is checked again every wait.interval = 1,800 s until wait.limit = 86,400 s, counted from job start (START, 1009). After that the job ends 'never_started' (319-323).
+- **Immediate stop ('stopped_card', no waiting; 316-318)**, for any of the following. When several apply, the first in the order of line 299 wins.
+  - query_unknown;
+  - card_mismatch;
+  - mps: a process-table type containing 'M', or a name containing 'nvidia-cuda-mps-server' (279-280);
+  - compute_mode: not 'Default' (281-282);
+  - own_process: before the run, any process on the card whose uid set contains the job's own uid (241, 288-289, 297-298);
+  - owner_unknown: a process's /proc status cannot be read (276-278, 211-217).
+
+Two more limits:
+- run_wait_s = 1,814,400 s limits the wait for the entry process (928). When it runs out, the process is left running (933).
+- A stop request already present at start is refused before the card is looked at 
+-- open: Changes from the first reader:
+- Evidence line corrected: "A1_PROC|3012027|10258|1000090" is query.stdout.txt:45, not :46 (:46 is pid 2461664).
+- "Passes all of these gates" reworded to "is subject to".
+- The open point on the account is narrowed. Today's read-only query shell ran in user-1000090.slice with HOME /home/thsxw (query.stdout.txt:300, 201). That is the same uid as M_X v2's job and entry (228, 252, 45). On 11-22 the same processes were listed as owned by 'thsxw' (A.stdout.txt:21-22). So a replay launched by the account that sends to 241 has uid 1000090, and the own-process stop applies to it.
+- Added the order of line 299 and the owner_unknown cause.
+
+Still open:
+- After the run, card_check with run_pid treats only the run's own process tree as own_process (290-294, 945, 965-967). I did not trace how that affects a one-epoch replay's terminal state.
+## Q: 3. Could the same configuration run on GPU 0 (bus 00000000:02:00.0) without changing a numeric field? Would the code refuse it?
+No. With the registered payload unchanged, the code either refuses GPU 0 or never starts on it:
+- The job only checks card index 1 and only waits for that card (239, 251).
+- An outside CUDA_VISIBLE_DEVICES is dropped from the environment the job passes on (923). The launcher then sets "1" from the config (entry_launcher.py:82-84). The launcher refuses a different value only when it is started directly with that value already set (88).
+- If logical device 0 were any card other than 00000000:04:00.0, check_gpu_bus refuses with EXIT_CONFIG before any root is made (train_entry.py:383, 393-394).
+
+With a GPU-0 payload, the code would accept the run, because every check compares against the payload. The generator supports this: the 241 map is {04:00.0: 1, 02:00.0: 0}, and --bus 00000000:02:00.0 sets the bus, the index, CUDA_VISIBLE_DEVICES and gpu_target (make_payload_cl417.py:43, 84-94). GPU-0 versions of the v1 payloads were made on 11-20 (SHAs 36f37174…, bddedd1e…).
+
+The 11-20 report counts the difference between one arm's GPU 0 and GPU 1 versions as 9 card fields. My mapping from make_payload_cl417.py:88-104 gives exactly 9 payload leaves:
+- common.gpu_bus_id;
+- runs[0].env.CUDA_VISIBLE_DEVICES;
+- gpu_target.bus_id, gpu_target.index and gpu_target.visible;
+- corun.bus_order and corun.fallback_bus;
+- rulings.gpu_bus_id and rulings.gpu_bus_allowed.
+
+What kind of change these are:
+- 
+-- open: Changes from the first reader:
+- Added the two numeric strings ("1" -> "0") next to the integer gpu_target.index.
+- Added the non-leaf changes: job.json's job_payload_sha256, the start script's idx/want, the by-bus folder.
+- Noted that config_diff.py is the arms-vs-seed-2 comparison, not the restart diff.
+- Added mx.stdout.txt:147-148 to show that binding_config_sha256 already differs between v1 and v2.
+- Made precise when the launcher's refusal (88) applies.
+
+Still open:
+- The named files have no evidence that a run on GPU 0 gives the same bits as one on GPU 1. Every M_X run that trained (smoke b1, v1, v2) was on GPU 1 (REPORT_CL417_LAUNCH.md:16, 63; start_241.sh:18).
+- On 11-20 the smoke attempt a2 ended stopped_card / own_process because of own-account processes on GPU 0 (REPORT:74, 98). Since the gate looks only at the bound card (239), a2 must have been bound to GPU 0. This is derived, and it never trained.
+- The report says only that the card model and driver are the same (REPORT:50).
+- The 11-22 parameter digest was computed with no CUDA at all (verdict_AB.txt:12-13; A.stdout.txt:34 "variant": "nocuda"), so it says nothing about a card. diag_init.py:3 has an 'entry' variant that initialises CUDA the way check_gpu_bus does, but that variant was not used.
+- train_entry.py:383 says starting CUDA "does not move any random state". That is a code comment, not a measurement.
+## Q: 4. How much memory does a run of this configuration need on the card?
+The records show about 10.25 GB of GPU memory for this configuration's entry process.
+
+**Smoke run b1** (cl417-mx-smokeb1-s20261007-v1, GPU 1, 64 steps):
+- The sampled peak was 10,254 MiB. This is the peak of the job's gpu_sample readings.
+- The 11-20 report says it matches the first stage's figure (seed 2 measured 10,254 MiB) and is below the 16,384 MiB gate.
+- b1 was ended by SIGTERM from the watcher. Most of its 33.4 minutes went into building the dataset before training (REPORT:68-69).
+
+**M_X v2's entry (pid 3012027):** 10,258 MiB in nvidia-smi at every reading:
+- 11-22 23:25 (A.stdout.txt:17);
+- today 13:59 (query.stdout.txt:37, 45);
+- today 18:45 (mx.stdout.txt:35);
+- the dispatch quotes the same 10,258 for 18:50:20.
+
+How to read these numbers:
+- The launcher replaces itself with the entry by execve, so the pid the job samples is the entry's (entry_launcher.py:133). The sampler counts that process's used memory, CUDA context included, and its own text calls this "an observed peak, not an absolute one" (job_formal_local.py:435, 472).
+- No allocator cap is set: gpu_allocator_limit_mib is null in the payload and in the application.
+- The entry writes max_memory_allocated and max_memory_reserved at the end of a run (train_entry.py:397-402, 855). No such value is in the named files.
+- M_X v2's four DataLoader workers (135957, 135964, 135970, 135982) are not in GPU 1's process 
+-- open: Changes from the first reader:
+- Evidence line corrected: the A1_PROC row for 3012027 is query.stdout.txt:45, not :46.
+- Added that the sampled pid is the entry itself, because the launcher execve's into it.
+- Added that b1 was ended by SIGTERM after 64 steps.
+- Added v1's free memory at start (22,579 MiB) as a start-time record, not a need.
+
+Still open, not in the named files:
+- A peak covering a whole epoch, including the epoch-end checkpoint save. b1 reached only 64 steps, and the 10,258 figures are single nvidia-smi readings taken while v2 was running.
+- v1's or v2's job-sampler peak, any max_memory_allocated/reserved value, and any memory figure for M_Y. M_Y's pre-start rebuild runs with CUDA_VISIBLE_DEVICES= (start_241_my_cl526.sh:157, 162), so it uses no GPU.
+## Q: 5. What did today's 241 readings show for GPU 1 and GPU 0?
+Neither card had the 16,384 MiB free that the gate requires at either reading. Both cards were in 'Default' compute mode. The process tables show only types G and C, and no nvidia-cuda-mps-server.
+
+**GPU 1 (00000000:04:00.0)**
+- **13:59:38 (query.stdout.txt):** 24,199 of 32,607 MiB used, so 8,408 MiB free; 100% utilisation. Processes and owners:
+  - M_X v2's entry 3012027: 10,258 MiB, uid 1000090;
+  - uid 1000005: three isaaclab processes (2461664, 2465822, 2469712), 3,034 MiB each;
+  - uid 1000070: 644774 (3,268 MiB) and 1131593 (1,508 MiB);
+  - Xorg: 4 MiB.
+  M_X v2's job and entry were alive, with no terminal file (A4).
+- **18:45:43 (mx.stdout.txt):** 25,057 MiB used, so 7,550 MiB free; 99% utilisation. Processes:
+  - 3012027 at 10,258 MiB;
+  - the three isaaclab processes at 3,034 MiB each;
+  - 668046 (4,136 MiB) and 2736980 (1,498 MiB);
+  - Xorg: 4 MiB.
+  Owners were not recorded in that file.
+
+**GPU 0 (00000000:02:00.0)**
+- **13:59:38:** 24,399 of 32,607 MiB used, so 8,208 MiB free; 100% utilisation. Processes:
+  - 1637140 '...envs/unitraj_cu128/bin/python', 4,406 MiB;
+  - 422670 (3,238 MiB), 1596823 (5,588 MiB) and 3824862 (1,844 MiB), all '...ynecheng191/env/WC';
+  - three isaaclab processes (2351861, 2878498, 3834378), 3,086 MiB each;
+  - Xorg: 4 MiB.
+- **18:45:43:** 20,915 MiB used, so 11,692 MiB free; 100% utilisation. Processes:
+  - 2342674 (unitraj_cu128, 4,408 MiB
+-- open: Changes from the first reader:
+- The final claim that a GPU-0-bound job "would have waited, not started" is now conditional. The own-process stop (job_formal_local.py:288-298) comes before the free-memory test (299-303). The owner of GPU 0's unitraj_cu128 processes was not recorded, and there are pointers that this account uses GPU 0 (REPORT:17, 98; make_payload_cl417.py:211; the process-name tail matches query.stdout.txt:68). If that process is this account's, the job would have ended stopped_card / own_process at once.
+- Added GPU 1's 99% utilisation at 18:45.
+
+Still open, not in the named files:
+- Who owns GPU 0's processes today. The 13:59 query listed owners only for GPU 1, and the 18:45 file lists no owners.
+- The 18:50:20 reading that the dispatch quotes (DISPATCH:33).
+-- opened: ['D:\\Codex\\2026-10-23\\task-5\\cl602_cl417_init_capture_replay\\DISPATCH_CL417_INIT_CAPTURE_REPLAY.md', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\send_01\\query.stdout.txt', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl587\\records\\send_01\\mx.stdout.txt', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\train_entry.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\job_formal_local.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\job\\job_payload.json', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\job\\job.json', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_launcher.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_env.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_determinism.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_ledger.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_config.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\entry_checkpoint.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl574\\records\\decoded_01\\frozen\\formal_application.json', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\launch\\out_r2\\241\\00000000_04_00.0\\cl417-mx-s20261007-v2\\start_241.sh', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\package_my\\start_241_my_cl526.sh', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\launch\\make_payload_cl417.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\launch\\config_diff.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\launch\\placement_241_r2.json', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\launch\\CONFIG_DIFF_restart_r2.json', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261122_cl526\\records\\rebuild_01\\verdict_AB.txt', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261122_cl526\\records\\rebuild_01\\A.stdout.txt', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\checks\\20261123_cl534\\records\\rehearsal_02\\fixtures\\rebuild\\bin\\diag_init.py', 'D:\\Codex\\2026-10-23\\task-5\\cl417_exposure_retraining\\REPORT_CL417_LAUNCH.md']

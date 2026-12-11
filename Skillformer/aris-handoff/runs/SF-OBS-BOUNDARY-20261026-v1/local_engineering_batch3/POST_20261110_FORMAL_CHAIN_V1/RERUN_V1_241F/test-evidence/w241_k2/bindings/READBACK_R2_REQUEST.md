@@ -1,0 +1,1 @@
+Rerun action READBACK_R2 of a4_dr_qout1003_k3: plan SHA 8477c4a0962443fb4c7dcf15ec84abc6b4955b6bd64a93a643d53108c8348802. Approval per APPROVAL_REQUEST_TEXT.md.

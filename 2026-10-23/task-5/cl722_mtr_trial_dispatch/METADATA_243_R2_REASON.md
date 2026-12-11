@@ -1,0 +1,3 @@
+# CL722 243 shape scan r2 reason
+
+Receipt 3102 reached the first script's 240-second cap before printing the shape and dtype aggregate. Ruling `RULING_CL722_RELAY_HOST_KEY.md` allows a retry. The read-only operation remains the same. Only the inner wall limit changes to 1,200 seconds. The file has 15,772 groups and the scan visits every dataset header independently, so the limit allows up to about 76 ms per group versus 15 ms in the first attempt. The outer wrapper limit remains longer than the inner limit. This scan reads headers and emits aggregate shapes, types and bytes, without loading dataset values.

@@ -1,0 +1,24 @@
+# CL999G 7b: PC audit handoff (draft, not authorization)
+Tier 3 - a premature or unlogged open would consume the only protected access; do not execute this draft.
+Action: none. Design note only. No audit entry, label access, deployment, freeze, or API call.
+
+Supplement 01 section 5 remains the governing rule: the existing designated PC file is the only audit log. No 241 audit-log copy or later mirroring. The current local reader's LabelReader.heldout calls log.begin before sha_file(h5_path); the hash itself opens H5, before reader.open. A pause after construction would therefore be too late.
+
+Proposed minimal handoff, only if the same designated file is not already available as an approved shared path:
+1. Keep the existing reader, file binding, labels, and metrics unchanged. At the existing AccessLog begin/finish interface in the production entry only, relay the two audit records over the same attached PC-to-241 run stream. The PC is the only writer; use the existing first/second line formats and Supplement 01 fields. Do not route result data through this stream.
+2. The server provides its clock and the checked release, reader, and seal digests on entering begin. The PC checks this is the single signed run, adds its current clock, appends and flushes the first half to the designated PC file, then acknowledges. begin must not return before that acknowledgement. If the stream closes or the write fails, the reader cannot hash or open H5. Do not write an audit entry from this preparatory note.
+3. On exit, the established finish call returns actual windows read and the exit code with the 241 time. The PC appends those only, with the matching entry number. If intent exists but completion is missing or access is uncertain, preserve that record and stop; never try the protected read again. No daemon, reverse tunnel, new network exposure, alternate log, or new experimental check.
+4. Before requesting the owner's signature, bind the actual PC runner and production entry bytes, original audit location, exact launch and release identities, and verify this one ordering property on the existing stand-in: the PC acknowledgement follows the durable PC append and precedes the first file open. An unsigned draft cannot run production.
+
+The prior unsigned binding draft's reference to a possible 241-authoritative file is not an available option under the owner's later ruling. Both digest-only receipts have now been independently read back: see REPORT_PUSH_HO7B_02.md and REPORT_PUSH_HO7B_03.md. The API desk review did not approve the transport described here; any further API request requires owner approval.
+
+Production integration detail (found while reviewing the exact unsigned entry): main redirects file descriptors 1/2 to private stdout.txt/stderr.txt (lines 338-345). Passing sys.stdout to the relay after that redirect would send the request to a file rather than to the PC. Preserve a dedicated copy of the original SSH stdout before redirection and pass only that stream to the real-mode adapter; keep ordinary stdout/stderr private. A rehearsal of the relay alone does not verify this entry integration. Bind and finish the real-mode runner before requesting release; no change to the frozen reader, scores, or production audit location.
+
+### Case A read-back (2026-12-09, 13:55:00–13:55:02 Asia/Taipei)
+
+The existing g4_05 Case A stand-in exercised the bound reader and the actual PC-to-241 non-PTY stream. The intended access record was appended and fsynced by the existing PC AccessLog before ACK; the synthetic H5 digest read was observed once and only after ACK. The PC received the second audit line, with an actual read count of zero because no label array was read. Exit 0. The two-line receipt is CASE_A_STANDIN_PC_AUDIT_20261209.md (SHA-256 c1e85a8321db0c5a8412270fa8906cce725a4a25e7fce4da0438aa76420d99c8), with console receipt CASE_A_ORDER_READBACK_20261209.txt. Only the case-A synthetic H5 bytes and bound rehearsal inputs were used. No formal H5 read, formal audit append, scoring, or deployment took place. This establishes the relay ordering, not production-entry integration. An error after the first-half record is not permission to retry even if the read count is zero or the entry reports a pre-open exit code.
+
+
+### Unsigned integration identity
+
+The syntax-checked diff AUDIT_ENTRY_INTEGRATION_DRAFT.diff changes only the real-mode audit hook. The unsigned runner duplicates the original stdout before invoking the entry; its deployed input name must be join_entry.py, as required by the entry's OWN list. Existing scoring helpers and the frozen reader are unchanged. Use PRODUCTION_PC_AUDIT_MANIFEST_UNSIGNED.txt as the replacement digest list for a future release, not as a deployment authorization. The existing production entry still needs live binding of the approved 7b record location, exact private output root, release/config and PC runner invocation. No production command has been issued.

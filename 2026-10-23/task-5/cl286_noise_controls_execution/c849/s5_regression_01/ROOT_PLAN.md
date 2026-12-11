@@ -1,0 +1,5 @@
+# S5 candidate root comparison plan
+
+Before execution, verify all 19 S5 bindings. Run the original C10 checker with only BASE rewired to the actual cl286_noise_controls_execution directory. Its copied SHA is 257f80a6fb283df7d2a854e5a04b10e858b61750c302c868b092bfd966bed224. It calls the original C14 helper unchanged.
+
+The baseline release manifest must match every original member. Both amendment04 and amendment04_authority must be present in the new candidate. Only the two authorized source files may differ; additional files must be tests. The original helper's nonzero exit due solely to s1_audit omission is expected and retained. Any missing source, other changed member, extra non-test member or baseline mismatch stops the round. The checker prints all observed digests and expected identities, and retains raw helper outputs, complete member manifest and diff. This is read-only regarding candidates. All new output goes to s5_regression_01/root_review. The prior root checker and interrupted outputs remain unchanged.

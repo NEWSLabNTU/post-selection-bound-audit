@@ -1,0 +1,2 @@
+N=/home/thsxw/cl131/policy_pipeline_v1_0
+cd $N && tar -cf - features/CHECKS.json features/MANIFEST.json features/columns_v1_0.csv labels/*/HEADER.json logs/*.json logs/*.time logs/tests.log logs/features.stderr stage1.rc stage2.rc stage1.sh stage2.sh t8.sh runs/smoke/report_P7.json runs/*_r*/report_P7.json runs/*_r*/report_P8.json runs/*_r*/CONFIG.json runs/*_r*/MANIFEST.json runs/*_r*/selection runs/*_r*/final/*.json runs/*_r*/fits.jsonl | gzip -n | base64 -w0

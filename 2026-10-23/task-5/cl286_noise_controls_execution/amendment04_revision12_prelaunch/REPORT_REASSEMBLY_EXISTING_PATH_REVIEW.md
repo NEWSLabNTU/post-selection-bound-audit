@@ -1,0 +1,18 @@
+# Existing report reassembly path: bounded confirmation [C01][C02][C03][N01]
+Tier 3 - review of recovery before one-shot formal accesses.
+Action: none
+
+Decision: CONFIRM closure of the implementation-and-synthetic-evidence gap in existing EVIDENCE row 27 through the existing revision-12 continuation path. A separate reassembly program is unnecessary for the qualified case below. This is not evidence that a formal failed run has already recovered, and does not authorize new accesses.[C01][C02][C03][N01]
+
+The qualified case is a summary/report failure after all 15 roles completed, with valid durable payload references, matching freeze/binding identities, acknowledged journal envelopes and intact cross products. RunSession records ordinary exceptions as terminal failed; continuation_eligible admits failed in truth mode while rejecting incomplete or unreconciled attempts. run_truth_stage with continuing=True recovers each existing completed actual receipt and validated scalar payload rather than invoking the worker. Existing cross checkpoints are verified and reused; the frozen summary functions then regenerate REPORT_CL286.md. FileJournal reuses a matching persisted envelope and validated acknowledgement rather than creating another access. These are source-derived conclusions, not new execution results.[N01]
+
+The three existing S5 comparisons each record 15 byte-equal reduced payloads, equal reports after the originally declared metadata exemptions, no reopening on completed continuation, and an equal regenerated report. The scripts forbid the worker and synthetic journal callbacks, forbid HDF5 access, and compare synthetic access events and raw-product digest/size/mtime. All three saved results have error=null.[C01][C02][C03] This supplies the existing synthetic report-reassembly evidence without another test round.[C01][C02][C03][N01]
+
+Limits: the S5 scripts call run_truth_stage directly with continuing=True; they do not constitute an end-to-end CLI injection of a failed summary terminal. Production FileJournal reuse is supported by source review rather than the synthetic no_journal callback. Completed terminal status remains ineligible for CLI continuation. Stage-start capacity/authentication checks still apply. If a role is missing, the general continuation path can invoke its worker, so it is not an unconditional no-label reporting utility; a real failure therefore requires inspection of the original reason and all 15 completed/reconciled roles before using this qualified route. Corrupt products, incomplete access, or changed identity do not receive a waiver. No production result was read or remote operation performed in this review.[N01]
+
+```claims
+C01 | sha | T5\cl286_noise_controls_execution\c849\s5_regression_01\suite\records\compare_rev08_rev12\compare_resume.result.json | 1dcac5a0a9e4c694287c21510205c7d0d27049ade4e9d817c8cff94d582f806c
+C02 | sha | T5\cl286_noise_controls_execution\c849\s5_regression_01\suite\records\compare_rev10_rev12\compare_resume.result.json | cf4deb87a34a06b6c343b27681a4eeb1041f99f7c233c493dc9a044a5e2b5a82
+C03 | sha | T5\cl286_noise_controls_execution\c849\s5_regression_01\suite\records\compare_rev11_rev12\compare_resume.result.json | e462823e6dd297c41a03090ac6b37a63ae148420eb109039fc0b79bbdcc9e672
+N01 | nocode | Independent source reasoning from the already reviewed revision-12 cl286_truth.py digest b1895272994c4111a41b0505afc02916720c05e9b935a0ce6533245698922611, lines 151-165, 354-379, 471-488, 505-536, 967-1148; existing S5 comparison script and original EVIDENCE row 27. No new runtime or formal-access claim.
+```

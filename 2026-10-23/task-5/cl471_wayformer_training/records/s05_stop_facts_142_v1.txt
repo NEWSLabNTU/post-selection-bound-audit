@@ -1,0 +1,155 @@
+### exceptions
+19:class SIGTERMException(SystemExit):
+20-    """Exception used when a :class:`signal.SIGTERM` is sent to a process.
+21-
+22-    This exception is raised by the loops at specific points. It can be used to write custom logic in the
+23-    :meth:`pytorch_lightning.callbacks.callback.Callback.on_exception` method.
+24-
+25-    For example, you could use the :class:`pytorch_lightning.callbacks.fault_tolerance.OnExceptionCheckpoint` callback
+### call.py
+36:def _call_and_handle_interrupt(trainer: "pl.Trainer", trainer_fn: Callable, *args: Any, **kwargs: Any) -> Any:
+37-    r"""Error handling, intended to be used only for main trainer function entry points (fit, validate, test, predict)
+38-    as all errors should funnel through them.
+39-
+40-    Args:
+41-        trainer_fn: one of (fit, validate, test, predict)
+42-        *args: positional arguments to be passed to the `trainer_fn`
+43-        **kwargs: keyword arguments to be passed to `trainer_fn`
+44-
+45-    """
+46-    try:
+47-        if trainer.strategy.launcher is not None:
+48-            return trainer.strategy.launcher.launch(trainer_fn, *args, trainer=trainer, **kwargs)
+49-        return trainer_fn(*args, **kwargs)
+50-
+51-    except _TunerExitException:
+52-        _call_teardown_hook(trainer)
+53-        trainer._teardown()
+54-        trainer.state.status = TrainerStatus.FINISHED
+55-        trainer.state.stage = None
+56-
+57-    except KeyboardInterrupt as exception:
+58-        rank_zero_info("\nDetected KeyboardInterrupt, attempting graceful shutdown ...")
+59-        # user could press Ctrl+C many times, disable KeyboardInterrupt for shutdown
+60-        signal.signal(signal.SIGINT, signal.SIG_IGN)
+61-        _interrupt(trainer, exception)
+62-        trainer._teardown()
+63-        launcher = trainer.strategy.launcher
+64-        if isinstance(launcher, _SubprocessScriptLauncher):
+65-            launcher.kill(_get_sigkill_signal())
+66-        sys.exit(1)
+67-
+68-    except BaseException as exception:
+69-        _interrupt(trainer, exception)
+70-        trainer._teardown()
+71-        # teardown might access the stage so we reset it after
+72-        trainer.state.stage = None
+73-        raise
+74-
+75-
+76-def _interrupt(trainer: "pl.Trainer", exception: BaseException) -> None:
+77-    trainer.state.status = TrainerStatus.INTERRUPTED
+78-    _call_callback_hooks(trainer, "on_exception", exception)
+76:def _interrupt(trainer: "pl.Trainer", exception: BaseException) -> None:
+77-    trainer.state.status = TrainerStatus.INTERRUPTED
+78-    _call_callback_hooks(trainer, "on_exception", exception)
+79-    if trainer.datamodule is not None:
+80-        _call_lightning_datamodule_hook(trainer, "on_exception", exception)
+81-    trainer.strategy.on_exception(exception)
+82-    for logger in trainer.loggers:
+83-        logger.finalize("failed")
+84-
+85-
+86-def _call_setup_hook(trainer: "pl.Trainer") -> None:
+87-    assert trainer.state.fn is not None
+88-    fn = trainer.state.fn
+89-
+90-    # It is too early to move the model to the device, but we fake the `LightningModule.device` property
+91-    # so the user can access it in the `LightningModule.setup` hook
+92-    for module in trainer.lightning_module.modules():
+### signal_connector
+     1	            sigusr_handlers.append(self._slurm_sigusr_handler_fn)
+     2	            sigterm_handlers.append(self._sigterm_handler_fn)
+     3	
+     4	        # Windows seems to have signal incompatibilities
+     5	        if not _IS_WINDOWS:
+     6	            sigusr = environment.requeue_signal if isinstance(environment, SLURMEnvironment) else signal.SIGUSR1
+     7	            assert sigusr is not None
+     8	            if sigusr_handlers and not self._has_already_handler(sigusr):
+     9	                self._register_signal(sigusr, _HandlersCompose(sigusr_handlers))
+    10	
+    11	            # we have our own handler, but include existing ones too
+    12	            if self._has_already_handler(signal.SIGTERM):
+    13	                sigterm_handlers.append(signal.getsignal(signal.SIGTERM))
+    14	            self._register_signal(signal.SIGTERM, _HandlersCompose(sigterm_handlers))
+    15	
+    16	    def _slurm_sigusr_handler_fn(self, signum: _SIGNUM, _: FrameType) -> None:
+    17	        rank_zero_info(f"Handling auto-requeue signal: {signum}")
+    18	
+    19	            else:
+    20	                log.warning(f"Requeuing SLURM job {job_id} failed with error code {result}")
+    21	
+    22	    def _sigterm_notifier_fn(self, signum: _SIGNUM, _: FrameType) -> None:
+    23	        log.info(rank_prefixed_message(f"Received SIGTERM: {signum}", self.trainer.local_rank))
+    24	        if not self.received_sigterm:
+    25	            launcher = self.trainer.strategy.launcher
+    26	            if launcher is not None:
+    27	                launcher.kill(signum)
+    28	
+    29	        # New broadcast logic
+    30	        if dist.is_available() and dist.is_initialized() and self.trainer.world_size > 1:
+    31	            sigterm_tensor = torch.tensor([1], device=self.trainer.strategy.root_device)
+    32	            dist.broadcast(sigterm_tensor, src=0)
+    33	
+    34	        self.received_sigterm = True
+    35	
+    36	    def _sigterm_handler_fn(self, signum: _SIGNUM, _: FrameType) -> None:
+    37	        log.info(f"Bypassing SIGTERM: {signum}")
+    38	
+### registered in trainer
+1074:        self._signal_connector.register_signal_handlers()
+1540:    def received_sigterm(self) -> bool:
+1546:        return self._signal_connector.received_sigterm
+### loop
+
+    def _broadcast_sigterm_tensor(self) -> None:
+        try:
+            sigterm_tensor = torch.tensor(
+                [1 if getattr(self.trainer, "received_sigterm", False) else 0],
+                device=self.trainer.strategy.root_device,
+            )
+            torch.distributed.broadcast(sigterm_tensor, src=0)
+        except Exception:
+            sigterm_tensor = torch.tensor([0], device=self.trainer.strategy.root_device)
+
+        if sigterm_tensor.item() == 1:
+            with contextlib.suppress(Exception):
+                torch.distributed.barrier()  # prevent deadlocks by syncing all ranks before exit
+            raise SIGTERMException()
+
+
+        # if training finished, defer exit to the parent. this assumes there will be enough time in between
+        # which might not be the case depending on what's in the `*_epoch_end` hooks
+        if not self._is_training_done and self.trainer.received_sigterm:
+            raise SIGTERMException
+
+### worker
+            return not self.manager_dead
+
+else:
+
+    class ManagerWatchdog:  # type: ignore[no-redef]
+        def __init__(self) -> None:
+            self.manager_pid = os.getppid()
+            self.manager_dead = False
+
+        def is_alive(self) -> bool:
+            if not self.manager_dead:
+                self.manager_dead = os.getppid() != self.manager_pid
+            return not self.manager_dead
+
+
+### entry
+/home/thsxw/wf_train/entry/entry_stop.py:7:signal, no in-batch stop, no thread or daemon.  Whether Lightning then stops is the trainer's business; the entry checks the
+
+[ssh_log] #52 host=10.2.15.142 rc=0

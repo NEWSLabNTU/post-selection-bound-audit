@@ -1,0 +1,2290 @@
+TURN fdd0e91f-7475-414c-96b6-38e2a8925887 TIME 2026-10-07T04:23:48.599Z
+USER
+好的，能不能把我们做的实验的所有内容、想法、设计、结果等东西，打包整理起来，我准备移送到工作模式上去完成，但是原来的工作模式读取不到我们做这些实验的聊天记录，所以需要你帮忙打包起来
+ASSISTANT
+可以，我已经把这个任务移交到新的 Work 模式会话里了。
+
+我给新会话的交接要求已经包含这些核心内容：研究目标、fixed-budget oracle 诊断、v2 regression 方案与最终结果、RankNet/relevance-ranking 的动机与全部 ablation、BCE2RankNet 的纠正说明、future-conflict feature 实验、set-conditional NOVELTY/COVERAGE/ALL 实验、多随机种子 paired validation 方案、两台服务器与路径、关键代码逻辑、已知踩坑点，以及下一步行动清单。
+
+这样新的 Work 模式即使看不到这里的聊天记录，也能基于这份完整交接继续做后续代码和实验。
+
+TURN fc059ca5-f293-4c4f-b0d2-f6eb143c676e TIME 2026-10-07T04:19:17.094Z
+USER
+可以，那你先给我先做一次 BASE reproduction gate，再正式跑多 seed的代码实现
+第一，变量命名里 `selected_close / incoming_close` 实际上不是 closing rate，而是现有 feature 里的 **distance reduction**。计算本身没错，但建议后续统一改名为 `selected_reduction / incoming_reduction`，避免论文解释错 &#x20;
+精简回答
+ASSISTANT
+对，先把命名统一，再做 **BASE reproduction gate**；只有 gate 通过才跑完整 multi-seed。
+
+先修改命名，不改变任何计算逻辑：
+
+```bash
+cd /root/autodl-tmp
+
+python - <<'PY'
+from pathlib import Path
+
+p = Path("run_coverage_multiseed_v3.py")
+s = p.read_text()
+
+repls = {
+    "selected_close": "selected_reduction",
+    "incoming_close": "incoming_reduction",
+    "old_max_close": "old_max_reduction",
+    "retained_max_close": "retained_max_reduction",
+    "remove_close_loss": "remove_reduction_loss",
+    "new_max_close": "new_max_reduction",
+    "add_close": "add_reduction",
+    "net_close": "net_reduction",
+}
+
+for a, b in repls.items():
+    s = s.replace(a, b)
+
+p.write_text(s)
+print("Renamed distance-reduction variables successfully.")
+PY
+```
+
+然后生成一个**只跑 seed20261006 + BASE** 的 gate 脚本，并自动检查是否复现历史结果：
+
+```bash
+cd /root/autodl-tmp
+cp run_coverage_multiseed_v3.py run_coverage_base_gate.py
+
+python - <<'PY'
+from pathlib import Path
+
+p = Path("run_coverage_base_gate.py")
+s = p.read_text()
+
+# 只跑一个 seed
+start = s.index("SEEDS = [")
+end = s.index("]\n\nVARIANTS", start) + 2
+s = s[:start] + "SEEDS = [20261006]" + s[end:]
+
+# 只跑 BASE
+s = s.replace(
+    'VARIANTS = ["BASE", "COVERAGE"]',
+    'VARIANTS = ["BASE"]'
+)
+
+# 删除 paired-analysis 部分，换成 reproduction gate
+marker = "# ============================================================\n# Paired analysis"
+cut = s.index(marker)
+
+s = s[:cut] + r'''
+# ============================================================
+# BASE reproduction gate
+# ============================================================
+
+expected = np.array([
+    +0.009859,
+    -0.005279,
+    +0.010794,
+    +0.019691,
+    +0.005756,
+])
+
+observed = np.array([
+    np.mean([
+        r["U"] for r in rows
+        if r["variant"] == "BASE"
+        and r["fold"] == fold
+    ])
+    for fold in range(5)
+])
+
+print("\n" + "=" * 72)
+print("BASE REPRODUCTION GATE")
+print("=" * 72)
+
+for fold, (obs, exp) in enumerate(zip(observed, expected)):
+    print(
+        f"Fold {fold}: observed={obs:+.6f} "
+        f"expected≈{exp:+.6f} "
+        f"diff={obs-exp:+.6e}"
+    )
+
+print(f"Observed mean U : {observed.mean():+.6f}")
+print(f"Expected mean U : {expected.mean():+.6f}")
+
+tol = 2e-6
+
+if np.max(np.abs(observed - expected)) <= tol:
+    print("GATE: PASS")
+else:
+    raise RuntimeError(
+        "GATE: FAIL — BASE did not reproduce previous result."
+    )
+'''
+
+p.write_text(s)
+print("Gate script ready.")
+PY
+```
+
+运行 gate：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 \
+/root/autodl-tmp/envs/confirmation/bin/python -u \
+/root/autodl-tmp/run_coverage_base_gate.py \
+| tee /root/autodl-tmp/coverage_base_gate.log
+```
+
+正常应看到：
+
+```text
+GATE: PASS
+```
+
+且 Mean \(U\) 约为：
+
+\[
++0.008164m
+\]
+
+**只有 PASS 后**，再正式跑：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 \
+/root/autodl-tmp/envs/confirmation/bin/python -u \
+/root/autodl-tmp/run_coverage_multiseed_v3.py \
+| tee /root/autodl-tmp/coverage_multiseed_v3.log
+```
+
+这样最稳妥：先证明新代码没有改变 BASE，再判断 COVERAGE 的多 seed 改进是否真实。
+
+TURN f040dd66-04ee-4ccc-8b92-898729039bdc TIME 2026-10-07T04:17:47.941Z
+USER
+再仔细检查一下，还有错误吗
+ASSISTANT
+我又仔细检查了一遍：**没有明显会把实验跑错的代码 bug**，但还有 2 个值得在正式跑前处理的小点。
+
+第一，变量命名里 `selected_close / incoming_close` 实际上不是 closing rate，而是现有 feature 里的 **distance reduction**。计算本身没错，但建议后续统一改名为 `selected_reduction / incoming_reduction`，避免论文解释错。
+
+第二，正式跑 5 seeds 前最好做一次 **BASE 复现 gate**。因为理论上新版 BASE 应该和之前 `BCE2RankNet BASE` 完全一致。先只跑 `seed=20261006`，确认得到接近：
+
+\[
+U=+0.008164m
+\]
+
+以及原来的 5 fold：
+
+```text
++0.009859
+-0.005279
++0.010794
++0.019691
++0.005756
+```
+
+如果能复现，再跑完整 5 seeds。这样最保险。
+
+统计部分还有一个非代码错误的小限制：现在 bootstrap CI 主要反映 **scene uncertainty**，没有完整纳入 seed uncertainty；但我们同时报告 `5/5 seeds` 的方向，所以这一轮作为稳定性验证已经够用。
+
+因此结论是：
+
+> **代码结构现在可以用了；先做一次 BASE reproduction gate，再正式跑多 seed。**
+
+TURN fc39cc2b-e02b-40bc-83fd-6f645e314ec3 TIME 2026-10-07T04:16:21.473Z
+USER
+好的，给我改完这一处之后完整的代码实现
+精简回答
+ASSISTANT
+对，下面这版已经把那一处修正好了：
+
+> **BASE 保持原来的 184D LayerNorm + MLP 完全不变；36D coverage 通过单独 branch 注入。BASE 时 branch 输入全 0。**
+
+因此 BASE 可以严格作为原方法参照。
+
+```bash
+cat > /root/autodl-tmp/run_coverage_multiseed_v3.py <<'PY'
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from skill_context_selector_v2.data import scene_gains
+
+
+ROOT = Path("/root/autodl-tmp/skill_context_selector_workspace_v2")
+
+SEEDS = [
+    20261006,
+    20261007,
+    20261008,
+    20261009,
+    20261010,
+]
+
+VARIANTS = ["BASE", "COVERAGE"]
+
+DEVICE = "cuda:0"
+UPDATES = 100
+PAIRS = 512
+EPS = 1e-5
+COVERAGE_DIM = 36
+
+
+# ============================================================
+# Data
+# ============================================================
+
+def load_scene(fold, sid, train):
+    part = "train" if train else "test"
+
+    p = (
+        ROOT / "folds" / str(fold)
+        / "features" / part / f"{sid}.npz"
+    )
+
+    with np.load(p, allow_pickle=False) as z:
+        X = z["X"].astype(np.float32)
+
+    g = scene_gains(ROOT, sid)
+
+    y = np.asarray(
+        g["D"]
+    ).ravel().astype(np.float32)
+
+    j0 = float(g["J0"])
+
+    assert X.shape[1] == 184
+    assert len(X) == len(y)
+    assert np.isfinite(X).all()
+    assert np.isfinite(y).all()
+
+    return X, y, j0
+
+
+# ============================================================
+# Recover outgoing / incoming future descriptors
+# ============================================================
+
+def unpack(X):
+    assert len(X) % 18 == 0
+
+    m = len(X) // 18
+
+    R = X.reshape(18, m, 184)
+
+    fs = R[:, 0, 120:136].copy()
+    fi = R[0, :, 136:152].copy()
+
+    # action-order sanity checks
+    err_out = np.max(
+        np.abs(
+            R[:, :, 120:136]
+            - fs[:, None, :]
+        )
+    )
+
+    err_in = np.max(
+        np.abs(
+            R[:, :, 136:152]
+            - fi[None, :, :]
+        )
+    )
+
+    assert err_out < 1e-5, err_out
+    assert err_in < 1e-5, err_in
+
+    return fs, fi
+
+
+# ============================================================
+# 36D set-conditional coverage
+# ============================================================
+
+def coverage(X):
+    fs, fi = unpack(X)
+
+    # existing future descriptor:
+    # 0:6  ego future distance
+    # 6:12 distance reduction
+    selected_dist = fs[:, :6]
+    selected_close = fs[:, 6:12]
+
+    incoming_dist = fi[:, :6]
+    incoming_close = fi[:, 6:12]
+
+    old_min_dist = selected_dist.min(axis=0)
+    old_max_close = selected_close.max(axis=0)
+
+    rows = []
+
+    for o in range(18):
+        keep = np.arange(18) != o
+
+        retained_min_dist = (
+            selected_dist[keep].min(axis=0)
+        )
+
+        retained_max_close = (
+            selected_close[keep].max(axis=0)
+        )
+
+        remove_dist_loss = (
+            retained_min_dist - old_min_dist
+        )
+
+        remove_close_loss = (
+            old_max_close - retained_max_close
+        )
+
+        for j in range(len(fi)):
+            new_min_dist = np.minimum(
+                retained_min_dist,
+                incoming_dist[j]
+            )
+
+            new_max_close = np.maximum(
+                retained_max_close,
+                incoming_close[j]
+            )
+
+            add_dist = (
+                retained_min_dist - new_min_dist
+            )
+
+            add_close = (
+                new_max_close - retained_max_close
+            )
+
+            net_dist = (
+                old_min_dist - new_min_dist
+            )
+
+            net_close = (
+                new_max_close - old_max_close
+            )
+
+            row = np.concatenate([
+                add_dist,          # 6
+                remove_dist_loss,  # 6
+                net_dist,          # 6
+                add_close,         # 6
+                remove_close_loss, # 6
+                net_close,         # 6
+            ])
+
+            assert len(row) == 36
+            rows.append(row)
+
+    E = np.asarray(
+        rows,
+        dtype=np.float32
+    )
+
+    assert E.shape == (
+        len(X),
+        COVERAGE_DIM
+    )
+
+    assert np.isfinite(E).all()
+
+    return E
+
+
+# ============================================================
+# Network
+#
+# BASE path exactly preserves original:
+# LayerNorm(184) -> 64 -> 32 -> 1
+#
+# Extra branch is created LAST so original BASE weight
+# initialization order is preserved.
+# ============================================================
+
+class Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+        self.norm = nn.LayerNorm(184)
+
+        self.fc1 = nn.Linear(184, 64)
+        self.fc2 = nn.Linear(64, 32)
+        self.fc3 = nn.Linear(32, 1)
+
+        # no bias:
+        # BASE extra=zeros => exactly zero contribution
+        self.extra = nn.Linear(
+            COVERAGE_DIM,
+            64,
+            bias=False
+        )
+
+    def forward(self, base, extra):
+        h = (
+            self.fc1(
+                self.norm(base)
+            )
+            + self.extra(extra)
+        )
+
+        h = F.silu(h)
+        h = F.silu(self.fc2(h))
+
+        return self.fc3(h).squeeze(-1)
+
+
+# ============================================================
+# BCE2RankNet
+# ============================================================
+
+def loss_fn(model, base, extra, y, rng):
+    score = model(base, extra)
+
+    # classification
+    valid = y.abs() > EPS
+
+    if valid.any():
+        target = (
+            y[valid] > 0
+        ).float()
+
+        bce = F.binary_cross_entropy_with_logits(
+            score[valid],
+            target
+        )
+    else:
+        bce = score.sum() * 0.0
+
+    # pairwise ranking
+    n = len(y)
+
+    ia = torch.from_numpy(
+        rng.integers(
+            0, n,
+            size=PAIRS
+        )
+    ).long().to(DEVICE)
+
+    ib = torch.from_numpy(
+        rng.integers(
+            0, n,
+            size=PAIRS
+        )
+    ).long().to(DEVICE)
+
+    delta = y[ia] - y[ib]
+
+    keep = delta.abs() > EPS
+
+    if keep.any():
+        direction = torch.sign(
+            delta[keep]
+        )
+
+        score_diff = (
+            score[ia[keep]]
+            - score[ib[keep]]
+        )
+
+        rank = F.softplus(
+            -direction * score_diff
+        ).mean()
+    else:
+        rank = score.sum() * 0.0
+
+    return 2.0 * bce + rank
+
+
+# ============================================================
+# One seed × fold × variant
+# ============================================================
+
+def fit_test(seed, fold, variant):
+    split = json.load(
+        open(
+            ROOT / "folds"
+            / str(fold)
+            / "splits.json"
+        )
+    )
+
+    train_raw = [
+        load_scene(
+            fold,
+            sid,
+            True
+        )
+        for sid in split["outer_train"]
+    ]
+
+    # ----------------------------------------
+    # coverage normalization:
+    # outer-train only
+    # ----------------------------------------
+
+    train_cov = [
+        coverage(X)
+        for X, _, _ in train_raw
+    ]
+
+    cat = np.concatenate(
+        train_cov,
+        axis=0
+    )
+
+    mu = cat.mean(axis=0)
+    sd = cat.std(axis=0)
+
+    sd[sd < 1e-6] = 1.0
+
+    def make_extra(X):
+        if variant == "BASE":
+            return np.zeros(
+                (
+                    len(X),
+                    COVERAGE_DIM
+                ),
+                dtype=np.float32
+            )
+
+        if variant == "COVERAGE":
+            return (
+                (coverage(X) - mu)
+                / sd
+            ).astype(np.float32)
+
+        raise ValueError(variant)
+
+    # ----------------------------------------
+    # identical random initialization
+    # ----------------------------------------
+
+    torch.manual_seed(
+        seed + fold
+    )
+
+    torch.cuda.manual_seed_all(
+        seed + fold
+    )
+
+    rng = np.random.default_rng(
+        seed + fold
+    )
+
+    model = Net().to(DEVICE)
+
+    opt = torch.optim.AdamW(
+        model.parameters(),
+        lr=1e-3,
+        weight_decay=1e-4
+    )
+
+    # ----------------------------------------
+    # cache train tensors
+    # ----------------------------------------
+
+    train = []
+
+    for X, y, _ in train_raw:
+        base = torch.from_numpy(
+            X
+        ).to(DEVICE)
+
+        extra = torch.from_numpy(
+            make_extra(X)
+        ).to(DEVICE)
+
+        target = torch.from_numpy(
+            y
+        ).to(DEVICE)
+
+        train.append(
+            (base, extra, target)
+        )
+
+    # ----------------------------------------
+    # train
+    # ----------------------------------------
+
+    for _ in range(UPDATES):
+        model.train()
+        opt.zero_grad()
+
+        total = 0.0
+
+        for base, extra, y in train:
+            total += (
+                loss_fn(
+                    model,
+                    base,
+                    extra,
+                    y,
+                    rng
+                )
+                / len(train)
+            )
+
+        total.backward()
+
+        torch.nn.utils.clip_grad_norm_(
+            model.parameters(),
+            5.0
+        )
+
+        opt.step()
+
+    # ----------------------------------------
+    # held-out test
+    # ----------------------------------------
+
+    rows = []
+
+    model.eval()
+
+    with torch.no_grad():
+        for sid in split["outer_test"]:
+            X, y, j0 = load_scene(
+                fold,
+                sid,
+                False
+            )
+
+            base = torch.from_numpy(
+                X
+            ).to(DEVICE)
+
+            extra = torch.from_numpy(
+                make_extra(X)
+            ).to(DEVICE)
+
+            score = (
+                model(
+                    base,
+                    extra
+                )
+                .cpu()
+                .numpy()
+            )
+
+            ix = int(
+                np.argmax(score)
+            )
+
+            if score[ix] <= 0:
+                U = 0.0
+                swapped = False
+            else:
+                U = float(
+                    y[ix]
+                )
+                swapped = True
+
+            rows.append({
+                "seed": seed,
+                "fold": fold,
+                "scene": sid,
+                "variant": variant,
+                "U": U,
+                "J0": j0,
+                "swapped": swapped,
+            })
+
+    return rows
+
+
+# ============================================================
+# Run
+# ============================================================
+
+rows = []
+
+for seed in SEEDS:
+    print(
+        "\n" + "=" * 72
+    )
+    print(
+        f"SEED {seed}"
+    )
+    print(
+        "=" * 72
+    )
+
+    for variant in VARIANTS:
+        vr = []
+
+        for fold in range(5):
+            r = fit_test(
+                seed,
+                fold,
+                variant
+            )
+
+            rows.extend(r)
+            vr.extend(r)
+
+            print(
+                f"{variant:8s} "
+                f"fold {fold}: "
+                f"U="
+                f"{np.mean([x['U'] for x in r]):+.6f}"
+            )
+
+        print(
+            f"{variant:8s} "
+            f"100-scene U="
+            f"{np.mean([x['U'] for x in vr]):+.6f}"
+        )
+
+
+# ============================================================
+# Paired analysis
+# ============================================================
+
+lookup = {
+    (
+        r["seed"],
+        r["scene"],
+        r["variant"]
+    ): r["U"]
+    for r in rows
+}
+
+scenes = sorted(
+    set(
+        r["scene"]
+        for r in rows
+    )
+)
+
+assert len(scenes) == 100
+
+
+print(
+    "\n" + "=" * 72
+)
+print(
+    "PAIRED COVERAGE - BASE"
+)
+print(
+    "=" * 72
+)
+
+
+seed_delta = []
+
+for seed in SEEDS:
+    d = np.asarray([
+        lookup[
+            (
+                seed,
+                sid,
+                "COVERAGE"
+            )
+        ]
+        -
+        lookup[
+            (
+                seed,
+                sid,
+                "BASE"
+            )
+        ]
+
+        for sid in scenes
+    ])
+
+    seed_delta.append(
+        d.mean()
+    )
+
+    print(
+        f"Seed {seed}: "
+        f"mean ΔU={d.mean():+.6f} | "
+        f"median={np.median(d):+.6f} | "
+        f"scene win={(d > 0).mean()*100:.1f}%"
+    )
+
+
+# ============================================================
+# Average seed effect per scene first,
+# then bootstrap 100 scenes
+# ============================================================
+
+scene_delta = np.asarray([
+    np.mean([
+        lookup[
+            (
+                seed,
+                sid,
+                "COVERAGE"
+            )
+        ]
+        -
+        lookup[
+            (
+                seed,
+                sid,
+                "BASE"
+            )
+        ]
+        for seed in SEEDS
+    ])
+    for sid in scenes
+])
+
+
+rng_boot = np.random.default_rng(
+    20261020
+)
+
+boot = np.asarray([
+    rng_boot.choice(
+        scene_delta,
+        size=len(scene_delta),
+        replace=True
+    ).mean()
+    for _ in range(5000)
+])
+
+lo, hi = np.quantile(
+    boot,
+    [0.025, 0.975]
+)
+
+
+print(
+    "\n" + "=" * 72
+)
+print(
+    "FINAL PAIRED RESULT"
+)
+print(
+    "=" * 72
+)
+
+print(
+    f"Positive seeds      : "
+    f"{sum(x > 0 for x in seed_delta)}/5"
+)
+
+print(
+    f"Mean paired ΔU      : "
+    f"{scene_delta.mean():+.6f} m"
+)
+
+print(
+    f"Median paired ΔU    : "
+    f"{np.median(scene_delta):+.6f} m"
+)
+
+print(
+    f"Scene win rate      : "
+    f"{(scene_delta > 0).mean()*100:.1f}%"
+)
+
+print(
+    f"Bootstrap 95% CI    : "
+    f"[{lo:+.6f}, {hi:+.6f}] m"
+)
+
+
+# save raw paired results
+out = {
+    "seeds": SEEDS,
+    "positive_seeds": int(
+        sum(x > 0 for x in seed_delta)
+    ),
+    "seed_mean_delta": [
+        float(x)
+        for x in seed_delta
+    ],
+    "mean_paired_delta": float(
+        scene_delta.mean()
+    ),
+    "median_paired_delta": float(
+        np.median(scene_delta)
+    ),
+    "scene_win_rate": float(
+        (scene_delta > 0).mean()
+    ),
+    "bootstrap_ci95": [
+        float(lo),
+        float(hi)
+    ],
+}
+
+with open(
+    "/root/autodl-tmp/"
+    "coverage_multiseed_v3_summary.json",
+    "w"
+) as f:
+    json.dump(
+        out,
+        f,
+        indent=2
+    )
+PY
+```
+
+运行：
+
+```bash
+cd /root/autodl-tmp
+
+CUDA_VISIBLE_DEVICES=0 \
+/root/autodl-tmp/envs/confirmation/bin/python -u \
+run_coverage_multiseed_v3.py \
+| tee coverage_multiseed_v3.log
+```
+
+这版的核心保证是：
+
+\[
+\boxed{
+\text{BASE forward 与原184D模型一致}
+}
+\]
+
+而 `COVERAGE` 只是额外通过一个独立的 36D branch 注入信息。这样多 seed 的 paired comparison 才比较干净。
+
+TURN e2cb06b7-4c1b-4ef4-8561-458bbad54f35 TIME 2026-10-07T04:14:45.621Z
+USER
+好的，你在检查一遍现在这一版代码还有要改动的地方吗
+精简回答
+ASSISTANT
+有，**还有 1 个比较重要的地方建议改**：
+
+现在 BASE 虽然补了 36 个 0 变成 220D，但用了：
+
+```python
+nn.LayerNorm(220)
+```
+
+这会让 BASE 本身也发生变化，因此它**不再严格等于我们之前的 184D BASE**。
+
+更干净的设计应该是：
+
+> **184D 原始 feature 继续走原来的 LayerNorm + MLP；36D coverage 通过单独线性层注入。BASE 时这 36D 全为 0。**
+
+例如：
+
+```python
+class Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+        # 保留原 BASE 网络
+        self.norm = nn.LayerNorm(184)
+        self.fc1 = nn.Linear(184, 64)
+        self.fc2 = nn.Linear(64, 32)
+        self.fc3 = nn.Linear(32, 1)
+
+        # 最后创建，避免改变原网络前面权重初始化顺序
+        self.extra = nn.Linear(36, 64, bias=False)
+
+    def forward(self, x):
+        base = x[:, :184]
+        extra = x[:, 184:]
+
+        h = self.fc1(self.norm(base)) + self.extra(extra)
+        h = F.silu(h)
+        h = F.silu(self.fc2(h))
+        return self.fc3(h).squeeze(-1)
+```
+
+这样：
+
+- BASE：`extra=0`，**真正保持原 184D selector**
+- COVERAGE：只多出 coverage 信息
+- 两边仍然使用完全相同网络结构和参数量
+
+除此之外，我重新检查后认为：**fold leakage、normalization、pair sampling、paired bootstrap、action 顺序都没有明显问题。**
+
+所以我建议**只再改这一处，然后正式跑多 seed**。
+
+TURN 67643f13-2a5a-4d1f-8be9-cf7d015fc92b TIME 2026-10-07T04:13:41.088Z
+USER
+好的，请给我这三个地方修改过后的完整代码
+精简回答
+ASSISTANT
+可以，下面是修正后的完整版本，已经包含：
+
+- BASE / COVERAGE 都固定为 **220D**
+- action-order sanity check
+- BCE / RankNet 空样本保护
+- train-only normalization
+- 5 seeds × 5 folds paired comparison
+
+直接覆盖原脚本：
+
+```bash
+cat > /root/autodl-tmp/run_coverage_multiseed_v2.py <<'PY'
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from skill_context_selector_v2.data import scene_gains
+
+
+ROOT = Path("/root/autodl-tmp/skill_context_selector_workspace_v2")
+
+SEEDS = [
+    20261006,
+    20261007,
+    20261008,
+    20261009,
+    20261010,
+]
+
+VARIANTS = ["BASE", "COVERAGE"]
+
+DEVICE = "cuda:0"
+
+UPDATES = 100
+PAIRS = 512
+EPS = 1e-5
+
+COVERAGE_DIM = 36
+
+
+# ============================================================
+# Data
+# ============================================================
+
+def load_scene(fold, sid, train):
+    part = "train" if train else "test"
+
+    p = (
+        ROOT
+        / "folds"
+        / str(fold)
+        / "features"
+        / part
+        / f"{sid}.npz"
+    )
+
+    with np.load(p, allow_pickle=False) as z:
+        X = z["X"].astype(np.float32)
+
+    g = scene_gains(ROOT, sid)
+
+    y = (
+        np.asarray(g["D"])
+        .ravel()
+        .astype(np.float32)
+    )
+
+    j0 = float(g["J0"])
+
+    assert X.shape[1] == 184
+    assert len(X) == len(y)
+    assert np.isfinite(X).all()
+    assert np.isfinite(y).all()
+
+    return X, y, j0
+
+
+# ============================================================
+# Recover outgoing / incoming future descriptors
+# ============================================================
+
+def unpack(X):
+    """
+    Existing action feature layout:
+
+    0:120   shared history/context
+    120:136 outgoing future descriptor
+    136:152 incoming future descriptor
+    152:168 incoming - outgoing
+    168:184 abs(incoming - outgoing)
+
+    Action flatten order:
+        outgoing major,
+        incoming minor.
+    """
+
+    assert len(X) % 18 == 0
+
+    m = len(X) // 18
+
+    R = X.reshape(18, m, 184)
+
+    fs = R[:, 0, 120:136].copy()
+    fi = R[0, :, 136:152].copy()
+
+    # Action-order sanity checks
+    err_out = np.max(
+        np.abs(
+            R[:, :, 120:136]
+            - fs[:, None, :]
+        )
+    )
+
+    err_in = np.max(
+        np.abs(
+            R[:, :, 136:152]
+            - fi[None, :, :]
+        )
+    )
+
+    assert err_out < 1e-5, (
+        f"Outgoing feature ordering mismatch: {err_out}"
+    )
+
+    assert err_in < 1e-5, (
+        f"Incoming feature ordering mismatch: {err_in}"
+    )
+
+    return fs, fi
+
+
+# ============================================================
+# Set-conditional coverage features
+# ============================================================
+
+def coverage(X):
+    """
+    Construct 36 swap-conditioned features.
+
+    Existing future descriptor:
+      0:6   future ego distances
+      6:12  distance reductions
+
+    For every swap (outgoing o, incoming i), compare:
+
+      original selected set S0
+      retained set S0 \ {o}
+      new set (S0 \ {o}) U {i}
+
+    For each of 6 future horizons:
+      1. incoming added distance coverage
+      2. outgoing removal distance loss
+      3. net distance coverage change
+      4. incoming added closing coverage
+      5. outgoing removal closing loss
+      6. net closing coverage change
+
+    => 6 horizons x 6 quantities = 36D
+    """
+
+    fs, fi = unpack(X)
+
+    # selected 18 agents
+    selected_dist = fs[:, :6]
+    selected_close = fs[:, 6:12]
+
+    # outside candidates
+    incoming_dist = fi[:, :6]
+    incoming_close = fi[:, 6:12]
+
+    # original S0 coverage
+    old_min_dist = selected_dist.min(axis=0)
+    old_max_close = selected_close.max(axis=0)
+
+    rows = []
+
+    for o in range(18):
+
+        keep = np.arange(18) != o
+
+        retained_min_dist = (
+            selected_dist[keep].min(axis=0)
+        )
+
+        retained_max_close = (
+            selected_close[keep].max(axis=0)
+        )
+
+        # information lost by removing o
+        remove_dist_loss = (
+            retained_min_dist - old_min_dist
+        )
+
+        remove_close_loss = (
+            old_max_close - retained_max_close
+        )
+
+        for j in range(len(fi)):
+
+            new_min_dist = np.minimum(
+                retained_min_dist,
+                incoming_dist[j],
+            )
+
+            new_max_close = np.maximum(
+                retained_max_close,
+                incoming_close[j],
+            )
+
+            # information newly supplied by incoming i
+            add_dist = (
+                retained_min_dist - new_min_dist
+            )
+
+            add_close = (
+                new_max_close - retained_max_close
+            )
+
+            # net set-level change after swap
+            net_dist = (
+                old_min_dist - new_min_dist
+            )
+
+            net_close = (
+                new_max_close - old_max_close
+            )
+
+            row = np.concatenate([
+                add_dist,          # 6
+                remove_dist_loss,  # 6
+                net_dist,          # 6
+
+                add_close,         # 6
+                remove_close_loss, # 6
+                net_close,         # 6
+            ])
+
+            assert len(row) == COVERAGE_DIM
+
+            rows.append(row)
+
+    E = np.asarray(
+        rows,
+        dtype=np.float32,
+    )
+
+    assert E.shape == (
+        len(X),
+        COVERAGE_DIM,
+    )
+
+    assert np.isfinite(E).all()
+
+    return E
+
+
+# ============================================================
+# Selector network
+# ============================================================
+
+class Net(nn.Module):
+
+    def __init__(self, d):
+        super().__init__()
+
+        self.net = nn.Sequential(
+            nn.LayerNorm(d),
+
+            nn.Linear(d, 64),
+            nn.SiLU(),
+
+            nn.Linear(64, 32),
+            nn.SiLU(),
+
+            nn.Linear(32, 1),
+        )
+
+    def forward(self, x):
+        return self.net(x).squeeze(-1)
+
+
+# ============================================================
+# BCE2 + RankNet
+# ============================================================
+
+def loss_fn(model, X, y, rng):
+
+    score = model(X)
+
+    # ----------------------------------------
+    # Beneficial / harmful classification
+    # ----------------------------------------
+
+    valid = y.abs() > EPS
+
+    if valid.any():
+
+        target = (
+            y[valid] > 0
+        ).float()
+
+        bce = (
+            F.binary_cross_entropy_with_logits(
+                score[valid],
+                target,
+            )
+        )
+
+    else:
+        bce = score.sum() * 0.0
+
+    # ----------------------------------------
+    # Pairwise RankNet
+    # ----------------------------------------
+
+    n = len(y)
+
+    ia = torch.from_numpy(
+        rng.integers(
+            0,
+            n,
+            size=PAIRS,
+        )
+    ).long().to(DEVICE)
+
+    ib = torch.from_numpy(
+        rng.integers(
+            0,
+            n,
+            size=PAIRS,
+        )
+    ).long().to(DEVICE)
+
+    delta = y[ia] - y[ib]
+
+    keep = delta.abs() > EPS
+
+    if keep.any():
+
+        direction = torch.sign(
+            delta[keep]
+        )
+
+        score_diff = (
+            score[ia[keep]]
+            - score[ib[keep]]
+        )
+
+        rank = F.softplus(
+            -direction * score_diff
+        ).mean()
+
+    else:
+        rank = score.sum() * 0.0
+
+    # Current best objective:
+    # classification-weighted RankNet
+    return 2.0 * bce + rank
+
+
+# ============================================================
+# One seed × fold × variant
+# ============================================================
+
+def fit_test(seed, fold, variant):
+
+    split = json.load(
+        open(
+            ROOT
+            / "folds"
+            / str(fold)
+            / "splits.json"
+        )
+    )
+
+    train_raw = [
+        load_scene(
+            fold,
+            sid,
+            True,
+        )
+        for sid in split["outer_train"]
+    ]
+
+    # ----------------------------------------
+    # Train-only coverage normalization
+    # ----------------------------------------
+
+    train_extra = [
+        coverage(X)
+        for X, _, _ in train_raw
+    ]
+
+    cat = np.concatenate(
+        train_extra,
+        axis=0,
+    )
+
+    mu = cat.mean(axis=0)
+    sd = cat.std(axis=0)
+
+    sd[sd < 1e-6] = 1.0
+
+    # ----------------------------------------
+    # Both BASE and COVERAGE become 220D
+    # ----------------------------------------
+
+    def augment(X):
+
+        if variant == "BASE":
+
+            extra = np.zeros(
+                (len(X), COVERAGE_DIM),
+                dtype=np.float32,
+            )
+
+        elif variant == "COVERAGE":
+
+            extra = (
+                (coverage(X) - mu) / sd
+            ).astype(np.float32)
+
+        else:
+            raise ValueError(variant)
+
+        result = np.column_stack([
+            X,
+            extra,
+        ]).astype(np.float32)
+
+        assert result.shape[1] == (
+            184 + COVERAGE_DIM
+        )
+
+        assert np.isfinite(result).all()
+
+        return result
+
+    train = [
+        (
+            torch.from_numpy(
+                augment(X)
+            ).to(DEVICE),
+
+            torch.from_numpy(
+                y
+            ).to(DEVICE),
+        )
+        for X, y, _ in train_raw
+    ]
+
+    # ----------------------------------------
+    # Strict paired randomization
+    #
+    # BASE and COVERAGE use identical:
+    #   seed
+    #   architecture
+    #   parameter dimensions
+    #   pair sampling RNG
+    # ----------------------------------------
+
+    torch.manual_seed(
+        seed + fold
+    )
+
+    torch.cuda.manual_seed_all(
+        seed + fold
+    )
+
+    rng = np.random.default_rng(
+        seed + fold
+    )
+
+    model = Net(
+        184 + COVERAGE_DIM
+    ).to(DEVICE)
+
+    opt = torch.optim.AdamW(
+        model.parameters(),
+        lr=1e-3,
+        weight_decay=1e-4,
+    )
+
+    # ----------------------------------------
+    # Train
+    # ----------------------------------------
+
+    for _ in range(UPDATES):
+
+        model.train()
+
+        opt.zero_grad()
+
+        total = 0.0
+
+        for X, y in train:
+
+            total = (
+                total
+                + loss_fn(
+                    model,
+                    X,
+                    y,
+                    rng,
+                )
+                / len(train)
+            )
+
+        total.backward()
+
+        torch.nn.utils.clip_grad_norm_(
+            model.parameters(),
+            5.0,
+        )
+
+        opt.step()
+
+    # ----------------------------------------
+    # Held-out outer fold
+    # ----------------------------------------
+
+    rows = []
+
+    model.eval()
+
+    with torch.no_grad():
+
+        for sid in split["outer_test"]:
+
+            X, y, j0 = load_scene(
+                fold,
+                sid,
+                False,
+            )
+
+            X_aug = augment(X)
+
+            score = (
+                model(
+                    torch.from_numpy(
+                        X_aug
+                    ).to(DEVICE)
+                )
+                .cpu()
+                .numpy()
+            )
+
+            ix = int(
+                np.argmax(score)
+            )
+
+            if score[ix] <= 0:
+
+                U = 0.0
+                swapped = False
+
+            else:
+
+                U = float(
+                    y[ix]
+                )
+
+                swapped = True
+
+            rows.append({
+                "seed": seed,
+                "fold": fold,
+                "scene": sid,
+                "variant": variant,
+                "U": U,
+                "J0": j0,
+                "swapped": swapped,
+            })
+
+    return rows
+
+
+# ============================================================
+# Main experiment
+# ============================================================
+
+rows = []
+
+for seed in SEEDS:
+
+    print(
+        "\n"
+        + "=" * 72
+    )
+
+    print(
+        f"SEED {seed}"
+    )
+
+    print(
+        "=" * 72
+    )
+
+    for variant in VARIANTS:
+
+        variant_rows = []
+
+        for fold in range(5):
+
+            r = fit_test(
+                seed,
+                fold,
+                variant,
+            )
+
+            rows.extend(r)
+            variant_rows.extend(r)
+
+            fold_u = np.mean([
+                x["U"]
+                for x in r
+            ])
+
+            print(
+                f"{variant:8s} "
+                f"fold {fold}: "
+                f"U={fold_u:+.6f}"
+            )
+
+        mean_u = np.mean([
+            x["U"]
+            for x in variant_rows
+        ])
+
+        print(
+            f"{variant:8s} "
+            f"100-scene U="
+            f"{mean_u:+.6f}"
+        )
+
+
+# ============================================================
+# Strict paired analysis
+# ============================================================
+
+lookup = {
+    (
+        r["seed"],
+        r["scene"],
+        r["variant"],
+    ): r["U"]
+    for r in rows
+}
+
+scenes = sorted(
+    set(
+        r["scene"]
+        for r in rows
+    )
+)
+
+assert len(scenes) == 100
+
+
+print(
+    "\n"
+    + "=" * 72
+)
+
+print(
+    "PAIRED COVERAGE - BASE"
+)
+
+print(
+    "=" * 72
+)
+
+
+seed_delta = []
+
+for seed in SEEDS:
+
+    delta = np.asarray([
+        lookup[
+            (
+                seed,
+                sid,
+                "COVERAGE",
+            )
+        ]
+        -
+        lookup[
+            (
+                seed,
+                sid,
+                "BASE",
+            )
+        ]
+        for sid in scenes
+    ])
+
+    seed_delta.append(
+        delta.mean()
+    )
+
+    print(
+        f"Seed {seed}: "
+        f"mean ΔU={delta.mean():+.6f} | "
+        f"median={np.median(delta):+.6f} | "
+        f"scene win={(delta>0).mean()*100:.1f}%"
+    )
+
+
+# ============================================================
+# Scene-level paired bootstrap
+#
+# First average across seeds for each scene.
+# Then bootstrap the 100 scenes.
+# This avoids treating 500 seed×scene observations
+# as independent samples.
+# ============================================================
+
+scene_delta = np.asarray([
+
+    np.mean([
+
+        lookup[
+            (
+                seed,
+                sid,
+                "COVERAGE",
+            )
+        ]
+        -
+        lookup[
+            (
+                seed,
+                sid,
+                "BASE",
+            )
+        ]
+
+        for seed in SEEDS
+
+    ])
+
+    for sid in scenes
+
+])
+
+
+boot_rng = np.random.default_rng(
+    20261020
+)
+
+boot = np.asarray([
+
+    boot_rng.choice(
+        scene_delta,
+        size=len(scene_delta),
+        replace=True,
+    ).mean()
+
+    for _ in range(5000)
+
+])
+
+lo, hi = np.quantile(
+    boot,
+    [0.025, 0.975],
+)
+
+
+print(
+    "\n"
+    + "=" * 72
+)
+
+print(
+    "FINAL PAIRED RESULT"
+)
+
+print(
+    "=" * 72
+)
+
+print(
+    f"Positive seeds      : "
+    f"{sum(x > 0 for x in seed_delta)}/5"
+)
+
+print(
+    f"Mean paired ΔU      : "
+    f"{scene_delta.mean():+.6f} m"
+)
+
+print(
+    f"Median paired ΔU    : "
+    f"{np.median(scene_delta):+.6f} m"
+)
+
+print(
+    f"Scene win rate      : "
+    f"{(scene_delta > 0).mean()*100:.1f}%"
+)
+
+print(
+    f"Bootstrap 95% CI    : "
+    f"[{lo:+.6f}, {hi:+.6f}] m"
+)
+PY
+```
+
+然后运行：
+
+```bash
+cd /root/autodl-tmp
+
+CUDA_VISIBLE_DEVICES=0 \
+/root/autodl-tmp/envs/confirmation/bin/python -u \
+run_coverage_multiseed_v2.py \
+| tee coverage_multiseed_v2.log
+```
+
+这版比较最关键的一点是：
+
+\[
+\boxed{\text{BASE 与 COVERAGE 网络维度、参数量、初始化和采样流程完全一致}}
+\]
+
+因此最后的 paired \(\Delta U\) 才能更干净地归因于 **coverage feature 本身**。
+
+TURN bba5d166-b4bb-4328-8a49-51f796b7b9c2 TIME 2026-10-07T04:11:17.085Z
+USER
+好的，在实验之前，我想请你仔细复查一遍给我的代码，避免因为代码不足而导致实验浪费
+ASSISTANT
+我仔细复查了一遍，**原代码总体逻辑是对的，但有 3 个地方我建议先修正再跑**，否则会让 BASE vs COVERAGE 的比较不够干净。
+
+最重要的是第 1 条：
+
+- **BASE 和 COVERAGE 输入维度不同**：BASE 是 184D，COVERAGE 是 220D。这样第一层网络的初始化尺度、参数量都会变化，所以比较里混入了“网络结构变化”这个因素。
+- 正确做法是：**两边都固定 220D**。BASE 的后 36D 全部填 0；COVERAGE 的后 36D 放真实 coverage feature。这样两边网络结构、参数量、随机初始化完全一致，唯一变量就是 feature。
+- 另外建议加 action-order sanity check，以及极端情况下 BCE/rank 没有有效样本时的保护。
+
+所以我建议你把脚本里的 `unpack()`、`aug()` 和 `loss_fn()` 改成下面这样。
+
+### 1. `unpack()` 加 sanity check
+
+```python
+def unpack(X):
+    m=len(X)//18
+    R=X.reshape(18,m,-1)
+
+    fs=R[:,0,120:136].copy()
+    fi=R[0,:,136:152].copy()
+
+    # 确认 action flatten 顺序没有错
+    assert np.max(np.abs(
+        R[:,:,120:136]-fs[:,None,:]
+    )) < 1e-5
+
+    assert np.max(np.abs(
+        R[:,:,136:152]-fi[None,:,:]
+    )) < 1e-5
+
+    return fs,fi
+```
+
+### 2. BASE 也固定加 36 个维度，只是全部为 0
+
+把原来的：
+
+```python
+def aug(X):
+    if variant=="BASE": return X
+    return np.column_stack([X,(coverage(X)-mu)/sd]).astype(np.float32)
+```
+
+改成：
+
+```python
+def aug(X):
+    if variant=="BASE":
+        extra=np.zeros((len(X),36),dtype=np.float32)
+    else:
+        extra=((coverage(X)-mu)/sd).astype(np.float32)
+
+    return np.column_stack([X,extra]).astype(np.float32)
+```
+
+这样：
+
+\[
+\boxed{\text{BASE 和 COVERAGE 都是 220D}}
+\]
+
+网络结构完全一致。
+
+### 3. loss 加空样本保护
+
+```python
+def loss_fn(model,X,y,rng):
+    s=model(X)
+
+    valid=y.abs()>EPS
+
+    if valid.any():
+        bce=F.binary_cross_entropy_with_logits(
+            s[valid],(y[valid]>0).float()
+        )
+    else:
+        bce=s.sum()*0.
+
+    n=len(y)
+
+    ia=torch.from_numpy(
+        rng.integers(0,n,PAIRS)
+    ).long().to(DEVICE)
+
+    ib=torch.from_numpy(
+        rng.integers(0,n,PAIRS)
+    ).long().to(DEVICE)
+
+    d=y[ia]-y[ib]
+    keep=d.abs()>EPS
+
+    if keep.any():
+        rank=F.softplus(
+            -torch.sign(d[keep])*
+            (s[ia[keep]]-s[ib[keep]])
+        ).mean()
+    else:
+        rank=s.sum()*0.
+
+    return 2*bce+rank
+```
+
+除此之外，我检查过这些部分，都是合理的：
+
+- 5 seeds × 5 folds；
+- normalization **只用 outer-train**，没有 leakage；
+- BASE/COVERAGE 使用相同 pair sampling seed；
+- held-out 只在最后算 \(U\)；
+- 最后按同一个 scene 做 paired difference；
+- 不把 500 次 seed×scene 当成 500 个独立 scene。
+
+所以建议：**先做上面这 3 个修改，再正式跑。**
+
+尤其第一条非常重要。否则即使 COVERAGE 比 BASE 好，我们也无法确定提升到底来自 coverage information，还是单纯因为网络从 184D 变成了 220D。
+
+TURN 599b180f-1f74-4fdf-bc61-e31504642ec3 TIME 2026-10-07T04:09:46.653Z
+USER
+好的，那你可以给我这轮实验的代码实现
+精简回答
+ASSISTANT
+可以。这轮只比较 **BASE vs COVERAGE**，5 seeds × 5 folds，并做严格逐场景配对。
+
+在第二台创建脚本：
+
+```bash
+cat > /root/autodl-tmp/run_coverage_multiseed.py <<'PY'
+import json
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from skill_context_selector_v2.data import scene_gains
+
+ROOT=Path("/root/autodl-tmp/skill_context_selector_workspace_v2")
+SEEDS=[20261006,20261007,20261008,20261009,20261010]
+VARIANTS=["BASE","COVERAGE"]
+DEVICE="cuda:0"
+UPDATES=100
+PAIRS=512
+EPS=1e-5
+
+def load_scene(fold,sid,train):
+    part="train" if train else "test"
+    X=np.load(ROOT/f"folds/{fold}/features/{part}/{sid}.npz")["X"].astype(np.float32)
+    g=scene_gains(ROOT,sid)
+    return X,np.asarray(g["D"]).ravel().astype(np.float32),float(g["J0"])
+
+def unpack(X):
+    m=len(X)//18
+    R=X.reshape(18,m,-1)
+    fs=R[:,0,120:136]
+    fi=R[0,:,136:152]
+    return fs,fi
+
+def coverage(X):
+    fs,fi=unpack(X)
+    ds,cs=fs[:,:6],fs[:,6:12]
+    di,ci=fi[:,:6],fi[:,6:12]
+    old_d,old_c=ds.min(0),cs.max(0)
+    rows=[]
+
+    for o in range(18):
+        keep=np.arange(18)!=o
+        rd=ds[keep].min(0)
+        rc=cs[keep].max(0)
+
+        remove_d=rd-old_d
+        remove_c=old_c-rc
+
+        for j in range(len(fi)):
+            nd=np.minimum(rd,di[j])
+            nc=np.maximum(rc,ci[j])
+
+            rows.append(np.r_[
+                rd-nd,          # incoming新增距离覆盖
+                remove_d,       # removing造成的损失
+                old_d-nd,       # swap净距离覆盖变化
+                nc-rc,          # incoming新增closing覆盖
+                remove_c,
+                nc-old_c
+            ])
+
+    return np.asarray(rows,np.float32)
+
+class Net(nn.Module):
+    def __init__(self,d):
+        super().__init__()
+        self.net=nn.Sequential(
+            nn.LayerNorm(d),
+            nn.Linear(d,64),nn.SiLU(),
+            nn.Linear(64,32),nn.SiLU(),
+            nn.Linear(32,1)
+        )
+    def forward(self,x):
+        return self.net(x).squeeze(-1)
+
+def loss_fn(model,X,y,rng):
+    s=model(X)
+    valid=y.abs()>EPS
+    bce=F.binary_cross_entropy_with_logits(
+        s[valid],(y[valid]>0).float()
+    )
+
+    n=len(y)
+    ia=torch.from_numpy(rng.integers(0,n,PAIRS)).long().to(DEVICE)
+    ib=torch.from_numpy(rng.integers(0,n,PAIRS)).long().to(DEVICE)
+    d=y[ia]-y[ib]
+    keep=d.abs()>EPS
+
+    rank=F.softplus(
+        -torch.sign(d[keep])*(s[ia[keep]]-s[ib[keep]])
+    ).mean()
+
+    # 当前最佳 BCE2RankNet
+    return 2*bce+rank
+
+def fit_test(seed,fold,variant):
+    split=json.load(open(ROOT/f"folds/{fold}/splits.json"))
+
+    raw=[load_scene(fold,s,True) for s in split["outer_train"]]
+
+    if variant=="COVERAGE":
+        C=np.concatenate([coverage(X) for X,_,_ in raw])
+        mu=C.mean(0); sd=C.std(0); sd[sd<1e-6]=1
+    else:
+        mu=sd=None
+
+    def aug(X):
+        if variant=="BASE": return X
+        return np.column_stack([X,(coverage(X)-mu)/sd]).astype(np.float32)
+
+    train=[
+        (torch.from_numpy(aug(X)).to(DEVICE),
+         torch.from_numpy(y).to(DEVICE))
+        for X,y,_ in raw
+    ]
+
+    # BASE/COVERAGE同一 seed 使用相同训练随机序列
+    torch.manual_seed(seed+fold)
+    torch.cuda.manual_seed_all(seed+fold)
+    rng=np.random.default_rng(seed+fold)
+
+    model=Net(train[0][0].shape[1]).to(DEVICE)
+    opt=torch.optim.AdamW(model.parameters(),lr=1e-3,weight_decay=1e-4)
+
+    for _ in range(UPDATES):
+        opt.zero_grad()
+        L=0
+        for X,y in train:
+            L += loss_fn(model,X,y,rng)/len(train)
+        L.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(),5)
+        opt.step()
+
+    rows=[]
+    model.eval()
+    with torch.no_grad():
+        for sid in split["outer_test"]:
+            X,y,j0=load_scene(fold,sid,False)
+            score=model(torch.from_numpy(aug(X)).to(DEVICE)).cpu().numpy()
+            ix=int(score.argmax())
+
+            if score[ix] <= 0:
+                U=0.
+            else:
+                U=float(y[ix])
+
+            rows.append(dict(
+                seed=seed,fold=fold,scene=sid,
+                variant=variant,U=U,J0=j0
+            ))
+    return rows
+
+rows=[]
+
+for seed in SEEDS:
+    print(f"\n===== SEED {seed} =====")
+    for variant in VARIANTS:
+        vr=[]
+        for fold in range(5):
+            r=fit_test(seed,fold,variant)
+            rows.extend(r); vr.extend(r)
+            print(f"{variant:8s} fold {fold}: U={np.mean([x['U'] for x in r]):+.6f}")
+        print(f"{variant:8s} 100-scene U={np.mean([x['U'] for x in vr]):+.6f}")
+
+# ---------- paired analysis ----------
+lookup={(r["seed"],r["scene"],r["variant"]):r["U"] for r in rows}
+scenes=sorted(set(r["scene"] for r in rows))
+
+print("\n"+"="*72)
+print("PAIRED COVERAGE - BASE")
+print("="*72)
+
+seed_delta=[]
+for seed in SEEDS:
+    d=np.array([
+        lookup[(seed,s,"COVERAGE")]-lookup[(seed,s,"BASE")]
+        for s in scenes
+    ])
+    seed_delta.append(d.mean())
+    print(
+        f"Seed {seed}: mean ΔU={d.mean():+.6f} | "
+        f"median={np.median(d):+.6f} | win={(d>0).mean()*100:.1f}%"
+    )
+
+# 对每个scene先跨seed平均，再bootstrap scene，避免把500次重复当独立样本
+scene_delta=np.array([
+    np.mean([
+        lookup[(seed,s,"COVERAGE")]-lookup[(seed,s,"BASE")]
+        for seed in SEEDS
+    ])
+    for s in scenes
+])
+
+rng=np.random.default_rng(20261020)
+boot=np.array([
+    rng.choice(scene_delta,len(scene_delta),replace=True).mean()
+    for _ in range(5000)
+])
+lo,hi=np.quantile(boot,[.025,.975])
+
+print("\nFINAL")
+print(f"Positive seeds      : {sum(x>0 for x in seed_delta)}/5")
+print(f"Mean paired ΔU      : {scene_delta.mean():+.6f} m")
+print(f"Median paired ΔU    : {np.median(scene_delta):+.6f} m")
+print(f"Scene win rate      : {(scene_delta>0).mean()*100:.1f}%")
+print(f"Bootstrap 95% CI    : [{lo:+.6f}, {hi:+.6f}] m")
+PY
+```
+
+然后用第二台 4090 跑：
+
+```bash
+cd /root/autodl-tmp
+
+CUDA_VISIBLE_DEVICES=0 \
+/root/autodl-tmp/envs/confirmation/bin/python -u \
+run_coverage_multiseed.py \
+| tee coverage_multiseed.log
+```
+
+最终重点看四个数字：
+
+- `Positive seeds`
+- `Mean paired ΔU`
+- `Scene win rate`
+- `Bootstrap 95% CI`
+
+如果 **≥4/5 seeds 为正且 paired ΔU 的 CI 不跨 0**，才能比较有把握地认为 COVERAGE 是真实改进，而不是单个 fold/seed 偶然拉高。
+
+TURN edcfafe7-f250-4119-a1b4-d42c3089a813 TIME 2026-10-07T04:07:30.589Z
+USER
+可以，我们可以尝试做 **多随机种子重复 + 与 BASE 的逐场景 paired difference**  ，你有什么设计想法吗？
+精简回答
+ASSISTANT
+有，我建议这次把实验设计得很“干净”，只验证 **COVERAGE 是否真的稳定优于 BASE**。
+
+- **方法**：只保留 `BASE` 和 `COVERAGE`，先不测 NOVELTY；`ALL`可作为次要参考。
+- **随机种子**：建议 5 个 seeds，例如 `20261006~20261010`。
+- **每个 seed**：都跑完整 5-fold / 100 scenes。
+- **严格配对**：BASE 和 COVERAGE 在同一个 seed 下使用相同初始化规则、相同 pair sampling、相同训练顺序，尽量只让“feature 是否加入”成为变量。
+- **逐场景比较**：
+  \[
+  \Delta U_s=U_s^{Coverage}-U_s^{Base}
+  \]
+  然后看 mean / median \(\Delta U\)、Coverage 胜出的 scene 比例、bootstrap 95% CI。
+- **再看 seed 稳定性**：每个 seed 单独计算
+  \[
+  \overline{\Delta U}^{(seed)}
+  \]
+  看是否大多数 seed 都为正。
+
+我建议成功标准先定成：
+
+> **Coverage 在 ≥4/5 seeds 上优于 BASE，且 100 scenes 的 paired mean \(\Delta U>0\)，95% bootstrap CI 最好也不跨 0。**
+
+如果只是某一个 seed 或 fold2 把平均值拉高，就说明它还不够稳；如果多 seed、逐场景 paired comparison 都支持它，才值得进入 **learned set-conditional encoder** 阶段。
+
+TURN 328e7390-8916-4d6d-bf67-7f73236d5862 TIME 2026-10-07T04:02:37.574Z
+USER
+结果出来了：
+```
+####################################################################
+VARIANT BASE
+####################################################################
+Fold 0: U=+0.009859 E=+0.013648
+Fold 1: U=-0.005279 E=-0.001494
+Fold 2: U=+0.010794 E=-0.000450
+Fold 3: U=+0.019691 E=+0.020757
+Fold 4: U=+0.005756 E=+0.012612
+SUMMARY BASE: U=+0.008164 | E=+0.009015 | ADE improve=+1.770% | capture=+8.11% | beneficial=61.2%
+
+####################################################################
+VARIANT NOVELTY
+####################################################################
+Fold 0: U=+0.004304 E=+0.008093
+Fold 1: U=-0.000807 E=+0.002977
+Fold 2: U=+0.005476 E=-0.007079
+Fold 3: U=+0.007155 E=+0.007900
+Fold 4: U=-0.008610 E=-0.001754
+SUMMARY NOVELTY: U=+0.001504 | E=+0.002027 | ADE improve=+0.326% | capture=+1.49% | beneficial=53.1%
+
+####################################################################
+VARIANT COVERAGE
+####################################################################
+Fold 0: U=+0.001423 E=+0.005212
+Fold 1: U=-0.001087 E=+0.002697
+Fold 2: U=+0.043015 E=+0.031771
+Fold 3: U=+0.008590 E=+0.009657
+Fold 4: U=-0.005367 E=+0.001489
+SUMMARY COVERAGE: U=+0.009315 | E=+0.010165 | ADE improve=+2.020% | capture=+9.25% | beneficial=59.2%
+
+####################################################################
+VARIANT ALL
+####################################################################
+Fold 0: U=-0.011312 E=-0.007523
+Fold 1: U=+0.000145 E=+0.003929
+Fold 2: U=+0.044926 E=+0.033682
+Fold 3: U=+0.016161 E=+0.017228
+Fold 4: U=-0.002446 E=+0.004410
+SUMMARY ALL: U=+0.009495 | E=+0.010345 | ADE improve=+2.059% | capture=+9.43% | beneficial=57.1%
+```
+
+请分析并精炼回答
+ASSISTANT
+这轮结果有一点正向信号，但**还不能说 set-conditional feature 已经成功**。
+
+- **NOVELTY 明显失败**：\(U=0.00150\)，远低于 BASE。
+- **COVERAGE / ALL 平均值略高于 BASE**：
+  - BASE：\(U=0.00816\)，+1.77%
+  - COVERAGE：\(U=0.00932\)，+2.02%
+  - ALL：\(U=0.00950\)，+2.06%
+- 但这个提升主要被 **fold2 的 +0.043 / +0.045** 拉高。
+- 稳定性反而变差：
+  - BASE：**4/5 folds U>0**
+  - COVERAGE：**3/5**
+  - ALL：**3/5**
+  - ALL 的 fold0 甚至降到 \(-0.0113\)
+
+所以当前结论是：
+
+> **Coverage-based set-conditional relevance 有潜力，但目前证据不够稳定；Novelty feature 不值得继续。**
+
+下一步不要再加新 feature。建议只保留 **BASE / COVERAGE / ALL**，做 **多随机种子重复 + 与 BASE 的逐场景 paired difference**，确认这 +0.25%～0.29% 的额外提升是不是稳定真实，而不是 fold2/随机初始化造成的。
+
+如果 COVERAGE 在多 seed 下仍稳定优于 BASE，再进入更强的 learned set-conditional encoder。

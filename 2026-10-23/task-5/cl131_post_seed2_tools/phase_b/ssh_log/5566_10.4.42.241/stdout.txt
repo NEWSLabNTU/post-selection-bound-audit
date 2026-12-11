@@ -1,0 +1,108 @@
+class Dev:
+    """Label-free dev structure: evaluation windows, replaceable windows, features, H_cv geometry."""
+
+    def __init__(self, feat_dir, verify=True, load_x=True):
+        self.feat_dir = feat_dir
+        with open(os.path.join(feat_dir, 'MANIFEST.json'), encoding='utf-8') as f:
+            self.manifest = json.load(f)
+        if verify:
+            for name, ent in sorted(self.manifest.items()):
+                if sha256_file(os.path.join(feat_dir, name)) != ent['sha256']:
+                    raise RuntimeError('feature file %s differs from MANIFEST.json' % name)
+        with open(os.path.join(feat_dir, 'eval_windows.csv'), newline='', encoding='utf-8') as f:
+            ev = list(csv.DictReader(f))
+        with open(os.path.join(feat_dir, 'windows_index.csv'), newline='', encoding='utf-8') as f:
+            wi = list(csv.DictReader(f))
+        self.window_id = [r['window_id'] for r in ev]
+        if self.window_id != sorted(self.window_id, key=ukey):
+            raise RuntimeError('eval_windows.csv not in window_id byte order')
+        self.n = len(ev)
+        self.day_names = sorted({r['vehicle_day'] for r in ev}, key=ukey)
+        self.rec_names = sorted({r['recording_id'] for r in ev}, key=ukey)
+        dpos = {d: j for j, d in enumerate(self.day_names)}
+        rpos = {r: j for j, r in enumerate(self.rec_names)}
+        self.day = np.array([dpos[r['vehicle_day']] for r in ev], dtype=np.int64)
+        self.rec = np.array([rpos[r['recording_id']] for r in ev], dtype=np.int64)
+        self.rec_day = np.full(len(self.rec_names), -1, dtype=np.int64)
+        for e in range(self.n):
+            if self.rec_day[self.rec[e]] not in (-1, self.day[e]):
+                raise RuntimeError('recording in two vehicle-days')
+            self.rec_day[self.rec[e]] = self.day[e]
+        self.day_city = {}
+        self.day_fold = {}
+        for r in ev:
+            d = dpos[r['vehicle_day']]
+            if self.day_city.setdefault(d, r['city_stratum']) != r['city_stratum'] or \
+                    self.day_fold.setdefault(d, int(r['fold'])) != int(r['fold']):
+                raise RuntimeError('day with two strata or folds')
+        self.fold = np.array([int(r['fold']) for r in ev], dtype=np.int64)
+        self.L = np.array([int(r['L_w']) for r in ev], dtype=np.int64)
+        self.repl = np.array([int(r['replaceable']) for r in ev], dtype=bool)
+        self.widx = np.array([int(r['widx']) for r in ev], dtype=np.int64)
+        self.v0 = np.array([float(r['ego_speed_t0_mps']) for r in ev], dtype=np.float64)
+        # recording / day membership (lists of eval indices) for the exact (fsum) aggregation
+        self.rec_members = [[] for _ in self.rec_names]
+        for e in range(self.n):
+            self.rec_members[self.rec[e]].append(e)
+        self.day_recs = [[] for _ in self.day_names]
+        for r in range(len(self.rec_names)):
+            self.day_recs[self.rec_day[r]].append(r)
+        n_rec_day = np.array([len(self.day_recs[d]) for d in range(len(self.day_names))], dtype=np.float64)
+        n_win_rec = np.array([len(m) for m in self.rec_members], dtype=np.float64)
+        # alpha_w: the window's share in the three-level aggregation over all dev evaluation windows
+        self.alpha = 1.0 / (len(self.day_names) * n_rec_day[self.day] * n_win_rec[self.rec])
+        # P5 window share inside a training day: 1 / (recordings of the day x evaluation windows of the recording)
+        self.win_share = 1.0 / (n_rec_day[self.day] * n_win_rec[self.rec])
+        # replaceable windows
+        self.n_repl = len(wi)
+        self.repl_eval = np.empty(self.n_repl, dtype=np.int64)
+        pos = {w: e for e, w in enumerate(self.window_id)}
+        self.row_off = np.array([int(r['row_offset']) for r in wi], dtype=np.int64)
+        self.n_rows = np.array([int(r['n_rows']) for r in wi], dtype=np.int64)
+        self.cand_off = np.array([int(r['cand_offset']) for r in wi], dtype=np.int64)
+        for j, r in enumerate(wi):
+            if int(r['widx']) != j:
+                raise RuntimeError('windows_index.csv widx order')
+            self.repl_eval[j] = pos[r['window_id']]
+            if self.widx[pos[r['window_id']]] != j:
+                raise RuntimeError('eval_windows widx mismatch')
+        self.n_oi = int(self.n_rows.sum())
+        self.n_o = K * self.n_repl
+        self.row_window = np.repeat(np.arange(self.n_repl), self.n_rows)        # widx of each x_oi row
+        idx = np.load(os.path.join(feat_dir, 'index_oi.npy'))
+        self.row_o = idx[:, 1].astype(np.int64)
+        self.row_i = idx[:, 2].astype(np.int64)
+        if not np.array_equal(idx[:, 0].astype(np.int64), self.row_window):
+            raise RuntimeError('index_oi.npy window column differs from windows_index.csv')
+        # H_cv geometry
+        self.m_o = np.load(os.path.join(feat_dir, 'hcv_m_o.npy'))
+        self.m_i = np.load(os.path.join(feat_dir, 'hcv_m_i.npy'))
+        self.hcv_s, self.hcv_row = self._hcv()
+        # E-prox per action: m(o) - m(i), NaN when either side is not scoreable
+        self.prox = self.m_o[self.row_window, self.row_o - 1] - self.m_i[self.cand_off[self.row_window] + self.row_i]
+        self.x_oi = self.x_o = None
+CHECKS.json
+columns_v1_0.csv
+eval_windows.csv
+hcv_m_i.npy
+hcv_m_o.npy
+hcv_windows.csv
+index_oi.npy
+MANIFEST.json
+windows_index.csv
+x_oi.npy
+x_o.npy
+f7d35ca19767129c46a9214f163b44383daf40dd15b0e0c96e54683130196b14  /home/thsxw/cl131/formal_s20261006/ledger/LEDGER.jsonl
+2915 /home/thsxw/cl131/formal_s20261006/ledger/LEDGER.jsonl
+{"cache_npz_sha256":"c1c3ec0a06044b70e7628ae6974764a9fcacc2a53a477ee648f2a26a437467b4","file":"w/81cb4e0fab27a6071d1beb26.npz","n_actions":1709,"sha256":"9eed16a5f0162b8963ada525f459505815b5568ff1077a74a9aaafb355ef5bae","window_id":"2021.05.13.17.53.42_veh-35|1620928605001142|ego"}
+c872e38861939093cd8cd47ce296bf305d6b0d84220ed40b95647da21486ca2d  /home/thsxw/cl131/formal_s20261007/ledger/LEDGER.jsonl
+2915 /home/thsxw/cl131/formal_s20261007/ledger/LEDGER.jsonl
+{"cache_npz_sha256":"c1c3ec0a06044b70e7628ae6974764a9fcacc2a53a477ee648f2a26a437467b4","file":"w/81cb4e0fab27a6071d1beb26.npz","n_actions":1709,"sha256":"6931eaf2b067572d0de33b2ad121a1a2f259eba87dc399c1464bf08220e11e90","window_id":"2021.05.13.17.53.42_veh-35|1620928605001142|ego"}
+be8b9ed2244d82e9284d888c8d67a50c1d2c0a72658f07a8f668ca8b21765da2  /home/thsxw/cl131/formal_s20261008/ledger/LEDGER.jsonl
+2915 /home/thsxw/cl131/formal_s20261008/ledger/LEDGER.jsonl
+{"cache_npz_sha256":"c1c3ec0a06044b70e7628ae6974764a9fcacc2a53a477ee648f2a26a437467b4","file":"w/81cb4e0fab27a6071d1beb26.npz","n_actions":1709,"sha256":"1b710ed6ea4a8bc70361a2bab18468d31c1c66ee2081d1935c4097bc5350de29","window_id":"2021.05.13.17.53.42_veh-35|1620928605001142|ego"}
+b28fda46a667fdb9afabdf29be67b285db2f0ec827f5b670f4c81b053097e81e  /home/thsxw/cl131/policy_pipeline_v1_0/features/eval_windows.csv
+855d54eb9c060607a4da9c8ebacfe3490333cffca46cf90411b48a48d9b38325  /home/thsxw/cl131/policy_pipeline_v1_0/features/windows_index.csv
+fed311e41635dda34d81917975f155b41829360f3f616cc91bb610737a780d12  /home/thsxw/cl131/policy_pipeline_v1_0/features/index_oi.npy
+/usr/bin/nohup
+-rwxr-xr-x 1 root root 27160 Mar 25  2022 /usr/bin/time

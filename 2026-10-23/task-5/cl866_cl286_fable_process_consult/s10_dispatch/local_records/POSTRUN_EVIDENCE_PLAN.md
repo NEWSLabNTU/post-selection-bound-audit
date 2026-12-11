@@ -1,0 +1,13 @@
+# S10 post-run evidence audit
+
+Read the local records after the attended wrapper exits. The executor uses the exact script in this directory, `postrun_evidence.py`, SHA-256 `206565362cf797bb71ef76a67d403e2606b3f6590492e508e12e7ec4752fac98`. The script writes `POSTRUN_EVIDENCE.json` exclusively. This is a readback of persisted evidence, with no candidate, server or negative-test execution.
+
+| Property | Evidence and acceptance | Counterexample and disposition |
+|---|---|---|
+| Preserved material under dispatch §3 | Compare the five complete STEP0 inventories and every named candidate member against the original SHA and byte count where available. Distinguish new S9 execution records, new controller-session entries and prefix-preserving report or synthetic-journal appends. | One altered byte in an old S8 document or F4a prefix appears as outside intended writes. |
+| Actual iteration and first failure under §4–5 | Read before/after records for the device query, readback and seven case commands in execution order, their stderr tails, the native error and wrapper records. Keep the first tool refusal separate. | A missing after record means the return code is unknown. A completed preceding record still stands. |
+| Per-generation role and stop evidence under §4 | Read original marked witness, exits, role sequence, disposition, owned process flags, synthetic log presence and saved negative-control labels/outcomes. Attribute adopted F4a generation one to its original tree. | A missing final witness leaves final-generation ownership unresolved even when the prior generation exited. |
+| Per-case completion under §4 | Require the original case result, witnesses and original saved controls, raw and saved final comparison, strict role sequence, 15 roles, six crosses, no real HDF5 opens, exactly one bound publication and report marker. For the old version, require original/after-denial equality and recorded rejection. | A comparison file without matching marked output cannot establish completion. |
+| Main and overall disposition under §4–6 | Attribute main results only to a real driver exit and its marked child witness, native identity, scope, exit and substituted-path control checks. Include the aggregate separately from all underlying case observations. | An aggregate success by itself cannot supply a missing case witness. |
+
+The audit describes negative, missing and incomplete observations independently. Final scientific or release judgement remains outside this synthetic evidence audit. Candidate preservation covers the named files recorded at step zero. Local preservation cannot establish remote immutability or process ownership after the last recorded observation.

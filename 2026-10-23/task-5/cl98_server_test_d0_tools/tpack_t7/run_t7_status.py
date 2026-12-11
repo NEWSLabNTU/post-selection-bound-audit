@@ -1,0 +1,100 @@
+"""CL v0.98 T7, the status runner: one read-only SSH per approval, each in its own read_NN group; nothing written on the server, no signal.  Not approved: only the local listing (no --confirmed) is approved by note 00fc343b...
+argv: run_t7_status.py "<approval line>" [--confirmed "<the words of the approval>"]
+Exit: 0 the read came back whole, which says nothing about how the job is doing; 1 the SSH result is not clear; 2 argv; 3 local check; 4 attempt exists; 5 stopped at the local listing."""
+import base64
+import json
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(1, str(HERE))
+import runner_common_cl98 as C  # noqa: E402
+import run_t7 as R  # noqa: E402
+
+APPROVAL_LINE = '批准 CL v0.98：T7 状态读取'
+EXPECTED_STDIN_SHA = '3e8b79a83e605aae2ef3f02a84577620f168a2efae67afa61587feb7fe4dfc7a'
+SSH_TIMEOUT_S = 900  # proposed
+LEDGER_PID = 2553001  # D0 report
+CAPS = {'file': 8 << 20, 'total': 64 << 20}
+JOB_FILES = ('job.json', 'job_started.json', 'rows.jsonl', 'stderr.txt', 'terminal.json')
+RECORD_NAMES = tuple(n for n in ('reservation.json', 'RUN_LINEAGE.jsonl', 'run_record.json', 'run_events.jsonl', 'step_log_rank0.jsonl', 'exposure_rank0.jsonl', 'budget_log.jsonl', 'coverage.json', 'verification_record.json', 'timing_rank0.jsonl'))
+ALLOWED = (('for base, dirs, names in os.walk(root):', 1),)
+COUNTS = {'subprocess.Popen(': 1, 'start_new_session=True': 0, 'stdin=subprocess.DEVNULL': 1, 'socket.socket(': 0, '.sendall(': 0, 'sqlite3': 0, 'os.kill': 0, 'os.unlink': 0, 'os.remove': 0, 'os.mkdir': 0, 'os.open(': 0, 'os.write': 0}
+BINDINGS = (('cl98_server_test_d0_tools/APPROVAL_NOTE_CL_v0_98_T7_local.md', '00fc343b780fe99fb27d06f78522e23c85b6b1b3738d6e8a07d828645eee6bd6'),)
+
+
+def make_payload(paths, script_sha, ledger_pid=LEDGER_PID, caps=None, account=C.ACCOUNT, hostname=C.HOSTNAME):
+    steps = R.STEPS
+    return {'tool_version': C.TOOL_VERSION, 'gate': 't7_status', 'account': account, 'hostname': hostname, 'python': paths['interpreter'], 'remote_script_sha256': script_sha, 'deploy_dir': paths['deploy_dir'], 'write_domain': paths['write_domain'], 'ledger_pid': ledger_pid, 'caps': dict(caps or CAPS),
+            'job_files': list(JOB_FILES), 'run_ids': [r[0] for r in R.RUNS], 'log_ids': [s['id'] for s in steps if 'id' in s], 'record_names': list(RECORD_NAMES)}
+
+
+def build_payload(root, script_sha):
+    return make_payload(R.PATHS, script_sha), [], {}
+
+
+def join_parts(rows):
+    parts, total = {}, {}
+    for r in rows:
+        if r.get('section') == 'file_part':
+            parts.setdefault(r['item'], {})[r['part']] = r['b64']
+            total[r['item']] = r['parts']
+    return {k: b''.join(base64.b64decode(v[i]) for i in range(total[k])) for k, v in parts.items() if set(v) == set(range(total[k]))}
+
+
+def safe_name(remote_path):
+    base = re.sub(r'[^A-Za-z0-9._-]', '_', remote_path.rsplit('/', 1)[-1])[-48:]
+    return '%s_%s' % (C.sha(remote_path.encode('utf-8'))[:16], base)
+
+
+def job_state(rows, contents, payload):
+    """TERMINAL with its state, RUNNING, or GONE_NO_TERMINAL.  What the job wrote and what ps shows; nothing is concluded beyond that."""
+    terminal = contents.get(payload['deploy_dir'] + '/job/terminal.json')
+    ps_job = next((r for r in rows if r.get('section') == 'ps' and r.get('who') == 'job'), None)
+    if terminal is not None:
+        try:
+            return 'TERMINAL', json.loads(terminal)
+        except ValueError:
+            return 'TERMINAL_UNREADABLE', None
+    if ps_job and ps_job.get('running'):
+        return 'RUNNING', None
+    if ps_job:
+        return 'GONE_NO_TERMINAL', None
+    return 'NOT_KNOWN', None
+
+
+def judge(rows, payload, result, ev, adir):
+    done = result.get('done') or {}
+    contents = join_parts(rows)
+    files_dir = adir / 'files'
+    files_dir.mkdir(parents=True, exist_ok=True)
+    table = {}
+    for remote, data in sorted(contents.items()):
+        name = safe_name(remote)
+        (files_dir / name).write_bytes(data)
+        table[remote] = {'saved_name': name, 'size': len(data), 'sha256': C.sha(data)}
+    (files_dir / 'FILE_NAME_MAP.json').write_bytes(R.json_bytes(table))
+    state, terminal = job_state(rows, contents, payload)
+    metas = [r for r in rows if r.get('section') == 'file_meta']
+    verdict = {'gate': 't7_status', 'job_state': state, 'terminal': terminal, 'ps': [r for r in rows if r.get('section') == 'ps'], 'files': {r['path']: {k: r.get(k) for k in ('state', 'size', 'sent', 'whole', 'sha256')} for r in metas}, 'file_name_map': table,
+               'mismatch': [r['path'] for r in metas if r.get('state') == 'read' and r.get('sent') != 0 and (table.get(r['path']) or {}).get('sha256') != r.get('sha256')], 'remote_completion_unknown': result.get('remote_completion_unknown'), 'scope': 'a reading at one moment; it decides nothing'}
+    code = 1 if result['exit_code'] != 0 or result['remote_completion_unknown'] else 0
+    verdict['summary'] = {'exit': code, 'job_state': state, 'terminal_state': (terminal or {}).get('state'), 'files_read': sum(1 for r in metas if r.get('state') == 'read'), 'mismatch': len(verdict['mismatch'])}
+    return verdict, code
+
+
+GATE = C.Gate('t7_status', APPROVAL_LINE, HERE / 'remote_t7_status.py', SSH_TIMEOUT_S, EXPECTED_STDIN_SHA, ALLOWED, COUNTS, build_payload, judge, tuple((rel, want if want else C.sha((C.T5 / rel).read_bytes())) for rel, want in BINDINGS), socket_send=False)
+
+
+def next_group(ev):
+    """Each read has its own group, so one approval is one read and the earlier ones stay as they are."""
+    base = Path(ev) / GATE.name
+    used = sorted(int(p.name[5:]) for p in base.glob('read_[0-9][0-9]')) if base.is_dir() else []
+    return 'read_%02d' % ((used[-1] if used else 0) + 1)
+
+
+if __name__ == '__main__':
+    evidence = HERE / 'evidence'
+    raise SystemExit(C.run_gate(GATE, sys.argv, ev_root=str(evidence), attempt_group=next_group(evidence)))

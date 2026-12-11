@@ -1,0 +1,248 @@
+=== run_cl807_production_nas_r4.py -> run_cl807_production_nas_r4.py: IDENTICAL 05750714f248d6a2151b5498112c9aae3fe1dd2b6d4df9f141db0ae84d058f0c
+=== cl807_nas_input_r1.py -> cl807_nas_input_r1.py: r1 bf31ec57be1e85640dfea37e1e3fffe15867c74bea0810ba5c9770de32e95abf, r2 b3db42392d516ca05afbcb2e2f7cac05149814015f8ce5aac81285ef760e1950
+--- s07_production_prep_r1/cl807_nas_input_r1.py	2026-12-07 10:45:22.362785500 +0800
++++ s07_production_prep_r2/cl807_nas_input_r1.py	2026-12-07 12:17:09.703472100 +0800
+@@ -4,7 +4,7 @@
+ from pathlib import Path
+ import subprocess
+ 
+-PREP=Path('/tmp3/thsxw_wf/cl807/s07_production_prep_r1')
++PREP=Path('/tmp3/thsxw_wf/cl807/s07_production_prep_r2')
+ MOUNT=Path('/home/thsxw/labdrive_home')
+ SOURCE=Path('/tmp3/thsxw_wf/cl788/full01_20261130_s05/full/receive')
+ INDEX_SHA='7f5ba0c4f391312b862e34e53a885e9d707e7a82efe6b1038bde8a2619ebd90d'
+=== cl807_mtr_record_r4.py -> cl807_mtr_record_r4.py: r1 fddad390eb3ec2021005a8c6c7ea5b4787840e94ac934d61c40e0bd53f579eb9, r2 1232c6347aff5f9412220c345d3fe93f31f334c730810d5471d9945f92bc07b9
+--- s07_production_prep_r1/cl807_mtr_record_r4.py	2026-12-07 10:45:22.363784600 +0800
++++ s07_production_prep_r2/cl807_mtr_record_r4.py	2026-12-07 12:17:09.705477500 +0800
+@@ -1,4 +1,8 @@
+ """Preserve MTR comparison and timing; excess alone is record-only for CL807 seed 06."""
++# r2 for seed 07 (supplement 03 041beb1f section 0 decision 1, signed by the owner): once the bound MTR run's own
++# <output>/runs/<run_id>/run_end_record.json exists, no production operation ends or refuses because the MTR process
++# has exited or its timing stream has stopped; the end record's path and SHA-256 are recorded instead. Until it exists,
++# every r1 check runs unchanged (capture_live and validate_live are r1's capture and validate_sample, renamed).
+ import ast
+ from contextlib import contextmanager
+ from datetime import datetime
+@@ -15,6 +19,8 @@
+ SOURCE=Path('/tmp3/thsxw_wf/cl807/s07_gates_r1')
+ GUARD=SOURCE/'bundle/cl788_wayformer_ledger_stage_b/code/gpu_rehearsal_r4.py'
+ GUARD_SHA='dcb15f83fa1cf35bbef9a5e664104765625b990e588fde975dbfe38d62b42f9a'
++END_SCHEMA='cl99-run-end-record-v1'
++END_STATES=('finished','controlled_stopped')
+ 
+ def kernels():
+     raw=GUARD.read_bytes()
+@@ -32,7 +38,7 @@
+ 
+ def load_control(spec):
+     path=Path(spec['binding_path'])
+-    if path.parent!=SOURCE.parent/'s07_production_prep_r1':raise ValueError('MTR binding path outside preparation')
++    if path.parent!=SOURCE.parent/'s07_production_prep_r2':raise ValueError('MTR binding path outside preparation')
+     raw=path.read_bytes()
+     if sha256(raw).hexdigest()!=spec['binding_sha256']:raise ValueError('MTR control binding SHA differs')
+     doc=json.loads(raw)
+@@ -57,7 +63,41 @@
+     actual={tuple(s.strip() for s in row.split(',')) for row in apps.splitlines() if row.strip()}
+     if expected not in actual:raise ValueError('protected MTR process is not on its bound GPU')
+ 
+-def capture(doc):
++def end_record_path(doc):
++    path=Path(doc['output'])/'runs'/doc['run_id']/'run_end_record.json'
++    if path.parent!=Path(doc['timing_path']).parent:raise ValueError('MTR end record path differs from the bound timing run directory')
++    return path
++
++def ended(doc):
++    """The bound run's own end record, or None while it does not exist. The trainer creates the file and then writes
++    it (no rename), so an empty or partial file is read again, five times at most, before it is refused."""
++    path=end_record_path(doc)
++    for attempt in range(6):
++        try:raw=path.read_bytes()
++        except FileNotFoundError:return None
++        try:
++            rec=json.loads(raw)
++            break
++        except ValueError:
++            if attempt==5:raise ValueError('MTR end record is not readable JSON')
++            time.sleep(0.2)
++    if (rec.get('schema')!=END_SCHEMA or rec.get('run_id')!=doc['run_id'] or rec.get('terminal_state') not in END_STATES
++        or rec.get('run_identity')!=doc['run_start_identity']['root_id']):raise ValueError('MTR end record does not name the bound run')
++    return dict(path=str(path),sha256=sha256(raw).hexdigest(),terminal_state=rec['terminal_state'],
++        completed_epochs=rec.get('completed_epochs'),seen_at=datetime.now().astimezone().isoformat(timespec='milliseconds'))
++
++def unless_ended(doc,check):
++    """r1's check while the bound run has no end record, else (None, end record). A failing check is set against the end
++    record once more, because the trainer writes the record before its process exits; with no record it raises as in r1."""
++    end=ended(doc)
++    if end is not None:return None,end
++    try:return check(),None
++    except Exception:
++        end=ended(doc)
++        if end is None:raise
++        return None,end
++
++def capture_live(doc):
+     k=kernels()
+     identity(doc)
+     path=Path(doc['timing_path'])
+@@ -68,7 +108,13 @@
+     return dict(schema='cl807-mtr-parent-baseline-v1',captured_at=datetime.now().astimezone().isoformat(timespec='milliseconds'),
+         pid=doc['pid'],pid_start_ticks=doc['pid_start_ticks'],run_id=doc['run_id'],baseline=sample)
+ 
+-def validate_sample(doc,base,floor=None):
++def capture(doc):
++    value,end=unless_ended(doc,lambda:capture_live(doc))
++    if end is None:return value
++    return dict(schema='cl807-mtr-parent-baseline-v1',captured_at=datetime.now().astimezone().isoformat(timespec='milliseconds'),
++        pid=doc['pid'],pid_start_ticks=doc['pid_start_ticks'],run_id=doc['run_id'],baseline=None,mtr_end=end)
++
++def validate_live(doc,base,floor=None):
+     k=kernels();identity(doc,False)
+     if (base['pid'],base['pid_start_ticks'],base['run_id'])!=(doc['pid'],doc['pid_start_ticks'],doc['run_id']):raise ValueError('MTR parent baseline identity differs')
+     sample=k['timing_window'](Path(doc['timing_path']),(doc['timing_device'],doc['timing_inode']),
+@@ -77,6 +123,10 @@
+     ratio,exceeded=k['guard_decision'](base['baseline'],sample)
+     return sample,ratio,exceeded
+ 
++def validate_sample(doc,base,floor=None):
++    value,end=unless_ended(doc,lambda:validate_live(doc,base,floor))
++    return value if end is None else (dict(mtr_end=end),None,False)
++
+ def admission_probe(doc):
+     k=kernels()
+     listing=subprocess.check_output(['nvidia-smi','-L'],text=True)
+@@ -94,6 +144,19 @@
+         return False # threshold excess is not an abort decision for this 06 run
+     return observed
+ 
++def end_aware_observer(observed,doc,receipt,json_new):
++    """The in-flight share: once the bound run's end record appears, record it once and stop watching MTR."""
++    state={}
++    def watch():
++        if 'end' in state:return False
++        value,end=unless_ended(doc,observed)
++        if end is None:return value
++        state['end']=end
++        json_new(receipt.with_suffix('.mtr_end.json'),dict(mtr_end=end,run_id=doc['run_id'],protected_pid=doc['pid'],
++            action='the bound MTR run ended during this share; MTR process and timing checks stop for the rest of the share'))
++        return False
++    return watch
++
+ @contextmanager
+ def gpu_context(run,purpose):
+     # The original context still enforces MIG identity, occupancy, certificates,
+@@ -105,21 +168,29 @@
+     from cl807_gates import need
+     doc=run.training_control
+     base=json.loads((run.root/'records/MTR_BASELINE.json').read_bytes())
+-    identity(doc)
++    _,end=unless_ended(doc,lambda:identity(doc))
+     with guarded(purpose,run.root) as monitor:
+-        monitor.path=Path(doc['timing_path'])
+-        monitor.identity=(doc['timing_device'],doc['timing_inode'])
+-        monitor.baseline=base['baseline']
+-        original_observed=monitor.observed
+-        monitor.observed=record_only_observer(original_observed,lambda:identity(doc,False))
+-        interval,ratio,exceeded=validate_sample(doc,base)
+-        json_new(monitor.receipt.with_suffix('.mtr_admission.json'),dict(
+-            control_binding_sha256=run.control_identity['protected_training_binding_sha256'],
+-            baseline=base,interval=interval,ratio=ratio,guard_exceeded=exceeded,
+-            threshold=kernels()['EXCESS_RATIO'],excess_action='record_only',
+-            ruling_source_sha256=doc['ruling_source_sha256'],protected_pid=doc['pid'],run_id=doc['run_id']))
+-        monitor.thread=threading.Thread(target=monitor.monitor,daemon=True)
+-        monitor.thread.start()
++        if end is None:
++            live,end=unless_ended(doc,lambda:validate_live(doc,base))
++        if end is None:
++            interval,ratio,exceeded=live
++            monitor.path=Path(doc['timing_path'])
++            monitor.identity=(doc['timing_device'],doc['timing_inode'])
++            monitor.baseline=base['baseline']
++            original_observed=monitor.observed
++            monitor.observed=end_aware_observer(record_only_observer(original_observed,lambda:identity(doc,False)),doc,monitor.receipt,json_new)
++            json_new(monitor.receipt.with_suffix('.mtr_admission.json'),dict(
++                control_binding_sha256=run.control_identity['protected_training_binding_sha256'],
++                baseline=base,interval=interval,ratio=ratio,guard_exceeded=exceeded,
++                threshold=kernels()['EXCESS_RATIO'],excess_action='record_only',
++                ruling_source_sha256=doc['ruling_source_sha256'],protected_pid=doc['pid'],run_id=doc['run_id']))
++            monitor.thread=threading.Thread(target=monitor.monitor,daemon=True)
++            monitor.thread.start()
++        else:
++            json_new(monitor.receipt.with_suffix('.mtr_admission.json'),dict(
++                control_binding_sha256=run.control_identity['protected_training_binding_sha256'],
++                baseline=base,mtr_end=end,mtr_checks='skipped: the bound MTR run has its end record',
++                excess_action='record_only',ruling_source_sha256=doc['ruling_source_sha256'],protected_pid=doc['pid'],run_id=doc['run_id']))
+         source=local_path('cl788_wayformer_ledger_stage_b/PRODUCTION_BINDINGS_CL788.json')
+         adapter,loaded=production_adapter(json_verified(source,BINDINGS_SHA),SEED,'cuda:0')
+         need(adapter.identity==run.ledger.header['model'],'actual loaded model differs from formal header')
+=== run_cl807_resume_memory_v5.py -> run_cl807_resume_memory_v5.py: IDENTICAL b950112a8ddbb647c97f3714f54aa47a6036867a5325f98e6e57bc241ab42408
+=== cl807_mig_memory_admission_v5.py -> cl807_mig_memory_admission_v5.py: IDENTICAL a860b81ad397c711f30708a230b48af37053edb770c8ca3c6692e97150a79449
+=== NAS_COPY_RECEIPT_S07.json -> NAS_COPY_RECEIPT_S07.json: IDENTICAL 0d68a41a337585908ce22614c5cee58d853effb636d8053fab0b3cf5a7953671
+=== NAS_INPUT_BINDING_S07_r1.json -> NAS_INPUT_BINDING_S07_r2.json: r1 6f76f0e7f0cf67aa114539b0fd4a76a915989e81a681fa8568ae640f2c4974db, r2 13930d80ddbfd5345d737b14c2f658b6c14cbffe9a4806ffa98f6d077c34997f
+--- s07_production_prep_r1/NAS_INPUT_BINDING_S07_r1.json	2026-12-07 10:45:58.066046700 +0800
++++ s07_production_prep_r2/NAS_INPUT_BINDING_S07_r2.json	2026-12-07 12:17:09.709628700 +0800
+@@ -10,6 +10,6 @@
+   "source_cache_path": "/tmp3/thsxw_wf/cl788/full01_20261130_s05/full/receive",
+   "cache_path": "/home/thsxw/labdrive_home/wayformer_cl807/history_7f5ba0c4f391312b862e34e53a885e9d707e7a82efe6b1038bde8a2619ebd90d",
+   "index_sha256": "7f5ba0c4f391312b862e34e53a885e9d707e7a82efe6b1038bde8a2619ebd90d",
+-  "copy_receipt_path": "/tmp3/thsxw_wf/cl807/s07_production_prep_r1/NAS_COPY_RECEIPT_S07.json",
++  "copy_receipt_path": "/tmp3/thsxw_wf/cl807/s07_production_prep_r2/NAS_COPY_RECEIPT_S07.json",
+   "copy_receipt_sha256": "0d68a41a337585908ce22614c5cee58d853effb636d8053fab0b3cf5a7953671"
+ }
+=== MTR_WATCH_BINDING_S07_RECORD_r1.json -> MTR_WATCH_BINDING_S07_RECORD_r1.json: IDENTICAL 524eee8aea99417ac671a2197a2eb5e548211831406550a01e47a2d29b54a61c
+=== PRODUCTION_RELEASE_CANDIDATE_CL807_S07_r1.json -> PRODUCTION_RELEASE_CANDIDATE_CL807_S07_r2.json: r1 89467f63bcb682b77790792fca255783ecc21e5fb1bb21bc9a17008b1a70c1fa, r2 5569ad7d1aa4566a3ee9523fdeface2364fd87c609158d4c559e462e3e174308
+--- s07_production_prep_r1/PRODUCTION_RELEASE_CANDIDATE_CL807_S07_r1.json	2026-12-07 10:45:58.066046700 +0800
++++ s07_production_prep_r2/PRODUCTION_RELEASE_CANDIDATE_CL807_S07_r2.json	2026-12-07 12:17:09.711550400 +0800
+@@ -5,9 +5,9 @@
+   "entry_sha256": "05750714f248d6a2151b5498112c9aae3fe1dd2b6d4df9f141db0ae84d058f0c",
+   "mtr_excess_action": "record_only",
+   "nas_input": {
+-    "binding_path": "/tmp3/thsxw_wf/cl807/s07_production_prep_r1/NAS_INPUT_BINDING_S07_r1.json",
+-    "binding_sha256": "6f76f0e7f0cf67aa114539b0fd4a76a915989e81a681fa8568ae640f2c4974db",
+-    "module_sha256": "bf31ec57be1e85640dfea37e1e3fffe15867c74bea0810ba5c9770de32e95abf"
++    "binding_path": "/tmp3/thsxw_wf/cl807/s07_production_prep_r2/NAS_INPUT_BINDING_S07_r2.json",
++    "binding_sha256": "13930d80ddbfd5345d737b14c2f658b6c14cbffe9a4806ffa98f6d077c34997f",
++    "module_sha256": "b3db42392d516ca05afbcb2e2f7cac05149814015f8ce5aac81285ef760e1950"
+   },
+   "run_name": "production_s20261007_r1",
+   "schema": "cl807-production-release-v1",
+@@ -121,15 +121,16 @@
+     "Owner ledger ruling, dispatch 46d78c38 section 0 item 1: the seed-07 formal ledger (formal e1ff1f4510f132a03680f6be09d0fa871a5b8409fe65965e43e478497bf14a59, settled/include by the owner) counts as accepted by the reviewer under r4 section 2.3.",
+     "r4 section 2.3 order, dispatch section 0 item 5: when the dispatch was written, seed 07 would start positive production before all three formal ledgers existed. Since then seed 08's disposition is done: DELIVERY c3e934b67efe7770ce98ce75d740edd2a9d354abded27f3e43a2df8633764fe4 (seed 20261008) and access_check ef0e694064eda5d5aeefb93fffb90e1dff6b582065737166475948612467b694 (settled/include), and seed 08's CPU gate ran on its formal ledger. This release records the order as the dispatch requires; the owner reads it at signing.",
+     "Cross-seed coordination check, dispatch section 0 item 2: window sets, action identities and S0 input digests of all three seeds, after all three ledgers and before sealing. It is not part of this release.",
+-    "MTR, dispatch section 6 item 3: mtr_excess_action record_only is proposed, as for seed 06; the owner decides by signing. The training control binds MTR pid 632320 (start ticks 278703683), run bb2dada56e5546769cbf5c08950e2de9, as read at 2026-12-07T10:45:51+08:00. If that is not the live MTR process at parent start, the control module refuses and the binding is rebuilt.",
+-    "Continuation form (i), owner ruling 8df8ccb8: run_cl807_resume_memory_v5.py derived for seed 07 (b950112a8ddbb647c97f3714f54aa47a6036867a5325f98e6e57bc241ab42408) and cl807_mig_memory_admission_v5.py unchanged (a860b81ad397c711f30708a230b48af37053edb770c8ca3c6692e97150a79449) are staged beside the entry. A continuation file that binds them needs the parent's MTR_BASELINE.json digest; it is written only after the parent starts and only under a separate owner authorization, as seed 06's was (232c09b5b4be26bda3c55224098b473e39154f1a0d74331dba3060c5613265be, minimum_free_bytes 28414312448).",
++    "MTR, dispatch section 6 item 3 and supplement 03 (041beb1fa8d11333c66b234fdf33ecb78657741965eb4e473cf7f3f9ccc70cf4) decision 1, signed by the owner: mtr_excess_action record_only, as for seed 06. The training control binds MTR pid 632320 (start ticks 278703683), run bb2dada56e5546769cbf5c08950e2de9, as read at 2026-12-07T10:45:51+08:00 and read again unchanged at 2026-12-07T12:17:00+08:00. Until that run's own end record /tmp3/thsxw_mtr_formal/runs/cl829-mtr-nuplan-s20261006-a0002/runs/bb2dada56e5546769cbf5c08950e2de9/run_end_record.json exists, every MTR check acts as in r1: if the bound process is not the live MTR process at parent start the control module refuses and the binding is rebuilt, and a timing stream silent for over 60 s ends the share with exit 75. Once that record exists (terminal state finished or controlled_stopped, naming the bound run), production stops watching MTR for the rest of the run: the share in flight continues and writes <receipt>.mtr_end.json with the record's path and SHA-256; later shares and a parent restart skip the MTR process and sample checks and write the record's path and SHA-256 into their MTR receipts. An end record that names another run refuses. Residual risk, reported and not fixed (supplement 03 section 2): if MTR's last checkpoint save leaves its stream silent for over 60 s before the end record appears, the share in flight still ends with exit 75, and the remaining shares resume with no code change under an authorization the owner gives at that time.",
++    "Continuation form (i), owner ruling 8df8ccb8: run_cl807_resume_memory_v5.py derived for seed 07 (b950112a8ddbb647c97f3714f54aa47a6036867a5325f98e6e57bc241ab42408) and cl807_mig_memory_admission_v5.py unchanged (a860b81ad397c711f30708a230b48af37053edb770c8ca3c6692e97150a79449) are staged beside the entry. A continuation file that binds them needs the parent's MTR_BASELINE.json digest; it is written after the parent starts, as seed 06's was (232c09b5b4be26bda3c55224098b473e39154f1a0d74331dba3060c5613265be, minimum_free_bytes 28414312448). Owner ruling 4 of 2026-12-07 11:03 (OWNER_RULINGS_S07_S08_SUPP01_20261207_1103.txt ce5e5bf925ec6abf4c4cc26290d87e912983b30f61700cbb441184b8bb607fe8), restated for r2 (OWNER_DECISIONS_S07_SUPP03_20261207_1205.txt 8d0909a572d14cb956f2e538aac45c8a6fd84c06cc4218ad979a07385196b6f9): the continuation file is authorized together with the release the owner signs, with no separate request (\u7eed\u8dd1\u6587\u4ef6\u968f\u6211\u7b7e\u7f72\u7684\u653e\u884c\u5355\u4e00\u8d77\u83b7\u5f97\u6388\u6743\uff0c\u4e0d\u53e6\u884c\u8bf7\u793a).",
+     "NAS input: new seed-07 binding and copy receipt with seed 06's content identity (INDEX 7f5ba0c4f391312b862e34e53a885e9d707e7a82efe6b1038bde8a2619ebd90d, 2915 windows, 2916 files); the receipt bytes equal seed 06's because the receipt carries no seed or time.",
+-    "No pre-emption, owner order change 2026-12-07 (supplement 02 item 5): if this release is signed before seed 08's GPU segment ends, seed 07 production takes the MIG after that segment ends."
++    "Order at seed 08's exit, supplement 03 decision 2 as signed by the owner without its sentence placing the CL137 writeback comparison after seed 07 production (OWNER_DECISIONS_S07_SUPP03_20261207_1205.txt 8d0909a572d14cb956f2e538aac45c8a6fd84c06cc4218ad979a07385196b6f9; owner ruling 3 of 11:03, ce5e5bf925ec6abf4c4cc26290d87e912983b30f61700cbb441184b8bb607fe8): when seed 08's GPU segment exits, the MIG runs supplement 01's seed-07 control, seed-08 control and seed-07 CL137 writeback comparison in that order, each under supplement 01's admission; seed 07 production follows them once this release is signed. A control that fails its own checks is handled under supplement 01 and does not hold seed 07 production.",
++    "Revision: release r2 replaces r1 (89467f63bcb682b77790792fca255783ecc21e5fb1bb21bc9a17008b1a70c1fa) for signing. r2 is staged in s07_production_prep_r2; r1's folders on the PC and on 142 are not written. The entry, the continuation wrapper, the memory admission module, the NAS copy receipt and the MTR binding are r1's bytes; the NAS module and NAS binding differ in their folder fields alone; the MTR control module carries the end handling."
+   ],
+   "status": "DRAFT_NOT_RELEASED",
+   "training_control": {
+-    "binding_path": "/tmp3/thsxw_wf/cl807/s07_production_prep_r1/MTR_WATCH_BINDING_S07_RECORD_r1.json",
++    "binding_path": "/tmp3/thsxw_wf/cl807/s07_production_prep_r2/MTR_WATCH_BINDING_S07_RECORD_r1.json",
+     "binding_sha256": "524eee8aea99417ac671a2197a2eb5e548211831406550a01e47a2d29b54a61c",
+-    "module_sha256": "fddad390eb3ec2021005a8c6c7ea5b4787840e94ac934d61c40e0bd53f579eb9"
++    "module_sha256": "1232c6347aff5f9412220c345d3fe93f31f334c730810d5471d9945f92bc07b9"
+   }
+ }
+=== PREP_SHA256.txt -> PREP_SHA256.txt: r1 4a13f2a1ad1f1a337f8b1d326ad25415141186b1e3c148e886d19618f7a397b1, r2 6ec5c4fdc27c29ffe57f5cf001be2baf348a005d61bf2be1c540e38a377e1349
+--- s07_production_prep_r1/PREP_SHA256.txt	2026-12-07 10:45:58.068052900 +0800
++++ s07_production_prep_r2/PREP_SHA256.txt	2026-12-07 12:17:09.712631500 +0800
+@@ -1,9 +1,9 @@
+ 05750714f248d6a2151b5498112c9aae3fe1dd2b6d4df9f141db0ae84d058f0c  run_cl807_production_nas_r4.py
+-bf31ec57be1e85640dfea37e1e3fffe15867c74bea0810ba5c9770de32e95abf  cl807_nas_input_r1.py
+-fddad390eb3ec2021005a8c6c7ea5b4787840e94ac934d61c40e0bd53f579eb9  cl807_mtr_record_r4.py
++b3db42392d516ca05afbcb2e2f7cac05149814015f8ce5aac81285ef760e1950  cl807_nas_input_r1.py
++1232c6347aff5f9412220c345d3fe93f31f334c730810d5471d9945f92bc07b9  cl807_mtr_record_r4.py
+ b950112a8ddbb647c97f3714f54aa47a6036867a5325f98e6e57bc241ab42408  run_cl807_resume_memory_v5.py
+ a860b81ad397c711f30708a230b48af37053edb770c8ca3c6692e97150a79449  cl807_mig_memory_admission_v5.py
+ 0d68a41a337585908ce22614c5cee58d853effb636d8053fab0b3cf5a7953671  NAS_COPY_RECEIPT_S07.json
+-6f76f0e7f0cf67aa114539b0fd4a76a915989e81a681fa8568ae640f2c4974db  NAS_INPUT_BINDING_S07_r1.json
++13930d80ddbfd5345d737b14c2f658b6c14cbffe9a4806ffa98f6d077c34997f  NAS_INPUT_BINDING_S07_r2.json
+ 524eee8aea99417ac671a2197a2eb5e548211831406550a01e47a2d29b54a61c  MTR_WATCH_BINDING_S07_RECORD_r1.json
+-89467f63bcb682b77790792fca255783ecc21e5fb1bb21bc9a17008b1a70c1fa  PRODUCTION_RELEASE_CANDIDATE_CL807_S07_r1.json
++5569ad7d1aa4566a3ee9523fdeface2364fd87c609158d4c559e462e3e174308  PRODUCTION_RELEASE_CANDIDATE_CL807_S07_r2.json
+=== end
+rc=0

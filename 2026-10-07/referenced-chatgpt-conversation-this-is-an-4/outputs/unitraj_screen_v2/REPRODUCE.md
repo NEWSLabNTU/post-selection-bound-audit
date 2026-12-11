@@ -1,0 +1,11 @@
+# 复核与复现
+
+CPU、SQLite只读。下载脚本快照SHA256：dd0639fdc21ec582eb9f92a69eb1e6f9b597d111e3eaa9d200d8b8620eb86811。
+
+输入仅为旧计划994个开发anchors和partition元数据。先核验80个开发白名单、20个封存deny-list与DB规范路径；封存DB未打开。运行 `python run.py` 自动生成allow/sealed文本及anchors，执行screen，然后完成5个窗口的原函数体核验。
+
+ScenarioNet d4acdb5f5a844744fc85cb2dc3880d7d4a6eb170；UniTraj dea7c7447bb5ea68d907ef7e6f50cbcad80e7476。source目录为固定版本源码。轻量harness执行原函数体、使用真实nuPlan SDK对象；metadata符号适配、无效future零占位、跳过地图/磁盘loader。核验边界明确：不是完整安装后的端到端转换认证。
+
+本轮结果单独放unitraj_screen_v2，不与旧5窗口试跑混合。按之前要求，服务器unitraj_screen_v1中的旧脚本已按旧hash备份，然后替换成新版；见V1_DEPLOYMENT_RECEIPT.json。原试跑结果保留。
+
+不执行第三backbone训练、forward、gain或selector评估。筛查只提供截断机会，不能证明headroom或可学习性。

@@ -1,0 +1,108 @@
+set -eu
+python3 -B - <<'CL417_READ'
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import subprocess
+from zoneinfo import ZoneInfo
+
+taipei = ZoneInfo('Asia/Taipei')
+def stamp(t=None):
+    return (datetime.now(taipei) if t is None else datetime.fromtimestamp(t, taipei)).isoformat(timespec='seconds')
+def gpu_query(*args):
+    return subprocess.check_output(['nvidia-smi', '--id=1', *args, '--format=csv,noheader,nounits'], text=True, timeout=10).strip()
+def proc(pid):
+    path = Path('/proc') / str(pid) / 'stat'
+    try:
+        fields = path.read_text().rsplit(')', 1)[1].split()
+    except FileNotFoundError:
+        return None
+    return {'state': fields[0], 'parent': int(fields[1]), 'birth_ticks': int(fields[19])}
+def last_complete_step(path):
+    try:
+        with path.open('rb') as f:
+            size = os.fstat(f.fileno()).st_size
+            offset = max(0, size - 131072)
+            f.seek(offset)
+            rows = f.read(size - offset).split(b'\n')
+            rows = rows[1:-1] if offset else rows[:-1]
+            for row in reversed(rows):
+                if row.strip():
+                    v = json.loads(row)
+                    return {'epoch': v['epoch'], 'global_step': v['global_step'], 'batch_idx': v['batch_idx'],
+                            'step_log_mtime': stamp(os.fstat(f.fileno()).st_mtime)}
+    except FileNotFoundError:
+        pass
+    return None
+
+boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+print('host', os.uname().nodename, 'boot_id', boot, 'taipei', stamp(), flush=True)
+try:
+    print('gpu', gpu_query('--query-gpu=index,uuid,pci.bus_id,memory.total,memory.used,memory.free,utilization.gpu'), flush=True)
+    print('gpu_apps', gpu_query('--query-compute-apps=gpu_uuid,pid,used_memory'), sep='\n', flush=True)
+except (subprocess.SubprocessError, OSError) as e:
+    print('gpu_read_error', str(e), flush=True)
+
+arms = (
+    ('mx','3e908c693ae948b6b310fc196bff63c7',4065305,656731683,4065366,656731709,'5bc31de253522ecee096c8c3183eca26d7254b724d967fc6f572b20dfcda30dc'),
+    ('my','00312e3fde604977ae0dbd7329139721',68590,656767042,68645,656767074,'a13c5d5037adcf8f0733ff9c8d30b22c7ebe48e22e5aedc4ddfa4e977aa11a8d'),
+)
+for arm, rid, job, job_birth, entry, entry_birth, config in arms:
+    name = f'cl417-{arm}-s20261008-v3'
+    base = Path('/home/thsxw/cl417_exposure') / f'{arm}_s20261008'
+    root = base / 'runtime' / name
+    run = root / 'runs' / rid
+    job_root = base / 'code' / 'job'
+    j, p = proc(job), proc(entry)
+    result = {'arm': 'M_'+arm[-1].upper(), 'run_id': rid, 'root': str(root), 'job_pid': job, 'entry_pid': entry,
+              'job': j, 'entry': p, 'sample_taipei': stamp(), 'last_step': last_complete_step(run / 'step_log_rank0.jsonl')}
+    result['same_live_processes'] = bool(boot == 'f109deb2-a488-4e80-afaa-480cf6c65d59' and j and p and
+        j['birth_ticks'] == job_birth and p['birth_ticks'] == entry_birth and p['parent'] == job and
+        j['state'] not in ('Z', 'X', 'T', 't') and p['state'] not in ('Z', 'X', 'T', 't'))
+    record = run / 'run_record.json'
+    result['config_sha256'] = json.loads(record.read_bytes())['config_file_sha256'] if record.is_file() else None
+    result['config_matches_launch'] = result['config_sha256'] == config
+    latest = None
+    starts = 0
+    try:
+        for raw in (root / 'RUN_LINEAGE.jsonl').read_bytes().split(b'\n')[:-1]:
+            if not raw.strip():
+                continue
+            row = json.loads(raw)
+            if row.get('root_id') != name or row.get('run_id') != rid:
+                continue
+            starts += row.get('kind') == 'run_start'
+            if row.get('kind') == 'checkpoint_complete' and (latest is None or row['epoch'] > latest['epoch']):
+                latest = row
+    except FileNotFoundError:
+        pass
+    result['matching_lineage_start_count'] = starts
+    result['latest_checkpoint'] = None
+    if latest:
+        target = Path(latest['checkpoint_path'])
+        info = {k: latest[k] for k in ('epoch','global_step','checkpoint_path','checkpoint_sha256','publication')}
+        if target.parent == root / 'checkpoints' and target.is_file():
+            st = target.stat()
+            info.update(file_bytes=st.st_size, file_mtime_taipei=stamp(st.st_mtime))
+        else:
+            info['file_present_at_bound_path'] = False
+        result['latest_checkpoint'] = info
+    terminal = job_root / 'terminal.json'
+    if terminal.is_file():
+        v = json.loads(terminal.read_bytes())
+        result['terminal'] = {k: v.get(k) for k in ('state','reason')}
+    else:
+        result['terminal'] = None
+    timing = run / 'timing_rank0.jsonl'
+    if timing.is_file():
+        with timing.open('rb') as f:
+            length = os.fstat(f.fileno()).st_size
+            off = max(0, length - 131072)
+            f.seek(off)
+            rows = f.read(length-off).split(b'\n')
+        recent = [json.loads(x) for x in (rows[1:-1] if off else rows[:-1])[-256:] if x]
+        if len(recent) > 1 and recent[-1]['end_s'] > recent[0]['end_s']:
+            result['recent_rate'] = {'steps': len(recent), 'steps_per_s': (len(recent)-1)/(recent[-1]['end_s']-recent[0]['end_s'])}
+    print(json.dumps(result, sort_keys=True), flush=True)
+CL417_READ

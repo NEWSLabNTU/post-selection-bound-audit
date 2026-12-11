@@ -1,0 +1,19 @@
+# Wayformer nuPlan policy31, one-window CPU interface smoke
+
+This is a local implementation and synthetic interface rehearsal, not a formal experiment or approval. The approved legacy source trees and all production configuration remain unchanged.
+
+- Feature generation uses the native cl787 INDEX + SHA-pinned shards. It projects only history, keeps target plus 31 S0 slots and unchanged column counts (111 and 43), uses o/31 and outside rank 31+place, and keeps candidate byte order separate from distance rank. Legacy CL162 feature/table computations, tie and reduction rules are unchanged beyond the Wayformer-specific K/metadata projection.
+- The native scoring adapter uses hash-bound CL812-shaped committed JSONL via the existing ScoreStore, then writes the old CL173 input convention in millimetres. It carries native action keys and matches the original first-positive swap/otherwise-abstain decision. It supplies the first raw maximum separately as required by the legacy converter even when the actual source action abstains. New stores have a distinct Wayformer policy31 format.
+- CL173 converter now binds the native INDEX and uses 31 for deletion/swap row offsets and validation. CL173 assembler has no K literal and is byte-identical. Existing v1.1 feature manifest/slice validation and real-table unlock are retained. CL162 v1.1 fitting still has its frozen repeatable seeds, network, objective, standardization, probability weights, strict threshold comparison and default optimization budget; the fixture explicitly invokes budget 1 instead of a formal run.
+- Synthetic observed: one generated native cache window, 2 candidate identities with reversed distance vs byte ordering, 94 actions per seed (1 native + 31 deletions + 62 swaps), feature arrays 62×111 and 31×43. Three independent synthetic score bundles were converted/assembled/read. The fixture checks slot 31's deletion gain, positive tie at slot 31's two swaps (first candidate), and no switch under a nonpositive-source abstention. It performs one actual CPU optimizer update each on G_direct, G_rank and P_del; H_cv computes its non-fit scores. Each enters actual 12-grid candidate selection, strict threshold application, component calculation and action CSV output. See SMOKE_RESULT.json for the emitted terminal summary and source slices.
+- Scope boundary: this is a verified *single-window interface walk*, not 5× nested OOF evidence, the full 40-day production pipeline, a real-Ledger read, deployment, a holdout or actual target access. The fixture uses three digest-bound synthetic score directories with a metadata stand-in for validated production Ledger, not model forward. It fits and applies to the single window solely as a code-path check. Windows temporary fixture files were removed at process completion.
+- Pending for readiness: bind actual native history INDEX, same dev folds/column and cache identity, three own-model committed score receipts and reading authorization, verify exact production CLI/device/environment. CL224 v1.2 V-add/V-loso are separate, **not** ported or exercised by this v1.1-main fixture. Do not represent passed smoke as those diagnostics or a real nested run. The owner-approved next use, if any, needs an exact bound command and authorization.
+
+Reproduction (Windows PowerShell, NumPy 2.0.2, torch 2.8.0+cpu) from the original workspace:
+~~~
+$base='D:\Codex\2026-10-23\task-5'
+$env:PYTHONPATH=(Join-Path $base 'wayformer_posttraining_ports')+';'+(Join-Path $base 'cl471_wayformer_training\cl787_stage_a')
+$env:CUDA_VISIBLE_DEVICES=''
+python -B -m policy31.one_window_smoke
+~~~
+Read/write scope: only the new local policy31 code, receipt and digest manifest; transient generated fixture under local temporary folder, no network, protected paths, production config or GPU. SOURCE_MANIFEST.json records independent upstream/candidate digest pairs. SHA256SUMS.txt pins the built package and runtime sources for this receipt.

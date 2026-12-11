@@ -1,0 +1,15 @@
+VERDICT: PASS
+REVIEWED_INPUT_SHA256: ef2bc68fbc2d8bae76ea3a05ff547b1032df682dad3bcc3767e5005bbe1bc4f8
+REVIEWED_REQUEST_SHA256: 7a19b5ba95077e37366c4486ef29d724addad09b7dee926d3652d36202570837
+
+## BLOCKING
+none
+
+## NON-BLOCKING
+1. The plan is valid against the frozen chain and the current local state. I ran only the read-only common v26f checks: validate_plan, evidence_target, check_evidence_admission, conflict, dependencies and check_readback_sequence(init); all passed. The live policy digest matches the recovery post-check's 97cf1db8eed84f2f3975713cae66a750293b5c0a09af1cee755e4450f7f937a5. The registered terminal, launch identity and recovered stage-1 entry agree with the plan. No e1 policy entry, action folder or executor folder exists yet. The checks ran with filesystem writes and process/network execution prohibited; no server action was performed.
+2. The requested evidence exactly matches the stage-1 pins for all six COMPLETE Q1 rows: 24 files totaling 357,131,191 raw bytes. Every requested size and digest equals the corresponding stage-1 pin, and the file set is exactly the intersection with the frozen RETURNED_PATHS, consistent with bindings_s2_v2f.py:135-162. No checkpoint, prefix checkpoint, snapshot or completion.json is requested. The 1,610,612,736-byte return allowance comfortably exceeds the approximately 476 MB base64 size of the raw payload before compression; the 1,800-second action limit remains subject to actual transport performance and normal failure handling.
+3. EVIDENCE_E1_REQUEST.md:11-16 accurately discloses both material distinctions: executor v16g is separately bound although the unchanged chain manifest names v16f, and the registered stage-1 terminal is a local recovery certification rather than the original server reply. The original UNRESOLVED result is retained, and the recovery record and post-check are bound. This is sufficient disclosure for this action. Stage-1 COMPLETE is not stage-2 evidence acceptance: the returned bytes still pass the frozen evidence verifier and classifier at record-result.
+4. The batch-E delegation covers this evidence readback. USER_DELEGATION_20261116_V1.md authorizes individually recorded batch-E server actions following review and fresh operational checks, with truthful delegated approval; its later amendment changes the review route to user-relayed Codex without withdrawing that delegation. Record the approval as 用户委托代理批准, reference the delegation, and bind the final request body and this review through the existing approval mechanism. This review does not substitute for those records or authorize a new scientific decision.
+5. The full input and binding record match the supplied digests, and all 18 bound files match their recorded digests. Execution-time VPN, fresh 241 probe and inspection, clock, approval expiry and admission checks remain required; the earlier recovery probe is not a substitute. This approval covers only b2_e1 and the disclosed executor, not a retry, another readback, training, or Part B. The only file created during this review is this response.
+
+REVIEWER_MODEL: GPT-6

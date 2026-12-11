@@ -1,0 +1,119 @@
+import csv, json, hashlib, math, datetime
+from pathlib import Path
+from collections import defaultdict
+import numpy as np
+
+root=Path('/home/thsxw/cl131/cl286_noise_controls_execution')
+run=root/'truth_run_01'
+cfg=json.loads((root/'amendment04/config.json').read_bytes())
+binding=json.loads((root/'BINDINGS_CL286_TRUTH_v3.json').read_bytes())
+report=json.loads((run/'REPORT_CL286.md').read_text().split('```json\n',1)[1].split('```',1)[0])
+def sha(p):
+ h=hashlib.sha256()
+ with Path(p).open('rb') as f:
+  for b in iter(lambda:f.read(4*1024*1024),b''):h.update(b)
+ return h.hexdigest()
+def csvrows(p):
+ with Path(p).open(newline='') as f:yield from csv.DictReader(f)
+identities={}
+def bound(p,s):
+ p=str(p)
+ if p not in identities:identities[p]={'expected':s,'actual':sha(p)}
+ if identities[p]['expected']!=s:raise ValueError('conflicting identity '+p)
+def collect(v):
+ if isinstance(v,dict):
+  if 'path' in v and 'sha256' in v:bound(v['path'],v['sha256'])
+  else:
+   for k,x in v.items():
+    if k.startswith('/') and isinstance(x,str) and len(x)==64:bound(k,x)
+    else:collect(x)
+ elif isinstance(v,list):
+  for x in v:collect(x)
+collect(report['source_identities'])
+for r in report['accesses']:
+ collect(r['products']);collect(r['inputs'])
+ ref=json.loads((run/(r['role']+'.result.json')).read_bytes());bound(ref['path'],r['resume_result_sha256'])
+ if 'raw_gains' in r:collect(r['raw_gains'])
+for name,s in json.loads((root/'amendment04/manifest.json').read_bytes()).items():bound(root/'amendment04'/name,s)
+gate=json.loads(Path(cfg['gate_v']['path']).read_bytes());bound(cfg['gate_v']['path'],cfg['gate_v']['sha256'])
+print(json.dumps({'stage':'identities','files':len(identities),'mismatches':[p for p,v in identities.items() if v['expected']!=v['actual']]}),flush=True)
+
+city={r['vehicle_day']:r['city'] for r in csvrows(cfg['paths']['city'])}
+roster={r['window_id']:r for r in csvrows(binding['seeds']['20261006']['windows'])}
+days=sorted({r['vehicle_day'] for r in roster.values()},key=lambda s:s.encode())
+strata={c:sorted([d for d in days if city[d]==c],key=lambda s:s.encode()) for c in sorted({city[d] for d in days},key=lambda s:s.encode())}
+rng=np.random.Generator(np.random.PCG64(20261021));indices={};ih=hashlib.sha256();ih.update(b'stratified-bootstrap-index-v1\0PCG64\0');ih.update(b'20261021\x0010000\0')
+for c,ds in strata.items():
+ a=rng.integers(0,len(ds),size=(10000,len(ds)),dtype=np.int32);indices[c]=a;ih.update(c.encode()+b'\0'+str(len(ds)).encode()+b'\0');ih.update(a.tobytes(order='C'))
+def aggregate(values):
+ groups=defaultdict(list)
+ for wid,v in values.items():
+  r=roster[wid];groups[(r['vehicle_day'],r['recording_id'])].append(float(v))
+ daily=defaultdict(list)
+ for (d,rec),v in groups.items():daily[d].append(math.fsum(v)/len(v))
+ daily={d:math.fsum(v)/len(v) for d,v in daily.items()}
+ point=math.fsum(daily.values())/len(daily);star=np.zeros(10000)
+ if set(daily)!=set(days):return point,None
+ for c,ds in strata.items():star+=len(ds)/len(days)*np.array([daily[d] for d in ds])[indices[c]].mean(axis=1)
+ return point,star
+comparisons=[]
+def compare(label,a,b):
+ a=np.asarray(a,dtype=float);b=np.asarray(b,dtype=float)
+ delta=float(np.max(np.abs(a-b))) if a.size else 0.
+ comparisons.append({'label':label,'max_absolute_difference':delta,'match_at_1e-10':bool(np.allclose(a,b,rtol=1e-10,atol=1e-10))})
+def ratio(a,b):return a[0]/b[0],a[1]/b[1]
+def estimate(label,x,saved):
+ compare(label+'.point',x[0],saved['point']);compare(label+'.band',np.quantile(x[1],[.00625,.99375]),saved['band'])
+raw_checks=[]
+for ai,seed in enumerate(('20261006','20261007','20261008'),1):
+ r=report['accesses'][ai-1];ref=json.loads((run/('A'+str(ai)+'.result.json')).read_bytes());payload=json.loads(Path(ref['path']).read_bytes())
+ with np.load(r['raw_gains']['path'],allow_pickle=False) as raw:
+  wids=json.loads(raw['window_ids_utf8'].tobytes());meta=json.loads(raw['metadata_utf8'].tobytes());different=0;checked=0
+  for share in payload['rows']:
+   method,index=share['method'],share['index'];values=share['values'];lookup={r['window_id']:r for r in values};key=method+'_'+str(index);gains=raw[key+'_gains'];offsets=raw[key+'_offsets']
+   for j,wid in enumerate(wids):
+    row=lookup[wid];g=gains[offsets[j]:offsets[j+1]];L=int(row['L_w']);k=len(g)//L
+    q=np.arange(len(g));mask=q%L<32 if method=='N1' else q<k*32
+    observed={'P':max(0.,float(g.max())),'mean':math.fsum(g.tolist())/len(g),'worst':max(0.,-float(g.min())),'P32':max(0.,float(g[mask].max())) if L>=32 else None,'n':len(g)}
+    different+=sum(observed[f]!=row[f] for f in observed);checked+=len(observed)
+   for row in values:
+    if int(row['L_w'])==0:different+=sum(row[f]!=v for f,v in {'P':0.,'mean':0.,'worst':0.,'P32':None,'n':0}.items());checked+=5
+   amp=str((.1,.3,1.,3.)[index]);saved=report['search'][seed][method][amp];ag={f:aggregate({r['window_id']:r[f] for r in values if r[f] is not None}) for f in ('P','H','mean','worst','P32')}
+   for f in ('P','mean','worst','P32'):compare(seed+method+amp+'.'+f,ag[f][0],saved[f]['point'])
+   compare(seed+method+amp+'.H',ag['H'][0],saved['H']);estimate(seed+method+amp+'.rho',ratio(ag['P'],ag['H']),saved['rho'])
+  raw_checks.append({'role':r['role'],'fields_compared':checked,'unequal_fields':different,'positive_windows':len(wids),'raw_identity_match':meta['freeze_sha256']==r['freeze_sha256'] and meta['bindings_sha256']==r['source_sha256']})
+ print(json.dumps({'stage':'search','seed':seed,'raw':raw_checks[-1]}),flush=True)
+
+pairs={pair:{r['window_id']:r for r in csvrows(binding[key])} for key,pair in zip(('p12','p13','p23'),(('20261006','20261007'),('20261006','20261008'),('20261007','20261008')))}
+for seed in ('20261006','20261007','20261008'):
+ for ei,eps in enumerate((.01,.1)):
+  base=Path(cfg['paths']['data'])/'N2'/seed/str(ei);rt={r['window_id']:r for r in csvrows(base/'out/window_cross.csv')};target={r['window_id']:r for r in csvrows(base/'scoring/windows.csv')}
+  if set(rt)!=set(roster) or set(target)!=set(roster):raise ValueError('roster mismatch')
+  vals={f:{} for f in ('H','Hp','own','old0','old1','new0','new1')};wanted={};found=set()
+  for wid,row in rt.items():
+   for field,col in [('H','H_s'),('Hp','H_t'),('own','g_st')]:vals[field][wid]=float(row[col])
+   if vals['Hp'][wid]!=float(target[wid]['H_w_mm']):raise ValueError('target H mismatch')
+   for j,other in enumerate(s for s in ('20261006','20261007','20261008') if s!=seed):
+    pair=tuple(sorted((seed,other)));side='s' if pair[0]==other else 't';dest='t' if side=='s' else 's';orig=pairs[pair][wid];vals['old'+str(j)][wid]=float(orig['g_'+side+dest]);word=orig['a_'+side]
+    if not word:
+     if float(orig['H_'+side])!=0:raise ValueError('invalid abstention')
+     vals['new'+str(j)][wid]=0.
+    else:
+     slot,candidate=word.split('|',1);wanted.setdefault((wid,int(slot),candidate),[]).append('new'+str(j))
+  for act in csvrows(base/'scoring/actions.csv'):
+   if int(act['a_type'])!=2:continue
+   key=(act['window_id'],int(act['o_slot']),act['i_id'])
+   if key in wanted:
+    if key in found:raise ValueError('duplicate winner action')
+    found.add(key)
+    for f in wanted[key]:vals[f][key[0]]=float(act['D_mm'])
+  if found!=set(wanted):raise ValueError('missing winner action')
+  ag={f:aggregate(v) for f,v in vals.items()};R=ratio(ag['own'],ag['Hp']);Q=[ratio(ag['new'+str(j)],ag['Hp']) for j in (0,1)];Tp=tuple((a+b)/2 for a,b in zip(*Q));Sp=tuple((r-t)/(1-t) for r,t in zip(R,Tp));saved=report['retest'][seed][str(eps)]
+  for name,x in [('R',R),('T\u2032',Tp),('S\u2032',Sp)]:estimate(seed+str(eps)+name,x,saved[name])
+  compare(seed+str(eps)+'Hratio',ag['Hp'][0]/ag['H'][0],saved['H\u0304\u2032/H\u0304']['point'])
+  if eps==.1:
+   Q=[ratio(ag['old'+str(j)],ag['H']) for j in (0,1)];T=tuple((a+b)/2 for a,b in zip(*Q));S=tuple((r-t)/(1-t) for r,t in zip(R,T))
+   estimate(seed+'T',T,saved['T']);estimate(seed+'S',S,saved['S'])
+  same=sum(int(r['same_a']) for r in rt.values() if int(r['L_w'])>0);compare(seed+str(eps)+'same_action',[same,2455,same/2455],saved['same_action']);compare(seed+str(eps)+'native_abs_change',aggregate({wid:float(r['absdJ0']) for wid,r in rt.items()})[0],saved['native_abs_change']['point'])
+  print(json.dumps({'stage':'retest','seed':seed,'epsilon':eps,'winner_keys_matched':len(found)}),flush=True)
+print('FINAL_JSON '+json.dumps({'at':datetime.datetime.now().astimezone().isoformat(),'identities':identities,'raw_checks':raw_checks,'comparisons':comparisons,'day_index_sha256':ih.hexdigest(),'day_index_match':ih.hexdigest()==report['day_index_sha256'],'gate_v':gate,'h5_stat_only':{'bytes':Path(cfg['paths']['h5']).stat().st_size,'mtime_ns':Path(cfg['paths']['h5']).stat().st_mtime_ns},'scope':'Read-only existing scalar products, metadata and source files; no H5 content, model forward, role execution, or remote write.'},ensure_ascii=True),flush=True)

@@ -1,0 +1,359 @@
+NUROOT /home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/nuplan-devkit/nuplan
+FILE /home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/nuplan-devkit/nuplan/planning/scenario_builder/nuplan_db/nuplan_scenario.py
+    def __init__(
+        self,
+        data_root: str,
+        log_file_load_path: str,
+        initial_lidar_token: str,
+        initial_lidar_timestamp: int,
+        scenario_type: str,
+        map_root: str,
+        map_version: str,
+        map_name: str,
+        scenario_extraction_info: Optional[ScenarioExtractionInfo],
+        ego_vehicle_parameters: VehicleParameters,
+        sensor_root: Optional[str] = None,
+    ) -> None:
+        """
+        Initialize the nuPlan scenario.
+        :param data_root: The prefix for the log file. e.g. "/data/root/nuplan". For remote paths, this is where the file will be downloaded if necessary.
+        :param log_file_load_path: Name of the log that this scenario belongs to. e.g. "/data/sets/nuplan-v1.1/splits/mini/2021.07.16.20.45.29_veh-35_01095_01486.db", "s3://path/to/db.db"
+        :param initial_lidar_token: Token of the scenario's initial lidarpc.
+        :param initial_lidar_timestamp: The timestamp of the initial lidarpc.
+        :param scenario_type: Type of scenario (e.g. ego overtaking).
+        :param map_root: The root path for the map db
+        :param map_version: The version of maps to load
+        :param map_name: The map name to use for the scenario
+        :param scenario_extraction_info: Structure containing information used to extract the scenario.
+            None means the scenario has no length and it is comprised only by the initial lidarpc.
+        :param ego_vehicle_parameters: Structure containing the vehicle parameters.
+        :param sensor_root: The root path for the sensor blobs.
+        """
+        # Lazily Create
+        self._local_store: Optional[LocalStore] = None
+        self._remote_store: Optional[S3Store] = None
+
+        self._data_root = data_root
+        self._log_file_load_path = log_file_load_path
+        self._initial_lidar_token = initial_lidar_token
+        self._initial_lidar_timestamp = initial_lidar_timestamp
+        self._scenario_type = scenario_type
+        self._map_root = map_root
+        self._map_version = map_version
+        self._map_name = map_name
+        self._scenario_extraction_info = scenario_extraction_info
+        self._ego_vehicle_parameters = ego_vehicle_parameters
+        self._sensor_root = sensor_root
+
+        # If scenario extraction info is provided, check that the subsample ratio is valid
+        if self._scenario_extraction_info is not None:
+            skip_rows = 1.0 / self._scenario_extraction_info.subsample_ratio
+            if abs(int(skip_rows) - skip_rows) > 1e-3:
+                raise ValueError(
+                    f"Subsample ratio is not valid. Must resolve to an integer number of skipping rows, instead received {self._scenario_extraction_info.subsample_ratio}, which would skip {skip_rows} rows."
+                )
+
+        # The interval between successive rows in the DB.
+        # This is necessary for functions that sample the rows, such as get_ego_future_trajectory
+        self._database_row_interval = 0.05
+
+        # Typically, the log file will already be downloaded by the scenario_builder by this point
+        #   So most of the time, this should be a trivial translation.
+        #
+        # However, in the situation in which a scenario is serialized, then deserialized on another machine,
+        #   The log file may not be downloaded.
+        #
+        # So, we must check and download the file here as well.
+        self._log_file = download_file_if_necessary(self._data_root, self._log_file_load_path)
+        self._log_name: str = absolute_path_to_log_name(self._log_file)
+    def get_mission_goal(self) -> Optional[StateSE2]:
+        """Inherited, see superclass."""
+        return get_mission_goal_for_sensor_data_token_from_db(
+            self._log_file, get_lidarpc_sensor_data(), self._initial_lidar_token
+        )
+    def get_route_roadblock_ids(self) -> List[str]:
+        """Inherited, see superclass."""
+        roadblock_ids = get_roadblock_ids_for_lidarpc_token_from_db(self._log_file, self._initial_lidar_token)
+        assert roadblock_ids is not None, "Unable to find Roadblock ids for current scenario"
+        return cast(List[str], roadblock_ids)
+    def get_ego_state_at_iteration(self, iteration: int) -> EgoState:
+        """Inherited, see superclass."""
+        return get_ego_state_for_lidarpc_token_from_db(self._log_file, self._lidarpc_tokens[iteration])
+    def get_tracked_objects_at_iteration(
+        self,
+        iteration: int,
+        future_trajectory_sampling: Optional[TrajectorySampling] = None,
+    ) -> DetectionsTracks:
+        """Inherited, see superclass."""
+        assert 0 <= iteration < self.get_number_of_iterations(), f"Iteration is out of scenario: {iteration}!"
+        return DetectionsTracks(
+            extract_tracked_objects(self._lidarpc_tokens[iteration], self._log_file, future_trajectory_sampling)
+        )
+    def get_past_timestamps(
+        self, iteration: int, time_horizon: float, num_samples: Optional[int] = None
+    ) -> Generator[TimePoint, None, None]:
+        """Inherited, see superclass."""
+        for lidar_pc in self._find_matching_lidar_pcs(iteration, num_samples, time_horizon, False):
+            yield TimePoint(lidar_pc.timestamp)
+    def get_ego_past_trajectory(
+        self, iteration: int, time_horizon: float, num_samples: Optional[int] = None
+    ) -> Generator[EgoState, None, None]:
+        """Inherited, see superclass."""
+        num_samples = num_samples if num_samples else int(time_horizon / self.database_interval)
+        indices = sample_indices_with_time_horizon(num_samples, time_horizon, self._database_row_interval)
+
+        return cast(
+            Generator[EgoState, None, None],
+            get_sampled_ego_states_from_db(
+                self._log_file, self._lidarpc_tokens[iteration], get_lidarpc_sensor_data(), indices, future=False
+            ),
+        )
+    def get_ego_future_trajectory(
+        self, iteration: int, time_horizon: float, num_samples: Optional[int] = None
+    ) -> Generator[EgoState, None, None]:
+        """Inherited, see superclass."""
+        num_samples = num_samples if num_samples else int(time_horizon / self.database_interval)
+        indices = sample_indices_with_time_horizon(num_samples, time_horizon, self._database_row_interval)
+
+        return cast(
+            Generator[EgoState, None, None],
+            get_sampled_ego_states_from_db(
+                self._log_file, self._lidarpc_tokens[iteration], get_lidarpc_sensor_data(), indices, future=True
+            ),
+        )
+    def get_past_tracked_objects(
+        self,
+        iteration: int,
+        time_horizon: float,
+        num_samples: Optional[int] = None,
+        future_trajectory_sampling: Optional[TrajectorySampling] = None,
+    ) -> Generator[DetectionsTracks, None, None]:
+        """Inherited, see superclass."""
+        # TODO: This can be made even more efficient with a batch query
+        for lidar_pc in self._find_matching_lidar_pcs(iteration, num_samples, time_horizon, False):
+            yield DetectionsTracks(extract_tracked_objects(lidar_pc.token, self._log_file, future_trajectory_sampling))
+FILE /home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/nuplan-devkit/nuplan/planning/scenario_builder/nuplan_db/nuplan_scenario_utils.py
+class ScenarioExtractionInfo:
+    """
+    Structure containing information used to extract a scenario (lidarpc sequence).
+    """
+
+    scenario_name: str = DEFAULT_SCENARIO_NAME  # name of the scenario
+    scenario_duration: float = DEFAULT_SCENARIO_DURATION  # [s] duration of the scenario
+    extraction_offset: float = DEFAULT_EXTRACTION_OFFSET  # [s] offset of the scenario
+    subsample_ratio: float = DEFAULT_SUBSAMPLE_RATIO  # ratio to sample the scenario
+
+    def __post_init__(self) -> None:
+        """Sanitize class attributes."""
+        assert 0.0 < self.scenario_duration, f'Scenario duration has to be greater than 0, got {self.scenario_duration}'
+        assert (
+            0.0 < self.subsample_ratio <= 1.0
+        ), f'Subsample ratio has to be between 0 and 1, got {self.subsample_ratio}'
+FILE /home/thsxw/Wayformer-NuPlan-master (1)/Wayformer-NuPlan-master/nuplan-devkit/nuplan/database/nuplan_db/nuplan_scenario_queries.py
+def get_roadblock_ids_for_lidarpc_token_from_db(log_file: str, lidarpc_token: str) -> Optional[List[str]]:
+    """
+    Get the scene roadblock ids from the db for a given lidar_pc token.
+    :param log_file: The db file to query.
+    :param lidarpc_token: The token for which to query the current state.
+    :return: List of roadblock ids as str.
+    """
+    query = """
+        SELECT  s.roadblock_ids
+        FROM scene AS s
+        INNER JOIN lidar_pc AS lp
+            ON lp.scene_token = s.token
+        WHERE lp.token = ?
+    """
+    # Each row is a space-separated list of route roadblock IDS, e.g. "123 234 345"
+    row = execute_one(query, (bytearray.fromhex(lidarpc_token),), log_file)
+    if row is None:
+        return None
+    return str(row["roadblock_ids"]).split(" ")
+def get_sampled_ego_states_from_db(
+    log_file: str,
+    initial_token: str,
+    sensor_source: SensorDataSource,
+    sample_indexes: Union[Generator[int, None, None], List[int]],
+    future: bool,
+) -> Generator[EgoState, None, None]:
+    """
+    Given an anchor token, retrieve the ego states associated with tokens order by time, sampled by the provided indexes.
+
+    The result is always sorted by timestamp ascending.
+
+    For example, given the following table:
+    token | timestamp | ego_state
+    -----------------------------
+    0     | 0         | A
+    1     | 1         | B
+    2     | 2         | C
+    3     | 3         | D
+    4     | 4         | E
+    5     | 5         | F
+    6     | 6         | G
+    7     | 7         | H
+    8     | 8         | I
+    9     | 9         | J
+    10    | 10        | K
+
+    Some sample results:
+    initial token | sample_indexes | future | returned states
+    ---------------------------------------------------------
+    5             | [0, 1, 2]      | True   | [F, G, H]
+    5             | [0, 1, 2]      | False  | [D, E, F]
+    7             | [0, 3, 12]     | False  | [E, H]
+    0             | [11]           | True   | []
+
+    :param log_file: The db file to query.
+    :param initial_token: The token on which to base the query.
+    :param sample_indexes: The indexes for which to sample.
+    :param future: If true, the indexes represent future times. If false, they represent previous times.
+    :return: A generator of EgoState objects associated with the given LidarPCs.
+    """
+    if not isinstance(sample_indexes, list):
+        sample_indexes = list(sample_indexes)
+
+    sensor_token = get_sensor_token(log_file, sensor_source.sensor_table, sensor_source.channel)
+
+    order_direction = "ASC" if future else "DESC"
+    order_cmp = ">=" if future else "<="
+
+    # TODO: We can remove dependency from lidar_pc if instead of accessing lp.scene_token we do a join on ego_pose
+    query = f"""
+        WITH initial_lidarpc AS
+        (
+            SELECT token, timestamp
+            FROM lidar_pc
+            WHERE token = ?
+        ),
+        ordered AS
+        (
+            SELECT  lp.token,
+                    lp.next_token,
+                    lp.prev_token,
+                    lp.ego_pose_token,
+                    lp.lidar_token,
+                    lp.scene_token,
+                    lp.filename,
+                    lp.timestamp,
+                    ROW_NUMBER() OVER (ORDER BY lp.timestamp {order_direction}) AS row_num
+            FROM lidar_pc AS lp
+            CROSS JOIN initial_lidarpc AS il
+            WHERE   lp.timestamp {order_cmp} il.timestamp
+            AND lidar_token = ?
+        )
+        SELECT  ep.x,
+                ep.y,
+                ep.qw,
+                ep.qx,
+                ep.qy,
+                ep.qz,
+                -- ego_pose and lidar_pc timestamps are not the same, even when linked by token!
+                -- use the lidar_pc timestamp for compatibility with older code.
+                o.timestamp,
+                ep.vx,
+                ep.vy,
+                ep.acceleration_x,
+                ep.acceleration_y
+        FROM ego_pose AS ep
+        INNER JOIN ordered AS o
+            ON o.ego_pose_token = ep.token
+
+        -- ROW_NUMBER() starts at 1, where consumers will expect sample_indexes to be 0-indexed
+        WHERE (o.row_num - 1) IN ({('?,'*len(sample_indexes))[:-1]})
+
+        ORDER BY o.timestamp ASC;
+    """
+
+    args = [bytearray.fromhex(initial_token), bytearray.fromhex(sensor_token)] + sample_indexes  # type: ignore
+    for row in execute_many(query, args, log_file):
+        q = Quaternion(row["qw"], row["qx"], row["qy"], row["qz"])
+        yield EgoState.build_from_rear_axle(
+            StateSE2(row["x"], row["y"], q.yaw_pitch_roll[0]),
+            tire_steering_angle=0.0,
+            vehicle_parameters=get_pacifica_parameters(),
+            time_point=TimePoint(row["timestamp"]),
+            rear_axle_velocity_2d=StateVector2D(row["vx"], y=row["vy"]),
+            rear_axle_acceleration_2d=StateVector2D(x=row["acceleration_x"], y=row["acceleration_y"]),
+        )
+def get_ego_state_for_lidarpc_token_from_db(log_file: str, token: str) -> EgoState:
+    """
+    Get the ego state associated with an individual lidar_pc token from the db.
+
+    :param log_file: The log file to query.
+    :param token: The lidar_pc token to query.
+    :return: The EgoState associated with the LidarPC.
+    """
+    query = """
+        SELECT  ep.x,
+                ep.y,
+                ep.qw,
+                ep.qx,
+                ep.qy,
+                ep.qz,
+                -- ego_pose and lidar_pc timestamps are not the same, even when linked by token!
+                -- use lidar_pc timestamp for backwards compatibility.
+                lp.timestamp,
+                ep.vx,
+                ep.vy,
+                ep.acceleration_x,
+                ep.acceleration_y
+        FROM ego_pose AS ep
+        INNER JOIN lidar_pc AS lp
+            ON lp.ego_pose_token = ep.token
+        WHERE lp.token = ?
+    """
+
+    row = execute_one(query, (bytearray.fromhex(token),), log_file)
+    if row is None:
+        return None
+
+    q = Quaternion(row["qw"], row["qx"], row["qy"], row["qz"])
+    return EgoState.build_from_rear_axle(
+        StateSE2(row["x"], row["y"], q.yaw_pitch_roll[0]),
+        tire_steering_angle=0.0,
+        vehicle_parameters=get_pacifica_parameters(),
+        time_point=TimePoint(row["timestamp"]),
+        rear_axle_velocity_2d=StateVector2D(row["vx"], y=row["vy"]),
+        rear_axle_acceleration_2d=StateVector2D(x=row["acceleration_x"], y=row["acceleration_y"]),
+    )
+def get_tracked_objects_for_lidarpc_token_from_db(log_file: str, token: str) -> Generator[TrackedObject, None, None]:
+    """
+    Get all tracked objects for a given lidar_pc.
+    This includes both agents and static objects.
+    The values are returned in random order.
+
+    For agents, this query will not obtain the future waypoints.
+    For that, call `get_future_waypoints_for_agents_from_db()`
+        with the tokens of the agents of interest.
+
+    :param log_file: The log file to query.
+    :param token: The lidar_pc token for which to obtain the objects.
+    :return: The tracked objects associated with the token.
+    """
+    query = """
+        SELECT  c.name AS category_name,
+                lb.x,
+                lb.y,
+                lb.z,
+                lb.yaw,
+                lb.width,
+                lb.length,
+                lb.height,
+                lb.vx,
+                lb.vy,
+                lb.token,
+                lb.track_token,
+                lp.timestamp
+        FROM lidar_box AS lb
+        INNER JOIN track AS t
+            ON t.token = lb.track_token
+        INNER JOIN category AS c
+            ON c.token = t.category_token
+        INNER JOIN lidar_pc AS lp
+            ON lp.token = lb.lidar_pc_token
+        WHERE lp.token = ?
+    """
+
+    for row in execute_many(query, (bytearray.fromhex(token),), log_file):
+        yield _parse_tracked_object_row(row)

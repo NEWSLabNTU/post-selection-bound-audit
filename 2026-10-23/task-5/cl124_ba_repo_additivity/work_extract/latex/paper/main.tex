@@ -1,0 +1,399 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{mathptmx}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs,multirow,threeparttable}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\usepackage[capitalise,noabbrev]{cleveref}
+
+\newcommand{\todo}[1]{\textcolor{red!75!black}{[\textbf{AUTHOR:} #1]}}
+\newcommand{\SF}{\textsc{SF}}
+\newcommand{\WF}{\textsc{WF}}
+\setlength{\parskip}{2pt}
+
+\title{\textbf{Can History-Derived Features Predict Which Agent Swap Helps?\\[2pt]
+\large A Scene-Grouped Evaluation of Learned Agent Selection for Fixed-Budget Trajectory Prediction}}
+\author{Yiming Lu\\[2pt]
+\small Tongji University \quad \texttt{yatming0424@gmail.com}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Trajectory predictors usually encode only a fixed number $K$ of surrounding agents, so the choice of agents that fill this budget can change the prediction. We ask whether the single swap of an encoded agent for a truncated one that most improves a frozen predictor can be identified from information available at prediction time. For two frozen predictors and 100 nuPlan validation scenes, we labelled every legal swap by its change in Top-1 average displacement error (ADE) and trained five learners on 184 history-derived features under scene-grouped nested cross-validation. Three properties of the data shape the answer. First, the swap gains are almost exactly additive in the removed and the inserted agent (median within-scene $R^2$ of 0.99 and 0.98), so splitting the data by action instead of by scene inflated AUC from 0.54--0.61 to 0.96--0.97 in all ten fold--predictor settings. Second, the oracle gain is an optimistic reference: in most scenes the best available gain (median about 52\,mm) is smaller than the worst available loss (64 and 71\,mm), so much of it reflects the predictors' symmetric sensitivity to any swap. Third, within-scene discrimination was weak (AUC 0.53 to 0.61) but rose steadily as the number of training scenes increased from 20 to 80, without levelling off. Executing the top-scored swap yielded median gains of 0 to 5\,mm, a few millimetres above a random swap in paired comparisons and similar to two simple distance rules. With 80 training scenes per fold, learned selectors therefore realize only a small, rule-like improvement; whether more data would close more of the gap remains open.
+\end{abstract}
+
+%=====================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Motion forecasting models for autonomous driving condition the prediction of a target agent on the observed histories of the agents around it. For memory and latency reasons, most architectures accept only a bounded number of context agents and truncate the rest, typically by distance. This truncation is a design choice rather than a learned decision, which raises a practical question: if the predictor can see only $K$ agents, would a different set of $K$ agents give a better prediction, and can we tell in advance which set?
+
+Prior work shows that the context set matters in hindsight. Deleting agents that human labellers judged to be non-causal changes model outputs substantially~\cite{roelofs2022causalagents}. Attribution analyses show that many predictors make little use of interaction cues on standard benchmarks~\cite{makansi2022walk}. A recent analysis of vehicle trajectory predictors reports that many surrounding agents degrade accuracy while a few improve it~\cite{jost2026superagents}, and learned neighbour selection has been proposed to reduce cost, motivated by an exhaustive exclusion oracle~\cite{urano2025selective}. These studies predict other road users and analyse agent influence after the fact. They do not measure how much of the hindsight benefit a selector can obtain at decision time, before the future is observed.
+
+We isolate this question in a deliberately small setting. We freeze a trained predictor, keep its budget $K$ fixed, predict the ego vehicle, and consider one action: swap one encoded agent $o$ for one candidate $i$ beyond the truncation. Every legal swap is labelled by its effect on the ego Top-1 ADE, so the best swap in each scene (the oracle) is known exactly. The machine learning question is whether a classifier or ranker trained on features computed from observed history can find the helpful swaps. Because each scene contributes hundreds of correlated actions, the problem is also a natural test case for evaluation pitfalls documented in other fields: non-independent samples leak across random splits~\cite{roberts2017cv,kapoor2023leakage}, and hyperparameters chosen on evaluation data bias the estimate~\cite{varma2006bias}.
+
+Our contributions are empirical and bounded to the data in \cref{sec:data}:
+\begin{enumerate}[leftmargin=*,itemsep=1pt,topsep=2pt]
+\item We formulate fixed-budget single-swap selection as a supervised classification and ranking problem with a matched downstream metric, and evaluate five learners and two simple rules under scene-grouped nested cross-validation for two frozen predictors.
+\item We show that swap gains are nearly additive in the removed and the inserted agent, which explains why an action-level split overstates AUC by about 0.4 and suggests an agent-level formulation of the problem.
+\item We characterize the oracle as an optimistic upper bound and show that, with 80 training scenes, learned selectors gain a few millimetres over a random swap, about as much as simple distance rules, while their within-scene discrimination is still rising with training-set size.
+\end{enumerate}
+
+%=====================================================================
+\section{Problem formulation}
+\label{sec:problem}
+
+\paragraph{Fixed-budget prediction.} A scene contains an ego vehicle and $N$ candidate agents, ordered by distance to the ego. A frozen predictor $f$ receives the ego history and the first $K$ candidates, the baseline set $S_0$, and outputs the ego's future trajectory. We score the prediction by the Top-1 ADE over a 3\,s horizon (30 frames at 10\,Hz), $J(S)$, measured in the ego frame and using the highest-scoring mode for multimodal predictors.
+
+\paragraph{Swap actions and labels.} A swap $a=(o,i)$ removes an encoded agent $o \in S_0$ and inserts a candidate $i \notin S_0$, giving $S_a = S_0\setminus\{o\}\cup\{i\}$. A scene therefore has $A = K(N-K)$ legal swaps. The gain of a swap is
+\begin{equation}
+D_a = J(S_0) - J(S_a),
+\end{equation}
+so $D_a>0$ means the swap improves the prediction. The binary label is $y_a = \mathbb{1}[D_a>0]$. Actions with $|D_a|\le 10^{-5}$\,m are treated as ties (\cref{sec:prep}).
+
+\paragraph{Decision rule and downstream gain.} A scorer $s(a)$ is applied to all legal swaps of a scene. The selector executes the top-scored swap $a^\star=\arg\max_a s(a)$ if its predicted probability exceeds 0.5 (logit $>0$) and otherwise keeps $S_0$. The realized gain of the scene is $U = D_{a^\star}$ if a swap is executed and $U=0$ otherwise. The oracle gain $G = \max(0,\max_a D_a)$ is an upper bound on $U$. The expected gain of a uniformly random swap, $\bar{D} = A^{-1}\sum_a D_a$, serves as a reference level; it is not a bound, and a selector can fall below it.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\small,
+  agent/.style={circle,draw,minimum size=6.5mm,inner sep=0pt},
+  box/.style={draw,rounded corners=2pt,align=center,inner sep=4pt}]
+\node[agent,fill=black!15] (ego) at (0,0) {ego};
+\foreach \k/\x in {1/1.1,2/1.9,3/2.7} {\node[agent,fill=blue!12] (s\k) at (\x,0.0) {};}
+\node at (3.35,0) {$\cdots$};
+\node[agent,fill=blue!12,label={[font=\scriptsize]above:$o$}] (o) at (4.0,0) {};
+\node[agent,fill=white,dashed] (c1) at (5.4,0) {};
+\node[agent,fill=orange!25,label={[font=\scriptsize]above:$i$}] (i) at (6.2,0) {};
+\node[agent,fill=white,dashed] (c3) at (7.0,0) {};
+\node at (7.65,0) {$\cdots$};
+\begin{scope}[on background layer]
+\node[draw,dashed,rounded corners,fit=(s1)(o),inner sep=5pt,label={[font=\scriptsize]below:baseline set $S_0$ ($K$ agents)}] (S0) {};
+\node[draw,dotted,rounded corners,fit=(c1)(c3),inner sep=5pt,label={[font=\scriptsize]below:beyond truncation ($N-K$)}] {};
+\end{scope}
+\draw[-{Latex},thick,orange!80!black] (i.north) to[bend right=40] node[above,font=\scriptsize]{swap $a=(o,i)$} (o.north);
+\node[box] (feat) at (10.3,0.75) {184 history-derived\\features $x_a$};
+\node[box] (lab) at (10.3,-0.75) {frozen predictor\\$D_a=J(S_0)-J(S_a)$};
+\draw[-{Latex}] (8.1,0.2) -- (feat.west);
+\draw[-{Latex}] (8.1,-0.2) -- (lab.west);
+\node[box,fill=black!5] (clf) at (13.3,0) {learner\\$s(a)\approx P(D_a>0)$};
+\draw[-{Latex}] (feat.east) -- (clf);
+\draw[-{Latex}] (lab.east) -- node[below right,font=\scriptsize]{label} (clf);
+\end{tikzpicture}
+\caption{Fixed-budget single-swap selection. Each legal swap $a=(o,i)$ replaces an encoded agent $o$ with a candidate $i$ beyond the predictor's truncation. Features are computed from observed history only; the label $D_a$ requires the future and is used only for training and evaluation.}
+\label{fig:task}
+\end{figure}
+
+%=====================================================================
+\section{Data}
+\label{sec:data}
+
+\paragraph{Scenes.} We used a fixed panel of 100 scenes, \emph{Val100}, drawn from the validation split of nuPlan~\cite{caesar2021nuplan}, one scene per driving log. The scenes span four locations (Las Vegas 40, Singapore 22, Boston 19, Pittsburgh 19) and nine nuPlan scenario types. They come from 19 vehicle identifiers recorded on 10 dates, so scenes are not fully independent (\cref{sec:limits}). Candidate pools contained 19 to 88 agents (mean 36.7). The panel was built before this study by a deterministic procedure that used no model outputs. Parent recordings of the validation split were ordered by a seeded SHA-256 hash, after excluding every recording of the nuPlan mini split and recordings used in earlier diagnostics. Within each recording, scenes carrying one of 14 nuPlan scenario tags were tried in hashed order, and the first scene whose 2\,s history and 3\,s future lay inside the log and whose native candidate pool exceeded 18 agents was kept; recordings were added until 100 had a qualifying scene. The five outer folds were then formed by a separately seeded hash order of the recordings, assigned round-robin (20 per fold).
+
+\paragraph{Frozen predictors.} \WF{} is a Wayformer~\cite{nayakanti2023wayformer} model that outputs several trajectory modes with scores; we evaluate its top-scored mode, and it encodes $K=19$ non-ego agents. \SF{} (SkillFormer) is a single-trajectory predictor developed by the author\footnote{\url{https://github.com/YatmingLuk/Real-Skillformer-Master}} that encodes $K=18$ agents. Both checkpoints were trained on small subsets of the nuPlan mini split (about 1{,}200 samples from 42 and 43 recordings). Because the panel excludes all mini recordings, the training data do not overlap with Val100. For \WF{} this rests on its training code reading from the mini split, since we could not confirm that the training cache we recovered is the exact one used for the checkpoint; that cache also shares no recording with Val100. Both predictors were frozen throughout, and $D_a$ was computed exhaustively by running each predictor once per legal swap.
+
+\paragraph{Actions and labels.} \Cref{tab:data} summarizes the datasets. \SF{} yielded 33{,}624 actions and \WF{} 33{,}497. Four \WF{} scenes had $N\le K$ and hence no legal swap; they are kept in all scene-level averages with $U=0$. The classes were close to balanced (47.8\% and 52.7\% positive among non-tied actions). The gain distribution was heavy-tailed in both directions (\cref{fig:labels}a): for \WF, the 1st and 99th percentiles of $D_a$ were $-419$\,mm and $+682$\,mm, while the median was 0.3\,mm.
+
+\begin{table}[t]
+\centering
+\caption{Dataset summary. $A$: legal swaps per scene. $J_0$: baseline Top-1 ADE. $G$: oracle gain. Random top-1: probability that a uniformly random swap is the scene's best swap. Rows marked $^\dagger$ use the scenes with at least one legal swap (100 \SF, 96 \WF).}
+\label{tab:data}
+\small
+\begin{tabular}{lrr}
+\toprule
+ & \SF & \WF \\
+\midrule
+Budget $K$ (non-ego agents) & 18 & 19 \\
+Scenes (with $\ge$1 legal swap) & 100 (100) & 100 (96) \\
+Actions, total & 33{,}624 & 33{,}497 \\
+Actions per scene, median [min, max]$^\dagger$ & 288 [18, 1260] & 285 [19, 1311] \\
+Positive share among non-tied actions & 47.8\% & 52.7\% \\
+Tied actions ($|D|\le 10^{-5}$\,m) & 49 & 62 \\
+Baseline ADE $J_0$, mean / median (mm) & 461 / 365 & 859 / 640 \\
+Oracle gain $G$, mean / median (mm) & 100.7 / 51.4 & 159.6 / 49.6 \\
+Oracle mean gain relative to mean $J_0$ & 21.8\% & 18.6\% \\
+Random top-1 hit rate$^\dagger$ & 0.9\% & 0.9\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Features.} Each action is described by a 184-dimensional vector $x_a$, computed from information available at prediction time:
+\begin{itemize}[leftmargin=*,itemsep=0pt,topsep=1pt]
+\item \emph{Rank} (5): normalized distance ranks of $o$ and $i$, their difference, and the pool sizes.
+\item \emph{History pair} (64): a 16-dimensional history descriptor $h$ (position, mean velocity, distances to the ego, agent type, speed, heading and history validity) for $o$ and $i$, encoded as $[h_o, h_i, h_i-h_o, |h_i-h_o|]$.
+\item \emph{Context} (19): the mean history descriptor of the baseline set and three ego dynamics scalars.
+\item \emph{Current pair} (32): an 8-dimensional current-state descriptor encoded in the same four-part form.
+\item \emph{Future pair} (64): a 16-dimensional descriptor of each agent's \emph{predicted} motion relative to a constant-velocity extrapolation of the ego (distances and closing at six horizons, minimum distance and its time, final lateral offset), encoded in the same form.
+\end{itemize}
+The predicted motion comes from a separate learned motion model. It encodes each candidate's 2\,s history with a causal temporal convolution, lets the candidate attend to the ego and up to eight nearby agents, and outputs a latent code that a frozen trajectory decoder taken from \SF{} turns into a 3\,s trajectory. It reads only observed history; no ground-truth future enters the features. The motion model was trained on agent futures of training scenes only and was cross-fitted: within each outer training set of 80 scenes, four motion models were each trained on 60 scenes and produced features for the remaining 20, and a fifth model trained on all 80 produced the features of the 20 outer-test scenes. Every scene's features therefore come from a motion model that never saw that scene, at both nesting levels.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig2_labels_leakage.pdf}
+\caption{(a) Distribution of swap gains $D_a$, one count per action. (b) AUC of a gradient-boosted classifier with default settings, trained on the 80 training scenes of each outer fold and evaluated by 5-fold cross-validation that splits either individual actions or whole scenes. Bars show the mean over the five outer folds; dots show individual outer folds.}
+\label{fig:labels}
+\end{figure}
+
+%=====================================================================
+\section{Methods}
+\label{sec:methods}
+
+\subsection{Preprocessing}
+\label{sec:prep}
+Tied actions ($|D_a|\le10^{-5}$\,m) were removed from classifier training and from AUC and average precision (AP), but kept as executable actions in the scene-level evaluation. For logistic regression, features were standardized with statistics fitted on the training data only. The neural models used a learnable LayerNorm as their first layer. Tree models used raw features. The unit of every split was the scene.
+
+\subsection{Learners and rules}
+\label{sec:models}
+We compared five learners spanning linear, tree-based and neural model families. All scikit-learn models~\cite{pedregosa2011sklearn} used fixed random seeds.
+\begin{itemize}[leftmargin=*,itemsep=0pt,topsep=1pt]
+\item \textbf{LR}: L2-regularized logistic regression, $C\in\{0.01,0.1,1,10\}$.
+\item \textbf{RF}: random forest~\cite{breiman2001rf} with 300 trees, maximum depth $\in\{8,16,\text{none}\}$, minimum leaf size $\in\{5,20\}$.
+\item \textbf{GBDT}: histogram-based gradient boosting~\cite{friedman2001gbm}, 300 iterations without early stopping, learning rate $\in\{0.05,0.1\}$, maximum depth $\in\{3,6\}$.
+\item \textbf{MLP-BCE}: LayerNorm(184)\,$\to$\,64\,$\to$\,32\,$\to$\,1 with SiLU activations (14{,}321 parameters), trained with binary cross-entropy (BCE) averaged within each scene and then across scenes. Optimization used full-batch AdamW~\cite{loshchilov2019adamw} (learning rate $10^{-3}$, weight decay $10^{-4}$, gradient-norm clipping at 5) for $\{100,250,500\}$ steps.
+\item \textbf{MLP-RankNet}: the same network trained with $2\,\mathcal{L}_{\mathrm{BCE}} + \mathcal{L}_{\mathrm{rank}}$, where $\mathcal{L}_{\mathrm{rank}}$ is the RankNet pairwise logistic loss~\cite{burges2005ranknet} on 512 action pairs sampled per scene and step, keeping pairs whose gains differ by more than $10^{-5}$\,m.
+\end{itemize}
+Each MLP configuration was trained with three seeds; outer-test scores were the mean logit of the three models. As untrained baselines we fixed two rules before looking at their results and always executed their choice. \textbf{Rule H1} swaps the farthest encoded agent for the nearest truncated candidate. \textbf{Rule H2} picks the swap that maximizes the predicted minimum distance to the ego of $o$ minus that of $i$, that is, it removes the agent predicted to stay farthest away and inserts the one predicted to come closest.
+
+\subsection{Nested cross-validation}
+\label{sec:protocol}
+We used the five outer folds of the panel, each holding out 20 scenes. Within each outer training set of 80 scenes, a 4-fold scene-grouped inner cross-validation selected the configuration with the highest mean inner AUC (ties broken by grid order). The selected configuration was refitted on all 80 training scenes and evaluated once on the 20 held-out scenes, so hyperparameters were never chosen on the scenes used to report them~\cite{varma2006bias}. \Cref{tab:params} lists the selected configurations; for most learners they changed from fold to fold, consistent with a weak selection signal. Inner folds also recorded the mean realized gain $U$ of every configuration (\cref{sec:res-offline}).
+
+\begin{table}[t]
+\centering
+\caption{Configuration selected by inner AUC in each outer fold. RF: (maximum depth, minimum leaf size). GBDT: (learning rate, maximum depth). MLP: training steps.}
+\label{tab:params}
+\small
+\begin{tabular}{llccccc}
+\toprule
+ & Learner & Fold 0 & Fold 1 & Fold 2 & Fold 3 & Fold 4\\
+\midrule
+SF & LR & $C$=10 & $C$=1 & $C$=10 & $C$=1 & $C$=10\\
+SF & RF & (16, 5) & (16, 20) & (none, 20) & (16, 20) & (none, 5)\\
+SF & GBDT & (0.1, 6) & (0.1, 3) & (0.1, 6) & (0.05, 6) & (0.1, 6)\\
+SF & MLP-BCE & 500 & 500 & 100 & 100 & 100\\
+SF & MLP-RankNet & 500 & 500 & 100 & 500 & 100\\
+\midrule
+WF & LR & $C$=0.01 & $C$=0.01 & $C$=0.01 & $C$=10 & $C$=0.01\\
+WF & RF & (16, 5) & (8, 5) & (16, 5) & (8, 5) & (16, 5)\\
+WF & GBDT & (0.05, 6) & (0.1, 6) & (0.05, 6) & (0.1, 6) & (0.05, 3)\\
+WF & MLP-BCE & 250 & 100 & 100 & 100 & 100\\
+WF & MLP-RankNet & 250 & 100 & 500 & 100 & 100\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Additional analyses}
+\label{sec:extra}
+\emph{Split unit.} In each outer training set and for both predictors, we compared 5-fold cross-validation over shuffled individual actions with 5-fold cross-validation grouped by scene, using a gradient-boosted classifier with default settings (ten settings in total).
+\emph{Additivity.} For every scene with at least two encoded agents and two candidates, we fitted the two-way additive model $D_{oi} \approx \mu + \alpha_o + \beta_i$ by least squares and recorded its $R^2$.
+\emph{Training-set size.} For GBDT with the configuration selected in each fold, we retrained on random subsets of 20, 40 and 60 of the 80 training scenes (five subsets each) and on all 80, and evaluated on the same outer-test scenes. This rerun used scikit-learn 1.9; at 80 scenes it gave within-scene AUCs of 0.579 (\SF) and 0.599 (\WF), close to the main run (0.575 and 0.605).
+\emph{Feature ablation.} GBDT and MLP-RankNet were retrained, with the hyperparameters selected for the full feature set, on the first 120 dimensions (no predicted motion) and on the first 88 (rank, history pair and context).
+
+\subsection{Evaluation metrics and statistical analysis}
+\label{sec:metrics}
+\emph{Action-level} metrics measure separation of helpful from harmful swaps: pooled AUC and AP over all non-tied test actions of a fold. \emph{Within-scene} metrics measure what the decision rule needs: the mean of per-scene AUCs (in scenes with both classes), the top-1 hit rate (the share of scenes in which the top-scored action $a^\star$ is a best swap, counted whether or not it was executed, with tied best swaps all counting as hits), and the median within-scene percentile of $a^\star$ by gain. \emph{Downstream} metrics summarize the realized gain $U$ over the 100 scenes: median, 10\% trimmed mean (10 scenes removed at each end), mean, the median paired difference $U-\bar{D}$ against the random reference in the same scene, the median fraction of the oracle captured ($U/G$, in scenes with $G>0$) and the number of scenes with $U<-0.5$\,m. All gains are in millimetres.
+
+The independent unit for scene-level quantities is the scene ($n=100$ per predictor; for \WF, $n=94$ for within-scene AUC and $n=96$ for the top-1 hit rate). Fold-level summaries are the mean $\pm$ sample s.d.\ over the five outer folds; because outer training sets overlap, this s.d.\ describes fold-to-fold variation and is not a standard error. Learners were compared by paired per-fold differences. Intervals for scene-level quantities are 95\% percentile bootstrap intervals over scenes (2{,}000 resamples, seed 0), all computed in one run; top-1 intervals are exact Clopper--Pearson intervals. As a sensitivity analysis for dependence between scenes, we resampled the 19 vehicle identifiers or the 10 recording dates instead of scenes. No hypothesis tests were performed. All intervals are nominal per-quantity 95\% intervals without adjustment for the number of methods and predictors and are read descriptively.
+
+\subsection{Consistency check}
+The MLP-RankNet implementation was rerun with an earlier internal protocol (100 steps, each seed evaluated separately). The three-seed mean realized gain matched the earlier internal values to within $10^{-7}$\,mm for both predictors; this confirms consistency with that implementation, not correctness in an absolute sense. The main experiments ran on a CPU in about two hours (Python 3.12, NumPy 2.3, SciPy 1.17, scikit-learn 1.8, PyTorch 2.15).
+
+%=====================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{Swap gains are additive in the removed and the inserted agent}
+\label{sec:res-add}
+Within a scene, the gain of a swap was almost entirely explained by one term for the removed agent and one for the inserted agent. The additive fit had a median $R^2$ of 0.99 for \SF{} (96 scenes) and 0.98 for \WF{} (90 scenes), and $R^2$ exceeded 0.9 in most scenes (\cref{fig:oracle}b). The removal and insertion terms contributed comparable shares of the variance (medians of 0.53 and 0.40 for \SF; 0.30 and 0.56 for \WF). A scene with $K(N-K)$ actions therefore carries only about $N$ independent pieces of information: the value of removing each encoded agent and of inserting each candidate.
+
+\subsection{Splitting by action instead of scene inflates AUC}
+\label{sec:res-leak}
+With an action-level random split, the same default classifier reached an AUC of 0.960 to 0.968 in all ten fold--predictor settings; with a scene-grouped split, the AUC was 0.544 to 0.609 (\cref{fig:labels}b). Additivity explains the size of this gap. Under a random split, almost every test action shares its removed agent with about $N-K$ training actions and its inserted agent with about $K$ training actions from the same scene, so the classifier can read off the two agent effects instead of predicting them. All further results use scene-grouped splits.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig_oracle.pdf}
+\caption{Structure of the swap gains. (a) Best available gain against worst available loss in each scene (log scales; values below 0.1\,mm are drawn at 0.1\,mm; 100 \SF{} and 96 \WF{} scenes). Points below the dashed diagonal are scenes in which the worst swap hurts more than the best swap helps. (b) $R^2$ of the within-scene additive fit $D_{oi}\approx\mu+\alpha_o+\beta_i$.}
+\label{fig:oracle}
+\end{figure}
+
+\subsection{The oracle is an optimistic reference}
+\label{sec:res-oracle}
+The oracle takes the maximum over a median of about 290 swaps whose gains are spread widely on both sides of zero. In most scenes the best available gain was smaller than the worst available loss (\cref{fig:oracle}a): the medians were 51.4 against 63.8\,mm for \SF{} and 52.3 against 70.9\,mm for \WF, and the best gain exceeded the worst loss in only 39 of 100 and 40 of 96 scenes. This pattern is what a predictor that responds to any change of its context set with a large output change in either direction would produce. A substantial part of the oracle gain may therefore reflect this sensitivity rather than information about which agent matters for the ego, and we treat the oracle as an upper bound whose attainable part is unknown.
+
+\subsection{Discrimination is weak but grows with training data}
+\label{sec:res-disc}
+Under scene-grouped nested cross-validation, pooled AUC ranged from 0.489 to 0.563 for \SF{} and from 0.510 to 0.577 for \WF{} (\cref{tab:offline}, \cref{fig:offline}a). In paired comparisons on the same folds, RF and GBDT exceeded logistic regression in all five folds for both predictors (mean paired differences 0.04 to 0.07). Among the non-linear learners, mean paired differences were at most 0.04, and in 11 of the 12 pairwise comparisons the sign changed across folds; the exception was \WF{} MLP-BCE, which exceeded GBDT in all five folds by 0.02 on average. The data therefore do not identify a best non-linear learner.
+
+Within-scene AUC was between 0.53 and 0.61 (\cref{fig:offline}b). Its scene-bootstrap interval lay above 0.5 for every learner except logistic regression on \SF{} ($[0.495, 0.558]$), so the features carry a detectable signal about which swaps help. The top-scored action reached the 46th to 69th percentile of its scene's gains (median over scenes), but it was a best swap in at most 4 of 100 scenes (exact interval 1.1\% to 9.9\%), against 0.9\% for a random choice.
+
+The signal grew with the amount of training data. For GBDT, within-scene AUC rose from 0.527 with 20 training scenes to 0.579 with 80 for \SF, and from 0.547 to 0.599 for \WF, with no sign of levelling off (\cref{fig:offline}c). Pooled AUC rose for \SF{} (0.517 to 0.554) but not consistently for \WF. Median and trimmed realized gains showed no clear trend across training-set sizes, which is expected given their uncertainty at 100 scenes.
+
+\begin{table*}[t]
+\centering
+\caption{Offline discrimination on held-out scenes. AUC: pooled action-level AUC, mean $\pm$ s.d.\ over 5 outer folds. AP: average precision, averaged over folds. wAUC: within-scene AUC averaged over scenes with both classes (100 \SF, 94 \WF), with 95\% scene-bootstrap interval. Top-1: scenes in which the top-scored action is a best swap, with exact 95\% interval in \%. Pct.: median within-scene percentile of the top-scored action by gain (0.5 for a random choice).}
+\label{tab:offline}
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lccccc}
+\toprule
+Method & AUC & AP & wAUC [95\% CI] & Top-1 [95\% CI, \%] & Pct. \\
+\midrule
+\multicolumn{6}{l}{\textit{SF}}\\
+LR & 0.489$\pm$0.048 & 0.470 & 0.528 [0.495, 0.558] & 1/100 [0.0, 5.4] & 0.60\\
+RF & 0.541$\pm$0.062 & 0.505 & 0.575 [0.535, 0.614] & 4/100 [1.1, 9.9] & 0.61\\
+GBDT & 0.563$\pm$0.057 & 0.512 & 0.575 [0.540, 0.610] & 4/100 [1.1, 9.9] & 0.46\\
+MLP-BCE & 0.529$\pm$0.053 & 0.503 & 0.567 [0.535, 0.599] & 2/100 [0.2, 7.0] & 0.57\\
+MLP-RankNet & 0.527$\pm$0.048 & 0.507 & 0.584 [0.549, 0.616] & 2/100 [0.2, 7.0] & 0.67\\
+Rule H1 & -- & -- & -- & 1/100 [0.0, 5.4] & 0.56\\
+Rule H2 & -- & -- & -- & 2/100 [0.2, 7.0] & 0.60\\
+\midrule
+\multicolumn{6}{l}{\textit{WF}}\\
+LR & 0.510$\pm$0.053 & 0.549 & 0.556 [0.518, 0.594] & 0/96 [0.0, 3.8] & 0.55\\
+RF & 0.577$\pm$0.036 & 0.612 & 0.595 [0.547, 0.637] & 3/96 [0.6, 8.9] & 0.69\\
+GBDT & 0.553$\pm$0.043 & 0.590 & 0.605 [0.562, 0.647] & 2/96 [0.3, 7.3] & 0.68\\
+MLP-BCE & 0.571$\pm$0.048 & 0.590 & 0.574 [0.534, 0.614] & 0/96 [0.0, 3.8] & 0.58\\
+MLP-RankNet & 0.565$\pm$0.042 & 0.584 & 0.575 [0.535, 0.615] & 1/96 [0.0, 5.7] & 0.62\\
+Rule H1 & -- & -- & -- & 3/96 [0.6, 8.9] & 0.56\\
+Rule H2 & -- & -- & -- & 2/96 [0.3, 7.3] & 0.61\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig3_offline.pdf}
+\caption{Offline discrimination. (a) Pooled action-level AUC, mean $\pm$ s.d.\ over five outer folds. (b) Mean within-scene AUC with 95\% scene-bootstrap intervals ($n=100$ \SF, 94 \WF). (c) Within-scene AUC of GBDT trained on 20 to 80 scenes per fold, mean $\pm$ s.d.\ over five random subsets (one subset at 80). The dotted line marks chance.}
+\label{fig:offline}
+\end{figure}
+
+\subsection{Realized gains are small and rule-like}
+\label{sec:res-down}
+Executing the top-scored swap gave median gains of about 0 to 5\,mm and trimmed-mean gains of 1 to 9\,mm for all learners and both predictors (\cref{tab:down}). In paired comparisons with the random reference in the same scene, most learners were a few millimetres better: the median paired advantage ranged from 0.3 to 7.2\,mm, and its interval excluded zero for 7 of the 10 learner--predictor combinations. The learners captured a median of at most 8\% of the scene's oracle gain. The two untrained rules performed similarly: their medians were 0.2 to 1.3\,mm, their paired advantages over random 1.6 to 3.4\,mm, and their intervals overlapped those of the learners. The upper 95\% bounds of the learners' medians were at most 9\,mm, whereas the lower bounds of the oracle median were 42.4\,mm (\SF) and 31.2\,mm (\WF), so the gap to the oracle is larger than the sampling uncertainty, although the oracle itself is optimistic (\cref{sec:res-oracle}). The selectors executed a swap in 88\% to 99\% of scenes, because the 0.5 threshold is easily crossed when the classes are balanced; abstention played almost no role.
+
+Mean gains were much less stable than medians (\cref{fig:downstream}). For \WF, mean $U$ ranged from $-31.8$\,mm (RF) to $+39.1$\,mm (GBDT), while the medians were 1.1 and 2.5\,mm. RF and MLP-BCE both lost about 3.19\,m on the same scene, which alone moved their means by about $-32$\,mm; one gain of 1.95\,m contributed half of the GBDT mean. Losses larger than 0.5\,m occurred only for \WF, the multimodal predictor, possibly because a swap can change which mode receives the highest score; we did not test this. The mean-gain intervals of logistic regression excluded zero for both predictors and that of \WF{} GBDT narrowly did ($[1.4, 90.8]$\,mm). These are 3 of 10 nominal intervals without multiplicity adjustment, and their medians were 0 to 2.5\,mm, so we do not read them as evidence of a better selector. Training randomness adds variation of a similar size: under the earlier 100-step protocol, single MLP-RankNet seeds gave mean gains between 4.3 and 8.2\,mm for \SF{} and between $-19.1$ and $-15.5$\,mm for \WF. Resampling vehicles instead of scenes left the mean-gain intervals nearly unchanged (\WF{} GBDT $[1.9, 93.4]$\,mm against $[1.4, 90.8]$\,mm by scene); resampling the 10 dates gave a narrower interval ($[8.5, 68.4]$\,mm), which with so few clusters is more likely an artefact of the method than a sign of less uncertainty.
+
+\begin{table*}[t]
+\centering
+\caption{Realized gain $U$ on 100 held-out scenes per predictor (mm; higher is better), with 95\% scene-bootstrap intervals. $U-\bar D$: median paired difference from the random reference in the same scene. Oracle \%: median fraction $U/G$ of the scene's oracle gain. Loss: scenes with $U<-0.5$\,m. Swap: share of scenes in which a swap was executed (\%). Rules H1 and H2 always execute their choice. The random reference is each scene's expected gain, not an executed policy, so its loss count is not shown.}
+\label{tab:down}
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccccccc}
+\toprule
+Method & Median $U$ & Trimmed mean & Mean $U$ & $U-\bar D$ (median) & Oracle \% & Loss & Swap \\
+\midrule
+\multicolumn{8}{l}{\textit{SF}}\\
+LR & 2.0 [0.0, 5.2] & 4.0 [-0.5, 9.7] & 10.4 [1.0, 21.5] & 4.9 [1.2, 9.9] & 5.8 & 0 & 97\\
+RF & 1.8 [-0.7, 6.9] & 3.1 [-1.5, 7.7] & 8.2 [-4.7, 26.0] & 6.7 [1.1, 11.8] & 3.0 & 0 & 98\\
+GBDT & 0.0 [-1.6, 2.4] & 1.2 [-3.6, 6.5] & 1.9 [-5.6, 9.5] & 0.3 [-3.7, 7.1] & -0.1 & 0 & 98\\
+MLP-BCE & 2.2 [-0.3, 5.3] & 3.9 [-0.4, 8.3] & 3.0 [-3.7, 9.4] & 4.7 [1.3, 9.6] & 3.8 & 0 & 99\\
+MLP-RankNet & 5.0 [0.0, 9.0] & 6.3 [1.2, 11.8] & 7.8 [-0.2, 15.6] & 7.2 [1.6, 12.9] & 7.7 & 0 & 99\\
+Rule H1 & 0.4 [-1.0, 1.5] & 1.3 [-2.6, 5.7] & 2.0 [-5.5, 9.2] & 2.0 [-0.6, 6.7] & 0.2 & 0 & 100\\
+Rule H2 & 1.3 [-0.1, 7.6] & 4.7 [-1.2, 10.2] & 5.8 [-2.7, 14.7] & 3.4 [0.0, 10.2] & 2.9 & 0 & 100\\
+Random (expected) & -1.1 [-3.1, 0.5] & -2.4 [-5.7, 0.5] & -1.0 [-7.5, 6.2] & -- & -- & -- & 100\\
+Oracle & 51.4 [42.4, 67.0] & 63.8 [51.4, 83.0] & 100.7 [71.9, 134.3] & 61.4 [47.1, 78.3] & -- & 0 & 100\\
+\midrule
+\multicolumn{8}{l}{\textit{WF}}\\
+LR & 0.0 [0.0, 1.5] & 2.1 [-1.5, 6.7] & 12.1 [1.6, 26.2] & 0.7 [-0.1, 2.0] & 0.9 & 0 & 88\\
+RF & 1.1 [0.0, 2.7] & 6.0 [-2.8, 11.9] & -31.8 [-105.6, 13.1] & 2.1 [0.6, 4.0] & 5.7 & 2 & 92\\
+GBDT & 2.5 [0.8, 5.4] & 8.9 [2.7, 16.6] & 39.1 [1.4, 90.8] & 4.0 [1.6, 5.8] & 8.0 & 0 & 95\\
+MLP-BCE & 0.8 [0.0, 2.2] & 2.7 [-1.9, 8.2] & -16.5 [-92.4, 33.9] & 1.2 [0.2, 2.7] & 4.4 & 1 & 90\\
+MLP-RankNet & 1.3 [0.0, 2.5] & 2.1 [-3.5, 6.9] & -5.0 [-19.5, 6.9] & 1.8 [0.0, 4.5] & 6.0 & 0 & 91\\
+Rule H1 & 0.2 [-0.2, 1.7] & 3.4 [-1.2, 8.7] & 5.0 [-5.5, 16.0] & 1.6 [0.0, 4.3] & 1.6 & 0 & 96\\
+Rule H2 & 1.2 [0.1, 4.5] & 10.8 [4.8, 18.3] & 4.0 [-71.0, 75.2] & 1.7 [0.0, 5.5] & 4.7 & 1 & 96\\
+Random (expected) & -1.0 [-1.6, 0.3] & -0.9 [-4.7, 3.5] & 4.8 [-19.8, 27.9] & -- & -- & -- & 96\\
+Oracle & 49.6 [31.2, 75.4] & 93.4 [62.8, 131.4] & 159.6 [109.9, 223.4] & 59.4 [32.2, 85.4] & -- & 0 & 94\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig4_downstream.pdf}
+\caption{Per-scene realized gain $U$ on a symmetric-log axis (linear within $\pm10$\,mm). Each box summarizes $n=100$ scenes: quartiles, whiskers at the 5th and 95th percentiles, points beyond them, diamonds the mean. Grey boxes are references and untrained rules.}
+\label{fig:downstream}
+\end{figure}
+
+\subsection{Inner AUC did not track inner mean gain}
+\label{sec:res-offline}
+Across the 100 configurations evaluated in the inner folds of each predictor (configuration $\times$ outer fold, averaged over four inner folds), the Spearman correlation between inner AUC and inner mean $U$ was 0.16 for \SF{} and $-0.07$ for \WF{} (\cref{fig:auc-u}). Within each of the 25 learner--fold cells per predictor, the configuration with the highest inner AUC also had the highest inner mean gain in 7 cells for both predictors, close to the 6.7 expected if one configuration were picked at random in each cell. Inner mean $U$ is computed on about 20 scenes and, as shown above, can be moved by tens of millimetres by a single scene, so this analysis cannot separate a poor proxy from a noisy target. We conclude only that inner AUC did not track inner mean gain, and that mean gain on so few scenes is not a usable selection criterion either.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig5_auc_vs_u.pdf}
+\caption{Inner-validation AUC against inner-validation mean realized gain for all configurations evaluated during model selection (one point per configuration and outer fold, averaged over four inner folds; 100 points per predictor). Points within an outer fold share training scenes and are not independent; the correlation is descriptive.}
+\label{fig:auc-u}
+\end{figure}
+
+\subsection{Predicted-motion features add a little for one predictor}
+\label{sec:res-abl}
+Removing the 64 predicted-motion dimensions, or reducing the features to rank, history and context, lowered pooled AUC for \SF{} by 0.010 to 0.018 on average, with lower values in at least four of five folds in three of the four comparisons (\cref{tab:ablation}). For \WF{} the changes were within $\pm0.013$ and inconsistent across folds. The predicted-motion block therefore adds a small amount of discrimination for \SF{} and none measurable for \WF, given the other features and the hyperparameters selected for the full set. Downstream gains did not follow AUC: mean $U$ changed by up to 50\,mm between feature sets (\WF{} GBDT, $+39.1$ to $-10.7$\,mm) while AUC changed by 0.01, and two reduced \SF{} variants had higher median gains than the full set with overlapping intervals.
+
+\begin{table}[t]
+\centering
+\caption{Feature ablation with hyperparameters fixed to those selected for the full feature set. $\Delta$AUC: mean paired per-fold difference from the full set (number of folds in which the reduced set was lower). Median and trimmed mean of $U$ in mm with 95\% scene-bootstrap intervals; Mean: mean $U$.}
+\label{tab:ablation}
+\small
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{lllccccc}
+\toprule
+ & Learner & Features & AUC & $\Delta$AUC & Median $U$ & Trimmed & Mean \\
+\midrule
+SF & GBDT & Full (184) & 0.563$\pm$0.057 & -- & 0.0 [-1.6, 2.4] & 1.2 [-3.6, 6.5] & 1.9\\
+SF & GBDT & No future (120) & 0.546$\pm$0.054 & -0.017 (4/5) & 1.2 [-0.7, 4.3] & 3.1 [-2.0, 8.3] & 16.9\\
+SF & GBDT & History only (88) & 0.553$\pm$0.055 & -0.010 (5/5) & 4.8 [0.7, 10.1] & 8.5 [2.7, 14.2] & 14.0\\
+SF & MLP-RankNet & Full (184) & 0.527$\pm$0.048 & -- & 5.0 [0.0, 9.0] & 6.3 [1.2, 11.8] & 7.8\\
+SF & MLP-RankNet & No future (120) & 0.509$\pm$0.048 & -0.018 (5/5) & 2.0 [-0.4, 8.0] & 5.3 [0.0, 12.0] & 14.9\\
+SF & MLP-RankNet & History only (88) & 0.513$\pm$0.046 & -0.013 (3/5) & 1.5 [-0.2, 8.0] & 4.3 [-0.9, 10.4] & 7.3\\
+\midrule
+WF & GBDT & Full (184) & 0.553$\pm$0.043 & -- & 2.5 [0.8, 5.4] & 8.9 [2.7, 16.6] & 39.1\\
+WF & GBDT & No future (120) & 0.564$\pm$0.042 & +0.011 (3/5) & 1.5 [0.5, 3.4] & 1.4 [-8.5, 7.8] & -10.7\\
+WF & GBDT & History only (88) & 0.566$\pm$0.041 & +0.013 (1/5) & 0.4 [0.0, 2.7] & 0.9 [-4.9, 6.2] & -8.2\\
+WF & MLP-RankNet & Full (184) & 0.565$\pm$0.042 & -- & 1.3 [0.0, 2.5] & 2.1 [-3.5, 6.9] & -5.0\\
+WF & MLP-RankNet & No future (120) & 0.565$\pm$0.045 & -0.000 (3/5) & 1.1 [0.1, 2.9] & 3.4 [-1.4, 7.8] & 9.9\\
+WF & MLP-RankNet & History only (88) & 0.563$\pm$0.048 & -0.002 (4/5) & 1.5 [0.2, 3.8] & 4.0 [0.0, 8.8] & 0.6\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+With 80 training scenes per fold, learned selectors on these features realized a few millimetres of gain over a random swap, about as much as two simple distance rules, against an oracle median of about 50\,mm. Three findings qualify how this result should be read.
+
+First, the oracle overstates what is attainable. In most scenes the worst swap hurt more than the best swap helped, so the predictors respond strongly to changes of the context set in both directions. Part of the oracle gain is the maximum of these responses rather than information about which agents matter, and the attainable fraction is unknown. The gap between the learners and the oracle is therefore an upper bound on the missed opportunity, not an estimate of it. Both predictors were trained on about 1{,}200 samples and have high baseline errors (mean Top-1 ADE of 0.46\,m and 0.86\,m), and better-trained predictors may respond to context changes more selectively.
+
+Second, the evidence does not show that the features lack information. Within-scene AUC was above chance for most learners and was still rising when the training set grew from 20 to 80 scenes. The binding limit in this study may be the number of training scenes rather than the features, and a larger set of scenes is the most direct next test. Simple rules matching the learners also suggests that, at this sample size, the learners extract little beyond distance and approach information that the rules use directly.
+
+Third, the additive structure points to a better formulation. Because a swap's gain is almost the sum of a removal term and an insertion term, the $K(N-K)$ action labels of a scene reduce to about $N$ agent-level values. Predicting the value of removing or inserting each agent directly would use fewer, less correlated targets, connect the problem to agent-level analyses of helpful and harmful context agents~\cite{jost2026superagents}, and make the leakage risk explicit: any split that lets an agent's other actions into training reveals its value.
+
+The split-unit result transfers beyond this problem as a caution rather than a new principle~\cite{roberts2017cv,kapoor2023leakage}. Here, an action-level split raised AUC from about 0.57 to 0.96 in every setting we tried, which would have turned a weak result into an apparently excellent one. Datasets in which one decision context contributes many candidate rows with shared components are at risk of the same inflation.
+
+\subsection{Limitations}
+\label{sec:limits}
+(i) The panel has 100 scenes from 19 vehicle identifiers and 10 dates. Splits were grouped by scene, not by vehicle or date, so scenes from the same vehicle or day can appear in both training and test sets; this would favour the learners and does not weaken the negative result. Resampling vehicles or dates changed the mean-gain intervals little, but with 19 and 10 clusters these sensitivity intervals are themselves imprecise. (ii) Val100 was used repeatedly in earlier development of the feature pipeline, the decision threshold and the tie rule, so the results are exploratory and are not a confirmation on untouched data. (iii) The panel contains only scenes with more than 18 candidate agents, so sparse traffic is not represented. We studied a single swap with $K$ fixed at each predictor's native value, an ego target and a 3\,s horizon; other actions, targets and horizons may behave differently. (iv) The 0.5 probability threshold led to near-constant execution; a tuned abstention rule would need its own validation data. (v) Both predictors' features share a motion model whose decoder comes from \SF, so they are not independent feature pipelines. (vi) The learners were trained on the sign of $D_a$; objectives that weight large gains more heavily were not tested. (vii) We did not evaluate a no-context or constant-velocity reference for the predictors, nor whether \WF{}'s large losses come from changes of the top-scored mode. (viii) All results rest on one partition into five outer folds.
+
+%=====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+We framed the choice of a single agent swap under a fixed input budget as a supervised learning problem and evaluated five learners and two simple rules for two frozen trajectory predictors with scene-grouped nested cross-validation. Swap gains were nearly additive in the removed and the inserted agent, which made an action-level split overstate AUC by about 0.4. The oracle gain was large but largely symmetric with the worst available loss, so it is an optimistic bound. Learned selectors trained on 80 scenes per fold gained a few millimetres over a random swap, similar to distance rules, while their within-scene discrimination was weak but still rising with training-set size. Testing agent-level targets on a larger, untouched set of scenes, with predictors trained at larger scale, is the natural next step.
+
+\paragraph{Data and code.} The submitted materials contain the derived data used in all experiments (per-action 184-dimensional features, swap gains $D_a$, baseline and oracle errors, fold assignments) and the code that reproduces every table and figure from them. Raw nuPlan logs are not redistributed; they are available from \url{https://www.nuplan.org} under the nuPlan terms of use, which permit non-commercial use only, and the derived data are provided on the same non-commercial basis for academic evaluation of this project.
+
+\bibliographystyle{unsrtnat}
+\bibliography{refs}
+
+\end{document}

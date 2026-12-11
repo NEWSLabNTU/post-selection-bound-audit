@@ -1,0 +1,189 @@
+set -eu
+python3 -B - <<'CL417_IO_READ'
+from datetime import datetime
+import json, os, statistics, subprocess, time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+tz = ZoneInfo('Asia/Taipei')
+gpu_uuid = 'GPU-3eb3c46a-7a0c-61c4-0e7a-ff83d439a581'
+boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+arms = [
+    dict(arm='M_X', key='mx', native='3e908c693ae948b6b310fc196bff63c7', job=4065305, job_birth=656731683, entry=4065366, entry_birth=656731709),
+    dict(arm='M_Y', key='my', native='00312e3fde604977ae0dbd7329139721', job=68590, job_birth=656767042, entry=68645, entry_birth=656767074),
+]
+def stamp(t=None):
+    return (datetime.now(tz) if t is None else datetime.fromtimestamp(t, tz)).isoformat(timespec='seconds')
+def emit(kind, value):
+    print(kind, json.dumps(value, sort_keys=True), flush=True)
+def contents(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return None
+def proc(pid):
+    root = Path('/proc') / str(pid)
+    s = contents(root / 'stat')
+    if s is None:
+        return None
+    f = s.rsplit(')', 1)[1].split()
+    s = contents(root / 'io')
+    io = dict(x.split(':', 1) for x in s.splitlines()) if s else {}
+    return {'pid': pid, 'state': f[0], 'ppid': int(f[1]), 'start': int(f[19]), 'cpu_ticks': int(f[11])+int(f[12]),
+            'blkio_ticks': int(f[39]), 'read_bytes': int(io['read_bytes']) if 'read_bytes' in io else None,
+            'rchar': int(io['rchar']) if 'rchar' in io else None, 'wchan': contents(root / 'wchan')}
+def matched(arm):
+    p, j = proc(arm['entry']), proc(arm['job'])
+    return bool(boot == 'f109deb2-a488-4e80-afaa-480cf6c65d59' and p and j and p['start'] == arm['entry_birth']
+                and j['start'] == arm['job_birth'] and p['ppid'] == j['pid'] and p['state'] not in ('Z','X','T','t'))
+def tail(path, n, cap=524288):
+    try:
+        with path.open('rb') as f:
+            length = os.fstat(f.fileno()).st_size
+            off = max(0, length-cap)
+            f.seek(off)
+            lines = f.read(length-off).split(b'\n')
+        return [json.loads(line) for line in (lines[1:-1] if off else lines[:-1])[-n:] if line.strip()]
+    except FileNotFoundError:
+        return []
+def last_step(arm):
+    step = tail(arm['run']/'step_log_rank0.jsonl', 1)
+    return {k:step[-1][k] for k in ('epoch','global_step','batch_idx')} if step else None
+def targets(arm):
+    if not matched(arm):
+        return {}
+    output = {}
+    parent = arm['entry']
+    tasks = [(parent,'entry')]
+    queue = [(parent,'entry')]
+    seen = {parent}
+    while queue:
+        pid, _ = queue.pop()
+        child_text = contents(Path('/proc')/str(pid)/'task'/str(pid)/'children') or ''
+        for child in map(int, child_text.split()):
+            if child not in seen:
+                seen.add(child)
+                tasks.append((child,'worker'))
+                queue.append((child,'worker'))
+    for pid, role in tasks:
+        status = proc(pid)
+        if status:
+            output[pid] = dict(status, role=role)
+    return output
+
+storage = set()
+for a in arms:
+    a['name'] = f"cl417-{a['key']}-s20261008-v3"
+    a['base'] = Path('/home/thsxw/cl417_exposure')/f"{a['key']}_s20261008"
+    a['root'] = a['base']/'runtime'/a['name']
+    a['run'] = a['root']/'runs'/a['native']
+    cfg = a['base']/'code'/'configs'/(a['name']+'.json')
+    vals = json.loads(cfg.read_bytes())['fields']
+    found = {}
+    for root in vals['train_roots']['value']:
+        file = (Path(root['h5_dir'])/'0.h5').resolve(strict=True)
+        dev = file.stat().st_dev
+        key = (os.major(dev), os.minor(dev))
+        if key not in found:
+            found[key] = {'count': 0, 'sample': str(file)}
+        found[key]['count'] += 1
+    for key in found:
+        storage.add(key)
+        m = subprocess.run(['findmnt','-n','-o','SOURCE,TARGET,FSTYPE,MAJ:MIN','--target',found[key]['sample']], capture_output=True, text=True, timeout=5)
+        found[key]['mount'] = m.stdout.strip()
+    emit('training_storage', {'arm': a['arm'], 'load_workers': vals['load_num_workers']['value'],
+                              'devices': {f'{k[0]}:{k[1]}': v for k,v in found.items()}})
+
+devices = set(storage)
+todo = list(storage)
+while todo:
+    major, minor = todo.pop()
+    slaves = Path('/sys/dev/block') / f'{major}:{minor}' / 'slaves'
+    if slaves.is_dir():
+        for slave in slaves.iterdir():
+            id_text = contents(slave/'dev')
+            if id_text:
+                child = tuple(map(int,id_text.split(':')))
+                if child not in devices:
+                    devices.add(child)
+                    todo.append(child)
+def snapshot():
+    disk = {}
+    for line in Path('/proc/diskstats').read_text().splitlines():
+        cols = line.split()
+        key = (int(cols[0]),int(cols[1]))
+        if key in devices and len(cols)>=14:
+            disk[key] = (cols[2],list(map(int,cols[3:])))
+    cpus = list(map(int,Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
+    pressure = {}
+    for line in (contents('/proc/pressure/io') or '').splitlines():
+        c = line.split()
+        pressure[c[0]] = int(c[-1].split('=')[1])
+    return dict(stamp=stamp(), monotonic=time.monotonic(), cpus=cpus, pressure=pressure, disks=disk,
+                arms={a['arm']:targets(a) for a in arms}, steps={a['arm']:last_step(a) for a in arms})
+
+before=snapshot()
+emit('diagnostic_start', {'host':os.uname().nodename,'boot':boot,'taipei':before['stamp'],
+                          'task_delayacct':contents('/proc/sys/kernel/task_delayacct'),'steps':before['steps']})
+try:
+    dmon=subprocess.run(['nvidia-smi','dmon','-i','1','-s','u','-d','1','-c','12'],capture_output=True,text=True,timeout=18)
+    print('gpu_dmon_rc',dmon.returncode,dmon.stdout,dmon.stderr,flush=True)
+except (OSError, subprocess.TimeoutExpired) as exc:
+    emit('gpu_dmon_error',str(exc))
+after=snapshot()
+emit('diagnostic_end', {'taipei':after['stamp'],'seconds':after['monotonic']-before['monotonic'],'steps':after['steps']})
+try:
+    for arg in ('--query-gpu=index,uuid,pci.bus_id,memory.used,memory.free,utilization.gpu',
+                '--query-compute-apps=gpu_uuid,pid,used_memory'):
+        q=subprocess.run(['nvidia-smi','--id=1',arg,'--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=6)
+        print('gpu_end',q.returncode,q.stdout,q.stderr,flush=True)
+except (OSError, subprocess.TimeoutExpired) as exc:
+    emit('gpu_end_error',str(exc))
+sec=after['monotonic']-before['monotonic']
+cpu=[y-x for x,y in zip(before['cpus'],after['cpus'])]
+emit('host_delta', {'iowait_pct':100*cpu[4]/sum(cpu) if sum(cpu) else None,
+                    'io_pressure_pct':{k:100*(v-before['pressure'][k])/1e6/sec for k,v in after['pressure'].items() if k in before['pressure']}})
+for key,(name,e) in after['disks'].items():
+    if key not in before['disks']: continue
+    d=[y-x for x,y in zip(before['disks'][key][1],e)]
+    emit('disk_delta', {'dev':name,'major_minor':key,'busy_pct':d[9]/sec/10,'avg_queue':d[10]/sec/1000,
+                       'read_iops':d[0]/sec,'read_mib_s':d[2]*512/sec/2**20,'read_await_ms':d[3]/d[0] if d[0] else None,
+                       'write_mib_s':d[6]*512/sec/2**20,'inflight_after':e[8]})
+hz=os.sysconf('SC_CLK_TCK')
+for a in arms:
+    group=a['arm']
+    stats={}
+    for pid,end in after['arms'][group].items():
+        start=before['arms'][group].get(pid)
+        out={'role':end['role'],'states':[start['state'] if start else None,end['state']],
+             'wchan':[start['wchan'] if start else None,end['wchan']]}
+        if start and start['start']==end['start']:
+            for key in ('read_bytes','rchar','cpu_ticks','blkio_ticks'):
+                x,y=start[key],end[key]
+                if x is not None and y is not None:
+                    out[key]=y-x
+        stats[pid]=out
+    emit('process_delta',{'arm':group,'clock_ticks_per_second':hz,'pids':stats})
+    result={'arm':group,'run_id':a['native'],'taipei':after['stamp'],'same_live_processes':matched(a),'step':after['steps'][group]}
+    lineage=a['root']/'RUN_LINEAGE.jsonl'
+    result['latest_checkpoint']=None
+    for row in reversed(tail(lineage,512)):
+        if row.get('root_id')==a['name'] and row.get('run_id')==a['native'] and row.get('kind')=='checkpoint_complete':
+            result['latest_checkpoint']={k:row[k] for k in ('epoch','global_step','checkpoint_path','checkpoint_sha256','publication')}
+            path=Path(row['checkpoint_path'])
+            result['latest_checkpoint']['file_present_at_bound_path']=path.parent==a['root']/'checkpoints' and path.is_file()
+            break
+    t=tail(a['run']/'timing_rank0.jsonl',256)
+    if t:
+        before_batch=[x['before_batch_s'] for x in t]
+        inside=[x['batch_s'] for x in t]
+        b,i=sum(before_batch),sum(inside)
+        result['recent_timing']={'steps':len(t),'first':[t[0]['epoch'],t[0]['batch_idx']],'last':[t[-1]['epoch'],t[-1]['batch_idx']],
+           'before_batch_mean_s':statistics.mean(before_batch),'inside_batch_mean_s':statistics.mean(inside),
+           'before_batch_median_s':statistics.median(before_batch),'inside_batch_median_s':statistics.median(inside),
+           'before_batch_share':b/(b+i) if b+i>0 else None,
+           'steps_per_elapsed_s':(len(t)-1)/(t[-1]['end_s']-t[0]['end_s']) if len(t)>1 else None}
+    terminal=a['base']/'code'/'job'/'terminal.json'
+    result['terminal']=json.loads(terminal.read_bytes()).get('state') if terminal.is_file() else None
+    emit('training_status',result)
+CL417_IO_READ

@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# CL123 W8 on 139: bench
+set -u
+export LC_ALL=C
+SBX=/mnt/wd/thsxw/cl123_sbx
+PY=/mnt/wd/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python
+echo "=== gpu (checked first)"; nvidia-smi --query-gpu=index,pci.bus_id,uuid,memory.used,utilization.gpu --format=csv 2>&1; nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv 2>&1
+echo "=== host"; hostname; date -Is; uptime
+echo "=== df"; df -B1 /mnt/wd
+AVAIL=$(df -B1 --output=avail /mnt/wd | tail -1 | tr -d ' ')
+echo "avail=$AVAIL"
+if [ "$AVAIL" -lt 150000000000 ]; then echo "STOP: /mnt/wd available below 150,000,000,000 B, no new content"; echo "=== end"; exit 3; fi
+B=$SBX/bench_01
+if [ -e "$B" ]; then echo "STOP: $B exists"; echo "=== end"; exit 3; fi
+if [ ! -f /mnt/wd/thsxw/cl123_sbx/diag/order_01/s4_order/sample_manifest.jsonl ] || [ ! -f /mnt/wd/thsxw/cl123_sbx/runtime/s1/cl123-s1-139-s20261006-o20261006/runs/566cd9dde31f45b59d438d554daa9813/sample_manifest.jsonl ]; then echo "STOP: a manifest is missing"; echo "=== end"; exit 3; fi
+SZ=$(stat -c %s /mnt/wd/thsxw/unitraj_av2_v1/data/h5_trainorder/train-s02-batch-0001-autobot-full/0.h5 2>/dev/null || echo missing); echo "h5_size=$SZ"
+if [ "$SZ" != "10747758300" ]; then echo "STOP: 0.h5 size is not 10747758300"; echo "=== end"; exit 3; fi
+echo "cl118_status=$(cat /mnt/wd/thsxw/cl118_transfer/STATUS 2>&1)"
+mkdir "$B" || { echo "STOP: mkdir"; echo "=== end"; exit 3; }
+base64 -d > "$B/bench_139.py" <<'B64_EOF'
+aW1wb3J0IGpzb24sIG11bHRpcHJvY2Vzc2luZyBhcyBtcCwgb3MsIHN1YnByb2Nlc3MsIHN5cywg
+dGltZQojIENMMTIzIEIxIChjb3BpZWQgZnJvbSBDTDExOSBiZW5jaC5weSwgZWQwMzViNDYuLi4s
+IGFuZCBjaGFuZ2VkIGZvciAxMzkpOiByb290IDAwMDEncyAwLmg1IG9uIC9tbnQvd2QgKEhERCks
+IGNvbGQgY2FjaGUgYmVmb3JlIGV2ZXJ5IG1vZGUuCiMgYXJndjogSCBOIFNFRUQyX01BTklGRVNU
+IFNFRUQxX01BTklGRVNULiAgTW9kZXM6IHNlcV8xcHJvYywgc2VxXzRwcm9jIChmaWxlIG9yZGVy
+KSwgcmFuZF8xcHJvYywgcmFuZF80cHJvYyAoc2VlZC0yIG9yZGVyKSwgcmF3X3NlcV8yR2lCLgpI
+ID0gc3lzLmFyZ3ZbMV0KTiA9IGludChzeXMuYXJndlsyXSkKU0VFRDJfTUFOSUZFU1QsIFNFRUQx
+X01BTklGRVNUID0gc3lzLmFyZ3ZbM10sIHN5cy5hcmd2WzRdCkJBVENIID0gMTI4CldPUktFUlMg
+PSA0Cm91dCA9IHsiaDUiOiBILCAibl9wZXJfbW9kZSI6IE4sICJtb2RlcyI6IHt9fQpkZWYgZW1p
+dCgpOgogICAgcHJpbnQoIlJFU1VMVF9KU09OICIgKyBqc29uLmR1bXBzKG91dCwgc29ydF9rZXlz
+PVRydWUpLCBmbHVzaD1UcnVlKQp0cnk6CiAgICBpbXBvcnQgaDVweQogICAgaW1wb3J0IG51bXB5
+IGFzIG5wCiAgICBvdXRbInB5dGhvbiJdID0gc3lzLnZlcnNpb24uc3BsaXQoKVswXQogICAgb3V0
+WyJoNXB5Il0gPSBoNXB5Ll9fdmVyc2lvbl9fCiAgICBvdXRbIm51bXB5Il0gPSBucC5fX3ZlcnNp
+b25fXwogICAgb3V0WyJoZGY1Il0gPSBoNXB5LnZlcnNpb24uaGRmNV92ZXJzaW9uCmV4Y2VwdCBF
+eGNlcHRpb24gYXMgZToKICAgIG91dFsiaW1wb3J0X2Vycm9yIl0gPSByZXByKGUpCiAgICBlbWl0
+KCkKICAgIHN5cy5leGl0KDApCgpkZWYgZXZpY3QoKToKICAgIGZkID0gb3Mub3BlbihILCBvcy5P
+X1JET05MWSkKICAgIHRyeToKICAgICAgICBvcy5wb3NpeF9mYWR2aXNlKGZkLCAwLCAwLCBvcy5Q
+T1NJWF9GQURWX0RPTlRORUVEKQogICAgZmluYWxseToKICAgICAgICBvcy5jbG9zZShmZCkKCmRl
+ZiBmaW5jb3JlX3BhZ2VzKCk6CiAgICBwID0gc3VicHJvY2Vzcy5ydW4oWyJmaW5jb3JlIiwgIi0t
+Ynl0ZXMiLCAiLS1ub2hlYWRpbmdzIiwgIi0tb3V0cHV0IiwgIlBBR0VTIiwgSF0sIHN0ZGluPXN1
+YnByb2Nlc3MuREVWTlVMTCwgY2FwdHVyZV9vdXRwdXQ9VHJ1ZSwgdGV4dD1UcnVlKQogICAgdHJ5
+OgogICAgICAgIHJldHVybiBpbnQocC5zdGRvdXQuc3BsaXQoKVswXSkKICAgIGV4Y2VwdCAoSW5k
+ZXhFcnJvciwgVmFsdWVFcnJvcik6CiAgICAgICAgcmV0dXJuICJ1bmtub3duOiByYz0lcyBvdXQ9
+JXIgZXJyPSVyIiAlIChwLnJldHVybmNvZGUsIHAuc3Rkb3V0WzoyMDBdLCBwLnN0ZGVycls6MjAw
+XSkKCmRlZiBjb2xkKCk6CiAgICAiIiJldmljdCwgdGhlbiBmaW5jb3JlOyBvbmNlIG1vcmUgaWYg
+YW55IHBhZ2UgaXMgbGVmdC4gUmV0dXJucyB0aGUgcGFnZXMgZmluY29yZSBzYXcgbGFzdC4iIiIK
+ICAgIGV2aWN0KCkKICAgIHBhZ2VzID0gZmluY29yZV9wYWdlcygpCiAgICBpZiBwYWdlcyAhPSAw
+OgogICAgICAgIGV2aWN0KCkKICAgICAgICBwYWdlcyA9IGZpbmNvcmVfcGFnZXMoKQogICAgcmV0
+dXJuIHBhZ2VzCgpkZWYgcGh5c2ljYWxfb3JkZXIoKToKICAgIHQwID0gdGltZS50aW1lKCkKICAg
+IG5hbWVzLCBub25lX2NvdW50ID0gW10sIDAKICAgIG9mZnNldHMgPSB7fQogICAgd2l0aCBoNXB5
+LkZpbGUoSCwgInIiKSBhcyBmOgogICAgICAgIGtleXMgPSBsaXN0KGYua2V5cygpKQogICAgICAg
+IHJvd3MgPSBbXQogICAgICAgIGZvciBuIGluIGtleXM6CiAgICAgICAgICAgIGcgPSBmW25dCiAg
+ICAgICAgICAgIGJlc3QgPSBOb25lCiAgICAgICAgICAgIGlmIGlzaW5zdGFuY2UoZywgaDVweS5H
+cm91cCk6CiAgICAgICAgICAgICAgICBmb3IgayBpbiBnLmtleXMoKToKICAgICAgICAgICAgICAg
+ICAgICBkID0gZ1trXQogICAgICAgICAgICAgICAgICAgIGlmIGlzaW5zdGFuY2UoZCwgaDVweS5E
+YXRhc2V0KToKICAgICAgICAgICAgICAgICAgICAgICAgb2ZmID0gZC5pZC5nZXRfb2Zmc2V0KCkK
+ICAgICAgICAgICAgICAgICAgICAgICAgaWYgb2ZmIGlzIG5vdCBOb25lIGFuZCAoYmVzdCBpcyBO
+b25lIG9yIG9mZiA8IGJlc3QpOgogICAgICAgICAgICAgICAgICAgICAgICAgICAgYmVzdCA9IG9m
+ZgogICAgICAgICAgICBpZiBiZXN0IGlzIE5vbmU6CiAgICAgICAgICAgICAgICBub25lX2NvdW50
+ICs9IDEKICAgICAgICAgICAgcm93cy5hcHBlbmQoKGJlc3QgaWYgYmVzdCBpcyBub3QgTm9uZSBl
+bHNlIC0xLCBuKSkKICAgICAgICAgICAgb2Zmc2V0c1tuXSA9IGJlc3QKICAgIHJvd3Muc29ydCgp
+CiAgICBuYW1lcyA9IFtuIGZvciBfLCBuIGluIHJvd3NdCiAgICByZXR1cm4gbmFtZXMsIGxlbihr
+ZXlzKSwgbm9uZV9jb3VudCwgdGltZS50aW1lKCkgLSB0MCwgb2Zmc2V0cwoKZGVmIHJlYWRfc2Ft
+cGxlcyhuYW1lcyk6CiAgICBuYnl0ZXMgPSAwCiAgICB3aXRoIGg1cHkuRmlsZShILCAiciIpIGFz
+IGY6CiAgICAgICAgZm9yIG4gaW4gbmFtZXM6CiAgICAgICAgICAgIGcgPSBmW25dCiAgICAgICAg
+ICAgIGZvciBrIGluIGcua2V5cygpOgogICAgICAgICAgICAgICAgdiA9IGdba11bKCldCiAgICAg
+ICAgICAgICAgICBuYnl0ZXMgKz0gaW50KGdldGF0dHIodiwgIm5ieXRlcyIsIDApKQogICAgcmV0
+dXJuIG5ieXRlcwoKZGVmIHRpbWVkKGZuLCAqYSk6CiAgICB0ID0gdGltZS50aW1lKCk7IHIgPSBm
+bigqYSk7IHJldHVybiByLCB0aW1lLnRpbWUoKSAtIHQKCmRlZiB3b3JrZXJfbGlzdHMobmFtZXMp
+OgogICAgYmF0Y2hlcyA9IFtuYW1lc1tpOmkgKyBCQVRDSF0gZm9yIGkgaW4gcmFuZ2UoMCwgbGVu
+KG5hbWVzKSwgQkFUQ0gpXQogICAgbGlzdHMgPSBbW10gZm9yIF8gaW4gcmFuZ2UoV09SS0VSUyld
+CiAgICBmb3IgaSwgYiBpbiBlbnVtZXJhdGUoYmF0Y2hlcyk6CiAgICAgICAgbGlzdHNbaSAlIFdP
+UktFUlNdLmV4dGVuZChiKQogICAgcmV0dXJuIGxpc3RzCgpkZWYgcmF3X3NlcShvZmZzZXQsIGxl
+bmd0aCwgY2h1bms9OCA8PCAyMCk6CiAgICBmZCA9IG9zLm9wZW4oSCwgb3MuT19SRE9OTFkpCiAg
+ICBnb3QgPSAwCiAgICB0cnk6CiAgICAgICAgb3MubHNlZWsoZmQsIG9mZnNldCwgb3MuU0VFS19T
+RVQpCiAgICAgICAgd2hpbGUgZ290IDwgbGVuZ3RoOgogICAgICAgICAgICBiID0gb3MucmVhZChm
+ZCwgbWluKGNodW5rLCBsZW5ndGggLSBnb3QpKQogICAgICAgICAgICBpZiBub3QgYjoKICAgICAg
+ICAgICAgICAgIGJyZWFrCiAgICAgICAgICAgIGdvdCArPSBsZW4oYikKICAgIGZpbmFsbHk6CiAg
+ICAgICAgb3MuY2xvc2UoZmQpCiAgICByZXR1cm4gZ290CgpkZWYgbWFuaWZlc3Rfa2V5cyhwYXRo
+KToKICAgIHdpdGggb3BlbihwYXRoLCAicmIiKSBhcyBmaDoKICAgICAgICByZXR1cm4gW2pzb24u
+bG9hZHMoeClbInJlY29yZF9rZXkiXSBmb3IgeCBpbiBmaCBpZiB4LnN0cmlwKCldCgpkZWYgb25l
+KGxhYmVsLCBuYW1lcywgcHJvY3MpOgogICAgcGFnZXMgPSBjb2xkKCkKICAgIGlmIHByb2NzID09
+IDE6CiAgICAgICAgYiwgZHQgPSB0aW1lZChyZWFkX3NhbXBsZXMsIG5hbWVzKQogICAgZWxzZToK
+ICAgICAgICBjdHggPSBtcC5nZXRfY29udGV4dCgiZm9yayIpCiAgICAgICAgdCA9IHRpbWUudGlt
+ZSgpCiAgICAgICAgd2l0aCBjdHguUG9vbChwcm9jcykgYXMgcDoKICAgICAgICAgICAgcmVzID0g
+cC5tYXAocmVhZF9zYW1wbGVzLCB3b3JrZXJfbGlzdHMobmFtZXMpKQogICAgICAgIGR0ID0gdGlt
+ZS50aW1lKCkgLSB0CiAgICAgICAgYiA9IHN1bShyZXMpCiAgICBvdXRbIm1vZGVzIl1bbGFiZWxd
+ID0geyJzYW1wbGVzIjogbGVuKG5hbWVzKSwgInByb2NzIjogcHJvY3MsICJzZWNvbmRzIjogcm91
+bmQoZHQsIDMpLCAic2FtcGxlc19wZXJfcyI6IHJvdW5kKGxlbihuYW1lcykgLyBkdCwgMSksCiAg
+ICAgICAgICAgICAgICAgICAgICAgICAgICJNQl9wZXJfcyI6IHJvdW5kKGIgLyBkdCAvIDFlNiwg
+MSksICJieXRlcyI6IGIsICJmaW5jb3JlX3BhZ2VzX2JlZm9yZSI6IHBhZ2VzfQoKdHJ5OgogICAg
+bmFtZXMsIHRvdGFsLCBub25lX2NvdW50LCB0X21ldGEsIG9mZnNldHMgPSBwaHlzaWNhbF9vcmRl
+cigpCiAgICBvdXQudXBkYXRlKHsiZ3JvdXBzIjogdG90YWwsICJncm91cHNfd2l0aG91dF9vZmZz
+ZXQiOiBub25lX2NvdW50LCAibWV0YWRhdGFfcGFzc19zIjogcm91bmQodF9tZXRhLCAzKX0pCiAg
+ICBpZiBsZW4obmFtZXMpIDwgTjoKICAgICAgICBvdXRbImVycm9yIl0gPSAibm90IGVub3VnaCBn
+cm91cHMiOyBlbWl0KCk7IHN5cy5leGl0KDApCiAgICBzZWVkMSA9IG1hbmlmZXN0X2tleXMoU0VF
+RDFfTUFOSUZFU1QpCiAgICBvdXRbImZpbGVfb3JkZXJfZXF1YWxzX3NlZWQxX21hbmlmZXN0X29y
+ZGVyIl0gPSBuYW1lcyA9PSBzZWVkMQogICAgb3V0WyJmaWxlX29yZGVyX3Bvc2l0aW9uc19lcXVh
+bF90b19zZWVkMSJdID0gc3VtKDEgZm9yIGEsIGIgaW4gemlwKG5hbWVzLCBzZWVkMSkgaWYgYSA9
+PSBiKQogICAgdHJ5OgogICAgICAgIHNlZWQyID0gbWFuaWZlc3Rfa2V5cyhTRUVEMl9NQU5JRkVT
+VCkKICAgICAgICBvdXRbInNlZWQyX29yZGVyX3NvdXJjZSJdID0gIlM0IG1hbmlmZXN0IChvcmRl
+ciBkaWFnbm9zdGljKTogJXMiICUgU0VFRDJfTUFOSUZFU1QKICAgIGV4Y2VwdCAoT1NFcnJvciwg
+VmFsdWVFcnJvciwgS2V5RXJyb3IpIGFzIGU6CiAgICAgICAgcGVybSA9IG5wLnJhbmRvbS5SYW5k
+b21TdGF0ZSgyMDI2MTAwNykucGVybXV0YXRpb24obGVuKG5hbWVzKSkKICAgICAgICBzZWVkMiA9
+IFtzb3J0ZWQobmFtZXMpW2ldIGZvciBpIGluIHBlcm1dCiAgICAgICAgb3V0WyJzZWVkMl9vcmRl
+cl9zb3VyY2UiXSA9ICJmYWxsYmFjayBudW1weS5yYW5kb20uUmFuZG9tU3RhdGUoMjAyNjEwMDcp
+LnBlcm11dGF0aW9uIG92ZXIgdGhlIHNvcnRlZCBncm91cCBuYW1lcyAobm90IHRoZSBmaWxlX2xp
+c3QucGtsIG9yZGVyKTogJXIiICUgKGUsKQogICAgaWYgc29ydGVkKHNlZWQyKSAhPSBzb3J0ZWQo
+bmFtZXMpOgogICAgICAgIG91dFsiZXJyb3IiXSA9ICJ0aGUgc2VlZC0yIG9yZGVyIGRvZXMgbm90
+IGhvbGQgdGhlIGdyb3VwcyBvZiB0aGUgZmlsZSI7IGVtaXQoKTsgc3lzLmV4aXQoMCkKICAgIHBv
+cyA9IHtuOiBpIGZvciBpLCBuIGluIGVudW1lcmF0ZShuYW1lcyl9CiAgICByYW5kID0gc2VlZDJb
+Ok5dCiAgICBwID0gW3Bvc1tuXSBmb3IgbiBpbiByYW5kXQogICAganVtcHMgPSBzb3J0ZWQoYWJz
+KGIgLSBhKSBmb3IgYSwgYiBpbiB6aXAocCwgcFsxOl0pKQogICAgb3V0WyJzZWVkMl9maXJzdF9u
+X3Bvc2l0aW9ucyJdID0geyJtaW4iOiBtaW4ocCksICJtYXgiOiBtYXgocCksICJkaXN0aW5jdCI6
+IGxlbihzZXQocCkpLCAibWVkaWFuX2p1bXBfZ3JvdXBzIjoganVtcHNbbGVuKGp1bXBzKSAvLyAy
+XSwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAiYWRqYWNlbnRfc3RlcHMi
+OiBzdW0oMSBmb3IgaiBpbiBqdW1wcyBpZiBqID09IDEpLCAiZmlyc3QxMCI6IHBbOjEwXSwKICAg
+ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAiZmlyc3QxMF9vZmZzZXRzIjogW29m
+ZnNldHNbbl0gZm9yIG4gaW4gcmFuZFs6MTBdXX0KICAgIHNlcSA9IG5hbWVzWzpOXQogICAgb25l
+KCJzZXFfMXByb2MiLCBzZXEsIDEpCiAgICBvbmUoInJhbmRfMXByb2MiLCByYW5kLCAxKQogICAg
+b25lKCJzZXFfNHByb2MiLCBzZXEsIFdPUktFUlMpCiAgICBvbmUoInJhbmRfNHByb2MiLCByYW5k
+LCBXT1JLRVJTKQogICAgcGFnZXMgPSBjb2xkKCkKICAgIEwgPSAyIDw8IDMwCiAgICBnLCBkdCA9
+IHRpbWVkKHJhd19zZXEsIDQgPDwgMzAsIEwpCiAgICBvdXRbIm1vZGVzIl1bInJhd19zZXFfMkdp
+QiJdID0geyJieXRlcyI6IGcsICJzZWNvbmRzIjogcm91bmQoZHQsIDMpLCAiTUJfcGVyX3MiOiBy
+b3VuZChnIC8gZHQgLyAxZTYsIDEpLCAiZmluY29yZV9wYWdlc19iZWZvcmUiOiBwYWdlc30KICAg
+IG91dFsiZmluY29yZV9wYWdlc19hdF9lbmQiXSA9IGNvbGQoKQpleGNlcHQgRXhjZXB0aW9uIGFz
+IGU6CiAgICBvdXRbImVycm9yIl0gPSByZXByKGUpCmVtaXQoKQo=
+B64_EOF
+sha256sum "$B/bench_139.py"
+echo "=== before"
+echo "--- pressure/io"; cat /proc/pressure/io; echo "--- loadavg"; cat /proc/loadavg
+echo "--- diskstats sda sdb"; grep -E ' sd[ab] ' /proc/diskstats
+echo "--- other users' processes (ps only, top 15 by cpu)"; ps -eo user,pid,pcpu,pmem,etime,stat,comm --sort=-pcpu | awk -v me="$(id -un)" 'NR==1 || $1 != me' | head -16
+echo "--- D-state processes (any user)"; ps -eo user,pid,stat,comm | awk '$3 ~ /^D/' | head -20
+echo "=== fincore before"; fincore /mnt/wd/thsxw/unitraj_av2_v1/data/h5_trainorder/train-s02-batch-0001-autobot-full/0.h5 2>&1
+echo "=== run (N=4096 per mode)"
+timeout 3000 "$PY" -I "$B/bench_139.py" /mnt/wd/thsxw/unitraj_av2_v1/data/h5_trainorder/train-s02-batch-0001-autobot-full/0.h5 4096 /mnt/wd/thsxw/cl123_sbx/diag/order_01/s4_order/sample_manifest.jsonl /mnt/wd/thsxw/cl123_sbx/runtime/s1/cl123-s1-139-s20261006-o20261006/runs/566cd9dde31f45b59d438d554daa9813/sample_manifest.jsonl < /dev/null > "$B/bench.out" 2> "$B/bench.err"; echo "bench_rc=$?"
+cat "$B/bench.out"; echo "--- stderr (first 40 lines)"; head -40 "$B/bench.err"
+echo "=== fincore after"; fincore /mnt/wd/thsxw/unitraj_av2_v1/data/h5_trainorder/train-s02-batch-0001-autobot-full/0.h5 2>&1
+echo "=== after"
+echo "--- pressure/io"; cat /proc/pressure/io; echo "--- loadavg"; cat /proc/loadavg
+echo "--- diskstats sda sdb"; grep -E ' sd[ab] ' /proc/diskstats
+echo "--- other users' processes (ps only, top 15 by cpu)"; ps -eo user,pid,pcpu,pmem,etime,stat,comm --sort=-pcpu | awk -v me="$(id -un)" 'NR==1 || $1 != me' | head -16
+echo "--- D-state processes (any user)"; ps -eo user,pid,stat,comm | awk '$3 ~ /^D/' | head -20
+du -sb "$B"
+echo "=== end"

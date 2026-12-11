@@ -1,0 +1,583 @@
+READ-ONLY EXISTING SOURCE EXCERPTS
+Full SHA applies to each original entire file, not only the excerpts.
+No source modifications or imports were performed.
+
+SOURCE c_lifecycle
+PATH D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\task_C_batch6_external_approval_v0_2\code\recording_lifecycle.py
+SHA256 89e52422ac87ab6b243940c85adf0a2cb7414679c083cf60be7e1684b96c2012
+BYTES 8470
+LINES 14-44
+14: from readonly_maps import validate as validate_maps
+15: 
+16: 
+17: def worker_command():
+18:     return [sys.executable, "-B", str(Path(__file__).with_name("recording_worker.py"))]
+19: 
+20: 
+21: def run_recording(*, client, publish, runtime, item, config_path, config, code_sha256,
+22:                   dbroot, map_root, context, current, sync_font_discovery=None, readonly_maps=None):
+23:     env = dict(os.environ)
+24:     env.update(converter.THREAD_ENV)
+25:     # Never inherit a remote/cache choice into the new SDK process.
+26:     validate_maps(readonly_maps, map_root)
+27:     env.update(NUPLAN_DATA_STORE="local", NUPLAN_CACHE_FROM_S3="false")
+28:     # Before Python startup too; the child creates these under its authorized cap.
+29:     for key, name in (("TMPDIR", "tmp"), ("TMP", "tmp"), ("TEMP", "tmp"),
+30:                       ("XDG_CACHE_HOME", "cache"), ("MPLCONFIGDIR", "mpl"), ("NUMBA_CACHE_DIR", "numba")):
+31:         env[key] = str(Path(runtime["output_root"]) / name)
+32:     spawn = time.time_ns()
+33:     process = subprocess.Popen(worker_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+34:         stderr=subprocess.PIPE, env=env, start_new_session=True)
+35:     current["phase"] = "CHILD_RUNNING"
+36:     current["child_pid"] = process.pid
+37:     try:
+38:         who = proc_identity(process.pid)  # child is waiting for stdin; actual kernel identity.
+39:         if (who["session_id"] != process.pid or who["process_group_id"] != process.pid
+40:             or who["parent_pid"] != os.getpid()):
+41:             raise RuntimeError("child was not created in this parent's separate session/group")
+42:         current["worker_identity"] = who
+43:         request = {"endpoint": config.endpoint, "config": str(config_path),
+44:             "config_sha256": converter.sha256_file(config_path), "code_sha256": code_sha256,
+LINES 60-128
+60:     lines = [line[len(MARKER):] for line in stdout.decode("utf-8", "replace").splitlines() if line.startswith(MARKER)]
+61:     current["worker_stdout_sha256"] = hashlib.sha256(stdout).hexdigest()
+62:     current["worker_stderr_sha256"] = hashlib.sha256(stderr).hexdigest()
+63:     current["worker_stderr_tail"] = stderr[-8192:].decode("utf-8", "replace")
+64:     if len(lines) != 1:
+65:         raise RuntimeError("worker result missing/duplicated; preserve both reservations")
+66:     result = json.loads(lines[0]); current["worker_result"] = result
+67:     if process.returncode != 0 or result.get("status") != "PREPARED_RUNTIME_HELD" or result.get("worker") != who:
+68:         raise RuntimeError("worker failed; no close/commit/retry")
+69:     expected_policy="controlled-sync-font-child-v1" if sync_font_discovery else "no-python-child-or-detach-v1"
+70:     if result.get("process_boundary", {}).get("policy") != expected_policy:
+71:         raise RuntimeError("worker process boundary evidence missing")
+72:     if sync_font_discovery:
+73:         boundary=result["process_boundary"]
+74:         if boundary.get("policy_binding")!=sync_font_discovery or any(
+75:             r.get("status")!="SYNCHRONOUS_WAIT_RETURNED" or r.get("returncode")!=0 for r in boundary["child_calls"]):
+76:             raise RuntimeError("font helper wait proof incomplete; preserve both tokens")
+77:     map_receipt = result.get("readonly_maps", {})
+78:     if (map_receipt.get("status") != "READONLY_MAP_BINDING_VERIFIED" or
+79:         map_receipt.get("policy_binding") != readonly_maps or map_receipt.get("store") != "local" or
+80:         map_receipt.get("source_write_permission_added") is not False or not map_receipt.get("ensure_calls")):
+81:         raise RuntimeError("readonly map evidence missing; no close/commit")
+82:     validate_maps(readonly_maps, map_root)  # post-exit identity check, before residual close/commit
+83:     roots = [publish["output_root"], runtime["output_root"]]
+84:     fence = no_writers(who, roots, wait_evidence)
+85:     prepared = result["prepared"]["publish_snapshot"]
+86:     if tree_snapshot(Path(publish["output_root"])) != prepared:
+87:         raise RuntimeError("publication changed between preparation and child exit")
+88:     state = client.status()
+89:     matches = {r["token"]: r for r in state["reservations"]}
+90:     for expected, state_name in ((publish, "ACTIVE"), (runtime, "HELD")):
+91:         row = matches.get(expected["token"], {})
+92:         if row.get("state") != state_name or any(row.get(k) != expected[k] for k in
+93:                 ("task_id", "output_root", "reserved_bytes")):
+94:             raise RuntimeError("pre-close exact token/task/root/state mismatch")
+95:     if matches[runtime["token"]]["actual_written_bytes"] != result["runtime_hold"]["measured_actual_bytes"]:
+96:         raise RuntimeError("runtime HELD amount differs from worker PREEXIT evidence")
+97:     current["phase"] = "CLOSING_RUNTIME_ONCE"
+98:     close_started = time.time_ns()
+99:     closed = client.close_held(token=runtime["token"], expected_task_id=runtime["task_id"],
+100:         expected_output_root=runtime["output_root"], worker_pid=who["pid"], worker_start_ticks=who["start_ticks"])
+101:     current["runtime_close"] = closed
+102:     if closed.get("state") != "CLOSED_RESIDUAL":
+103:         raise RuntimeError("runtime close did not return terminal residual receipt")
+104:     closed_at = time.time_ns()
+105:     second_fence = no_writers(who, roots, wait_evidence)
+106:     if tree_snapshot(Path(publish["output_root"])) != prepared:
+107:         raise RuntimeError("publication changed during runtime reconciliation")
+108:     current["phase"] = "COMMITTING_STABLE_PUBLICATION_ONCE"
+109:     session = LedgerBackedWriterSession(client, publish["token"], Path(publish["output_root"]),
+110:         config.allocation_quantum_bytes, config.per_artifact_allocation_margin_bytes)
+111:     committed = session.commit()
+112:     committed_at = time.time_ns()
+113:     current["publish_commit"] = committed
+114:     after = tree_snapshot(Path(publish["output_root"]))
+115:     if after != prepared:
+116:         raise RuntimeError("publication changed across commit; halt, keep committed charge")
+117:     states = {r["token"]: r["state"] for r in client.status()["reservations"]}
+118:     if states.get(publish["token"]) != "COMMITTED" or states.get(runtime["token"]) != "CLOSED_RESIDUAL":
+119:         raise RuntimeError("recording requires both terminal tokens before next")
+120:     return {"recording_id": item["recording_id"], "output_root": publish["output_root"],
+121:         "reservation": publish, "commit": {"status": "COMMITTED", "scenarios": result["prepared"]["scenarios"], **committed},
+122:         "extensions": [], "runtime_reservation": runtime, "runtime_hold": result["runtime_hold"],
+123:         "runtime_close": closed, "worker": who, "wait_evidence": wait_evidence,
+124:         "process_boundary": result["process_boundary"], "exit_fence": [fence, second_fence],
+125:         "readonly_maps": map_receipt,
+126:         "publish_commit_snapshot": after, "timing": {**result["timing"], "spawn_unix_ns": spawn,
+127:             "exit_observed_unix_ns": exited, "close_started_unix_ns": close_started,
+128:             "runtime_closed_unix_ns": closed_at, "publish_committed_unix_ns": committed_at,
+
+SOURCE c_worker
+PATH D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\task_C_batch6_external_approval_v0_2\code\recording_worker.py
+SHA256 6ad9acfce1bb3f92abc4c016675c18dee5da646db36d2a3ec2c35ffcd66eae4a
+BYTES 5848
+LINES 14-30
+14: import production_entry as converter
+15: from ledger_client import LedgerClient
+16: from runtime_contract import RuntimeGuard, proc_identity, install_no_detach_boundary
+17: from readonly_maps import ReadonlyMapsAdapter, validate as validate_maps
+18: 
+19: MARKER = "TASK_C_WORKER_RESULT="
+20: 
+21: 
+22: def load_sdk():
+23:     # Same imports as the accepted adapter, including the converter's deferred
+24:     # import. Ready means these imports/configuration completed, not DB loaded.
+25:     from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario import NuPlanScenario
+26:     from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import ScenarioExtractionInfo
+27:     from nuplan.common.actor_state.vehicle_parameters import get_pacifica_parameters
+28:     from metadrive.scenario import ScenarioDescription
+29:     import anchor_backward_velocity_adapter
+30:     from scenarionet.converter.nuplan.utils import convert_nuplan_scenario
+LINES 55-99
+55:         if len(match) != 1 or any(match[0][k] != given[k] for k in
+56:                 ("token", "task_id", "output_root", "reserved_bytes")) or match[0]["state"] != "ACTIVE":
+57:             raise RuntimeError("worker reservation binding/state mismatch")
+58:     guard = RuntimeGuard(client, runtime, runtime["output_root"], publish["output_root"])
+59:     started = time.time_ns()
+60:     guard.authorize_remaining()  # entire explicit cap granted before first temp creation/import.
+61:     sys.addaudithook(guard.audit)
+62:     try:
+63:         process_boundary = install_no_detach_boundary(request.get("sync_font_discovery"),guard)
+64:         converter.configure_process(guard.task_root)
+65:         import tempfile
+66:         tempfile.tempdir = None  # fresh process, before SDK import; no historical mutation.
+67:         validate_maps(request["readonly_maps"], request["map_root"], explicit=True)
+68:         load_sdk()
+69:         maps_adapter = install_readonly_maps(request["readonly_maps"], request["map_root"])
+70:         guard.authorize_remaining()
+71:         ready = time.time_ns()
+72:         args = argparse.Namespace(list=[Path(request["list"]["path"])], list_sha256=[request["list"]["sha256"]],
+73:             config=config_path, output=Path(publish["output_root"]), runtime_root=guard.task_root,
+74:             dbroot=Path(request["dbroot"]), map_root=Path(request["map_root"]),
+75:             reservation_token=publish["token"], dispatch_context=request["dispatch_context"],
+76:             runtime_guard=guard, prepare_only=True)
+77:         result = converter.convert_scenarios(args, raw, client=client)
+78:         maps_receipt = maps_adapter.finish()
+79:         converted = time.time_ns()
+80:         hold = guard.hold_actual()  # may fail on a prior decrease; NEVER substitute high-water.
+81:         return {"status": "PREPARED_RUNTIME_HELD", "worker": mine, "prepared": result, "runtime_hold": hold,
+82:             "process_boundary": process_boundary,
+83:             "readonly_maps": maps_receipt,
+84:             "timing": {"worker_started_unix_ns": started, "converter_ready_unix_ns": ready,
+85:                 "ready_definition": "runtime configured; nuplan/metadrive/scenarionet converter imports returned; before DB conversion",
+86:                 "convert_complete_unix_ns": converted, "imports_seconds": (ready-started)/1e9,
+87:                 "convert_seconds": (converted-ready)/1e9}}
+88:     except BaseException as exc:
+89:         failure = {"status": "FAILED_PRESERVE_NO_RETRY", "error": f"{type(exc).__name__}: {exc}",
+90:             "worker": mine, "publish_hold": getattr(exc, "ledger_hold", None),
+91:             "publish_hold_error": getattr(exc, "ledger_hold_error", None),
+92:             "process_boundary": locals().get("process_boundary"),
+93:             "readonly_maps": getattr(locals().get("maps_adapter"), "receipt", None)}
+94:         if not guard.held:
+95:             try:
+96:                 failure["runtime_hold"] = guard.hold_actual()
+97:             except BaseException as hold_error:
+98:                 failure["runtime_hold_error"] = str(hold_error)
+99:         exc.worker_failure = failure
+
+SOURCE c_runtime
+PATH D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\task_C_batch6_external_approval_v0_2\code\runtime_contract.py
+SHA256 389092d59536e8c5490dd9440520f65d697afba04f865012ec4eca3dacdac122
+BYTES 13161
+LINES 109-180
+109:                     raise RuntimeError("inconsistent writer ancestry identity")
+110:                 found[p["pid"]] = {**p, "reason": "traceable_controlled_descendant"}
+111:                 changed = True
+112:             elif p["parent_pid"] == worker["pid"] and parent is None:
+113:                 # Parent disappeared mid scan: cannot prove this candidate safe.
+114:                 found[p["pid"]] = {**p, "reason": "unresolved_worker_parent_identity"}
+115:     return list(found.values()), older_unrelated
+116: 
+117: 
+118: def no_writers(worker, roots, wait_evidence):
+119:     """Primary proof: exact parent's wait + controlled session identity closure.
+120: 
+121:     Not an all-UID open-file proof. v1.2 still does its independent best-effort
+122:     path-reference scan. No PID/name whitelist or PermissionError bypass.
+123:     """
+124:     require_linux()
+125:     required = {"pid", "start_ticks", "session_id", "process_group_id", "parent_pid"}
+126:     if set(worker) != required or any(type(worker[k]) is not int for k in required):
+127:         raise RuntimeError("complete integer worker identity required")
+128:     if (worker["parent_pid"] != os.getpid() or worker["pid"] <= 0 or worker["start_ticks"] < 0
+129:         or worker["session_id"] != worker["pid"] or worker["process_group_id"] != worker["pid"]):
+130:         raise RuntimeError("worker is not this parent's independent session/group")
+131:     if (wait_evidence.get("worker") != worker or wait_evidence.get("mechanism") != "Popen.communicate_wait_returned"
+132:         or type(wait_evidence.get("returncode")) is not int or wait_evidence["returncode"] != 0
+133:         or type(wait_evidence.get("wait_return_unix_ns")) is not int):
+134:         raise RuntimeError("actual successful parent wait evidence required")
+135:     observed = _same_uid_identities()
+136:     found, older = _domain_members(worker, observed)
+137:     if found:
+138:         raise RuntimeError("controlled writer domain not exited: " + json.dumps(found, sort_keys=True))
+139:     return {"status": "PASS", "proof_scope": "CONTROLLED_WRITER_DOMAIN_ONLY", "worker": worker,
+140:         "wait_evidence": wait_evidence, "identity_records_checked": len(observed),
+141:         "older_unrelated_identities_excluded": older, "unrelated_cwd_fd_reads": 0,
+142:         "observed_unix_ns": time.time_ns(), "absolute_external_writer_proof": False,
+143:         "native_detached_process_proof": False}
+144: 
+145: 
+146: def install_no_detach_boundary(sync_font_policy=None, runtime_guard=None):
+147:     """Install before SDK imports; no subreaper, system setting or privilege use.
+148: 
+149:     Audit events alone are NOT claimed to cover setsid/setpgid. Replace Python
+150:     os/posix detach and raw child-launch entrypoints; native direct syscalls are
+151:     outside this engineering contract and must not be an SDK execution path.
+152:     """
+153:     if sys.platform != "linux":
+154:         raise RuntimeError("Linux worker process boundary required")
+155:     import posix
+156:     import _posixsubprocess
+157:     runner=None
+158:     if sync_font_policy is not None:
+159:         from sync_font_discovery import SyncFontDiscovery
+160:         if runtime_guard is None:raise RuntimeError("font helper must share reserved runtime guard")
+161:         runner=SyncFontDiscovery(sync_font_policy,runtime_guard)
+162:     def denied(*args, **kwargs):
+163:         raise RuntimeError("controlled recording worker forbids child creation or session/group escape")
+164:     blocked = []
+165:     names = ("setsid", "setpgid", "setpgrp", "fork", "forkpty", "posix_spawn", "posix_spawnp")
+166:     for module in (os, posix):
+167:         for name in names:
+168:             if hasattr(module, name):
+169:                 setattr(module, name, denied)
+170:                 blocked.append(module.__name__ + "." + name)
+171:     _posixsubprocess.fork_exec = denied
+172:     blocked.append("_posixsubprocess.fork_exec")
+173:     if runner is not None:
+174:         result=runner.install()
+175:         result["blocked_entrypoints"]=blocked
+176:         return result
+177:     return {"policy": "no-python-child-or-detach-v1", "blocked_entrypoints": blocked,
+178:             "installed_before_sdk_import": True, "native_direct_syscalls_covered": False}
+179: 
+180: 
+LINES 187-224
+187:         self.check_count = 0
+188:         self._checking = False
+189: 
+190:     def authorize_remaining(self):
+191:         if self.held:
+192:             raise RuntimeError("runtime already HELD; no further creation/write authorization")
+193:         actual = tree_allocated_bytes(self.task_root)
+194:         if actual >= self.cap:
+195:             raise RuntimeError("runtime exhausted explicit cap; no extension")
+196:         result = self.client.authorize_write(token=self.reservation["token"],
+197:             actual_written_bytes=actual, next_write_bytes=self.cap-actual)
+198:         self.check_count += 1
+199:         return result
+200: 
+201:     def hold_actual(self):
+202:         actual, observed = tree_allocated_bytes(self.task_root), time.time_ns()
+203:         result = self.client.hold(token=self.reservation["token"], actual_written_bytes=actual,
+204:             reason="v1.10 runtime writes complete; PREEXIT actual; wait+fence+postexit close required")
+205:         self.held = True
+206:         return {"receipt": result, "measured_actual_bytes": actual, "measured_unix_ns": observed,
+207:                 "hold_return_unix_ns": time.time_ns(), "write_checks": self.check_count}
+208: 
+209:     def audit(self, event, args):
+210:         if self._checking:
+211:             return
+212:         if event in ("subprocess.Popen", "os.fork", "os.forkpty", "os.posix_spawn", "os.exec", "os.system"):
+213:             runner=getattr(self,"sync_font_discovery",None)
+214:             if runner is not None and runner.permit_audit(event,args):
+215:                 return
+216:             raise RuntimeError("recording worker may not launch/exec another process")
+217:         paths, deletion = [], False
+218:         if event == "open":
+219:             path, mode, flags = args
+220:             if isinstance(path, int):
+221:                 return  # already-open standard pipes; paths are checked at opening.
+222:             if not ((isinstance(mode, str) and any(c in mode for c in "wax+")) or
+223:                     (isinstance(flags, int) and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC))):
+224:                 return
+
+SOURCE c_dispatch
+PATH D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\task_C_batch6_external_approval_v0_2\code\recording_dispatcher.py
+SHA256 34b7d3e7ec368b6f07daf7d36446921d4f66b0a1245137fb7952c8517c3ebf83
+BYTES 22147
+LINES 265-295
+265:             for position, (item, path, initial, ceiling, runtime_size) in enumerate(prepared):
+266:                 self._quiescent(client)
+267:                 root = output / "recordings" / f"{position:06d}"
+268:                 runtime_root = output / "runtimes" / f"{position:06d}"
+269:                 current = {"task_id": item["task_id"], "output_root": str(root), "phase": "RESERVING"}
+270:                 reservation = client.reserve(task_id=item["task_id"], stage="scenes", component=item["component"],
+271:                                              output_root=str(root), bytes_requested=initial.reservation_bytes)
+272:                 reservation = {**reservation, "output_root": str(root)}
+273:                 current.update(reservation=reservation, phase="RESERVING_RUNTIME")
+274:                 runtime = client.reserve(task_id=item["runtime"]["task_id"], stage="scenes",
+275:                     component=item["runtime"]["component"], output_root=str(runtime_root),
+276:                     bytes_requested=runtime_size.reservation_bytes)
+277:                 runtime = {**runtime, "output_root": str(runtime_root)}
+278:                 current["runtime_reservation"] = runtime
+279:                 # Three batch grouping directories only, explicitly charged to
+280:                 # existing fixed overhead. Per-rec roots are measured in tokens.
+281:                 if config.budgets["scenes"].fixed_overhead_bytes < 65536:
+282:                     raise DispatchRejected("fixed-overhead allowance for grouping directories missing")
+283:                 if position == 0:
+284:                     output.mkdir(exist_ok=False)
+285:                     (output / "recordings").mkdir()
+286:                     (output / "runtimes").mkdir()
+287:                 result = run_recording(client=client, publish=reservation, runtime=runtime, item=item,
+288:                     config_path=config_path, config=config, code_sha256=spec["code_sha256"],
+289:                     dbroot=dbroot, map_root=map_root, context={"batch_id": batch_id,
+290:                     "recording_id": item["recording_id"], "plan_sha256": plan_sha256,
+291:                     "dispatch_spec_sha256": dispatch_spec_sha256}, current=current,sync_font_discovery=font_policy,
+292:                     readonly_maps=map_policy)
+293:                 completed.append(result)
+294:                 current = None
+295:             self._quiescent(client)
+
+SOURCE e_writer
+PATH D:\Codex\2026-10-23\task-5\task_D_batch6_index_gate_native_v0_6\package\E\run_dynamic_autobot_sample.py
+SHA256 74afc0e0ab19a556c31a64ed2f104ad7385ad2f24884650aa6542d7e48779e9c
+BYTES 34930
+LINES 496-541
+496:     client = LedgerClient(raw['endpoint'])
+497:     session = LedgerBackedWriterSession(client, token, output, 4096, 65536)
+498:     receipt = {'schema': 'task-e-dynamic-autobot-result-v1', 'batch_id': batch['batch_id'],
+499:                'model': 'autobot', 'plan_sha256': plan_sha, 'limits': limits,
+500:                'cohort_binding': cohort_evidence,
+501:                'external_authorization': approval_evidence,
+502:                'batch_artifact_root': str(no_link_realpath(batch['batch_artifact_root'])),
+503:                'sample_sha256': batch['sample']['sha256'], 'a_sha256': batch['a_targets']['sha256'],
+504:                'writer_sha256': file_sha256(Path(__file__)), 'checker_returncode': None,
+505:                'checker': None, 'workers': 1, 'threads': 1, 'gpu': False, 'pid': os.getpid()}
+506:     quota = Quota(output, limits)
+507:     try:
+508:         receipt['write_authorization'] = session.before_chunk(limits['logical_limit_bytes'])
+509:         output.mkdir()
+510:         work = output / '.work'
+511:         for directory in (work, work / 'tmp', work / 'mpl', work / 'cache'):
+512:             directory.mkdir()
+513:         os.environ.update(ENV)
+514:         os.environ.update({'TMPDIR': str(work / 'tmp'), 'TMP': str(work / 'tmp'), 'TEMP': str(work / 'tmp'),
+515:                            'MPLCONFIGDIR': str(work / 'mpl'), 'XDG_CACHE_HOME': str(work / 'cache')})
+516:         quota.write_new(output / 'writer_identity.json', json.dumps({
+517:             'pid': os.getpid(), 'proc_stat_field_22': int(Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19]),
+518:             'script_path': str(Path(__file__).resolve()), 'script_sha256': receipt['writer_sha256'],
+519:         }, sort_keys=True).encode())
+520:         # Native progress/warnings are retained in the same accounted root.
+521:         log = io.StringIO()
+522:         try:
+523:             with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+524:                 result = native_write(unitraj_root, output, work, scenario_root, mapping, names, batch['batch_id'], quota)
+525:         finally:
+526:             quota.write_new(output / 'native.log', log.getvalue().encode())
+527:         if len(result) != expected['target_count']:
+528:             raise ValueError('native writer record count differs from frozen A')
+529:         quota.write_new(output / 'file_list.pkl', pickle.dumps(result, protocol=pickle.HIGHEST_PROTOCOL))
+530:         check_batch = dict(batch)
+531:         check_batch['target_artifact'] = {**binding(output / '0.h5'), 'format': 'native_h5'}
+532:         check_plan = {'mode': ('READ_ONLY_PRODUCTION' if plan['mode'] == 'PRODUCTION'
+533:                                else 'REAL_SNAPSHOT_ISOLATION'), 'batches': [check_batch]}
+534:         check_plan_path = output / 'checker_plan.json'
+535:         quota.write_new(check_plan_path, json.dumps(check_plan, sort_keys=True).encode())
+536:         checker = Path(__file__).parent / 'corrected_target_gate.py'
+537:         run = subprocess.run([sys.executable, '-B', str(checker), '--plan', str(check_plan_path),
+538:                               '--plan-sha256', file_sha256(check_plan_path), '--batch-id', batch['batch_id']],
+539:                              stdin=subprocess.DEVNULL, capture_output=True, text=True,
+540:                              env=dict(os.environ), timeout=int(plan['checker_timeout_seconds']), check=False)
+541:         receipt['checker_returncode'] = run.returncode
+LINES 557-581
+557:             raise ValueError('checker execution evidence mismatch')
+558:         validate_gate(checked, expected)
+559:         receipt['h5'] = binding(output / '0.h5')
+560:         receipt['status'] = 'CHECKER_PASS_PENDING_COMMIT'
+561:         quota.write_new(output / 'gate_report.json', json.dumps(receipt, sort_keys=True).encode())
+562:         quota.check()
+563:         receipt['commit'] = session.commit()
+564:         receipt['actual_bytes'] = {
+565:             'h5_logical_bytes': (output / '0.h5').stat().st_size,
+566:             'output_logical_bytes': sum(p.stat().st_size for p in output.rglob('*') if p.is_file()),
+567:             'output_allocated_bytes': tree_allocated_bytes(output),
+568:         }
+569:         receipt['status'], receipt['exit_code'] = 'PASS', 0
+570:         # Do not write into the committed root. D persists this stdout in its own accounted log.
+571:         return receipt, 0
+572:     except BaseException as exc:
+573:         receipt.update(status='FAIL', exit_code=1, error='{}: {}'.format(type(exc).__name__, exc))
+574:         try:
+575:             receipt['hold'] = session.hold(receipt['error'][:1000])
+576:             receipt['held_state'] = 'HELD_CONFIRMED'
+577:         except Exception as hold_exc:
+578:             receipt['held_state'] = 'HELD_UNCONFIRMED_STOP_AND_RECONCILE'
+579:             receipt['hold_error'] = str(hold_exc)
+580:         return receipt, 1
+581: 
+
+SOURCE e_session
+PATH D:\Codex\2026-10-23\task-5\task_D_batch6_index_gate_native_v0_6\package\E\native_h5_ledger_adapter.py
+SHA256 c70d0df0879d7b7d90347f4d670fb773a33d8f13e884fe31b1f772f0233a0031
+BYTES 3380
+LINES 35-85
+35: class LedgerBackedWriterSession:
+36:     """Guard to call before/after each native writer chunk.
+37: 
+38:     It does not modify UniTraj records or select targets.  If the next chunk no
+39:     longer fits, ``EXTENSION_REQUIRED`` is raised before that chunk is started;
+40:     the caller must separately request and receive an extension.
+41:     """
+42:     def __init__(self, client: LedgerClient, token: str, task_root: Path,
+43:                  allocation_quantum: int = 4096, per_artifact_margin: int = 65536):
+44:         self.client = client
+45:         self.token = token
+46:         self.task_root = task_root.resolve()
+47:         self.quantum = int(allocation_quantum)
+48:         self.margin = int(per_artifact_margin)
+49: 
+50:     def reservation_sizing(self, expected_next_logical_bytes: int) -> ReservationSizing:
+51:         """Size one logical writer upper bound without conflating byte domains."""
+52:         return reservation_for_logical_limit(
+53:             logical_limit_bytes=expected_next_logical_bytes,
+54:             allocation_quantum_bytes=self.quantum,
+55:             artifact_margin_bytes=self.margin,
+56:         )
+57: 
+58:     def before_chunk(self, expected_next_logical_bytes: int) -> dict:
+59:         sizing = self.reservation_sizing(expected_next_logical_bytes)
+60:         return self.client.authorize_write(
+61:             token=self.token,
+62:             actual_written_bytes=tree_allocated_bytes(self.task_root),
+63:             next_write_bytes=sizing.reservation_bytes,
+64:         )
+65: 
+66:     def checkpoint(self) -> dict:
+67:         return self.client.authorize_write(
+68:             token=self.token, actual_written_bytes=tree_allocated_bytes(self.task_root), next_write_bytes=0
+69:         )
+70: 
+71:     def request_extension(self, additional_bytes: int) -> dict:
+72:         return self.client.extend(token=self.token, additional_bytes=int(additional_bytes))
+73: 
+74:     def commit(self) -> dict:
+75:         actual = tree_allocated_bytes(self.task_root)
+76:         self.checkpoint()
+77:         return self.client.commit(
+78:             token=self.token, actual_allocated_bytes=actual,
+79:             artifact_path=str(self.task_root), sha256=sha256_manifest(self.task_root),
+80:         )
+81: 
+82:     def hold(self, reason: str) -> dict:
+83:         return self.client.hold(
+84:             token=self.token, actual_written_bytes=tree_allocated_bytes(self.task_root), reason=reason
+85:         )
+
+SOURCE d_accounting
+PATH D:\Codex\2026-10-23\task-5\task_D_batch6_recovery_glue_v0_5\code\rpc_accounting.py
+SHA256 aeeef91d12016cff0b5519eb2715ac980a70c9ddcd930d9e2cc05ad44b46c5c7
+BYTES 3826
+LINES 1-16
+1: """Existing v1.2 RPC only. Every immutable D evidence file has its own charge.
+2: 
+3: No long-lived control ACTIVE token is kept across C recording admission. Stream
+4: logs stay in bounded memory while the child runs; they are authorized and written
+5: after it exits. Container directories use the already-counted fixed overhead.
+6: """
+7: import hashlib
+8: import json
+9: import socket
+10: from pathlib import Path
+11: 
+12: 
+13: class RPC:
+14:     def __init__(self, endpoint, timeout=30):
+15:         self.endpoint, self.timeout = endpoint, timeout
+16: 
+LINES 36-71
+36:         path=Path(path).resolve()
+37:         if self.root not in path.parents or path.exists() or path.is_symlink():
+38:             raise RuntimeError('accounted evidence output is existing/outside namespace')
+39:         if len(data)>self.maximum:raise RuntimeError('bounded control evidence file limit exceeded')
+40:         # Parent dirs carry only directory metadata, covered once by fixed overhead.
+41:         path.parent.mkdir(parents=True,exist_ok=True)
+42:         rel=path.relative_to(self.root).as_posix()
+43:         task='d-control-'+self.plan_sha[:12]+'-'+hashlib.sha256(rel.encode()).hexdigest()[:20]
+44:         size=self.sizing.reservation_for_logical_limit(logical_limit_bytes=len(data))
+45:         r=self.rpc.call('reserve',task_id=task,stage='scenes',component='d_control_evidence_file',
+46:                         output_root=str(path),bytes_requested=size.reservation_bytes)
+47:         token=r['token'];commit_attempted=False
+48:         try:
+49:             self.rpc.call('authorize_write',token=token,actual_written_bytes=0,
+50:                           next_write_bytes=size.reservation_bytes)
+51:             with path.open('xb') as f:f.write(data)
+52:             st=path.stat();actual=st.st_blocks*512 if hasattr(st,'st_blocks') else st.st_size
+53:             if actual>size.reservation_bytes:raise RuntimeError('control allocated bytes exceed reservation')
+54:             commit_attempted=True
+55:             receipt=self.rpc.call('commit',token=token,actual_allocated_bytes=actual,
+56:                                   artifact_path=str(path),sha256=hashlib.sha256(data).hexdigest())
+57:             self.receipts.append(receipt)
+58:             return receipt
+59:         except BaseException:
+60:             # Lost commit responses are uncertain, never retried or overwritten.
+61:             # A definite pre-commit failure may be marked HELD only after status.
+62:             if not commit_attempted:
+63:                 try:
+64:                     rows=[x for x in self.rpc.call('status')['reservations'] if x['token']==token]
+65:                     if len(rows)==1 and rows[0]['state']=='ACTIVE':
+66:                         st=path.stat() if path.exists() else None
+67:                         actual=(st.st_blocks*512 if hasattr(st,'st_blocks') else st.st_size) if st else 0
+68:                         self.rpc.call('hold',token=token,actual_written_bytes=actual,reason='D evidence write failed; no retry')
+69:                 except Exception:pass
+70:             raise
+71: 
+
+SOURCE four_gates
+PATH D:\Codex\2026-10-23\task-5\task_D_batch6_index_gate_native_v0_6\package\shared_budget.py
+SHA256 69d650f2bc327bb638a092f662dfe29052483f15addf8ccb8d01ba40d3d973b4
+BYTES 2474
+LINES 1-48
+1: """One four-gate calculation, shared by deployment and pre-reservation."""
+2: FLOOR = 4_000_000_000_000
+3: 
+4: class BudgetRejected(RuntimeError):
+5:     pass
+6: 
+7: def integer(n, label):
+8:     if type(n) is not int or n < 0:
+9:         raise BudgetRejected('invalid nonnegative byte count: '+label)
+10:     return n
+11: 
+12: def evaluate(sums, cfg, free, future_by_stage, next_by_stage):
+13:     integer(free, 'free')
+14:     if cfg['reserve_free_bytes'] != FLOOR:
+15:         raise BudgetRejected('4 TB floor changed')
+16:     budgets = cfg['budgets']
+17:     if (set(future_by_stage) | set(next_by_stage)) - set(budgets):
+18:         raise BudgetRejected('unknown forecast stage')
+19:     for k,v in list(future_by_stage.items())+list(next_by_stage.items()): integer(v,k)
+20:     inflight = integer(sums['unwritten'], 'unwritten')
+21:     future, nxt = sum(future_by_stage.values()), sum(next_by_stage.values())
+22:     gates = {'realtime': free-inflight-nxt >= FLOOR,
+23:              'completion': free-inflight-future >= FLOOR}
+24:     stages = {}
+25:     for stage,b in budgets.items():
+26:         committed = sum(integer(a['actual_allocated_bytes'], 'artifact') for a in sums['artifacts'] if a['stage']==stage)
+27:         reserved = sum(integer(r['reserved_bytes'], 'reservation') for r in sums['reservations'] if r['stage']==stage and r['state'] in ('ACTIVE','HELD'))
+28:         fixed, cap = integer(b['fixed_overhead_bytes'],'fixed'),integer(b['cap_bytes'],'cap')
+29:         base = committed+reserved+fixed
+30:         stages[stage] = {'committed':committed,'reserved':reserved,'fixed':fixed,'cap':cap,
+31:           'future':future_by_stage.get(stage,0),'next':next_by_stage.get(stage,0),
+32:           'completion_pass':base+future_by_stage.get(stage,0)<=cap,
+33:           'next_pass':base+next_by_stage.get(stage,0)<=cap}
+34:     passed = all(gates.values()) and all(s['completion_pass'] and s['next_pass'] for s in stages.values())
+35:     return {'passed':passed,'free':free,'all_unique_unwritten':inflight,'future':future,'next':nxt,
+36:       'projected_realtime_free':free-inflight-nxt,'projected_completion_free':free-inflight-future,
+37:       'gates':gates,'stages':stages,'ledgers':sums.get('inventory',[])}
+38: 
+39: def require(result):
+40:     if result.get('passed') is not True:
+41:         raise BudgetRejected('four budget gates rejected: '+repr(result))
+42:     return result
+43: 
+44: def deploy_boundary(preflight, write_deployment, payload):
+45:     """The only write boundary: no callback runs until all four gates pass."""
+46:     result = require(preflight())
+47:     return write_deployment(payload, result)
+48: 
+
+

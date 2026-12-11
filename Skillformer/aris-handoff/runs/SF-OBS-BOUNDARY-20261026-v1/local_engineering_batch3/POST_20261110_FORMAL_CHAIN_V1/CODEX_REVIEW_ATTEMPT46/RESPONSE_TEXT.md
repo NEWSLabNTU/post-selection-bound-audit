@@ -1,0 +1,19 @@
+VERDICT: PASS
+REVIEWED_INPUT_SHA256: f51200779d4814ac4b7c98504f819823af577b898238eb4536a65b59a063a835
+## BLOCKING
+none
+
+## NON-BLOCKING
+1. The proposed identification is correct for the recorded probe and the cooperating-operator model. PACKAGE2G_PROBE_SSHD_DESIGN_V1.md:37-43 selects the unique exact probe head, resolves its parent by PID, requires the exact same-account sshd command, and retains the global uniqueness and parent-link checks for every chain member. execute_delegated_action_v16f.py:371-378 supplies those existing checks. An unrelated interactive shell is not selected merely because it belongs to the same account; a second identical probe head refuses. Retain the negative cases in design lines 69-75, including missing or duplicate heads and a duplicate inner link, when implementing the tests. These are checks of the proposed implementation, not additional design gates.
+
+2. The existing protections remain intact under the specified narrow derivation. execute_delegated_action_v16f.py:377-414 preserves authorized-target attribution, coexistence attribution, the existing could-be-ours refusal and GPU parsing/admission; lines 417-432 bind the exact completed probe command, output and CLEAR inspection. Design lines 46-49 explicitly preserve these paths. The proposed real-output comparisons, target-tree case and check_probe integration test are sufficient design obligations. Code review must verify that the accepted multi-session case still rejects mismatched probe or inspection evidence and insufficient free memory when a GPU threshold is supplied. This review did not run the proposed tests or authorize server tests.
+
+3. Reusing the existing plans is acceptable with the explicit disclosure and renewed action-specific approval in design lines 57-62. a4_action_common_v26f.py:132-156 retains the frozen predecessor in its chain manifest; its plan equality check remains unchanged. Separately, execute_delegated_action_v16f.py:334-347 and 675-685 require the reviewed binding to cover the actual executor file, request, plan, gate and runner, and bind that review to the approval. Thus the existing plan manifest alone must not be described as identifying v16g: the new method record and reviewed action binding identify it. Preserve v16f, and include v16g in every affected action's new binding as specified. This is not permission to reuse the ATTEMPT45 approval with a different executor.
+
+4. The change matches the recorded coexistence decision: AMENDMENT_REQUEST.md:1381-1387 allows unattributed same-account processes to be recorded without blocking while retaining own-process checks and per-action approval. Calling the two additional sessions definitively other-mainline sessions is stronger than their shell command lines alone establish; describe them as additional same-account interactive sessions unless separate attribution evidence is available. This wording does not affect admission because the governing decision permits unknown attribution.
+
+5. Preserve the sequencing condition in design lines 79-82. Before preparing a new r1 approval or invocation, re-check whether the ongoing v16f retry has already consumed r1 or created its entry/claim; do not repeat a successful readback. The unchanged executor already checks entry and claim state and uses an exclusive init claim. Retain all earlier refusal records and approval evidence when preparing the new action package. If r1 succeeds first, review the actual later action that will use v16g rather than treating this design review as its approval.
+
+6. Scope of this result: design only. I read the complete input and verified all four files against REQUEST_RECORD.json. The proposed derivation, compiled behavior, regression results, freeze and future per-action packages remain subject to their stated reviews and approvals. No SSH, server, recovery or training command was run.
+
+REVIEWER_MODEL: GPT-6

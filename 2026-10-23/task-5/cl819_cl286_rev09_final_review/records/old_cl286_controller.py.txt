@@ -1,0 +1,307 @@
+cl286_noise_controls_execution\amendment03\cl286_controller.py
+   1  """Desktop owner of the access log and local report for a separately dispatched truth run."""
+   2  import argparse
+   3  import contextlib
+   4  import ctypes
+   5  import hashlib
+   6  import json
+   7  import os
+   8  import re
+   9  import shlex
+  10  import subprocess
+  11  import sys
+  12  import time
+  13  import threading
+  14  import base64
+  15  from pathlib import Path
+  16  
+  17  from cl286_runtime import checked, digest, now, save_new, load, write_json
+  18  
+  19  
+  20  @contextlib.contextmanager
+  21  def exclusive_writer(path):
+  22      import msvcrt
+  23      from ctypes import wintypes
+  24      kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+  25      open_file = kernel.CreateFileW
+  26      open_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+  27                            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+  28      open_file.restype = wintypes.HANDLE
+  29      for retry in range(20):
+  30          handle = open_file(str(path), 0xC0000000, 1, None, 3, 0x80, None)
+  31          if handle != ctypes.c_void_p(-1).value:
+  32              break
+  33          error = ctypes.get_last_error()
+  34          if error != 32 or retry == 19:
+  35              raise ctypes.WinError(error)
+  36          time.sleep(0.1)
+  37      fd = msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_RDWR)
+  38      with os.fdopen(fd, 'r+b') as stream:
+  39          yield stream
+  40  
+  41  
+  42  def last_number(data):
+  43      hits = re.findall(r'^##\s*第\s*(\d+)\s*条', data.decode('utf-8-sig'), re.M)
+  44      if not hits:
+  45          raise ValueError('access log has no numbered entries')
+  46      return int(hits[-1])
+  47  
+  48  
+  49  def append_receipt(path, receipt):
+  50      with exclusive_writer(path) as stream:
+  51          previous = stream.read()
+  52          before = hashlib.sha256(previous).hexdigest()
+  53          number = last_number(previous) + 1
+  54          key = f"CL286-amendment03/{receipt['freeze_sha256']}/{receipt['role']}"
+  55          if key.encode() in previous:
+  56              raise ValueError(f'duplicate access receipt {key}')
+  57          entry = (f"\n## 第 {number} 条（CL286 修订 03，{receipt['role']}，{receipt['seed']}）\n\n"
+  58                   f"{key}\n\n上条 {number-1}，追加前 SHA-256 {before}。\n\n"
+  59                   + receipt_text(receipt) + '\n\nJSON 回执原文：\n'
+  60                   + json.dumps(receipt, ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8')
+  61          stream.write(entry)
+  62          stream.flush()
+  63          os.fsync(stream.fileno())
+  64          return {'role': receipt['role'], 'number': number, 'before_sha256': before,
+  65                  'after_sha256': hashlib.sha256(previous + entry).hexdigest(), 'local_time': now()}
+  66  
+  67  
+  68  def receipt_text(r):
+  69      role = r['role']
+  70      kind = 'N1+N1b 四幅度共读' if role.startswith('A') else ('N2 打分' if role.startswith('B') else 'N2 描述')
+  71      if not role.startswith('A'):
+  72          kind += f"（ε = {r.get('epsilon')} m，幅度序号 {r.get('epsilon_index')}）"
+  73      purpose = 'N1/N1b 打分' if role.startswith('A') else ('N2 相对自身 S0′ 打分' if role.startswith('B') else 'CL152 完整描述表')
+  74      j = lambda v: json.dumps(v, ensure_ascii=False, sort_keys=True)
+  75      authorities = '\n'.join(f"- {x['name']}：{x['path']}；SHA-256 {x['sha256']}；签署时间 {x.get('signed_at', '见所引文件')}" for x in r.get('authorities', []))
+  76      return '\n'.join([
+  77          f"范围：{kind}。用途：{purpose}；解锁用途 scoring。",
+  78          '依据：\n' + authorities,
+  79          f"- 修订 03 冻结：{r.get('freeze_path')}；SHA-256 {r.get('freeze_sha256')}；签署时间 {r.get('freeze_signed_at')}。",
+  80          f"读取路径：241，{r.get('driver_path')}；驱动 SHA-256 {r.get('driver_sha256')}。",
+  81          f"H5Truth({r.get('split')!r}, {r.get('h5_path')!r}, {r.get('cache')!r}, 'scoring', unlock)。",
+  82          f"unlock：{r.get('unlock')}；SHA-256 {r.get('unlock_sha256')}。check_split 返回：{j(r.get('truth_gate'))}。",
+  83          f"H5 期望 SHA-256：{r.get('expected_h5_sha256')}；实测：{r.get('observed_h5_sha256', '本角色不重复核验；以 A1 为准或尚未取得')}。",
+  84          f"本角色输入路径与 SHA：{j(r.get('inputs', {}))}；绑定文件 SHA-256 {r.get('source_sha256')}。",
+  85          '读取对象：ego 的 center_gt_trajs 与 center_gt_trajs_mask；坐标与逐帧误差向量仅在内存。',
+  86          f"计划打开 1 次、逐窗 get 一次，共 {r.get('planned_windows')} 窗；实际打开 {r.get('opens')} 次、尝试 get {r.get('gets')} 次、成功唯一窗口 {r.get('unique_windows')}、关闭 {r.get('closes')} 次。",
+  87          '产物：' + ('无文件，聚合量只进最终报告。' if role.startswith('A') else j(r.get('products', {}))),
+  88          f"产物处置：{r.get('product_disposition', '未生成或待核')}；清点错误：{r.get('product_inventory_error', '无')}。",
+  89          f"开始：{r.get('start')}；结束：{r.get('end')}；服务器时钟并注明时区：{r.get('clock')}。",
+  90          f"状态：{r.get('status')}；错误：{r.get('error', '无')}；读取状态：{r.get('read_state', '见实际计数')}。",
+  91          '其余数据集未访问。追加时汇总尚未查看。'])
+  92  
+  93  
+  94  def desktop_environment(cfg):
+  95      desk = cfg['desktop']
+  96      py, ssh = (Path(desk[k]) for k in ('python', 'ssh'))
+  97      if not py.is_absolute() or not ssh.is_absolute() or not ssh.is_file():
+  98          raise ValueError('configured desktop python/ssh must be absolute existing executables')
+  99      if os.path.normcase(str(Path(sys.executable).resolve())) != os.path.normcase(str(py.resolve())):
+ 100          raise ValueError('sys.executable differs from configured desktop python')
+ 101      if not os.access(ssh, os.X_OK):
+ 102          raise ValueError('configured ssh is not executable')
+ 103      return [str(ssh), '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+ 104              '-o', 'PreferredAuthentications=publickey', '-o', 'ConnectTimeout=30',
+ 105              '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=6', desk['target']]
+ 106  
+ 107  
+ 108  def stream_command(argv, evidence, label, on_line=None):
+ 109      """Drain both pipes concurrently; retain stderr even when the protocol callback fails."""
+ 110      stderr_path = evidence / (label + '.stderr.txt')
+ 111      errors, lines = [], []
+ 112      with stderr_path.open('x', encoding='utf-8', newline='\n') as errfile:
+ 113          with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+ 114                                text=True, encoding='utf-8', errors='replace') as child:
+ 115              def drain():
+ 116                  try:
+ 117                      for line in child.stderr:
+ 118                          try:
+ 119                              errfile.write(line)
+ 120                              errfile.flush()
+ 121                              sys.stderr.write(line)
+ 122                              sys.stderr.flush()
+ 123                          except (OSError, UnicodeError) as exc:
+ 124                              if not errors:
+ 125                                  errors.append(str(exc))
+ 126                              # Keep draining on disk/display failure so the child cannot block on this pipe.
+ 127                  except BaseException as exc:
+ 128                      errors.append(str(exc))
+ 129              thread = threading.Thread(target=drain, daemon=True)
+ 130              thread.start()
+ 131              error = None
+ 132              try:
+ 133                  for line in child.stdout:
+ 134                      lines.append(line)
+ 135                      if on_line:
+ 136                          reply = on_line(line)
+ 137                          if reply is not None:
+ 138                              child.stdin.write(json.dumps(reply, ensure_ascii=True) + '\n')
+ 139                              child.stdin.flush()
+ 140              except BaseException as exc:
+ 141                  error = f'{type(exc).__name__}: {exc}'
+ 142                  child.terminate()
+ 143              finally:
+ 144                  child.stdin.close()
+ 145                  rc = child.wait()
+ 146                  thread.join()
+ 147                  errfile.flush()
+ 148                  os.fsync(errfile.fileno())
+ 149          write_json(evidence / (label + '.exit.json'), dict(rc=rc, callback_error=error,
+ 150                     stderr_errors=errors, stderr_path=str(stderr_path), at=now()))
+ 151      if error or errors:
+ 152          raise ValueError(error or '; '.join(errors))
+ 153      return rc, ''.join(lines)
+ 154  
+ 155  
+ 156  def fetch_reports(ssh, remote_py, remote_dir, evidence, preflight=False):
+ 157      names = ['PREFLIGHT_REPORT_CL286.md'] if preflight else ['REPORT_CL286.md', 'STOP_REPORT_CL286.md']
+ 158      script = ("import pathlib,subprocess,json,base64,sys; root=pathlib.Path(sys.argv[1]); out=[]\n"
+ 159                "for name in sys.argv[2:]:\n"
+ 160                " p=root/name\n"
+ 161                " if p.is_file():\n"
+ 162                "  sha=subprocess.check_output(['sha256sum','--',str(p)],text=True).split()[0]\n"
+ 163                "  out.append(dict(name=name,sha256=sha,body=base64.b64encode(p.read_bytes()).decode('ascii')))\n"
+ 164                "print('CL286_FILES '+json.dumps(out))")
+ 165      rc, output = stream_command(ssh + [shlex.join([remote_py, '-B', '-c', script, remote_dir] + names)], evidence, 'fetch')
+ 166      records = [json.loads(l[len('CL286_FILES '):]) for l in output.splitlines() if l.startswith('CL286_FILES ')]
+ 167      if rc or len(records) != 1:
+ 168          raise ValueError(f'report fetch failed: rc={rc}, records={len(records)}')
+ 169      fetched = {}
+ 170      for item in records[0]:
+ 171          if item['name'] not in names or item['name'] in fetched:
+ 172              raise ValueError('invalid or duplicate report name')
+ 173          body = base64.b64decode(item['body'], validate=True)
+ 174          if hashlib.sha256(body).hexdigest() != item['sha256']:
+ 175              raise ValueError('remote sha256sum / local report mismatch')
+ 176          if item['name'] == 'REPORT_CL286.md':
+ 177              decoded = body.decode('utf-8')
+ 178              marker = '\n```json\n'
+ 179              if decoded.count(marker) != 1 or not decoded.endswith('```\n'):
+ 180                  raise ValueError('incomplete success report; retained remote, not published')
+ 181              report = json.loads(decoded.split(marker)[1].rsplit('\n```',1)[0])
+ 182              if len(report['accesses']) != 15 or any(r['status'] != 'completed' for r in report['accesses']):
+ 183                  raise ValueError('success report lacks 15 completed role receipts')
+ 184          save_new(evidence / item['name'], body.decode('utf-8'))
+ 185          if digest(evidence / item['name']) != item['sha256']:
+ 186              raise ValueError('saved report SHA differs')
+ 187          fetched[item['name']] = item['sha256']
+ 188      write_json(evidence / 'fetched.json', dict(files=fetched, absent=[n for n in names if n not in fetched], at=now()))
+ 189      return fetched
+ 190  
+ 191  
+ 192  def append_success(path, body):
+ 193      sha = hashlib.sha256(body).hexdigest()
+ 194      marker = ('\n<!-- CL286 amendment03 report ' + sha + ' -->\n').encode()
+ 195      section = marker + body + b'\n<!-- /CL286 amendment03 report -->\n'
+ 196      with exclusive_writer(path) as stream:
+ 197          prior = stream.read()
+ 198          if section in prior:
+ 199              return False
+ 200          if marker in prior:
+ 201              raise ValueError('partial prior report append; reconcile without rerunning truth')
+ 202          if b'<!-- CL286 amendment03 report ' in prior:
+ 203              raise ValueError('a different amendment03 success section already exists; reconcile without append')
+ 204          stream.write(section)
+ 205          stream.flush()
+ 206          os.fsync(stream.fileno())
+ 207      return True
+ 208  
+ 209  
+ 210  def inspect_journal(path):
+ 211      with exclusive_writer(path) as stream:
+ 212          data = stream.read()
+ 213      return dict(last=last_number(data), sha256=hashlib.sha256(data).hexdigest(), at=now())
+ 214  
+ 215  
+ 216  def main(argv=None):
+ 217      ap = argparse.ArgumentParser()
+ 218      ap.add_argument('--freeze-sha', required=True)
+ 219      ap.add_argument('--bindings-sha', required=True)
+ 220      ap.add_argument('--remote-bindings', required=True)
+ 221      ap.add_argument('--preflight', action='store_true')
+ 222      a = ap.parse_args(argv)
+ 223      task = Path(__file__).resolve().parent.parent
+ 224      cfg = load(Path(__file__).with_name('config.json'))
+ 225      ssh = desktop_environment(cfg)
+ 226      for name in ('PYTHONPATH', 'CL286_TRACE'):
+ 227          if os.environ.get(name):
+ 228              raise ValueError('test environment forbidden: ' + name)
+ 229      if 'sitecustomize' in sys.modules:
+ 230          raise ValueError('sitecustomize is forbidden')
+ 231      freeze = checked(task / 'CODE_FREEZE_CL286_AMENDMENT_03.md', a.freeze_sha)
+ 232      identity = json.loads(freeze.read_text(encoding='utf-8').split('\n\u0060\u0060\u0060json\n')[1].split('\n\u0060\u0060\u0060')[0])
+ 233      pkg_local = Path(__file__).resolve().parent
+ 234      manifest = load(checked(pkg_local / 'manifest.json', identity['manifest_sha256']))
+ 235      for name in ('cl286_controller.py', 'cl286_runtime.py', 'config.json'):
+ 236          checked(pkg_local / name, manifest[name])
+ 237      if not re.fullmatch('[0-9a-f]{64}', a.bindings_sha):
+ 238          raise ValueError('invalid dispatch binding digest')
+ 239      work = cfg['launch']['work']
+ 240      pkg = work + '/amendment03'
+ 241      py = cfg['launch']['python']
+ 242      log = task.parent / 'cl149_seed2_usability_gate' / 'DEV_TRUTH_ACCESS_LOG.md'
+ 243      stamp = time.strftime('%Y%m%dT%H%M%S') + '-' + str(time.time_ns())
+ 244      evidence = task / 'preflight_runs' / stamp if a.preflight else task / 'truth_run_01'
+ 245      evidence.mkdir(parents=a.preflight, exist_ok=False)
+ 246      checked(pkg_local / 'cl286_preflight.py', manifest['cl286_preflight.py'])
+ 247      from cl286_preflight import desktop_checks
+ 248      try:
+ 249          write_json(evidence / 'desktop.json', desktop_checks(cfg, evidence, log, task / 'REPORT_CL286.md',
+ 250                                                             query_power=a.preflight))
+ 251      except BaseException as exc:
+ 252          write_json(evidence / 'desktop_failure.json', dict(passed=False, error=str(exc), at=now()))
+ 253          if a.preflight:
+ 254              save_new(evidence / 'PREFLIGHT_REPORT_CL286.md', '# Preflight stopped on desktop\n\n' + str(exc) +
+ 255                       '\n\nRemote preflight not launched. Development H5 opens/gets: 0.\n')
+ 256          raise
+ 257      initial = inspect_journal(log)
+ 258      write_json(evidence / 'access_start.json', initial)
+ 259      rc, gpu = stream_command(ssh + ['nvidia-smi'], evidence, 'nvidia-smi')
+ 260      save_new(evidence / 'gpu.txt', gpu)
+ 261      if rc:
+ 262          raise ValueError(f'nvidia-smi rc={rc}')
+ 263      args = [py, '-B', pkg + '/cl286_truth.py', '--freeze', work + '/' + freeze.name, '--freeze-sha', a.freeze_sha,
+ 264              '--bindings', a.remote_bindings, '--bindings-sha', a.bindings_sha]
+ 265      if a.preflight:
+ 266          args += ['--preflight', '--preflight-id', stamp]
+ 267      prefix = 'CL286_PREFLIGHT ' if a.preflight else 'CL286_ACCESS '
+ 268      def reply(line):
+ 269          if not line.startswith(prefix):
+ 270              return None
+ 271          receipt = json.loads(line[len(prefix):])
+ 272          if a.preflight:
+ 273              current = inspect_journal(log)
+ 274              if current['sha256'] != initial['sha256'] or receipt.get('id') != stamp:
+ 275                  raise ValueError('preflight journal changed or receipt id mismatch')
+ 276              ack = dict(id=stamp, nonce=receipt['nonce'], desktop_sha256=digest(evidence / 'desktop.json'),
+ 277                         desktop_checks_passed=True, **current)
+ 278              write_json(evidence / 'preflight_ack.json', ack)
+ 279          else:
+ 280              ack = append_receipt(log, receipt)
+ 281              write_json(evidence / (receipt['role'] + '.json'), ack)
+ 282          return ack
+ 283      remote_dir = work + ('/preflight_runs/' + stamp if a.preflight else '/truth_run_01')
+ 284      command = shlex.join(args)
+ 285      if a.preflight:
+ 286          command = 'env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 nice -n 19 ' + command
+ 287      try:
+ 288          rc, output = stream_command(ssh + [command], evidence, 'run', reply)
+ 289          save_new(evidence / 'stdout.txt', output)
+ 290      finally:
+ 291          try:
+ 292              fetched = fetch_reports(ssh, py, remote_dir, evidence, a.preflight)
+ 293          finally:
+ 294              if a.preflight:
+ 295                  final = inspect_journal(log)
+ 296                  write_json(evidence / 'access_end.json', final)
+ 297                  if final['sha256'] != initial['sha256']:
+ 298                      raise ValueError('preflight changed authoritative access log')
+ 299      if 'REPORT_CL286.md' in fetched and 'STOP_REPORT_CL286.md' not in fetched:
+ 300          appended = append_success(task / 'REPORT_CL286.md', (evidence / 'REPORT_CL286.md').read_bytes())
+ 301          write_json(evidence / 'publication.json', dict(appended=appended, sha256=fetched['REPORT_CL286.md']))
+ 302      return rc if rc else (0 if ('PREFLIGHT_REPORT_CL286.md' if a.preflight else 'REPORT_CL286.md') in fetched else 1)
+ 303  
+ 304  
+ 305  if __name__ == '__main__':
+ 306      sys.exit(main())

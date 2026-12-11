@@ -1,0 +1,11 @@
+# Upload request: `a4_diagb_bundle_1109` ATTEMPT1
+
+- Contract `SF-OBS-BOUNDARY-20261026-v1`; preregistration `0fa062897fdfd933505f752da2fa477f4b3a55de3ed55aba5c1ad6bb6ae71524`; chain v23; executor `execute_delegated_action_v13.py` (derived from the reviewed v12 by `derive_executor_v13.py`).
+- User decisions: `USER_DIAG_BATCH_DECISIONS_VERBATIM_V1.md`; overnight delegation: `USER_OVERNIGHT_DELEGATION_VERBATIM_20261109_V1.md`.
+- Field diff against the drafts (`DRAFTS_V1/MANIFEST_V1.json`): `BINDINGS_V1/FIELD_DIFF.json` `11eb8541afc2392fe3b7ef6e32587e3c5b73223b7a9e32eb26b4d42f22bcbd3e`.
+- Approval text = the fixed text below, then the probe sentence (with or without other-mainline processes), the VPN sentence and the quiet-window sentence, each filled by the executor from this action's own records (templates in `BINDINGS_V1/APPROVAL_TEXTS.json` `1514e02b7fdbf9d4a82072b34141cd2b246f4af6ed3148e5ab24e89bad0d5761`).
+- Final plan `UPLOAD_FINAL.json` `5b05f76e14bc5985617f9fb9ab985083413717806847f919b05f64c12379509c`: the draft with status READY only. Uploads and verifies the 43 pinned bundle files to `/mnt/disk1/thsxw/skillformer_obs_boundary_v1/a4_diagb_bundle_1109`. No GPU, no training.
+
+## Fixed approval text (exact)
+
+User delegation verbatim (2026-11-09 ~00:40 local, Claude Code session): "行，我现在要睡觉了，我授权你继续推进下去，vpn保持连接着，如果你要复审调用API即可（复审次数不限，一直修补到pass为止，不过现在openAI API额度只剩10美元了，你要尽量省着点用，但是不要复审不通过就停下来，不要停，因为我们现在赶时间和进度，所以我授权你复审次数不限） / 如果API额度耗尽，你也可以调用Claude API，选用其他模型来复审，Claude API我已经设置好在本机。 / 继续推进吧，授权你决策权，除非是非常重大的事情，不然不要停下". User's standing bottom line verbatim (2026-11-09 ~00:40 local): "我再重新重申一遍，后续所有的任务只要不kill另一主线的进程就行，这几天另一主线上只有一个进程。我们这边可以挤占资源，不kill就行。". User's diagnostic batch decisions (2026-11-08 ~22:45 local, recorded in AMENDMENT_REQUEST.md): "合成一批（推荐） / 最多 3 条（推荐） / 事先登记复用（推荐） / 继续经你转 Codex". Under that delegation and after the API review of execute_delegated_action_v13.py, the chain v23 and these bindings passed, Claude Opus 5.5 approves a4_diagb_bundle_1109 ATTEMPT1, one action under final plan SHA-256 5b05f76e14bc5985617f9fb9ab985083413717806847f919b05f64c12379509c, no retry, no cleanup, no automatic reconnect, keeping read2-final-20261105-hold in effect; nothing of the other mainline is ever signalled.

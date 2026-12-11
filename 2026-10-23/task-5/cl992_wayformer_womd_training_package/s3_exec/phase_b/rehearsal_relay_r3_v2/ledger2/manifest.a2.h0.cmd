@@ -1,0 +1,3 @@
+A cd rehearsal_relay_r3_v2/srcm &&  tar -cf - converted_v2.sha256 | tee >(sha256sum | cut -c1-64 >&2); wait
+B G=$(echo no-reading 2>&1); case "$G" in *'"running": false'*) ;; *'"running": true'*) echo GATE_HOLD; exit 9;; *) echo GATE_ERROR; exit 10;; esac; mkdir -p rehearsal_relay_r3_v2/dstm2/.staging && mkdir rehearsal_relay_r3_v2/dstm2/.staging/converted_v2.sha256.a2 && tee >(sha256sum | cut -c1-64 > rehearsal_relay_r3_v2/dstm2/.staging/converted_v2.sha256.a2.sha) |  tar -C rehearsal_relay_r3_v2/dstm2/.staging/converted_v2.sha256.a2 -xf -; r=${PIPESTATUS[*]}; sleep 1; echo $(cat rehearsal_relay_r3_v2/dstm2/.staging/converted_v2.sha256.a2.sha) $r
+T 2026-12-07T05:27:40+08:00

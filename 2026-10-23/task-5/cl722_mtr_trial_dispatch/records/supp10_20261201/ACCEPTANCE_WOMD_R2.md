@@ -1,0 +1,13 @@
+# Supplement 10 WOMD job-gate acceptance
+
+Receipt 4984 identified 1095933 as `bash /home/thsxw/cl131/planted_signal_cl739/real_v13/launch_driver.sh` and 1095936 as `/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python -B -m cl162.driver_planted --config /home/thsxw/cl131/planted_signal_cl739/real_v13/driver_real.json`. They were not GPU compute processes, and neither command named a group. The two named GPU groups were draws 4 and 5. Receipt 4985 ended the verified prior worker with SIGTERM and exit 143, with zero data file receipts.
+
+| Property | Artifact / SHA-256 | Acceptance and one-field deviation |
+| --- | --- | --- |
+| Workload classification | `womd_owner_mount_241_r2.py` `419957098e3328e5ad57a9a123845b8b2611b659733a7b27d389540bcbe73fb5` | Phase groups classified from owned process command lines. A change from d02 to d01 blocks. CL739 with no unambiguous group and unclassified owned candidates block. |
+| Training with its own timings | Same | A regular, owned, canonical per-step JSONL path bound in a non-CL739 training command permits a bounded baseline comparison. There is no CL739 file open in the branch. Remove the timing flag or stop fresh timing output and the transfer waits. A measured 11% change lowers the cap, and the same change at the floor stops. |
+| Persistent evidence | Same | A JSONL audit row records each process classification and rate decision under the existing task runtime. The mount and source checks remain bound. A changed source digest prevents acceptance. |
+| Stage and pilot | Stage `83ef873438d16f6e3fa5daaa5300873ef96bcbde5da8d7a00539a74984f984fe`. Pilot `b294ed0d5fd3c4abec9010a9a2e5679eca8bb7aefb5c38463dbf6a93a9a57a1d`. | Stage only the new file. Pilot uses nice 19, idle I/O and the 48 MiB/s ceiling, then produces three verified file receipts and measured write/readback times. A previously occupied run name prevents launch. |
+| Full run and landing | Full request `dcbd24dfcd7a62e8bf3f715fc7c7820b9da529ca4a2f2dd206fb792c8b6966e3`. Terminal readback `0f9e58d506b943230897b7a500bcaebca7c2e155ab0db9ebe65c719b20812e6c`. | Launch after the pilot exits successfully. Expect 300 files, 486,991 records and 207,770,522,588 bytes, two matching copies of the certificate, and a saved classification audit. A missing or non-matching file fails landing acceptance. |
+
+The synthetic guard test `454ed42dc97808efab4c8f97052a788d27853f61ace94f199186bcf83574dca2` covered phase families, the identified group-less launchers, timed reductions, and the unknown-process wait. Source and transfer acceptance from Supplement 09 remains in force. The recorded command path is process metadata, and the CL739 workload files are outside this copy's scope.

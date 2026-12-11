@@ -1,0 +1,347 @@
+cl286_noise_controls_execution\amendment03\cl286_roles.py
+   1  """Production A/B/C roles and both pre-write checks. Only scalar products leave a role."""
+   2  import contextlib
+   3  import csv
+   4  import math
+   5  import os
+   6  import sys
+   7  from pathlib import Path
+   8  
+   9  import cl286_analysis as AN
+  10  from cl286_runtime import checked, checked_spec, csv_rows, digest, load, load_module, resolved, save_new
+  11  
+  12  
+  13  class Roles:
+  14      def __init__(self, cfg, binding):
+  15          self.cfg, self.binding = cfg, binding
+  16          self.paths = cfg['paths']
+  17          self.data = Path(self.paths['data'])
+  18          self.cache = self.paths['cache']
+  19          sys.path.insert(0, self.paths['cl131_root'])
+  20          from cl131 import cache_build, ledger, scoring, semantics
+  21          from cl131 import common
+  22          self.CB, self.L, self.SC, self.common = cache_build, ledger, scoring, common
+  23          for module in (cache_build, ledger, scoring, semantics, common):
+  24              resolved(module, Path(self.paths['cl131_root']) / 'cl131' / (module.__name__.split('.')[-1] + '.py'))
+  25          self.F = load_module('cl286_forward', self.paths['forward'])
+  26          for name, module in list(sys.modules.items()):
+  27              if name == 'cl131' or name.startswith('cl131.'):
+  28                  filename = '__init__.py' if name == 'cl131' else name.split('.')[-1] + '.py'
+  29                  resolved(module, Path(self.paths['cl131_root']) / 'cl131' / filename)
+  30          self.D = load_module('cl286_bound_description', self.paths['desc'])
+  31          self.X = load_module('cl286_bound_cross', self.paths['cross'])
+  32          self.W = load_module('cl286_bound_wrapper', self.paths['wrap'])
+  33          self.C = load_module('cl286_bound_desc_wrapper', self.paths['desc_wrap'])
+  34          self.SI = self.D.load_stat_inference(self.paths['stat'])
+  35          self.ES = self.SC.load_ego_scorer(self.paths['scorer'])
+  36          resolved(self.ES, Path(self.paths['scorer']) / 'ego_scorer.py')
+  37          resolved(sys.modules['reference_predictors'], Path(self.paths['scorer']) / 'reference_predictors.py')
+  38          self.city = self.D.load_city_map(self.paths['city'], cfg['city_sha256'])
+  39          self.factory = self.SC.H5Truth
+  40  
+  41      def seed(self, seed):
+  42          return self.binding['seeds'][seed]
+  43  
+  44      def share(self, seed, epsilon):
+  45          root = getattr(self, 'output_data', self.data)
+  46          return root / 'N2' / seed / str(AN.EPS.index(epsilon))
+  47  
+  48      def ledger_path(self, seed, epsilon):
+  49          return self.data / 'N2' / seed / str(AN.EPS.index(epsilon)) / 'ledger'
+  50  
+  51      def open_args(self, seed):
+  52          return (self.cfg['split'], self.paths['h5'], self.cache, 'scoring', load(self.seed(seed)['unlock']))
+  53  
+  54      def roster(self, seed):
+  55          windows = AN.keyed(csv_rows(self.seed(seed)['windows']), seed)
+  56          if len(windows) != self.cfg['windows'] or sum(int(r['L_w']) > 0 for r in windows.values()) != self.cfg['replaceable']:
+  57              raise ValueError(f'{seed}: invalid registered window counts')
+  58          if any(r['scorable'] != 'True' for r in windows.values()):
+  59              raise ValueError(f'{seed}: unscorable registered window')
+  60          return windows
+  61  
+  62      def prepare(self):
+  63          for path, sha in self.cfg['gates'].items():
+  64              if load(checked(path, sha)).get('passed') is not True:
+  65                  raise ValueError(f'historical gate failed: {path}')
+  66          checked(Path(self.cache) / 'HEADER.json', self.cfg['cache_header_sha256'])
+  67          for item in self.binding['files'].values():
+  68              checked(item['path'], item['sha256'])
+  69          attested = {str(Path(i['path']).resolve()) for i in self.binding['files'].values()}
+  70  
+  71          def require(path):
+  72              if str(Path(path).resolve()) not in attested:
+  73                  raise ValueError(f'missing authenticated input: {path}')
+  74  
+  75          for seed in AN.SEEDS:
+  76              src = self.seed(seed)
+  77              checked(Path(src['ledger']) / 'HEADER.json', self.cfg['ledger_headers'][seed])
+  78              for field, expected in self.cfg['input_sha256'][seed].items():
+  79                  checked(src[field], expected)
+  80              for field in ('actions', 'windows', 't1', 'unlock', 'u32', 'support_windows'):
+  81                  require(src[field])
+  82              for field in ('actions', 'windows'):
+  83                  spec = src[field + '_spec']
+  84                  for path in spec.split('::')[1:-1:2] if spec.startswith('json::') else [spec.split('::')[1]]:
+  85                      require(path)
+  86                  checked_spec(self.W, spec, src[field])
+  87              self.common.check_split(self.cfg['split'], 'scoring', load(src['unlock']))
+  88              for idx in ('HEADER.json', 'LEDGER.jsonl'):
+  89                  require(Path(src['ledger']) / idx)
+  90          for idx in ('HEADER.json', 'WINDOWS.jsonl'):
+  91              require(Path(self.cache) / idx)
+  92          for key in ('p12', 'p13', 'p23'):
+  93              require(self.binding[key])
+  94              checked(self.binding[key], self.cfg['input_sha256'][key])
+  95          require(self.binding['seal'])
+  96          checked(self.binding['seal'], self.cfg['input_sha256']['seal'])
+  97          self.verify_seal()
+  98          reference = self.roster(AN.SEEDS[0])
+  99          for seed in AN.SEEDS[1:]:
+ 100              AN.check_roster(reference, self.roster(seed), seed)
+ 101          for key in ('p12', 'p13', 'p23'):
+ 102              AN.check_roster(reference, AN.keyed(csv_rows(self.binding[key]), key), key)
+ 103          for s in AN.SEEDS:
+ 104              for epsilon in AN.EPS:
+ 105                  share = self.share(s, epsilon)
+ 106                  for part in ('scoring', 'desc', 'staging', 'out', 'scoring.sha256', 'authorized-out'):
+ 107                      if (share / part).exists():
+ 108                          raise ValueError(f'output collision {share / part}')
+ 109  
+ 110      def permit_structure(self):
+ 111          permits = self.binding.get('cross_permitted')
+ 112          if not isinstance(permits, dict) or permits.get('authority') not in self.binding['files']:
+ 113              raise ValueError('CL168 pre-write permission unresolved: missing authority')
+ 114          for key in ('rho_D', 'st', 'ts'):
+ 115              bounds = permits.get(key)
+ 116              if not isinstance(bounds, list) or len(bounds) != 2 or any(type(n) is not int for n in bounds):
+ 117                  raise ValueError(f'CL168 {key}: expected two integer bounds')
+ 118              if bounds[0] > bounds[1]:
+ 119                  raise ValueError(f'CL168 {key}: lower bound exceeds upper bound')
+ 120          return permits
+ 121  
+ 122      def u32_support(self, seed, windows=None):
+ 123          src = self.seed(seed)
+ 124          support = AN.keyed(csv_rows(src['support_windows']), seed + ' support_windows')
+ 125          windows = self.roster(seed) if windows is None else windows
+ 126          want = {wid for wid, r in support.items() if int(r['L_w']) >= 32}
+ 127          match = [r for r in csv_rows(src['u32']) if (r['item'], r['stratum'], r['stat'], r['metric']) ==
+ 128                   ('common support (L_w >= 32): H^(n)', 'n=32', 'day-equal mean', 'Top-1 ADE')]
+ 129          if len(match) != 1 or int(match[0]['n_windows']) != len(want):
+ 130              raise ValueError(f'{seed}: U32 row or support mismatch')
+ 131          if want != {wid for wid, r in windows.items() if int(r['L_w']) >= 32}:
+ 132              raise ValueError(f'{seed}: U32 window identities differ')
+ 133          if want and AN.number(match[0]['value']) is None:
+ 134              raise ValueError(f'{seed}: missing U32 value')
+ 135          return want, match[0]
+ 136  
+ 137      def late_checks(self):
+ 138          self.permit_structure()
+ 139          reference = self.roster(AN.SEEDS[0])
+ 140          for seed in AN.SEEDS:
+ 141              self.u32_support(seed)
+ 142              src = self.seed(seed)
+ 143              self.W.read_t1b1(src['t1'])
+ 144              for field in ('actions', 'windows'):
+ 145                  checked_spec(self.W, src[field + '_spec'], src[field])
+ 146          needed = {'window_id', 'recording_id', 'vehicle_day', 'L_w', 'a_s', 'a_t',
+ 147                    'H_s', 'H_t', 'g_st', 'g_ts'}
+ 148          for key in ('p12', 'p13', 'p23'):
+ 149              rows = AN.keyed(csv_rows(self.binding[key]), key)
+ 150              AN.check_roster(reference, rows, key)
+ 151              for wid, row in rows.items():
+ 152                  if not needed <= row.keys():
+ 153                      raise ValueError(f'{key}: missing columns {sorted(needed - row.keys())}')
+ 154                  for side in ('s', 't'):
+ 155                      AN.winner(row, side)
+ 156                  for field in ('g_st', 'g_ts'):
+ 157                      AN.number(row[field])
+ 158          return {'seeds': list(AN.SEEDS), 'pairs': ['p12', 'p13', 'p23'], 'passed': True}
+ 159  
+ 160      def input_identities(self, seed, epsilon):
+ 161          src = self.seed(seed)
+ 162          paths = [Path(src['ledger']) / n for n in ('HEADER.json', 'LEDGER.jsonl')]
+ 163          if epsilon is None:
+ 164              paths += [self.data / m / seed / str(ai) / 'INDEX.jsonl'
+ 165                        for m in AN.METHODS for ai in range(len(self.F.AMPS[m]))]
+ 166          else:
+ 167              paths += [self.ledger_path(seed, epsilon) / n for n in ('HEADER.json', 'LEDGER.jsonl')]
+ 168          return {str(p): digest(p) for p in paths}
+ 169  
+ 170      def verify_seal(self):
+ 171          count = size = 0
+ 172          seen = set()
+ 173          with open(self.binding['seal'], encoding='utf-8') as stream:
+ 174              for line in stream:
+ 175                  if line.startswith('#'):
+ 176                      continue
+ 177                  sha, length, s, method, ai, amp, name = line.split()
+ 178                  path = self.data / name
+ 179                  parts = Path(name).parts
+ 180                  if not path.resolve().is_relative_to(self.data.resolve()) or parts[:3] != (method, s, ai):
+ 181                      raise ValueError(f'seal path/role mismatch {name}')
+ 182                  if name in seen or s not in AN.SEEDS or float(amp) != self.F.AMPS[method][int(ai)]:
+ 183                      raise ValueError(f'duplicate or wrong seal role {name}')
+ 184                  checked(path, sha)
+ 185                  if path.stat().st_size != int(length):
+ 186                      raise ValueError(f'seal byte count {path}')
+ 187                  seen.add(name)
+ 188                  count += 1
+ 189                  size += int(length)
+ 190          if (count, size) != tuple(self.cfg['seal_totals']):
+ 191              raise ValueError('seal inventory differs')
+ 192  
+ 193      def search(self, seed, access, windows):
+ 194          formal = self.seed(seed)['ledger']
+ 195          formal_rows = self.L._ledger_rows(formal)
+ 196          if formal_rows.keys() != windows.keys():
+ 197              raise ValueError(f'{seed}: formal/search support')
+ 198          indexes, results = {}, {}
+ 199          positive = {wid for wid, w in windows.items() if int(w['L_w']) > 0}
+ 200          order = sorted(windows, key=AN.utf8)
+ 201          for method in AN.METHODS:
+ 202              for ai, amp in enumerate(self.F.AMPS[method]):
+ 203                  directory = self.data / method / seed / str(ai)
+ 204                  rows = AN.keyed(self.common.read_jsonl(directory / 'INDEX.jsonl'), str(directory))
+ 205                  if rows.keys() != positive:
+ 206                      raise ValueError(f'{directory}: wrong search index support')
+ 207                  indexes[method, ai] = directory, rows
+ 208                  results[method, ai] = []
+ 209          access.acquire(*self.open_args(seed))
+ 210          for wi, wid in enumerate(order):
+ 211              w = windows[wid]
+ 212              Lw, k = int(w['L_w']), int(w['n_occ'])
+ 213              if Lw:
+ 214                  arr, side = self.L.load_shard(formal, formal_rows[wid])
+ 215                  if side['window_id'] != wid:
+ 216                      raise ValueError(f'{wid}: wrong formal shard')
+ 217                  gt, mask = access.get(wid)
+ 218              for (method, ai), (directory, idx) in indexes.items():
+ 219                  gains = []
+ 220                  if Lw:
+ 221                      noise, side = self.F.read_noise_shard(directory, idx[wid])
+ 222                      if (side['window_id'], str(side['seed']), side['method'], side['a'], side['w'], side['k'], side['L_w']) != (wid, seed, method, ai, wi, k, Lw):
+ 223                          raise ValueError(f'{wid}: wrong noise shard {directory}')
+ 224                      score = AN.score_draws(self.ES, arr, noise, gt, mask)
+ 225                      if score is None or abs(score[0] - float(w['J_S0_mm'])) > 1e-6:
+ 226                          raise ValueError(f'{wid}: formal baseline mismatch')
+ 227                      gains = score[1]
+ 228                  reduced = AN.reduce_draws(gains, method, k, Lw)
+ 229                  results[method, ai].append(dict(reduced, window_id=wid, vehicle_day=w['vehicle_day'],
+ 230                                                  recording_id=w['recording_id'], L_w=Lw, H=float(w['H_w_mm'])))
+ 231          return results
+ 232  
+ 233      def score(self, seed, epsilon, access):
+ 234          base = self.share(seed, epsilon)
+ 235          self.SC.score_ledger(str(self.ledger_path(seed, epsilon)), self.cache, access.acquire(*self.open_args(seed)),
+ 236                               self.paths['scorer'], str(base / 'scoring'))
+ 237          files = [base / 'scoring' / n for n in ('actions.csv', 'windows.csv', 'SUMMARY.json')]
+ 238          save_new(base / 'scoring.sha256', ''.join(f'{digest(p)}  {p}\n' for p in files))
+ 239  
+ 240      def verify_scores(self, base):
+ 241          for name in ('actions.csv', 'windows.csv', 'SUMMARY.json'):
+ 242              path = base / 'scoring' / name
+ 243              checked_spec(self.W, f'list::{base / "scoring.sha256"}::{path}', path)
+ 244  
+ 245      def description_guard(self, base, ledger=None):
+ 246          self.verify_scores(base)
+ 247          actions = self.D.iter_action_groups(str(base / 'scoring/actions.csv'))
+ 248          bound = switched = 0
+ 249          for wid, arrays, side, meta, feats, _ in self.D.iter_ledger_windows(str(ledger or base / 'ledger'), self.cache):
+ 250              awid, group = next(actions, (None, None))
+ 251              if awid != wid or len(group) != len(arrays['a_type']):
+ 252                  raise ValueError(f'{wid}: invalid action group')
+ 253              structure = self.D.structure(side, meta, feats)
+ 254              swaps = []
+ 255              boundary_matches = 0
+ 256              for j, row in enumerate(group):
+ 257                  typ, slot, ci = (int(arrays[k][j]) for k in ('a_type', 'o_slot', 'i_index'))
+ 258                  candidate = side['cand_ids'][ci] if ci >= 0 else ''
+ 259                  if (int(row['a_type']), int(row['o_slot']), row['i_id']) != (typ, slot, candidate):
+ 260                      raise ValueError(f'{wid}: invalid CL152 action identity')
+ 261                  if typ == 2:
+ 262                      gain = float(row['D_mm'])
+ 263                      if not math.isfinite(gain):
+ 264                          raise ValueError(f'{wid}: invalid gain')
+ 265                      if ci == structure['b_i'] and slot == structure['b_o']:
+ 266                          boundary_matches += 1
+ 267                      swaps.append((-gain, slot, ci, row))
+ 268              if boundary_matches != int(structure['b_i'] is not None):
+ 269                  raise ValueError(f'{wid}: ambiguous CL152 boundary action')
+ 270              bound += boundary_matches
+ 271              if swaps:
+ 272                  neg, _, _, best = min(swaps, key=lambda x: x[:3])
+ 273                  if neg < 0 and best['mode_switch'] == 'True':
+ 274                      switched += 1
+ 275          if next(actions, None) is not None or min(bound, switched) <= 4:
+ 276              raise ValueError(f'CL152 pre-write stop: boundary={bound}, switching={switched}')
+ 277          return {'boundary': bound, 'switching': switched}
+ 278  
+ 279      def describe(self, seed, epsilon, access):
+ 280          base = self.share(seed, epsilon)
+ 281          ledger = self.ledger_path(seed, epsilon)
+ 282          self.description_guard(base, ledger)
+ 283          args = ['--cl152', self.paths['desc'], '--windows', str(base / 'scoring/windows.csv'),
+ 284                  '--actions', str(base / 'scoring/actions.csv'), '--summary', str(base / 'scoring/SUMMARY.json'),
+ 285                  '--ledger', str(ledger), '--cache', self.cache, '--city-csv', self.paths['city'],
+ 286                  '--list783', self.paths['list783'], '--stat-inference', self.paths['stat']]
+ 287          if self.C.main(['preflight'] + args):
+ 288              raise ValueError('CL152 preflight failed')
+ 289          factory = self.SC.H5Truth
+ 290          self.SC.H5Truth = access.acquire
+ 291          try:
+ 292              rc = self.C.main(['run'] + args + ['--h5', self.paths['h5'], '--scorer-dir', self.paths['scorer'],
+ 293                                '--dev-unlock-json', self.seed(seed)['unlock'], '--out', str(base / 'desc')])
+ 294          finally:
+ 295              self.SC.H5Truth = factory
+ 296          if rc:
+ 297              raise ValueError(f'CL152 return {rc}')
+ 298  
+ 299      def cross_guard(self, src, base):
+ 300          X = self.X
+ 301          ws = X.read_windows(src['windows'])
+ 302          wt = X.read_windows(str(base / 'scoring/windows.csv'))
+ 303          rows, _ = X.process(src['actions'], str(base / 'scoring/actions.csv'), ws, wt)
+ 304          counts = {'rho_D': sum(r['L_w'] >= 1 and r['rho_D'] is not None for r in rows),
+ 305                    'st': sum(r['a_s'] is not None for r in rows), 'ts': sum(r['a_t'] is not None for r in rows)}
+ 306          # The original specification leaves CL168 writability with the authorized decision.
+ 307          # Bind the permitted support ranges and their provenance in the truth-stage inputs.
+ 308          permits = self.permit_structure()
+ 309          for field, n in counts.items():
+ 310              bounds = permits.get(field)
+ 311              if not bounds or not bounds[0] <= n <= bounds[1]:
+ 312                  raise ValueError(f'CL168 pre-write stop: {field} count {n}')
+ 313          return counts
+ 314  
+ 315      def cross(self, seed, epsilon):
+ 316          base, src = self.share(seed, epsilon), self.seed(seed)
+ 317          self.verify_scores(base)
+ 318          self.cross_guard(src, base)
+ 319          idx = AN.EPS.index(epsilon)
+ 320          # The wrapper promotes within a private directory first; publish its complete verified set atomically.
+ 321          draft = base / 'authorized-out'
+ 322          args = {'cl168': self.paths['cross'], 'seed-a': seed, 'seed-b': f'{seed}-eps{idx}', 'm-mm': '3.2495481599264366',
+ 323                  'cl152': self.paths['cross_desc'], 'stat-inference': self.paths['cross_stat'], 'city-csv': self.paths['cross_city'],
+ 324                  'scorer-dir': self.paths['cross_scorer'], 'staging': str(base / 'staging'), 'out': str(draft),
+ 325                  't1b1-a': src['t1'], 't1b1-b': str(base / 'desc/T1_B1.csv')}
+ 326          for what in ('actions', 'windows'):
+ 327              path = base / 'scoring' / (what + '.csv')
+ 328              args.update({what + '-a': src[what], what + '-b': str(path), 'expect-' + what + '-a': src[what + '_spec'],
+ 329                           'expect-' + what + '-b': f'list::{base / "scoring.sha256"}::{path}'})
+ 330          argv = [word for name, val in args.items() for word in ('--' + name, val)]
+ 331          # CL168 uses its own bound scorer directory in this process.
+ 332          rp = Path(self.paths['cross_scorer']) / 'reference_predictors.py'
+ 333          old_reference = sys.modules['reference_predictors']
+ 334          load_module('reference_predictors', rp)
+ 335          try:
+ 336              rc = self.W.main(argv)
+ 337          finally:
+ 338              sys.modules['reference_predictors'] = old_reference
+ 339          if rc:
+ 340              hp = self.W.read_t1b1(args['t1b1-b'])[0]['H']
+ 341              reason = 'observed H′=0; R and dependent S/S′ NA; monotonicity unavailable' if hp == 0 else 'reconciliation/identity failed'
+ 342              raise ValueError(f'CL168 return {rc}: {reason}. Staging unofficial.')
+ 343          values = load(draft / 'WRAPPER_VALUES.json')
+ 344          if not values['m_consistency']['equal'] or values['original_rc'] != 0 or not load(draft / 'RUN_CHECKS.json')['reconcile']['ok']:
+ 345              raise ValueError('unreconciled CL168 staging')
+ 346          os.rename(draft, base / 'out')

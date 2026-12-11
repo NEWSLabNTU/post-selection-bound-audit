@@ -1,0 +1,363 @@
+   1 """CL286 analysis (spec v0.3 section 7): draw scoring, reduce_draws, paired_ratios, T / R / S and the reading rules.
+   2 
+   3 Everything here is label-free code; truth only enters through score_draws' arguments in the truth stage.
+   4   - M(x): three-level day-equal mean = cl152_desc.agg (ego_scorer.aggregate), window -> recording -> vehicle-day.
+   5   - mean bands: cl152_desc.band (stat_inference.analyze_effect, nominal 98.75 %), called directly.
+   6   - ratio bands: one stat_inference.make_index_bundle (default seed 20261021, 10,000 replicates) over the city strata;
+   7     days ordered inside a city as analyze_effect does (UTF-8 of city, then of vehicle_day); every numerator and
+   8     denominator of one replicate uses the same index table, multiplicities kept; percentile band
+   9     numpy.quantile linear at 0.00625 / 0.99375; any replicate with a zero denominator -> that band NA.
+  10 """
+  11 import math
+  12 
+  13 import numpy as np
+  14 
+  15 PCT = (0.00625, 0.99375)
+  16 N_ALIGNED = 32          # candidate-count aligned version: r = 0..31 per slot (N1) / q < 14 * 32 (N1b), L_w >= 32
+  17 A_S0 = 0
+  18 
+  19 
+  20 # ------------------------------------------------------------------------------------------------ per window
+  21 def score_draws(ES, formal_arrays, noise_arrays, gt, mask):
+  22     """(J0, g) with J0 = Top-1 ADE (mm) of the seed's formal S0 and g_j = J0 - J(draw j); None if not scorable.
+  23 
+  24     Same scorer path as cl131.scoring.score_window: first 30 frames all valid, ES.multimodal_metrics top1_ade."""
+  25     m30 = np.asarray(mask)[:30]
+  26     if not np.all(m30.astype(bool)):
+  27         return None
+  28     kind = formal_arrays['a_type']
+  29     s0 = np.flatnonzero(kind == A_S0)
+  30     if len(s0) != 1:
+  31         raise ValueError('formal shard has %d S0 rows' % len(s0))
+  32     s0 = int(s0[0])
+  33     if int(np.argmax(formal_arrays['probs'][s0])) != int(formal_arrays['top1'][s0]):
+  34         raise ValueError('formal S0 Top-1 differs from argmax')
+  35     J0 = ES.multimodal_metrics(formal_arrays['traj'][s0][..., :2], formal_arrays['probs'][s0], gt, m30)['top1_ade']
+  36     n = len(noise_arrays['probs'])
+  37     if not np.array_equal(np.argmax(noise_arrays['probs'], axis=-1).astype(np.int16), noise_arrays['top1']):
+  38         raise ValueError('stored draw Top-1 differs from argmax')
+  39     g = np.empty(n, dtype=np.float64)
+  40     for j in range(n):
+  41         g[j] = J0 - ES.multimodal_metrics(noise_arrays['traj'][j][..., :2], noise_arrays['probs'][j], gt, m30)['top1_ade']
+  42     return J0, g
+  43 
+  44 
+  45 def aligned_mask(method, k, Lw, n=N_ALIGNED):
+  46     """Draws of the candidate-count aligned version (only defined for L_w >= n): N1 r < n for every slot o;
+  47     N1b the first k * n draws of the window's sequence."""
+  48     if Lw < n:
+  49         return None
+  50     q = np.arange(k * Lw)
+  51     if method == 'N1':
+  52         return (q % Lw) < n
+  53     if method == 'N1b':
+  54         return q < k * n
+  55     raise ValueError(method)
+  56 
+  57 
+  58 def reduce_draws(g, method, k, Lw):
+  59     """Per window: P = max(0, max g), signed mean, worst loss max(0, -min g), aligned P32 (None outside L_w >= 32).
+  60 
+  61     L_w = 0 (no draws): P = mean = worst = 0 (zero extension, registration section 1 item 6)."""
+  62     if Lw == 0:
+  63         return {'P': 0.0, 'mean': 0.0, 'worst': 0.0, 'P32': None, 'n': 0}
+  64     g = np.asarray(g, dtype=np.float64)
+  65     if len(g) != k * Lw:
+  66         raise ValueError('window has %d draws, expected %d' % (len(g), k * Lw))
+  67     m = aligned_mask(method, k, Lw)
+  68     return {'P': max(0.0, float(g.max())), 'mean': math.fsum(g.tolist()) / len(g), 'worst': max(0.0, -float(g.min())),
+  69             'P32': None if m is None else max(0.0, float(g[m].max())), 'n': int(len(g))}
+  70 
+  71 
+  72 # ------------------------------------------------------------------------------------------------ day means
+  73 def M(D152, ES, rows, field):
+  74     """Day-equal three-level mean over `rows` (dicts with window_id, vehicle_day, recording_id, field)."""
+  75     return D152.agg(ES, rows, field)
+  76 
+  77 
+  78 def mean_band(D152, SI, agg, city):
+  79     return D152.band(SI, agg, city)
+  80 
+  81 
+  82 def utf8(s):
+  83     return str(s).encode('utf-8')
+  84 
+  85 
+  86 class DayBundle:
+  87     """One stratified day resampling shared by every ratio of one seed (or one target seed)."""
+  88 
+  89     def __init__(self, SI, city_of_day, days, bundle=None):
+  90         self.days = sorted(set(days), key=utf8)
+  91         by_city = {}
+  92         for d in self.days:
+  93             by_city.setdefault(city_of_day[d], []).append(d)
+  94         self.city_days = {c: sorted(v, key=utf8) for c, v in by_city.items()}
+  95         sizes = {c: len(v) for c, v in self.city_days.items()}
+  96         self.bundle = SI.make_index_bundle(sizes) if bundle is None else bundle
+  97         if set(self.bundle.cities) != set(sizes):
+  98             raise ValueError('index bundle cities differ from the day table')
+  99         for c in self.bundle.cities:
+ 100             if self.bundle.indices[c].shape[1] != sizes[c]:
+ 101                 raise ValueError('index bundle size differs for %s' % c)
+ 102         self.N = len(self.days)
+ 103         self.replicates = self.bundle.indices[self.bundle.cities[0]].shape[0]
+ 104 
+ 105     def replicate_means(self, day_values):
+ 106         """M*(x) for every replicate: sum over cities of (n_c / N) * mean of the drawn days (multiplicities kept)."""
+ 107         if set(day_values) != set(self.days):
+ 108             raise ValueError('quantity is not on the bundle day set')
+ 109         out = np.zeros(self.replicates, dtype=np.float64)
+ 110         for c in self.bundle.cities:
+ 111             v = np.array([day_values[d] for d in self.city_days[c]], dtype=np.float64)
+ 112             out += (len(v) / self.N) * np.mean(v[self.bundle.indices[c]], axis=1)
+ 113         return out
+ 114 
+ 115 
+ 116 def _band(x):
+ 117     if x is None or np.any(~np.isfinite(x)):
+ 118         return None
+ 119     lo, hi = np.quantile(x, PCT)
+ 120     return float(lo), float(hi)
+ 121 
+ 122 
+ 123 def paired_ratios(num, den, db):
+ 124     """Point M(num) / M(den) from the two aggregates; replicate ratios on db; NaN marks a zero replicate denominator."""
+ 125     p = None if den['total'] == 0 else num['total'] / den['total']
+ 126     ns, ds = db.replicate_means(num['days']), db.replicate_means(den['days'])
+ 127     with np.errstate(divide='ignore', invalid='ignore'):
+ 128         rs = np.where(ds == 0, np.nan, ns / np.where(ds == 0, 1.0, ds))
+ 129     return {'point': p, 'star': rs, 'band': _band(rs), 'zero_den_replicates': int(np.sum(ds == 0)),
+ 130             'num_point': num['total'], 'den_point': den['total']}
+ 131 
+ 132 
+ 133 def trs(in1, in2, rt):
+ 134     """T = mean of the two inbound ratios, R = retest ratio, S = (R - T) / (1 - T); each NA on its own causes."""
+ 135     T = None if in1['point'] is None or in2['point'] is None else (in1['point'] + in2['point']) / 2.0
+ 136     R = rt['point']
+ 137     S = None if T is None or R is None or T == 1 else (R - T) / (1.0 - T)
+ 138     Ts = (in1['star'] + in2['star']) / 2.0
+ 139     Rs = rt['star']
+ 140     with np.errstate(divide='ignore', invalid='ignore'):
+ 141         Ss = np.where(Ts == 1, np.nan, (Rs - Ts) / np.where(Ts == 1, 1.0, 1.0 - Ts))
+ 142     return {'T': T, 'R': R, 'S': S, 'R_minus_T': None if T is None or R is None else R - T,
+ 143             'one_minus_R': None if R is None else 1.0 - R,
+ 144             'T_band': _band(Ts), 'R_band': _band(Rs), 'S_band': _band(Ss), 'star': {'T': Ts, 'R': Rs, 'S': Ss}}
+ 145 
+ 146 
+ 147 # Frozen roster and paper language, Addendum 03.
+ 148 SEEDS = ('20261006', '20261007', '20261008')
+ 149 METHODS = ('N1', 'N1b')
+ 150 EPS = (0.01, 0.1)
+ 151 HIGH = "For each of the three checkpoints, the best of 14L [single-object / all-object] 0.1 m translations yields a mean gain more than half of mean H (nominal 98.75% lower limits)."
+ 152 QUALIFICATION = "If only N1b qualifies as high, its √14-larger displacement prevents attributing the contrast to direction count."
+ 153 LOW = "With the same number of tries, 0.1 m translations of one object or of all objects together yield at most one fifth of mean H for each of the three checkpoints (nominal 98.75% upper limits)."
+ 154 NEG_S = "For checkpoint {B} at 0.1 m, the nominal 98.75% band for S has an upper limit below zero; this comparison indicates R below T and requires investigation."
+ 155 NEG_PRIME = "For checkpoint {B} at 0.1 m, the nominal 98.75% band for S′ has an upper limit below zero; this comparison indicates R below T′ and requires investigation."
+ 156 RETAIN_80 = "At the nominal 98.75% lower limits, each checkpoint's own winners keep at least 80% of their normalized excess over cross-seed transfer under a 0.1 m perturbation."
+ 157 RETAIN_HALF = "At the nominal 98.75% lower limits, each checkpoint's own winners keep at least half of their normalized excess over cross-seed transfer under a 0.1 m perturbation."
+ 158 NEAR_ZERO = "Under a 0.1 m perturbation, each checkpoint's own winners retain no more than other seeds' winners transfer, to within 0.20 on the normalized scale."
+ 159 
+ 160 
+ 161 def finite(value):
+ 162     return value is not None and math.isfinite(value)
+ 163 
+ 164 
+ 165 def valid_band(band):
+ 166     return band is not None and len(band) == 2 and all(finite(x) for x in band) and band[0] <= band[1]
+ 167 
+ 168 
+ 169 def read_n1(rho_bands):
+ 170     bands = [[rho_bands.get(m, {}).get(s) for s in SEEDS] for m in METHODS]
+ 171     if not all(valid_band(b) for group in bands for b in group):
+ 172         return 'N1-3', None
+ 173     high = [m for m, group in zip(METHODS, bands) if all(b[0] > 0.50 for b in group)]
+ 174     if high:
+ 175         return 'N1-1', high
+ 176     if all(b[1] <= 0.20 for group in bands for b in group):
+ 177         return 'N1-2', None
+ 178     return 'N1-3', None
+ 179 
+ 180 
+ 181 def read_n2(V_ok, R_points, S_bands, prime_bands):
+ 182     bad = []
+ 183     for seed in SEEDS:
+ 184         early, late = (R_points.get(seed, {}).get(e) for e in EPS)
+ 185         if not (finite(early) and finite(late) and early >= late):
+ 186             bad.append(seed)
+ 187     if not V_ok or bad:
+ 188         return 'N2-0', {'V_ok': bool(V_ok), 'monotone_failed_or_NA': bad}
+ 189     bands = [(s, label, group.get(s)) for s in SEEDS for label, group in [('S', S_bands), ('S′', prime_bands)]]
+ 190     negative = [(s, label) for s, label, b in bands if valid_band(b) and b[1] < 0]
+ 191     if negative:
+ 192         return 'N2-1', negative
+ 193     if all(valid_band(b) for _, _, b in bands):
+ 194         limits = [b for _, _, b in bands]
+ 195         if all(l >= 0.80 for l, u in limits):
+ 196             return 'N2-2', None
+ 197         if all(l >= 0.50 for l, u in limits):
+ 198             return 'N2-3', None
+ 199         if all(l <= 0 <= u <= 0.20 for l, u in limits):
+ 200             return 'N2-4', None
+ 201     return 'N2-5', None
+ 202 
+ 203 
+ 204 def sentences(decision):
+ 205     rule, detail = decision
+ 206     if rule == 'N1-1':
+ 207         labels = {'N1': 'single-object', 'N1b': 'all-object'}
+ 208         lines = [HIGH.replace('[single-object / all-object]', labels[m]) for m in detail]
+ 209         return lines + ([QUALIFICATION] if detail == ['N1b'] else [])
+ 210     if rule == 'N2-1':
+ 211         return [(NEG_S if label == 'S' else NEG_PRIME).format(B=s) for s, label in detail]
+ 212     return {'N1-2': [LOW], 'N2-2': [RETAIN_80], 'N2-3': [RETAIN_HALF], 'N2-4': [NEAR_ZERO]}.get(rule, [])
+ 213 
+ 214 
+ 215 def number(value):
+ 216     if value in ('', None):
+ 217         return None
+ 218     x = float(value)
+ 219     return x if math.isfinite(x) else None
+ 220 
+ 221 
+ 222 def keyed(rows, label):
+ 223     out = {}
+ 224     for row in rows:
+ 225         key = row['window_id']
+ 226         if not key or key in out:
+ 227             raise ValueError(f'{label}: missing or duplicate window_id {key!r}')
+ 228         out[key] = row
+ 229     if not out:
+ 230         raise ValueError(f'{label}: empty roster')
+ 231     return out
+ 232 
+ 233 
+ 234 def check_roster(reference, rows, label):
+ 235     if rows.keys() != reference.keys():
+ 236         raise ValueError(f'{label}: window_id roster mismatch {min(rows.keys() ^ reference.keys())}')
+ 237     for wid, row in rows.items():
+ 238         for f in ('recording_id', 'vehicle_day', 'L_w'):
+ 239             if str(row[f]) != str(reference[wid][f]):
+ 240                 raise ValueError(f'{label}: {wid} {f} differs')
+ 241 
+ 242 
+ 243 def winner(row, side):
+ 244     word, headroom = row['a_' + side], number(row['H_' + side])
+ 245     if word == '' and headroom == 0:
+ 246         return None
+ 247     if not isinstance(word, str) or '|' not in word or headroom is None or headroom <= 0:
+ 248         raise ValueError(f"invalid a_{side} / H_{side} on {row['window_id']}")
+ 249     slot, candidate = word.split('|', 1)
+ 250     if not slot.isascii() or not slot.isdecimal() or str(int(slot)) != slot or not 1 <= int(slot) <= 14 or not candidate:
+ 251         raise ValueError(f'invalid winner {word!r}')
+ 252     return int(slot), candidate
+ 253 
+ 254 
+ 255 def incoming_winner_gains(target, pairs, retest, windows, actions):
+ 256     """Join two other original winners, the original-target reference, and own B→B′ retest by identity."""
+ 257     reference = keyed(retest, 'retest')
+ 258     wrows = keyed(windows, 'target windows')
+ 259     check_roster(reference, wrows, 'target windows')
+ 260     sources = []
+ 261     for other in SEEDS:
+ 262         if other == target:
+ 263             continue
+ 264         pair = tuple(sorted((other, target)))
+ 265         source_side = 's' if other == pair[0] else 't'
+ 266         original = keyed(pairs[pair], str(pair))
+ 267         check_roster(reference, original, str(pair))
+ 268         sources.append((source_side, original))
+ 269     result, required = {}, {}
+ 270     for wid, rt in reference.items():
+ 271         H, Hp = number(rt['H_s']), number(rt['H_t'])
+ 272         if Hp != number(wrows[wid]['H_w_mm']):
+ 273             raise ValueError(f'{wid}: perturbed target H differs')
+ 274         row = {k: rt[k] for k in ('window_id', 'vehicle_day', 'recording_id')}
+ 275         row.update(H=H, Hp=Hp, own=number(rt['g_st']))
+ 276         required[wid] = {}
+ 277         for i, (side, original) in enumerate(sources):
+ 278             orig = original[wid]
+ 279             dest = 't' if side == 's' else 's'
+ 280             if number(orig['H_' + dest]) != H:
+ 281                 raise ValueError(f'{wid}: original target H differs')
+ 282             row[f'old{i}'] = number(orig['g_' + side + dest])
+ 283             key = winner(orig, side)
+ 284             if key is None:
+ 285                 row[f'new{i}'] = 0.0
+ 286             else:
+ 287                 required[wid].setdefault(key, []).append(f'new{i}')
+ 288         result[wid] = row
+ 289     found = set()
+ 290     for act in actions:
+ 291         wid = act['window_id']
+ 292         if wid not in reference:
+ 293             raise ValueError(f'{wid}: unexpected target action window')
+ 294         if int(act['a_type']) != 2:
+ 295             continue
+ 296         key = int(act['o_slot']), act['i_id']
+ 297         if key not in required[wid]:
+ 298             continue
+ 299         if (wid, key) in found:
+ 300             raise ValueError(f'{wid}: duplicate target action {key}')
+ 301         found.add((wid, key))
+ 302         gain = number(act['D_mm'])
+ 303         for name in required[wid][key]:
+ 304             result[wid][name] = gain
+ 305     for wid, keys in required.items():
+ 306         for key in keys:
+ 307             if (wid, key) not in found:
+ 308                 raise ValueError(f'{wid}: missing target action {key}')
+ 309     return list(result.values())
+ 310 
+ 311 
+ 312 def summarize_n2_target(D, ES, db, rows, epsilon):
+ 313     def ratio(n, d):
+ 314         if any(r[n] is None or r[d] is None for r in rows):
+ 315             return {'point': None, 'star': np.full(db.replicates, np.nan), 'band': None}
+ 316         return paired_ratios(M(D, ES, rows, n), M(D, ES, rows, d), db)
+ 317 
+ 318     rt = ratio('own', 'Hp')
+ 319     prime = trs(ratio('new0', 'Hp'), ratio('new1', 'Hp'), rt)
+ 320     head = None
+ 321     if all(r['H'] is not None and r['Hp'] is not None for r in rows):
+ 322         h = M(D, ES, rows, 'H')['total']
+ 323         head = M(D, ES, rows, 'Hp')['total'] / h if h else None
+ 324     original = None
+ 325     if epsilon == 0.1:
+ 326         original = trs(ratio('old0', 'H'), ratio('old1', 'H'), rt)
+ 327     return prime, original, head
+ 328 
+ 329 
+ 330 def estimate(point, band=None, point_only=False):
+ 331     if point_only:
+ 332         return {'point': point, 'status': 'available' if finite(point) else 'undefined denominator or missing input'}
+ 333     return {'point': point, 'band': band, 'point_status': 'available' if finite(point) else 'undefined denominator or missing input',
+ 334             'band_status': 'nominal 98.75%' if valid_band(band) else 'unavailable: undefined input or replicate'}
+ 335 
+ 336 
+ 337 def report_noise_controls(D, ES, db, pairs, shares, search, V_ok, provenance):
+ 338     """All files supplied by the authenticated caller are scored scalars or their metadata."""
+ 339     rp, sb, pb = {}, {}, {}
+ 340     n2 = {}
+ 341     for seed in SEEDS:
+ 342         rp[seed] = {}
+ 343         n2[seed] = {}
+ 344         for epsilon in EPS:
+ 345             data = shares[seed, epsilon]
+ 346             rows = incoming_winner_gains(seed, pairs, data['retest'], data['windows'], data['actions'])
+ 347             prime, orig, head = summarize_n2_target(D, ES, db, rows, epsilon)
+ 348             entry = {k: estimate(prime[name], prime[name + '_band']) for k, name in [('R', 'R'), ('T′', 'T'), ('S′', 'S')]}
+ 349             entry['H̄′/H̄'] = estimate(head, point_only=True)
+ 350             rp[seed][epsilon] = prime['R']
+ 351             if orig is not None:
+ 352                 for name in ('T', 'S'):
+ 353                     entry[name] = estimate(orig[name], orig[name + '_band'])
+ 354                 entry['1−R'] = orig['one_minus_R']
+ 355                 entry['R−T'] = orig['R_minus_T']
+ 356                 sb[seed], pb[seed] = orig['S_band'], prime['S_band']
+ 357             n2[seed][str(epsilon)] = entry
+ 358     rho = {m: {s: search.get(s, {}).get(m, {}).get('0.1', {}).get('rho', {}).get('band')
+ 359                for s in SEEDS} for m in METHODS}
+ 360     search_rule, retest_rule = read_n1(rho), read_n2(V_ok, rp, sb, pb)
+ 361     return {'search': search, 'retest': n2, 'source_identities': provenance, 'day_index_sha256': db.bundle.sha256,
+ 362             'search_rule': search_rule, 'retest_rule': retest_rule, 'search_sentences': sentences(search_rule),
+ 363             'retest_sentences': sentences(retest_rule)}

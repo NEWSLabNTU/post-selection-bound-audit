@@ -1,0 +1,10 @@
+cd /home/thsxw/cl131/cl176_cross_seed/run
+export CUDA_VISIBLE_DEVICES= TMPDIR=/home/thsxw/cl131/cl176_cross_seed/run/tmp OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=/home/thsxw/cl131/formal_s20261007/code PYTHONHASHSEED=0
+for R in r1 r2; do
+  ( /usr/bin/time -v -o /home/thsxw/cl131/cl176_cross_seed/run/$R.time nice -n 19 /mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python -B /home/thsxw/cl131/cl176_cross_seed/run/cl176_cross.py --cl172-analysis /home/thsxw/cl131/cl176_cross_seed/run/cl172_analysis.py --cl152 /home/thsxw/cl131/cl168_cross_seed/cl152_desc.py --scorer-dir /home/thsxw/cl131/cl168_cross_seed/cl100_f3_scorer --stat-inference /home/thsxw/cl131/cl168_cross_seed/stat_inference.py --city-csv /home/thsxw/cl131/cl168_cross_seed/inputs/development_v2_full_recordings.csv --store-2 /home/thsxw/cl131/cl169_posthoc_s3/store/store_s2.npz --store-3 /home/thsxw/cl131/cl169_posthoc_s3/store/store_s3.npz --windows-2 /home/thsxw/cl131/cl152_desc/out/window_quantities.csv --windows-3 /home/thsxw/cl131/formal_s20261008/cl167/desc/out/window_quantities.csv --b7-2 /home/thsxw/cl131/cl172_additivity/run/s2_r1/PER_WINDOW_B7_s2.csv --b7-3 /home/thsxw/cl131/cl172_additivity/run/s3_r1/PER_WINDOW_B7_s3.csv --cl168-t3 /home/thsxw/cl131/cl168_cross_seed/out/T3_oracle_transfer.csv --out /home/thsxw/cl131/cl176_cross_seed/run/$R < /dev/null > /home/thsxw/cl131/cl176_cross_seed/run/$R.stdout 2> /home/thsxw/cl131/cl176_cross_seed/run/$R.stderr; echo "${R}_rc=$?" >> /home/thsxw/cl131/cl176_cross_seed/run/stage.rc ) &
+done
+wait
+( cd /home/thsxw/cl131/cl176_cross_seed/run/r1 && sha256sum * ) > /home/thsxw/cl131/cl176_cross_seed/run/r1.sha256
+( cd /home/thsxw/cl131/cl176_cross_seed/run/r2 && sha256sum * ) > /home/thsxw/cl131/cl176_cross_seed/run/r2.sha256
+cmp -s /home/thsxw/cl131/cl176_cross_seed/run/r1.sha256 /home/thsxw/cl131/cl176_cross_seed/run/r2.sha256 && echo "identical=1" >> /home/thsxw/cl131/cl176_cross_seed/run/stage.rc || echo "identical=0" >> /home/thsxw/cl131/cl176_cross_seed/run/stage.rc
+echo "all_done=1" >> /home/thsxw/cl131/cl176_cross_seed/run/stage.rc

@@ -1,0 +1,7 @@
+cd /home/thsxw/cl131/cl155_posthoc
+export CUDA_VISIBLE_DEVICES= PYTHONPATH=/home/thsxw/cl131/formal_s20261007/code TMPDIR=/home/thsxw/cl131/cl155_posthoc/tmp
+nice -n 19 env CL155_TOOLS=/home/thsxw/cl131/formal_s20261007/code CL155_SCORER=/home/thsxw/cl131/cl151_scoring/cl100_f3_scorer /mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python -B -W ignore -m unittest -v tests.test_cl155_posthoc < /dev/null > /home/thsxw/cl131/cl155_posthoc/tests.log 2>&1
+echo "tests_rc=$?" > /home/thsxw/cl131/cl155_posthoc/stage.rc
+grep -q "^tests_rc=0$" /home/thsxw/cl131/cl155_posthoc/stage.rc || exit 0
+/usr/bin/time -v -o /home/thsxw/cl131/cl155_posthoc/run.time nice -n 19 /mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python -B /home/thsxw/cl131/cl155_posthoc/cl155_posthoc.py --ledger /home/thsxw/cl131/formal_s20261007/ledger --cache /home/thsxw/cl131/formal_s20261007/cache_v2 --windows /home/thsxw/cl131/cl151_scoring/out/windows.csv --cl152-windows /home/thsxw/cl131/cl152_desc/out/window_quantities.csv --actions /home/thsxw/cl131/cl151_scoring/out/actions.csv --h5 /mnt/evo/thsxw/unitraj_av2_v1/data/dev_cl133/h5_b1/0.h5 --scorer-dir /home/thsxw/cl131/cl151_scoring/cl100_f3_scorer --dev-unlock-json /home/thsxw/cl131/cl155_posthoc/unlock_scoring.json --out /home/thsxw/cl131/cl155_posthoc/out < /dev/null > /home/thsxw/cl131/cl155_posthoc/run.stdout 2> /home/thsxw/cl131/cl155_posthoc/run.stderr
+echo "run_rc=$?" >> /home/thsxw/cl131/cl155_posthoc/stage.rc

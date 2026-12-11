@@ -1,0 +1,28 @@
+# Amendment 01 to CL308 v0.2 | Downstream reader contract
+
+## B0 · Exhaustive change list and freeze binding
+
+Draft supplement to CL308 v0.2. WOMD Addendum 04 version and SHA-256 are **bound at scientific freeze**. The changes are confined to two clauses of §6, “Seal inventory and downstream acceptance contract”.
+
+1. Line 110, item 1, **Membership and units** — replace the matrix construction and draw-range instructions with B1.
+2. Line 120, item 5, **Reporting boundary** — replace the general missing-input predicate with B2–B3 and apply the amended draw ranges.
+
+All other clauses, including the remaining provisions of these two lines and §§2–5 on rosters, gates, positive production and sealing, are unchanged by this amendment. The 12:54 Q11 record identifies these exact two reader clauses. Review and push this supplement before scientific approval. `RULINGS_2026-11-20_1254_Q4_Q10_Q11.md:35,51` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:571–572` · `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:7,14–15,44–46`
+
+## B1 · §6(1), line 110 · Shared scene indices
+
+Use the ordered post-eligibility list under CL306 §1 as amended. Only an authorized read produces the list and its matrix. With n final scenes, create one `Generator(PCG64(20261115))`. Call `integers(0, n, size=(2000, n))` then `integers(0, n, size=(18000, n))` on that generator and concatenate in that order. Verify the ordered-list digest and the SHA-256 of the (20,000,n) little-endian int64 C-order bytes. Require CL306’s separate receipt for elementwise equality of the prefix to the independently generated frozen matrix. Frozen items 1–8 use draws 0–1,999 with their original reducer. All addendum bands use draws 0–19,999 on the shared scene indices. Preserve multiplicities and support on every draw. `SPEC_CL308_v0_2.md:110` · `SPEC_CL306_v0_2.md:21` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:185,376,572` · `DISPATCH_CODEX_DRAFT_EXECUTION_AMENDMENTS_CL306_CL308.md:36`
+
+## B2 · §6(5), line 120 · Completeness and integrity
+
+Apply the usability census first. Items 9 and 10 require three usable seeds for a reading. For search (P5), all six N1/N1b bands at 0.1 m must be finite before any search sentence. Otherwise give available numbers and identify missing bands and reasons. For step 1a (P9/Q12), apply CL306’s field and count contract. Require one winner or explicit abstention per expected source/scene and zero unmatched, duplicate or misbound winner keys per source × target × amplitude against the non-abstaining source-winner count. Unexpected missing records, missing actions, duplicates or identity mismatches in supplied inputs trigger an integrity stop. Declared absence with a reason invalidates only dependent quantities. Record such a join as unavailable. `SPEC_CL308_v0_2.md:120` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:194–204,234–246,370–371` · `RULINGS_2026-11-20_1047_rounds_29_31.md:47,49`
+
+**B2a · Retest precedence.** An integrity failure at either amplitude suppresses every retest sentence, including branch 2. Withhold the affected T′/S′, log negative witnesses as unissued, and report only dependency-cleared numbers marked `第 10 项不完整、不作判读`, with failure counts and reasons. Investigate a concurrent missing R. An implicated original input requires a lead ruling before any interpretation. With integrity clear, failed step 1 or a missing required R stops the reading for investigation. After step 1 passes, issue the branch-2 diagnostic for each defined negative 0.1 m S/S′ upper endpoint, even if another band is missing. Otherwise a missing required 0.1 m band gives numbers only. With all six present and no witness, apply branches 3–6 in order. A missing descriptive 0.01 m T′/S′ alone permits this reading. Use only the registered literals, in CL306’s specified order. Diagnose from retained keys and scalars within the one-read boundary. `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:194–209,256–276` · `RULINGS_2026-11-20_1219_thirteen_items.md:19` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:25–33`
+
+## B3 · Companion bands in the joint reader
+
+Implement P6 as specified in CL306 and Addendum 04 §7. Extract the pooled N6 − M1 and M2 − C-eval 98.75% companions from the same rows as their 95% bands. Keep a finite primary descriptive reading when only its companion is absent. Apply the registered “separately extracted” label and distinguish a change in descriptive category from disagreement in a P13/P14 event across levels. Keep the 95% reading if the descriptive category changes. Mark a forecast with disagreement across levels as unscored. Refer the C1/C2 choices to the lead. `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:381,441–449,465` · `RULINGS_2026-11-20_1047_rounds_29_31.md:48` · `CONFIRMATION_WOMD_ADDENDUM04_v0_14.md:67,75–76`
+
+## B4 · Existing authority for gates, scorer checks and time
+
+CL308 governs all eight pre-label checks for items 9/10. Require signed passing receipts for all three seeds and the signed root covering ten sealed positive sets per seed before any label opening. The early pseudo-truth array-kernel check precedes full R/V and the common producer pin. Integrated production-scorer equivalence is separate evidence bound with the root at final code freeze and verified at reader release. The 19 November 14:49 ruling already sets the active-time limits at 24 hours per seed, 48 hours combined for the first pair, and 24 hours for the third seed. It supersedes the figures printed at line 93. B4 records the governing authorities and adds no production rule. `SPEC_CL308_v0_2.md:9–11,41,51,93,106` · `WOMD_REGISTRATION_ADDENDUM_04_DRAFT_v0_14.md:540,576` · `RULINGS_2026-11-19_1449_cl308_wave1_stop_and_cl286b.md:71–76`

@@ -1,0 +1,108 @@
+# Executor dispatch — WOMD analysis specification for NDPNet and DenseTNT
+
+Tier 1 - A score mapping or hindsight choice can change what appears to be a usable neighbour policy. The specification is reviewable before scoring.
+Action: read-only
+
+Forwarding assigns a **PC document preparation** under research-core and the CL635 check discipline v4. Produce one English analysis specification in this dispatch's directory, named EXECUTOR_WOMD_ANALYSIS_SPEC.md, and its usual receipt. Use the decisions below and cite each original clause or reader behind a transferred item. Record any contradiction with its deciding source. The coordinator owns the research decisions. No server time, checkpoint inference, evaluation futures, training-data extraction, fitted tables, new test suite or production code are part of this assignment. The existing A/B preparation and command erratum stand. [C04][C17][C18][C29][N01]
+
+## Population, intervention and frame
+
+Within model, seed, window, SDC and raw20 pose, compare the accepted S0 with the specified ordered physical action. Raw0–20 is input; the saved six paths span raw21–80. Score the original first 30 positions, raw21–50, using the same logged SDC future. Keep the current K31 registration order, including ruled outside ties. The inputs comprise 5,858 windows, with 3,247 replacement-eligible and 2,611 without outsiders. Carry all input IDs to the later eligibility step. The registered 30-valid-frame rule determines final scored and eligible denominators at authorized read time. Tabulate retained, final, eligible and abstaining counts per seed. The raw80 training filter applies to the 387,903 training centers of the two new models. [C01][C02][C04][C17]
+
+Let t_a be the path at the **first maximum of that action's stored native scores**. For J_a use 1000 times the mean of its 30 Euclidean distances in metres to the future, in mm. Select one whole path for minADE@6. Use the common world frame for ADE. For coordinates in the ridge, speed-stratified residuals, axes and directional controls, center positions at raw20 SDC and rotate to x forward, y left; rotate displacements without translation. Derive directional features and corrections in this frame. Indices 9,19,29 are the 1,2,3 s points in zero-based forecast storage. [C02][C05][C06][C07][C13][C15][N01]
+
+## Operational score and information contract
+
+| Product or rule | Inputs and disposition |
+|---|---|
+| Own Top-1, CV comparison, order/delete/replace Top-1 and raw oracles | Within-action argmax and path geometry; action identity and outcome enter at scoring. A strictly increasing transformation that preserves declared precision and ties preserves the winner. Raw-six slot IDs across actions do not establish mode correspondence. [C01][C04][C07][C13] |
+| minADE@6, geometric endpoint spread, six-mode oracle | minADE uses the best entire path by truth. Endpoint x/y SD uses all six at raw50, ddof 0, without weights. H_nat additionally uses the native S0 winner. All six native slots, including any legitimate emitted repetition, stay in the ledger. [C02][C06][C13][C33] |
+| First-round policy transfer | S0 and uniform R_swap (exact expectation) require no score magnitude to choose [C15]. H_cv chooses with historical relative motion. G_direct and P_del fit to training-fold Top-1 gains from histories, context and physical ranks. Those learned policy scores and strict gates have their own units. For K31 adapt the original slot-dependent features and eligibility to this experiment, using the actual registered roster and outside order. Recompute N and L and slot normalization for K31; the source K14 feature arrays and ranks cannot be copied. Preserve the original eligible-window P_del rule even though a physical deletion also exists elsewhere. Exploratory G_rank stays exploratory. Identify the nuPlan policy template separately from original WOMD clauses. [C01][C04][C15][C17][C28] |
+| C-eval, C-train, W3 | Need the native Top-1 residual and speed; no six-way magnitude input. C-eval's nested eligible calibration fit applies also to other windows. C-train needs the same model/seed's training-SDC error table with the registered speed rule; the center-training manifest alone supplies no such table. An unavailable C-train table leaves W3 and its contrasts pending. [C02][C08][C10][C17] |
+| **Main adapted prior** for each new model | Name it **F0-29**. On eligible windows take 18 context features at K31, N/100, L/100, v0, six own Top-1 coordinates at 1/2/3 s and two unweighted endpoint SDs. Thus 18+3+6+2=29. Carry the native winner; omit six numeric scores and their top-two gap. This rule uses history and geometry plus the within-forward winner. Its question is whether the S0 evidence shared by both predictors supports a useful direction and whether the real menu can execute it. The original eligible design has 36 columns. Keep the separate all-window metadata schema distinct. [C02][C05][C06][C28][C33][C34][N01] |
+| **One magnitude sensitivity** | Name the eligible prior **F0-36-weight6**. Append six q values in native stored order and largest minus second-largest q, placed in the original F0 column positions. For NDP use q=s/sum(s) from the recorded focal-head sigmoids. For DenseTNT use q=exp(s−logsumexp(s)) over emitted slots, from the recorded full-grid log scores after NMS. Normalize each S0 independently. A repeated Dense candidate, if present, counts as an emitted slot; a unique-candidate conditional interpretation requires distinct candidate IDs. Both are weight conventions. Keep the original native winner. Refit N6 and S separately within the same nested scheme; report W4 and W2 beside F0-29 on identical support. Never choose the main view using realized outcomes. Agreement is robustness to this view; divergence limits transfer or indicates information in these chosen numerical features, without proving calibration. [C02][C05][C06][C08][C10][C11][C12][C29][C30][C31][C32][C33][C34][N01] |
+| Indirect dependencies | C(F0), CG(F0), N1–N6, S(F0), S_donor, M1/M2 and N6-1se follow their actual parent fits, transformations, donor and gate definitions in the main adapted view. W4, W2 and W1 inherit the prior. A final Top-1 score does not erase that dependence. No additional variants of the descriptive arms are called for in the weight sensitivity. [C02][C08][C27][C34][N01] |
+| Literal probability quantities | Original pwADE is sum of probability times per-path ADE. A mixture trajectory's ADE differs. F1's weighted mixture offset, dispersion, top weight and entropy require a numerical weight law; its old consumer divides by the sum. Neither new ledger defines the legacy six-way law. Mark literal pwADE and literal probability-derived F1 quantities unavailable as exact replications. The q formula defines an explicitly labeled analogue if a separately justified question needs it. Descriptive probability mass, calibration, entropy, reliability and additional normalization sweeps are outside the assigned outputs. [C06][C07][C09][C10][C11][C12][C29][C30][C31][C32][C35][C36][N01] |
+
+## Estimands, controls and conclusions
+
+1. **Hindsight.** Put g_a=J_0−J_a. Compute H=max({0} ∪ {g_R}) per window, H_nat=J_0−min_k J(T_0k), and keep Hdel, Hdelall, Hcomb and order controls in their source roles. On an empty replacement menu H and uniform replacement gain are zero. Keep the original legal-delete convention distinct from the all-deletions description. A truth-based action maximizing g is an oracle. H bounds unchanged raw S0/replacement outputs; a continuous correction or calibrated-menu policy uses another output set. Give full-scorable and replacement-eligible means separately. The registered donor, sign and rotation placebo residuals are re-scored with the recipient menu; preserve donor-missing denominators and the original ratio-of-means convention. [C01][C02][C14][N01]
+2. **Decision-time realization.** Fold ID = integer SHA-256 of UTF-8 “womd-fold-v1|” + scenario ID, modulo five (hash the prefix and ID together). Fit per model and seed. Preserve the nested scenario exclusions for standardization, other-fold C-eval residuals, ridge, hyperparameter and gate selection. The held-out SDC's future contributes only to later scoring [C02]. Keep the original target/error sign e=t0−y, residual r=e−fitted bias. N6 scores the fitted residual against its speed-stratum axis; its signed step and gate follow addendum 04. S scores each real replacement against the pseudo-target t0−λr_hat, picks the first maximum **among replacements in registered action order**, then applies its strict gate. Use numeric slot/outside-index enumeration, independent of SQLite text collation. A closed gate or an ineligible window returns its specified calibration baseline; its **increment** over that baseline is zero, its total gain versus raw S0 may differ from zero. On a fired S choice use the registered calibrated residual target t0−r to score its increment, then add C-eval gain for the total. Give signed all-window gain, action rate, eligible-conditional gain and separate fit/decision/scoring inputs. [C02][C05][C08][C27][C37][N01]
+3. **Contrasts in gain units.** W4=N6−C-eval (primary); W2=S−N6 (key secondary); W1=S−C-eval and W3=C-train−S0 (secondary). S and N6 use the same column set and permitted input source, but keep their own registered tuning. W1=W4+W2 on the same paired support for point gains. W2 compares an analytic correction to real-menu execution under the two specified strategies; S must inspect the real candidates, potentially nL extra forwards per eligible window. Expose both the inputs to the direction prior and the cost of executing the action. A gain of W1 alone cannot establish incremental value of selection; W2 does not establish incremental information to the prior. [C02][C08][C16][C27][N01]
+4. **Inference and boundaries.** Scene-equal paired differences; common scenario bootstrap rows across arms/seeds, old 2,000-draw prefix for base items and 20,000 shared rows for applicable addendum quantities. W endpoints retain the original marginal 95% readings in section 7, each relative to zero and its model's Δ_W. Compute the scale as 1% of the passing seeds' mean all-final native Top-1 ADE, in the reported units. Report each training instance and each CV usability gate. The paper currently has two seeds in scope per new model. For a proposed two-seed adaptation, both passing gives an explicitly labelled two-seed summary, scenario-wise seed average before resampling. With one passer, give its descriptive values; with none, give gates and archive-only errors. Pooled Δ and W states require at least two passers. Original three-seed-only noise readings and original three-seed completion/access clauses remain outstanding for their original uses. If a third seed is planned under the eventual protocol, early two-seed values are interim. No claim of positive replication from merely crossing zero or failing to reject; retain A–E/NA and the frozen endpoint-specific reading. These intervals condition on the trained instances and do not quantify retraining variability. [C01][C02][C17][C19][N01]
+5. **What adds discriminating evidence.** Keep the owner-required noise/retest and round two, the registered additivity, count-matched menu and applicable projection–sign controls. Name which require additional forward products and which can be read from the original ledger. Separate identical-input retest, specified noise perturbation, order control, cross-seed action transfer and truth-residual placebo. A calibration gain or large oracle cannot certify strategy sensitivity; list applicable planted-signal evidence and its transfer boundary. Each material or null statement names the model, seed coverage, menu, information budget and resolution. A large H with weak realized gains limits the tested rules; discordance limits a cross-model claim. Model, objective, representation and training-population differences preclude isolating one architectural cause against earlier models. [C01][C02][C03][C16][C17][C23][C29][N01]
+6. **Preserve new directions.** Include a descriptive matched comparison for a fixed (w,i,j): J0−JR=(J0−JO_i)+(JO_i−JR). O_i and R_ij have the same compacted prefix and tail position. Report the two terms at the same replacement selected by a named rule, keeping hindsight-selected and decision-selected rows separate. For the policy comparison the terms apply to raw native outputs; retain the distinct calibrated realized outcome. This reuses existing predictions. Preserve as a subsequent H1 design the fixed N6 executor with F0-29 versus F0-29 plus the CL248-style per-time coordinate mean and population SD of real replacement Top-1 offsets (120 values over 30×2), same defined eligible menus, folds, training target, tuning opportunity and decision budget except the declared extra forwards. Tabulate cost, signed realized increment and the baseline rule for ineligible windows. Its empirical execution, a fixed-prior by executor factorial, six-path matching to diagnose winner changes, and a same-cap retrain each address different research questions. For each give the scientific claim that would make it worth its cost. [C04][C09][C16][C23][C29][N01]
+
+## Handback
+
+Return a compact contract with one row per rule or endpoint: source clause and code producer/consumer; decision-time inputs and extra-forward cost; fit and outcome availability; population, units, score view and baseline; applicability and permissible paper sentence. Include an explicit disposition for each data-dependent item, particularly the seed's training-SDC C-train table, perturbation/retest ledger and projection inputs. Distinguish prior register, new-model adaptation and future hypothesis in the table. Resolve ordinary document work within this assignment. A scientific conflict comes back with the exact clause and consequence. Preparation ends at this handback; the model-specific signoff and any formal prediction/scoring authority are separate events. [C02][C03][C04][C17][C18][C29][N01]
+
+```access
+READ | pc | T5\cl205_womd_training_registration\WOMD_TRAINING_REGISTRATION_v1_0_FROZEN.md
+READ | pc | T5\cl428_womd_addendum04_freeze\WOMD_REGISTRATION_ADDENDUM_04_FROZEN.md
+READ | pc | T5\cl699_rulings_1139_strengthening\RULINGS_2026-11-28_1139_strengthening.md
+READ | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\post_checkpoint_executor\REVIEW_WOMD_AB_R5.md
+READ | pc | T5\cl279_womd_analysis_port\port\features.py
+READ | pc | T5\cl248_forward_information\code\cl244_core.py
+READ | pc | T5\cl436_womd_reader_implementation\code\womdr\scoring.py
+READ | pc | T5\cl436_womd_reader_implementation\code\womdr\arms.py
+READ | pc | T5\cl248_forward_information\code\cl248_core.py
+READ | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\ndpnet\formal\train_womd.py
+READ | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\formal\native\modeling\decoder.py
+READ | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\formal\native\utils.py
+READ | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\post_checkpoint_executor\work\predict_ledger_r4.py
+READ | pc | T5\cl436_womd_reader_implementation\code\womdr\items18.py
+READ | pc | T5\cl156_policy_stage_registration\POLICY_STAGE_REGISTRATION_v1_0_FROZEN.md
+READ | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\analysis_spec\SCIENTIFIC_SOURCES.md
+READ | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\POST_CHECKPOINT_PLAN_WOMD_20261203.md
+READ | pc | T5\cl635_skills_release_active\DISPATCH_CHECK_DISCIPLINE_v4.md
+READ | pc | T5\cl436_womd_reader_implementation\code\womdr\joint_main.py
+READ | pc | T5\cl698_strengthening_cross_model\OPINION_CL698_STRENGTHENING.md
+READ | pc | T5\cl259_direction_prior_selection_controls\code\cl243_core.py
+READ | pc | T5\cl162_policy_pipeline_code\code\cl162\features_v1.py
+READ | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\analysis_spec\CONSULTATION_DECISIONS.md
+READ | pc | T5\cl205_womd_training_registration\WOMD_TRAINING_REGISTRATION_v1_0_ADDENDUM_01.md
+READ | pc | T5\cl205_womd_training_registration\WOMD_TRAINING_REGISTRATION_v1_0_ADDENDUM_02.md
+READ | pc | T5\cl205_womd_training_registration\WOMD_TRAINING_REGISTRATION_v1_0_ADDENDUM_03.md
+READ | pc | T5\cl156_policy_stage_registration\POLICY_STAGE_REGISTRATION_v1_0_ADDENDUM_05.md
+READ | pc | T5\cl156_policy_stage_registration\POLICY_STAGE_REGISTRATION_v1_0_ADDENDUM_06.md
+READ | pc | T5\cl436_womd_reader_implementation\s12\stage\dev33\governing
+READ | pc | T5\cl259_direction_prior_selection_controls\code\cl259_core.py
+WRITE | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\analysis_spec\EXECUTOR_WOMD_ANALYSIS_SPEC.md
+WRITE | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\analysis_spec\CLAIMS_EXECUTOR_WOMD_ANALYSIS_SPEC*.txt
+```
+
+```claims
+C01 | sha | T5\cl205_womd_training_registration\WOMD_TRAINING_REGISTRATION_v1_0_FROZEN.md | 9dc2f184948b389ab2b994271b0fa02ce5507844fa44ea9599583bf47f4ad313
+C02 | sha | T5\cl428_womd_addendum04_freeze\WOMD_REGISTRATION_ADDENDUM_04_FROZEN.md | 73428a8be8abca0d708f350f9ef86357b6471e2892d2de9a6e0eae95bb88acff
+C03 | sha | T5\cl699_rulings_1139_strengthening\RULINGS_2026-11-28_1139_strengthening.md | b1fe327b04c3474dadfecfb4b769b9d5769f41c0356a510f85d2192807259866
+C04 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\post_checkpoint_executor\REVIEW_WOMD_AB_R5.md | a8c80c6c2d72dae98a9bf2f739890415f07b7c596ac6cf11d314a68e997a90a6
+C05 | sha | T5\cl279_womd_analysis_port\port\features.py | 3f5a04e2c8c6d16cb525d99a9da9b64a596d2dc4186195397d11decfde4346e3
+C06 | sha | T5\cl248_forward_information\code\cl244_core.py | 97c93bf403e65397d1938591bb2b6a3fe36ab38d8d1b371629cdcd05decdb04c
+C07 | sha | T5\cl436_womd_reader_implementation\code\womdr\scoring.py | f2a090627eb0523e7c958462d00aade395a15e9a5896412285ceb3ef355d02ad
+C08 | sha | T5\cl436_womd_reader_implementation\code\womdr\arms.py | debec0c5b78329ae569f6bf9874ebfeaed797477d2350ee2f177515a4aa8a7f0
+C09 | sha | T5\cl248_forward_information\code\cl248_core.py | 2257ac4fc40d351ac1c8ae4bb7da608f974f12f911ec6fc911658e13c09097de
+C10 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\ndpnet\formal\train_womd.py | ac61fa771ced3559a4609f946fe8535cac83a849bf2c90b77c064703759b4576
+C11 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\formal\native\modeling\decoder.py | e51830e628c73fac020f81a26636379f6be38b746c68bae4d23f10310c2ba589
+C12 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\formal\native\utils.py | a0ea9e5e252b1071388a568f0d97a06981cc7642da7209d27bf9695d4ca122b9
+C13 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\post_checkpoint_executor\work\predict_ledger_r4.py | 0142140e6022829f5380ae07eb05b68a8ed59d0b1685902bd6cab186d9c270b8
+C14 | sha | T5\cl436_womd_reader_implementation\code\womdr\items18.py | 0d06e9c3d0bf69a2d6643596bd19456eee9ead89a7b390dab67e021122a1cb3a
+C15 | sha | T5\cl156_policy_stage_registration\POLICY_STAGE_REGISTRATION_v1_0_FROZEN.md | 3e59ed9967e2060c440ea8218d9bba2c4b76680cae951f9dc4c8bf7f5a8945de
+C16 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\analysis_spec\SCIENTIFIC_SOURCES.md | 31d08f7a11d93f4407e47beebc561df91c484c97f7f1c725da5b4b8fca3fa533
+C17 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\POST_CHECKPOINT_PLAN_WOMD_20261203.md | 65f76845caff08029ea43f45e3925f99b8f33604c379ba07f8cbbadcde1c49bb
+C18 | sha | T5\cl635_skills_release_active\DISPATCH_CHECK_DISCIPLINE_v4.md | 32c8f793190bff5e4130a0aaa5a7db752058df03c5a4b7c2397db01b887e53cd
+C19 | sha | T5\cl436_womd_reader_implementation\code\womdr\joint_main.py | fabbd9d118fdcd67a9feb36b99cb6c1f2ac07ea17aff1b40806bac27f9277448
+C23 | sha | T5\cl698_strengthening_cross_model\OPINION_CL698_STRENGTHENING.md | ea4aa2c5af97fdb173799a883d620b3b9933a7c6ae51f996a7df93417f0679d1
+C27 | sha | T5\cl259_direction_prior_selection_controls\code\cl243_core.py | 5ed1a8ced612c8a7ef084bb52cdd61ee7c212a1c4aae3bfa2472a72baf6616e8
+C28 | sha | T5\cl162_policy_pipeline_code\code\cl162\features_v1.py | aed1535f657420decc03812d684b1d27409ce2040e59cfd8898ef72e62d91bb5
+C29 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\analysis_spec\CONSULTATION_DECISIONS.md | 750faa80fb282ff7fb7405a8a86b37f976126e852ef7f40b610766f412ab3821
+C30 | line | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\ndpnet\formal\train_womd.py | 89 | contains "scores = out["pi"][center].sigmoid()"
+C31 | line | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\formal\native\modeling\decoder.py | 605 | contains "F.log_softmax(scores, dim=-1)"
+C32 | line | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\densetnt\formal\native\utils.py | 1003 | contains "pred_probs.append(scores[i])"
+C33 | line | T5\cl248_forward_information\code\cl244_core.py | 56 | contains "return np.concatenate([p, [ps[0] - ps[1]], pts, end.std(axis=0)])"
+C34 | line | T5\cl436_womd_reader_implementation\code\womdr\arms.py | 89 | contains "_, rep = assemble(common, ctxm, summary, dev.repl)"
+C35 | line | T5\cl436_womd_reader_implementation\code\womdr\scoring.py | 57 | contains "math.fsum(float(p[k]) * float(pm[j, k])"
+C36 | line | T5\cl248_forward_information\code\cl248_core.py | 18 | contains "p = p / p.sum()"
+C37 | line | T5\cl259_direction_prior_selection_controls\code\cl243_core.py | 72 | contains "def best_first(scores):"
+N01 | nocode | Prospective design decisions for these two models, scope of documentary delivery, mathematical deductions and boundaries of interpretation.
+```
