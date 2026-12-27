@@ -1,0 +1,3 @@
+export PYTHONPATH=D:/Codex/2026-10-23/task-5/cl829_mtr_formal_training_entry/exec/cl1330_mt/first_read_fields OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
+C:/Users/12254/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe -B -X utf8 D:/Codex/2026-10-23/task-5/cl829_mtr_formal_training_entry/exec/cl1330_mt/scratch_1224/review_tk/last_edits/probe.py D:/Codex/2026-10-23/task-5/cl829_mtr_formal_training_entry/exec/cl1330_mt/scratch_1224/review_tk/last_edits/base $1 > D:/Codex/2026-10-23/task-5/cl829_mtr_formal_training_entry/exec/cl1330_mt/scratch_1224/review_tk/last_edits/probe_$1.txt 2>&1
+echo rc $? >> D:/Codex/2026-10-23/task-5/cl829_mtr_formal_training_entry/exec/cl1330_mt/scratch_1224/review_tk/last_edits/probe_$1.txt

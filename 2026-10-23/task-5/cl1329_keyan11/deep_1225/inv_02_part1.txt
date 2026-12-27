@@ -1,0 +1,143 @@
+"""Step 0 of the ruler sheet (note e18a3493) and of deepen batch 1 (note 8b58f774): what the stored first-read records of
+the four WOMD cells hold, as names, shapes and types only (research 11, 2026-12-25).
+
+Read-only.  Prints, per file: size and SHA-256; for JSON / JSONL the merged key tree (path, type, count of occurrences,
+and for lists the minimum / median / maximum length); for .npz the array names, shapes and dtypes; for the Wayformer
+REDUCED.bin the decoded header structure (array placeholders give dtype and shape; the array bytes are not read); for
+CSV the header names and the row count.  It never prints a string's content or a number's value: only key names,
+type names, counts, lengths and shapes.  A dict with more than MANY keys is collapsed to one child path '*' (its
+keys are not printed).  Directories are listed one level deep (name, kind, size).  Writes nothing.
+usage: python -I -B inv_01.py <label> <kind> <path> [<label> <kind> <path> ...]
+       (kind: dir | json | jsonl | npz | reduced | csv); an item that fails prints ERR with the exception type only."""
+import hashlib
+import json
+import os
+import statistics
+import struct
+import sys
+from collections import defaultdict
+
+MANY = 40
+MAXLINES = 400
+
+
+def tname(x):
+    if x is None:
+        return 'null'
+    if isinstance(x, bool):
+        return 'bool'
+    if isinstance(x, int):
+        return 'int'
+    if isinstance(x, float):
+        return 'float'
+    if isinstance(x, str):
+        return 'str'
+    if isinstance(x, list):
+        return 'list'
+    if isinstance(x, dict):
+        return 'dict'
+    return 'other'
+
+
+class ArrayPH:
+    def __init__(self, dtype, shape):
+        self.dtype, self.shape = dtype, tuple(int(d) for d in shape)
+
+
+class Tup(list):
+    """A tuple of the reduced format: its positions are kept apart in the paths ([0], [1], ...)."""
+
+
+class Tree:
+    def __init__(self):
+        self.types = defaultdict(lambda: defaultdict(int))
+        self.lens = defaultdict(list)
+        self.keys = defaultdict(set)
+        self.arrays = defaultdict(list)
+
+    def add(self, x, path='$'):
+        if isinstance(x, ArrayPH):
+            self.arrays[path].append(x)
+            return
+        if isinstance(x, Tup):
+            self.types[path]['tuple'] += 1
+            self.lens[path].append(len(x))
+            for i, v in enumerate(x):
+                self.add(v, path + '[%d]' % i)
+            return
+        t = tname(x)
+        self.types[path][t] += 1
+        if t == 'dict':
+            self.keys[path].add(len(x))
+            if len(x) > MANY:
+                for v in x.values():
+                    self.add(v, path + '/*')
+            else:
+                for k, v in x.items():
+                    self.add(v, path + '/' + json.dumps(str(k), ensure_ascii=False))
+        elif t == 'list':
+            self.lens[path].append(len(x))
+            for v in x:
+                self.add(v, path + '[]')
+
+    def lines(self, label):
+        out = []
+        for path in sorted(self.types):
+            ts = ' '.join('%s=%d' % (t, n) for t, n in sorted(self.types[path].items()))
+            extra = ''
+            if path in self.lens:
+                L = sorted(self.lens[path])
+                extra = ' len_min=%d len_med=%d len_max=%d' % (L[0], int(statistics.median_low(L)), L[-1])
+            if path in self.keys:
+                K = sorted(self.keys[path])
+                extra += ' keys_min=%d keys_max=%d' % (K[0], K[-1])
+            out.append('SIG %s %s %s%s' % (label, path, ts, extra))
+        for path in sorted(self.arrays):
+            A = self.arrays[path]
+            dts = ','.join(sorted({a.dtype for a in A}))
+            nd = sorted({len(a.shape) for a in A})
+            dims = []
+            for i in range(max(nd)):
+                d = sorted(a.shape[i] for a in A if len(a.shape) > i)
+                dims.append('dim%d_min=%d dim%d_med=%d dim%d_max=%d' % (i, d[0], i, int(statistics.median_low(d)), i,
+                                                                        d[-1]))
+            out.append('ARR %s %s count=%d dtype=%s ndim=%s %s' % (label, path, len(A), dts,
+                                                                  '/'.join(map(str, nd)), ' '.join(dims)))
+        return out
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 22), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def emit(lines, label):
+    for i, l in enumerate(lines):
+        if i == MAXLINES:
+            print('TRUNC %s %d' % (label, len(lines) - MAXLINES), flush=True)
+            break
+        print(l, flush=True)
+
+
+def reduced_header(path):
+    """Header of a wf16/reduced.dump file: 8-byte big-endian length, then the JSON structure (arrays as
+    ['a', dtype, shape]).  Returns the decoded structure with placeholders; array bytes are not read."""
+    with open(path, 'rb') as f:
+        size = struct.unpack('>Q', f.read(8))[0]
+        head = json.loads(f.read(size))
+
+    def dec(x):
+        if type(x) != list:
+            return x
+        if x[0] == 'a':
+            return ArrayPH(x[1], x[2])
+        tag, items = x
+        if tag == 'map':
+            return {str(dec(k)): dec(v) for k, v in items}
+        return (Tup if tag == 't' else list)(dec(y) for y in items)
+    return dec(head)
+
+

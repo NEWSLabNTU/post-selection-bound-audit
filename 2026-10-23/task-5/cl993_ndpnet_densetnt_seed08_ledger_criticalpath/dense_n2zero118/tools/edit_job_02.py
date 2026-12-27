@@ -1,0 +1,8 @@
+"""n2zero_job.sh: the space line goes from 8 GB to 30 GB (CL1187 section 2 item 1: the 30 GB line is not to be lowered; about 43 GB are left when the main ledger is done). The first version stays in code/superseded_01. test_n2_job_04.py = _03 with the two numbers of the space cases changed, and a stand-in forward that takes 2 s instead of 0.3 s: at 0.3 s two on one card did not always overlap on a busy PC (case 06 failed once)."""
+import hashlib
+from pathlib import Path
+H = Path(__file__).resolve().parents[1]; p = H / 'code/n2zero_job.sh'; a = p.read_text(encoding='utf-8'); (H / 'code/superseded_01').mkdir(); (H / 'code/superseded_01/n2zero_job.sh').open('xb').write(a.encode()); b = a
+for x, y in (('LINE=8000000000;', 'LINE=30000000000;'), ("A shard starts only when the main ledger's shard is done and 8 GB are free on /\n#   (worst case, no row equal: 0.9 GB a shard, 3.6 GB for the four at work).", "A shard starts only when the main ledger's shard is done and 30 GB are free on /,\n#   the line of the main ledger (worst case, no row equal: 0.9 GB a shard, 3.6 GB for the four at work).")): assert b.count(x) == 1, x; b = b.replace(x, y)
+p.write_bytes(b.encode()); t = (H / 'tools/test_n2_job_03.py').read_text(encoding='utf-8')
+for x, y, n in (('7999999999', '29999999999', 4), ("b'8000000000\\n'", "b'30000000000\\n'", 1), ('sleep 0.3; echo', 'sleep 2; echo', 1)): assert t.count(x) == n, (x, t.count(x)); t = t.replace(x, y)
+(H / 'tools/test_n2_job_04.py').open('xb').write(t.encode()); print(hashlib.sha256(b.encode()).hexdigest(), 'n2zero_job.sh'); [print('-' if i == 0 else '+', l[:170]) for x, y in zip(a.splitlines(), b.splitlines()) if x != y for i, l in enumerate((x, y))]

@@ -1,0 +1,8 @@
+from pathlib import Path
+p=Path('C:/Users/12254/.claude/projects/D--Codex-NewsLab-RTX5090----/memory/mtr-womd-codex-seat-takeover-20261222.md'); t=p.read_text('utf-8').rstrip('\n')
+t+='''
+- 02:40 STOPPED HERE: the check of the two texts came back (39 findings, 37 real), NOTHING of it is applied yet. Read N\\texts_findings.txt (sentence, fault, evidence, verdict); 1-21 = WATCH, then 1-18 = delivery (2 and 18 not real). They concern the texts and watch\\look41.py; code\\ is not touched, so the running pass stays valid.
+- Next, in this order: (1) WATCH text: after a death give the parent line of that seed again FIRST, then the owner's accept on the LAST STATE; owner's words must hold the eight digits of the seed and the English word; each HOLD needs its own answer; full disk = do not answer, report; watch from START of a seed; how to tell spent from not spent (ACCESS there, F_product not sealed = spent); under `all` 08 goes on after a failed gate of 07, keep watching; never look into records during the read; never put look41/answer41 into the program folder. (2) look41.py: code 7 comes back at every later look and hides 4/5 and the staying; fix or describe, then rerun test_watch41 (digests C05/C07 change). (3) delivery: the 16 real findings, then N\\ed_draft5.py (written, NOT run; adds dispatch section 6 table, {{S5}}, C42-C46) and mention the page FROM_MTR as still owed. (4) gate: tags missing at WATCH lines 85, 87, 89, 105, 107 and at the draft's line on my own slips.
+- Ready and tried on made-up receipts: transfer\\transfer_numbers.py, dress\\s5_numbers.py, make_draft42.py, make_page42.py. links_beside.py WAS run on the real folder (look only, 10 links outside the list, none leads into it).
+'''
+p.write_text(t,'utf-8',newline='\n'); print('ok')

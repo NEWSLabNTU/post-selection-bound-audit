@@ -1,0 +1,2891 @@
+[[PAGE 1]]
+EPIC: Efficient Predicate-Guided Inference-Time
+Control for Compositional Text-to-Image Generation
+Sunung Mun1
+Sunghyun Cho1,2
+Jungseul Ok1,2∗
+1Graduate School of Artificial Intelligence, POSTECH
+2Department of Computer Science & Engineering, POSTECH
+{mtablo,s.cho,jungseul}@postech.ac.kr
+Project page: https://mtablo.github.io/EPIC_page/
+Abstract
+Recent text-to-image (T2I) generators can synthesize realistic images, but still
+struggle with compositional prompts involving multiple objects, counts, attributes,
+and relations. We introduce EPIC (Efficient Predicate-Guided Inference-Time
+Control), a training-free inference-time refinement framework for compositional
+T2I generation. EPIC casts refinement as predicate-guided search: it parses the
+original prompt once into a visual program of object variables and typed predicates,
+then verifies each candidate image against this program using visual evidence
+extracted from that image. A candidate is judged to satisfy the prompt when all
+predicates pass; otherwise, unmet predicates guide the next step, routing localized
+failures to targeted editing and layout-level or persistent failures to resampling. On
+GenEval2, EPIC improves the prompt-level Soft-TIFA GM score from 34.16%
+for single-pass generation to 71.46%. With the same generator, editor, and image-
+model execution budget, EPIC outperforms the strongest baseline by 19.23 points.
+It also uses 31% fewer image-model executions, 72% fewer multimodal large
+language model (MLLM) calls, and 81% fewer MLLM tokens per prompt.
+1
+Introduction
+Recent text-to-image (T2I) generators can synthesize realistic images from natural language
+prompts (Ho et al., 2020; Song et al., 2021a; Lipman et al., 2023; Liu et al., 2023; Song et al.,
+2021b; Dhariwal and Nichol, 2021; Esser et al., 2024; Nichol et al., 2022). However, they still
+struggle with compositional prompts that specify multiple objects, counts, attributes, and spatial
+relations (Ghosh et al., 2023; Kamath et al., 2025; Huang et al., 2025). For example, given a prompt
+asking for three red cups to the left of four blue bowls, a generator may produce only one cup or
+place the cups on the wrong side. Such an image may look plausible, but it does not satisfy all the
+requirements in the prompt. Joint satisfaction becomes harder as requirements accumulate.
+Improving the generator itself can reduce these failures, for example through larger models, more
+training data, better captions, or preference-based post-training (Xu et al., 2023; Wu et al., 2023; Ma
+et al., 2025b). However, such training-time improvements can be costly and may be unavailable for
+closed models. Inference-time scaling offers another approach: it keeps the image model fixed and
+uses additional computation at test time to improve the generated result. An efficient method should
+therefore improve prompt satisfaction per unit of inference-time computation, rather than simply
+relying on a larger budget. Thus, the allocation of this computation is an important design choice.
+Inference-time computation for T2I generation can be spent in several ways: increasing denoising
+steps, searching over initial noises or denoising trajectories, generating and ranking multiple candi-
+dates, rewriting prompts, or editing earlier images over several rounds (Ma et al., 2025a; Xie et al.,
+∗Correspondence to jungseul@postech.ac.kr.
+40th Conference on Neural Information Processing Systems (NeurIPS 2026).
+arXiv:2605.11722v2  [cs.CV]  4 Nov 2026
+
+[[PAGE 2]]
+Image
+Model
+Prompt
+Selection)/)Search)Scaling
+Coarse'feedback'with
+limited'control
+Scalar&feedback,&many&candidates
+…
+Scalar
+Verifier
+Agentic)Refinement
+Flexible'feedback'with
+high'MLLM'cost
+Repeated&MLLM&reasoning
+MLLM
+(Critique)
+Critique/
+Checklist
+Image
+Model
+Refinement9loop
+MLLM
+(Plan)
+Prompt
+EPIC)(Ours)
+Structured feedback'with
+efficient'control
+One-time parsing
++&predicate-level verification
+Predicate
+Verifier
+Image
+Model
+Refinement9Policy
+Prompt
+Fixed9
+Predicate
+Program
+MLLM
+(Parse)
+Refinement9loop
+Figure 1: Comparison of inference-time scaling strategies for compositional text-to-image generation.
+Selection/search scaling uses scalar feedback to choose among many candidates, while agentic
+refinement obtains flexible feedback through repeated MLLM critique and planning. EPIC instead
+parses the prompt once into a fixed predicate program and uses predicate-level verification to provide
+structured feedback for efficient refinement control.
+2025; Chen et al., 2025; Khan et al., 2025; Jiang et al., 2026; Li et al., 2025; Zhuo et al., 2025; Yang
+et al., 2024). Many methods use a verifier to guide this computation, for example by computing an
+image–text alignment score for each candidate (Radford et al., 2021; Tschannen et al., 2025; Li et al.,
+2024). Such scores provide the feedback needed for selection-based methods, such as best-of-N
+sampling, where the system ranks candidates and keeps the highest-scoring one. However, a scalar
+score provides limited feedback on how an image fails to match the prompt. A system that refines or
+edits an image needs more specific feedback about which requirements are unmet.
+Knowing which requirement failed matters because different failures may require different actions.
+A count or attribute error may be addressed with a targeted edit, such as adding missing cups or
+recoloring an object, whereas an incorrect spatial relation may require a new layout. When repeated
+edits fail to fix an error, generating a new image can work better than editing again.
+One way to identify such failures is to use multimodal large language models (MLLMs) to compare
+the generated image with the prompt and provide feedback on unmet requirements. Recent agentic
+T2I methods use this feedback to guide refinement (Chen et al., 2025; Jiang et al., 2026; Yang et al.,
+2024). These methods often represent requirements and verification feedback as natural-language
+reports or checklists. RAISE (Jiang et al., 2026), for example, revises its requirement checklist using
+the original prompt, the current candidate, and previous verification feedback. While this allows the
+checklist to adapt to intermediate results, an incorrect judgment may affect the requirements used
+in subsequent rounds, potentially causing refinement to drift from the original prompt. Repeated
+requirement analysis also incurs additional MLLM calls, even though the original prompt remains
+unchanged.
+Our key idea is to use prompt decomposition not only for evaluation, but also as a fixed representation
+for controlling refinement. We introduce EPIC (Efficient Predicate-Guided Inference-Time Control),
+a training-free framework that parses the original prompt once into a visual program of object
+variables and typed predicates. Each predicate represents a checkable requirement, such as an object
+count, attribute, or spatial relation. The program remains fixed throughout refinement, so an incorrect
+judgment on one candidate cannot change the requirements used to evaluate subsequent candidates.
+For each generated or edited image, modular visual tools evaluate the predicates and assign states
+of satisfied, uncertain, or violated. These states determine whether to accept a candidate or refine it
+further. When refinement is needed, the unmet predicates and previous attempts guide the choice
+2
+
+[[PAGE 3]]
+between targeted editing and resampling. Figure 1 contrasts this approach with selection-based
+scaling and agentic refinement.
+We evaluate EPIC on GenEval2 (Kamath et al., 2025) using the same generator across methods and
+the same editor where applicable. All inference-time methods share the same maximum budget of
+32 image-model executions. EPIC improves the prompt-level Soft-TIFA GM score from 34.16%
+for single-pass generation to 71.46%. The gain is particularly pronounced on prompts with many
+visual requirements. Compared with RAISE, EPIC improves the score from 52.23% to 71.46%
+while reducing average image-model executions from 19.8 to 13.6 per prompt. MLLM calls also
+decrease from 9.12 to 2.53, and MLLM token use falls from 49.4k to 9.2k per prompt.
+Our contributions are summarized as follows:
+• We formulate compositional T2I refinement as predicate-guided search, using a fixed visual
+program to represent the original prompt requirements.
+• We introduce EPIC, a training-free framework that verifies candidate images with predicate-
+specific visual tools and uses the resulting states to guide targeted editing or resampling.
+• We show on GenEval2 that EPIC improves the prompt-level Soft-TIFA GM score over
+single-pass generation and the compared inference-time baselines, while using fewer image-
+model executions, MLLM calls, and MLLM tokens than RAISE.
+2
+Related Work
+2.1
+Compositional T2I evaluation via atomic checks
+Compositional T2I alignment requires an image to satisfy multiple visual conditions jointly, including
+object presence, counts, attributes, and relations. Benchmarks such as GenEval (Ghosh et al., 2023),
+GenEval2 (Kamath et al., 2025), and T2I-CompBench (Huang et al., 2023, 2025) evaluate these con-
+ditions and show that current generators still struggle as prompt compositionality increases (Gokhale
+et al., 2022; Cho et al., 2023a). This has motivated evaluation methods that decompose prompt
+following into finer-grained checks, including object-centric evaluation (Ghosh et al., 2023; Kamath
+et al., 2025), visual-question decomposition (Hu et al., 2023), and programmatic or graph-based
+representations (Gupta and Kembhavi, 2023; Cho et al., 2023b, 2024). EPIC builds on this atomic
+view, but uses a fixed visual program to guide both verification and refinement, rather than evaluation
+alone.
+2.2
+Inference-time scaling and verifier-guided search
+Inference-time scaling improves generation by allocating additional computation at test time. Prior
+work has explored several scaling axes beyond increasing denoising steps, including search over
+initial noise samples or denoising trajectories (Ma et al., 2025a; Zhang et al., 2025), reward-guided
+sampling and candidate selection (Xie et al., 2025; Singhal et al., 2025), and prompt rewriting (Khan
+et al., 2025). Other approaches train generators to support iterative reflection-based refinement (Li
+et al., 2025; Zhuo et al., 2025).
+Search and selection methods commonly use scalar or holistic image–text feedback from CLIP-like
+similarity models (Radford et al., 2021; Tschannen et al., 2025), VQA-based scorers (Li et al., 2024),
+or VLM-based evaluators (Liu et al., 2025). Such scores provide useful feedback for candidate
+selection and search, but offer limited information about which requirements of a compositional
+prompt are unmet or how they should be corrected. EPIC instead represents verification as a vector
+of typed predicate states, which guides both candidate evaluation and the choice between targeted
+editing and resampling.
+2.3
+Agentic refinement and requirement-driven T2I systems
+Agentic T2I systems use LLMs or MLLMs for prompt interpretation and planning (Lian et al., 2023;
+Feng et al., 2023; Yang et al., 2024), as well as image evaluation and iterative refinement (Yang
+et al., 2026; Chen et al., 2025; Wang et al., 2024; Jiang et al., 2026). These methods often use
+natural-language reports or checklists to represent requirements and provide refinement feedback.
+3
+
+[[PAGE 4]]
+Visual'Program'Parser
+Predicate'Verifier
+Prompt'Rewriter
+Refinement(Loop((𝒕= 𝟏, … , 𝑩)
+Current'Candidate'𝑰𝒕
+Refinement'Policy'𝝅
+Accepted'Image
+All'Pass'
+Prompt:"“four"yellow"candles"on"
+top"of"a"spotted"raccoon"
+jumping"over"four"stone"koalas”
+Next'Candidate'𝑰𝒕"𝟏
+Budget'
+Exhausted
+Global'Failure'
+à Resample
+Best%candidate%in history
+Fallback
+Predicate'State
+…
+count(raccoon)=1
+count(candle)=4
+Image
+Generator
+Image'
+Editor
+Visual'Program'Φ
+count(candle)=4
+count(raccoon)=1
+color(candle)=yellow
+material(koala)=stone
+…
+Localized'Failure'
+à Edit
+Blocking'Predicates
+Initialization(Step
+Figure 2: Method overview. EPIC compiles the input prompt once into a fixed visual program Φ of
+typed predicates and prepares prompt rewrites intended to preserve meaning for candidate generation.
+Starting from an initial candidate generated from a rewrite, each round verifies the current candidate,
+forms a blocking set from unsatisfied predicates, and uses this state to choose acceptance, resampling
+from a rewrite, or targeted editing. Acceptance follows Eq. (4), including the limited auditor override.
+If the budget is exhausted before acceptance, EPIC returns the best partial candidate from the verified
+history as a fallback.
+T2I-Copilot (Chen et al., 2025) focuses on interactive generation through prompt interpretation,
+ambiguity resolution, model selection, and MLLM-based quality evaluation. Its analysis report and
+quality scores provide a flexible interface for regeneration or user interaction.
+RAISE (Jiang et al., 2026), the strongest refinement baseline in our comparison, combines noise
+resampling, prompt rewriting, and instructional editing. It evolves a candidate population using
+MLLM analysis, tool-grounded verification, and a requirement checklist revised across refinement
+rounds. In contrast, EPIC uses a fixed, typed predicate program to verify each candidate and guide
+refinement actions without repeatedly re-analyzing the original requirements.
+3
+Method
+3.1
+Efficient Predicate-Guided Inference-Time Control (EPIC) Overview
+We propose EPIC, a training-free inference-time refinement framework for compositional text-to-
+image generation. As illustrated in Figure 2, EPIC first compiles the original prompt p into a fixed
+visual program of typed predicates and prepares prompt rewrites for generating alternative candidates.
+Every generated or edited candidate is verified against the same visual program.
+Given an image-model execution budget B, where each execution is one call to the generator or
+editor, EPIC refines the image over a sequence of rounds. Each round produces one candidate by
+generation or editing and verifies it against the fixed visual program. If the candidate is accepted,
+inference terminates. Otherwise, the currently blocking predicates determine the next action: localized
+failures can trigger targeted editing, while layout-level or persistent failures trigger resampling. Here,
+resampling means generating a fresh image from a precomputed prompt rewrite. Thus, refinement
+decisions are based on verification results for individual predicates rather than repeated holistic
+MLLM critiques. Appendices A and B provide the complete program schema, verifier rules, routing
+policy, and implementation details.
+3.2
+Visual-program construction
+EPIC compiles the source prompt into a visual program
+Φ = Compile(p) = (O, P),
+P = {ϕk}K
+k=1,
+(1)
+4
+
+[[PAGE 5]]
+where O is the set of prompt-described object entities and P is the set of typed visual predicates
+over those entities. Predicate types cover the compositional conditions that the framework can verify,
+including object existence and cardinality, attributes, spatial relations, global scene requirements,
+exclusions, and visible text. Attribute predicates cover object-level properties such as appearance,
+pose, state, and action-related requirements. Object existence is represented as a count-style require-
+ment, such as requiring at least one instance of an object category. Each predicate specifies typed
+arguments and an expected condition, including ordered subject–reference pairs for spatial relations.
+Compilation consists of MLLM-based parsing, deterministic normalization and validation, and
+conditional MLLM review. During normalization and validation, EPIC applies rule-based repairs
+and checks for issues such as undeclared object references and unsupported predicate vocabulary. If
+the resulting report records a fix or warning, an MLLM reviewer is invoked once to validate or repair
+the normalized program.
+Separately, EPIC prepares a set of prompt rewrites,
+R = Rewriter(p) = {rj}M
+j=1.
+These rewrites are intended to preserve the original requirements. They are generated once and used
+as the prompt pool for initial generation and later resampling.
+3.3
+Predicate verification
+At refinement round t, EPIC has a candidate image It, produced either by generation or by editing
+It−1. The verifier evaluates It against the fixed visual program Φ by assigning each predicate a
+discrete state:
+st,k = Vϕk(It),
+St = (st,1, . . . , st,K),
+st,k ∈{satisfied, uncertain, violated}.
+(2)
+Here, Vϕk is the predicate-specific verifier for ϕk, and St is the full predicate satisfaction vector for
+It. The specification Φ stays fixed, while St is recomputed for every candidate. The uncertain state
+is an abstention: the available evidence is partial, ambiguous, or unreliable for deciding that the
+predicate is either satisfied or violated.
+Each predicate is verified separately, although multiple predicates may share the same underlying
+visual evidence. Object existence and count predicates are evaluated using detected object instances.
+Spatial relations use detected boxes and masks of the subject and reference objects, together with
+depth estimates for depth-sensitive relations. Attribute predicates use region–text scores between
+attribute–object queries and context-preserving crops of detected object regions. For action-related
+attributes, region–text scores are used initially; once all non-action predicates are satisfied, a crop-level
+MLLM verifier determines their states. Global-scene predicates are evaluated using detected scene
+regions, with image–background similarity scores as a fallback. Exclusion predicates query forbidden
+categories and require that no valid detection remains. Visible-text predicates use a text-in-image
+verifier. Thus, most predicate families are checked by modular perception tools rather than holistic
+MLLM critique.
+For each predicate, the verifier returns a discrete state and a verification score when available. Let
+Qt = (qt,1, . . . , qt,K) denote these scores, which are used for action selection, retry decisions, and
+fallback ranking. A candidate satisfies the fixed program only when all predicates are satisfied.
+When this program-level acceptance criterion fails, EPIC forms the set of predicates that still block
+acceptance:
+Aprog(It, Φ) =
+Y
+ϕk∈P
+1[st,k = satisfied],
+Ft = {ϕk ∈P | st,k ̸= satisfied}.
+(3)
+This gate is conservative: any predicate not verified as satisfied blocks acceptance. To handle
+persistent verification failures, EPIC allows a limited auditor override for eligible attribute, relation,
+or scene predicates. Let oaudit
+t
+∈{0, 1} denote this decision. The override is active only when all
+remaining blocking predicates have persisted, belong to eligible families, and an MLLM auditor
+judges them as satisfied; otherwise, oaudit
+t
+= 0. The override can apply to uncertain or violated states,
+but counts, exclusions, visible text, and directional or depth-sensitive relations remain governed by
+their standard predicate checks. The resulting acceptance gate is
+Aacc(It, Φ) = Aprog(It, Φ) ∨oaudit
+t
+.
+(4)
+5
+
+[[PAGE 6]]
+3.4
+Predicate-driven refinement
+If the final acceptance gate in Eq. (4) fails and the execution budget remains, EPIC uses the blocking
+predicates as action targets. A refinement policy π chooses the next action from the blocking set Ft,
+the predicate states St, the available verification scores Qt, and the history Ht of previous refinement
+attempts. The next candidate is obtained by either editing the current image or resampling:
+at = π(Ft, St, Qt, Ht),
+at ∈{edit, resample},
+It+1 =
+E(It, ut),
+at = edit,
+G(rt),
+at = resample,
+rt ∈R.
+(5)
+Here, E is the editor, G is the generator, ut is a targeted edit instruction, and rt is a rewrite selected
+from the precomputed rewrite pool. The history Ht records which predicates have been targeted,
+which actions were taken, and how the corresponding predicate states or scores changed.
+The policy first selects a blocking predicate based on its state, type, and verification score. It then
+determines whether the error can be addressed by editing the current image. For exact count errors,
+the policy considers adding or removing objects only when the required object categories are already
+detected; otherwise, it resamples. Exclusion failures can trigger edits to remove forbidden objects.
+Errors in attributes or actions can trigger edits once the relevant objects and their prerequisites are
+established. Spatial relation errors generally lead to resampling because they often require changes to
+the image layout. Edits to the overall scene are considered only after requirements on objects, counts,
+attributes, spatial relations, and exclusions are satisfied. The policy permits limited retries when
+verification improves relative to a previous unsuccessful edit; otherwise, it resamples. These decisions
+use the failed requirements and previous refinement outcomes to determine how the remaining
+image-model executions are allocated.
+3.5
+Acceptance and fallback
+Refinement returns the first candidate that satisfies the acceptance gate in Eq. (4). If the budget is
+exhausted before any candidate satisfies the acceptance gate, EPIC returns a best-partial fallback
+from the verified candidate history. Candidates are ranked lexicographically by satisfied predicate
+counts across prioritized predicate families, followed by total predicate satisfaction, verification
+scores for remaining unsatisfied predicates, and generation order. Such outputs are recorded as
+budget-exhausted fallbacks rather than internally accepted candidates.
+4
+Experiments
+4.1
+Experimental setup
+Benchmark and metrics.
+We evaluate compositional prompt alignment on GenEval2 (Kamath
+et al., 2025), which contains 800 prompts with varying atomicity, the number of primitive visual
+requirements. We report prompt-level and atom-level accuracy estimates using Soft-TIFA GM and
+AM, respectively. For each prompt, these metrics aggregate correct-answer probabilities across its
+requirements using the geometric or arithmetic mean, respectively, and then average the results across
+prompts. We use prompt-level accuracy as the primary metric because compositional alignment
+requires the joint satisfaction of the prompt’s visual requirements.
+Models, baselines, and cost.
+Unless otherwise stated, all methods use FLUX.2-Klein-9B (Black
+Forest Labs, 2026b) as the generator and, where applicable, as the image-conditioned editor. Agentic
+methods use Qwen3-VL-32B (Bai et al., 2025) with MLLM decoding temperature T = 0. We
+compare single-pass generation, BoN+NVILA (Liu et al., 2025), T2I-Copilot (Chen et al., 2025),
+and RAISE (Jiang et al., 2026). For the main comparison, inference-time methods share a maximum
+budget of B = 32 image-model executions, each corresponding to one generator or editor call.
+We additionally vary this budget to examine the accuracy–compute trade-off. We report average
+image-model executions (Exec.), MLLM calls (Call), and MLLM input/output tokens in thousands
+(kTok) per prompt.
+6
+
+[[PAGE 7]]
+3
+4
+5
+6
+7
+8
+9
+10
+Atomicity
+15
+30
+45
+60
+75
+90
+EPIC (Ours)
+RAISE
+T2I-Copilot
+FLUX.2-Klein-9B
+BoN+NVILA
+Prompt-level Accuracy (%)
+(a) Prompt-level accuracy by atomicity
+0
+10
+20
+30
+40
+50
+60
+Avg. image-model executions / prompt
+35
+40
+45
+50
+55
+60
+65
+70
+75
+Prompt-level Accuracy (%)
+EPIC (Ours)
+RAISE
+BoN+NVILA
+T2I-Copilot
+(b) Prompt-level accuracy vs. realized executions
+Figure 3: GenEval2 results at MLLM decoding temperature T = 0. Left: prompt-level accuracy
+by atomicity. Right: prompt-level accuracy versus realized image-model executions under budget
+sweeps (Appendix C.2).
+Table 1: GenEval2 prompt-level and atom-level accuracy (%) and inference cost at T = 0. ∆P is
+the gain in prompt-level accuracy over single-pass FLUX.2-Klein-9B, in percentage points. Exec.
+counts image-model executions; Call and kTok count Qwen3-VL-32B calls and input/output tokens
+in thousands. Best and second-best inference-time methods are shown in bold and underlined,
+respectively.
+Method
+Accuracy (%)
+Cost / prompt
+Gain / cost
+GM ↑
+∆P ↑
+AM ↑
+Exec. ↓
+Call ↓
+kTok ↓
+∆P /Exec. ↑
+∆P /Call ↑
+∆P /kTok ↑
+FLUX.2-Klein-9B
+34.16
+–
+79.06
+1.0
+–
+–
+–
+–
+–
+Inference-time scaling with FLUX.2-Klein-9B
+BoN+NVILA
+41.60
++7.44
+82.38
+32.0
+–
+–
+0.23
+–
+–
+T2I-Copilot
+36.56
++2.40
+81.19
+1.24
+4.48
+15.2
+1.94
+0.54
+0.16
+RAISE
+52.23
++18.07
+86.28
+19.8
+9.12
+49.4
+0.91
+1.98
+0.37
+EPIC
+71.46
++37.30
+90.25
+13.6
+2.53
+9.2
+2.74
+14.74
+4.05
+4.2
+Main results on GenEval2
+Figure 3 shows prompt-level accuracy across prompt complexity and inference-time compute. Ac-
+curacy generally decreases as atomicity increases, but EPIC maintains a substantial advantage on
+prompts with many requirements. Across the budget sweep, EPIC also achieves higher accuracy
+than RAISE with fewer realized image-model executions.
+Table 1 reports aggregate results. Single-pass FLUX.2-Klein-9B achieves 34.16% prompt-level
+accuracy despite 79.06% atom-level accuracy, reflecting the difficulty of satisfying multiple require-
+ments jointly. EPIC raises these scores to 71.46% and 90.25%, respectively, improving prompt-level
+accuracy by 37.30 percentage points over single-pass generation. Compared with RAISE (52.23%
+prompt-level accuracy), EPIC also uses fewer image-model executions, MLLM calls, and MLLM
+tokens. Qualitative examples in Figure 4 illustrate improved satisfaction of count, attribute, and
+relation requirements within the same image.
+4.3
+Ablation study
+Table 2 isolates the main components under the same GenEval2, FLUX.2-Klein-9B, and T = 0
+setting. Removing any component reduces prompt-level accuracy. The largest drops occur when
+prompt rewrites are removed (71.46% →59.71%) or the modular verifier is replaced with an MLLM
+verifier (71.46% →63.73%). These results indicate that both prompt variation and predicate-specific
+verification contribute to performance. Replacing the structured refinement policy with a random
+policy also reduces accuracy, as does removing resampling or editing, supporting the use of predicate
+states to select subsequent actions. Appendices C and D provide full cost and ablation results,
+additional GenEval2 settings, and other benchmark evaluations.
+7
+
+[[PAGE 8]]
+FLUX.2-Klein-9B
+BoN+NVILA
+T2I-Copilot
+RAISE
+EPIC (ours)
+Atomicity 6. Prompt: a bicycle to the left of a rabbit, and five brown turtles
+Atomicity 8. Prompt: seven pink rabbits to the left of a white bicycle, and three trucks
+Atomicity 9. Prompt: five red monkeys, and five glass donuts to the left of a metal dog
+Atomicity 10. Prompt: two stone motorcycles behind six green rabbits behind a black violin
+Figure 4: Qualitative GenEval2 examples across methods, ordered by prompt atomicity. Each
+row uses the same prompt across five generation or refinement methods. The examples illustrate
+differences in satisfying object counts, attributes, and spatial relations across methods.
+4.4
+Generalization and seed stability
+On 600 natural-language prompts from UniGenBench++ (Wang et al., 2025), EPIC achieves 83.34%
+mean per-prompt testpoint accuracy (Table 3a), above direct generation and BoN+NVILA but below
+T2I-Copilot and RAISE. None of the paired differences involving EPIC is statistically significant
+after Holm correction.
+On the 200 DrawBench (Saharia et al., 2022) prompts, EPIC improves full-prompt VQAScore (Li
+et al., 2024) from 0.856 for direct generation to 0.896, close to RAISE’s 0.898.
+Across five paired generation seeds on a fixed, stratified subset of 240 GenEval2 prompts, EPIC
+achieves (65.88 ± 2.32)% prompt-level accuracy (sample SD), compared with (49.39 ± 2.64)% for
+RAISE, and scores higher in all five seeds (Table 3b).
+Using Qwen-Image generation and editing backbones (Qwen Team, 2025a,b) in a 240-prompt
+GenEval2 evaluation (Table 4), EPIC achieves 69.39% prompt-level and 89.57% atom-level accuracy,
+compared with 54.12% and 86.85% for RAISE. Protocols and further results appear in Appendix E.
+4.5
+Parser and verifier reliability
+An independent GPT-5.6 Sol audit examines whether each compiled visual program preserves all
+requirements of its original prompt. Complete coverage is found for 781/800 GenEval2 prompts
+(97.63%) and 147/200 DrawBench prompts (73.50%). Incomplete programs include omitted re-
+8
+
+[[PAGE 9]]
+Table 2: GenEval2 ablations at MLLM decoding temperature T = 0. All variants follow the setup in
+Sec. 4.1 except for the ablated component. ∆P is the gain in prompt-level accuracy over single-pass
+FLUX.2-Klein-9B, in percentage points.
+Method
+Accuracy (%)
+Cost / prompt
+GM ↑
+∆P ↑
+AM ↑
+Exec. ↓
+Call ↓
+kTok ↓
+FLUX.2-Klein-9B
+34.16
+–
+79.06
+1.0
+–
+–
+EPIC
+71.46
++37.30
+90.25
+13.6
+2.53
+9.2
+w/o modular verifier
+63.73
++29.57
+87.74
+5.75
+7.94
+21.0
+Random policy
+65.89
++31.73
+89.16
+16.5
+3.76
+12.2
+w/o resampling
+63.98
++29.82
+87.35
+17.0
+4.12
+13.4
+w/o editing
+64.03
++29.87
+89.15
+18.9
+2.23
+8.4
+w/o rewrites
+59.71
++25.55
+86.66
+17.8
+1.47
+7.2
+Table 3: Generalization and generation-seed stability. (a) Mean per-prompt testpoint accuracy on
+UniGenBench++. (b) GenEval2 prompt-level accuracy (Soft-TIFA GM), reported as mean ± sample
+SD across five paired generation seeds. All accuracy values are in percent.
+(a) UniGenBench++ (600 prompts).
+Method
+Mean per-prompt acc.
+Direct
+81.07
+BoN+NVILA
+81.71
+T2I-Copilot
+85.80
+RAISE
+85.15
+EPIC
+83.34
+(b) Five GenEval2 seeds (240 prompts).
+Method
+Prompt accuracy
+Direct
+35.69 ± 1.89
+T2I-Copilot
+34.41 ± 0.73
+RAISE
+49.39 ± 2.64
+EPIC
+65.88 ± 2.32
+quirements and incorrect predicate bindings, reflecting the dependence of EPIC on the initial prompt
+parsing.
+We also audit 1,000 saved candidate–predicate decisions, stratified from 32,510 records across
+GenEval2 and DrawBench. GPT-5.6 Sol independently judges each image and predicate without
+access to the verifier’s decisions. Treating satisfied as the positive prediction and uncertain
+or violated as negative, the population-weighted precision and recall are 91.7% and 61.8%, re-
+spectively, after excluding ambiguous reference judgments. Recall is particularly low for action
+and semantic-role predicates (36.7%). This pattern indicates that the verifier can leave satisfied
+requirements unresolved, potentially leading to unnecessary refinement or budget exhaustion. Despite
+this limitation, EPIC uses fewer image-model executions and MLLM calls than RAISE in the main
+GenEval2 comparison (13.6 vs. 19.8 and 2.53 vs. 9.12 per prompt). Audit protocols, sampling
+weights, and results by predicate family are provided in Appendix G.
+4.6
+Visual quality and human evaluation
+We assess whether improvements in prompt alignment are accompanied by changes in visual quality.
+Q-Align (Wu et al., 2024) measures image quality without conditioning on the prompt (Table 5). On
+GenEval2, EPIC scores below direct generation, BoN+NVILA, and T2I-Copilot, but above RAISE;
+all four differences are significant after Holm correction. On DrawBench, it scores significantly
+below BoN+NVILA and RAISE, while differences from direct generation and T2I-Copilot are not
+significant.
+To examine changes during refinement, we compare the initial candidate with the selected output on
+GenEval2. VQAScore increases by 0.0549, whereas Q-Align decreases by 0.0313 on average. These
+changes suggest a modest trade-off between prompt alignment and visual quality.
+We also conduct a blinded DrawBench study to assess human judgments of visual quality and full-
+prompt alignment. A total of 800 distinct image pairs receive three ratings each on both criteria,
+yielding 2,400 paired evaluations and 4,800 individual judgments. Tie-adjusted preference for EPIC
+ranges from 46.9% to 52.0% for quality and from 46.7% to 54.1% for alignment across the four
+9
+
+[[PAGE 10]]
+Table 4: GenEval2 accuracy (%) and inference cost with Qwen-Image generation and editing
+backbones on 240 prompts. Costs are realized averages per prompt; Exec. denotes generator or editor
+executions. MLLM calls count Qwen3-VL-32B calls; NVILA reranking costs are not included.
+Method
+Prompt acc.
+Atom acc.
+Exec.
+MLLM calls
+Direct Qwen-Image
+31.29
+77.30
+1.0
+–
+BoN+NVILA
+38.31
+81.66
+32.0
+–
+T2I-Copilot
+45.82
+83.80
+1.11
+4.2
+RAISE
+54.12
+86.85
+20.1
+9.3
+EPIC
+69.39
+89.57
+13.4
+2.5
+Table 5: Final-image Q-Align quality (1–5; higher is better). GenEval2 and DrawBench contain 800
+and 200 images per method, respectively. The evaluator receives no prompt.
+Method
+GenEval2
+DrawBench
+Direct
+4.8265
+4.7522
+BoN+NVILA
+4.8569
+4.7703
+T2I-Copilot
+4.8427
+4.7211
+RAISE
+4.7605
+4.7935
+EPIC
+4.7934
+4.6997
+baselines. No comparison shows a statistically significant difference in either criterion after Holm
+correction. Study procedures and detailed results appear in Appendix F.
+5
+Limitations and Broader Impacts
+EPIC relies on accurate visual-program construction and predicate verification. Errors in the initial
+program can misdirect refinement, while verifier false negatives can lead to unnecessary computation
+and false positives can cause premature acceptance. The supported predicate vocabulary and rule-
+based refinement policy also limit the requirements that EPIC can handle, and its effectiveness
+depends on the capabilities of the underlying generator and editor. Comparisons with learned
+refinement policies remain an open direction.
+Although EPIC achieves strong results on GenEval2, its gains are less consistent on natural-language
+prompts. Automated visual-quality evaluations also indicate modest quality degradation in some
+settings, while the human evaluation finds no statistically significant differences in either visual
+quality or prompt alignment. Appendix H discusses these limitations and potential safeguards.
+Improved compositional controllability can benefit creative, educational, and accessibility appli-
+cations, but may also facilitate the generation of misleading or harmful synthetic content. The
+underlying models may inherit biases from their training data, motivating appropriate safety checks
+and content provenance measures in deployment.
+6
+Conclusion
+We introduced EPIC, a training-free inference-time refinement framework that compiles a prompt
+into a fixed visual program and uses predicate verification to guide editing, resampling, and stopping.
+On GenEval2, EPIC substantially improves prompt-level accuracy over single-pass generation and
+outperforms the strongest compared refinement baseline while using fewer image-model executions,
+MLLM calls, and tokens. These findings suggest that fixed prompt requirements and predicate-
+level feedback provide a useful basis for controlling inference-time refinement in compositional
+text-to-image generation.
+10
+
+[[PAGE 11]]
+Acknowledgments and Disclosure of Funding
+This work was supported by grants from the Institute of Information & Communications Technology
+Planning & Evaluation (IITP), funded by the Ministry of Science and ICT (MSIT), Republic of Korea,
+through the Artificial Intelligence Graduate School Program (POSTECH; No. RS-2019-II191906),
+the AI Research Hub Project (No. RS-2024-00457882), the Information Technology Research Center
+(ITRC) program (No. IITP-2026-RS-2024-00437866), and the Development of Personalized Video
+Automatic Generation and Insertion Technology project (No. RS-2026-25511821). This research was
+also supported by the Fundamental Research Program (PNKB300) of the Korea Institute of Materials
+Science, funded by MSIT. The authors declare no competing interests.
+References
+Shuai Bai, Yuxuan Cai, Ruizhe Chen, Keqin Chen, Xionghui Chen, Zesen Cheng, Lianghao
+Deng, Wei Ding, Chang Gao, Chunjiang Ge, et al. Qwen3-VL technical report. arXiv preprint
+arXiv:2511.21631, 2025. 6, 29
+Black Forest Labs.
+FLUX.2 [dev].
+https://huggingface.co/black-forest-labs/FLUX.
+2-dev, 2025. Hugging Face model card. Accessed: 2026-11-04. 18, 22, 24
+Black Forest Labs. FLUX.2 [klein] 4B. https://huggingface.co/black-forest-labs/FLUX.
+2-klein-4B, 2026a. Hugging Face model card. Accessed: 2026-04-26. 25
+Black Forest Labs. FLUX.2 [klein] 9B. https://huggingface.co/black-forest-labs/FLUX.
+2-klein-9B, 2026b. Hugging Face model card. Accessed: 2026-04-26. 6
+Nicolas Carion, Laura Gustafson, Yuan-Ting Hu, Shoubhik Debnath, Ronghang Hu, Didac Suris
+Coll-Vinent, Chaitanya Ryali, Kalyan Vasudev Alwala, Haitham Khedr, Andrew Huang, et al.
+SAM 3: Segment anything with concepts. In International Conference on Learning Repre-
+sentations, 2026. URL https://proceedings.iclr.cc/paper_files/paper/2026/hash/
+e0982cbc81401df3430ee1ff780dc7a2-Abstract-Conference.html. 21
+Chieh-Yun Chen, Min Shi, Gong Zhang, and Humphrey Shi. T2I-Copilot: A training-free multi-agent
+text-to-image system for enhanced prompt interpretation and interactive generation. In Proceedings
+of the IEEE/CVF International Conference on Computer Vision, pages 19396–19405, 2025. 2, 3,
+4, 6
+Bowen Cheng, Ishan Misra, Alexander G Schwing, Alexander Kirillov, and Rohit Girdhar. Masked-
+attention mask transformer for universal image segmentation. In Proceedings of the IEEE/CVF
+conference on computer vision and pattern recognition, pages 1290–1299, 2022. 26
+Jaemin Cho, Abhay Zala, and Mohit Bansal. DALL-Eval: Probing the reasoning skills and social bi-
+ases of text-to-image generation models. In Proceedings of the IEEE/CVF international conference
+on computer vision, pages 3043–3054, 2023a. 3
+Jaemin Cho, Abhay Zala, and Mohit Bansal. Visual programming for step-by-step text-to-image
+generation and evaluation. Advances in Neural Information Processing Systems, 36:6048–6069,
+2023b. 3
+Jaemin Cho, Yushi Hu, Roopal Garg, Peter Anderson, Ranjay Krishna, Jason Baldridge, Mohit
+Bansal, Jordi Pont-Tuset, and Su Wang. Davidsonian scene graph: Improving reliability in
+fine-grained evaluation for text-to-image generation. In International Conference on Learning
+Representations, 2024. URL https://proceedings.iclr.cc/paper_files/paper/2024/
+hash/446905abfec9db8856f7f7465bbd5552-Abstract-Conference.html. 3
+Prafulla Dhariwal and Alexander Nichol. Diffusion models beat GANs on image synthesis. Advances
+in neural information processing systems, 34:8780–8794, 2021. 1
+Patrick Esser, Sumith Kulal, Andreas Blattmann, Rahim Entezari, Jonas Müller, Harry Saini, Yam
+Levi, Dominik Lorenz, Axel Sauer, Frederic Boesel, et al. Scaling rectified flow transformers for
+high-resolution image synthesis. In Forty-first international conference on machine learning, 2024.
+1
+11
+
+[[PAGE 12]]
+Weixi Feng, Wanrong Zhu, Tsu-jui Fu, Varun Jampani, Arjun Akula, Xuehai He, Sugato Basu,
+Xin Eric Wang, and William Yang Wang.
+LayoutGPT: Compositional visual planning and
+generation with large language models. Advances in Neural Information Processing Systems, 36:
+18225–18250, 2023. 3
+Dhruba Ghosh, Hannaneh Hajishirzi, and Ludwig Schmidt. GenEval: An object-focused framework
+for evaluating text-to-image alignment. Advances in Neural Information Processing Systems, 36:
+52132–52152, 2023. 1, 3, 26
+Tejas Gokhale, Hamid Palangi, Besmira Nushi, Vibhav Vineet, Eric Horvitz, Ece Kamar, Chitta Baral,
+and Yezhou Yang. Benchmarking spatial relationships in text-to-image generation. arXiv preprint
+arXiv:2212.10015, 2022. 3
+Tanmay Gupta and Aniruddha Kembhavi. Visual Programming: Compositional visual reasoning
+without training. In Proceedings of the IEEE/CVF conference on computer vision and pattern
+recognition, pages 14953–14962, 2023. 3
+Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffusion probabilistic models. Advances in
+neural information processing systems, 33:6840–6851, 2020. 1
+Yushi Hu, Benlin Liu, Jungo Kasai, Yizhong Wang, Mari Ostendorf, Ranjay Krishna, and Noah A
+Smith. TIFA: Accurate and interpretable text-to-image faithfulness evaluation with question
+answering. In Proceedings of the IEEE/CVF International Conference on Computer Vision, pages
+20406–20417, 2023. 3, 29
+Kaiyi Huang, Kaiyue Sun, Enze Xie, Zhenguo Li, and Xihui Liu. T2I-CompBench: A compre-
+hensive benchmark for open-world compositional text-to-image generation. Advances in Neural
+Information Processing Systems, 36:78723–78747, 2023. 3
+Kaiyi Huang, Chengqi Duan, Kaiyue Sun, Enze Xie, Zhenguo Li, and Xihui Liu. T2I-CompBench++:
+An enhanced and comprehensive benchmark for compositional text-to-image generation. IEEE
+Transactions on Pattern Analysis and Machine Intelligence, 47(5):3563–3579, 2025. 1, 3
+Liyao Jiang, Ruichen Chen, Chao Gao, and Di Niu. RAISE: Requirement-adaptive evolutionary
+refinement for training-free text-to-image alignment. arXiv preprint arXiv:2603.00483, 2026. 2, 3,
+4, 6
+Amita Kamath, Kai-Wei Chang, Ranjay Krishna, Luke Zettlemoyer, Yushi Hu, and Marjan
+Ghazvininejad. GenEval 2: Addressing benchmark drift in text-to-image evaluation. arXiv
+preprint arXiv:2512.16853, 2025. 1, 3, 6, 26
+Mohammed Abdul Hafeez Khan, Yash Jain, Siddhartha Bhattacharyya, and Vibhav Vineet. Test-time
+prompt refinement for text-to-image models. In Proceedings of the IEEE/CVF International
+Conference on Computer Vision, pages 6506–6516, 2025. 2, 3
+Baiqi Li, Zhiqiu Lin, Deepak Pathak, Jiayao Li, Yixin Fei, Kewen Wu, Xide Xia, Pengchuan
+Zhang, Graham Neubig, and Deva Ramanan. Evaluating and improving compositional text-to-
+visual generation. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 5290–5301, 2024. 2, 3, 8, 25, 33
+Shufan Li, Konstantinos Kallidromitis, Akash Gokul, Arsh Koneru, Yusuke Kato, Kazuki Kozuka,
+and Aditya Grover. Reflect-DiT: Inference-time scaling for text-to-image diffusion transformers
+via in-context reflection. In Proceedings of the IEEE/CVF International Conference on Computer
+Vision, pages 15657–15668, 2025. 2, 3
+Long Lian, Boyi Li, Adam Yala, and Trevor Darrell. LLM-grounded diffusion: Enhancing prompt
+understanding of text-to-image diffusion models with large language models. arXiv preprint
+arXiv:2305.13655, 2023. 3
+Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maximilian Nickel, and Matt Le. Flow matching
+for generative modeling. In International Conference on Learning Representations, 2023. URL
+https://openreview.net/forum?id=PqvMRDCJT9t. 1
+12
+
+[[PAGE 13]]
+Xingchao Liu, Chengyue Gong, and Qiang Liu. Flow straight and fast: Learning to generate and
+transfer data with rectified flow. In International Conference on Learning Representations, 2023.
+URL https://openreview.net/forum?id=XVjTT1nw5z. 1
+Zhijian Liu, Ligeng Zhu, Baifeng Shi, Zhuoyang Zhang, Yuming Lou, Shang Yang, Haocheng Xi,
+Shiyi Cao, Yuxian Gu, Dacheng Li, et al. NVILA: Efficient frontier visual language models. In
+Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages
+4122–4134, 2025. 3, 6
+Nanye Ma, Shangyuan Tong, Haolin Jia, Hexiang Hu, Yu-Chuan Su, Mingda Zhang, Xuan Yang,
+Yandong Li, Tommi Jaakkola, Xuhui Jia, et al. Inference-time scaling for diffusion models beyond
+scaling denoising steps. arXiv preprint arXiv:2501.09732, 2025a. 1, 3
+Yuhang Ma, Xiaoshi Wu, Keqiang Sun, and Hongsheng Li. HPSv3: Towards wide-spectrum human
+preference score. In Proceedings of the IEEE/CVF International Conference on Computer Vision,
+pages 15086–15095, 2025b. 1, 25
+Alexander Quinn Nichol, Prafulla Dhariwal, Aditya Ramesh, Pranav Shyam, Pamela Mishkin, Bob
+Mcgrew, Ilya Sutskever, and Mark Chen. GLIDE: Towards photorealistic image generation and
+editing with text-guided diffusion models. In Proceedings of the 39th International Conference on
+Machine Learning, volume 162 of Proceedings of Machine Learning Research, pages 16784–16804.
+PMLR, 2022. URL https://proceedings.mlr.press/v162/nichol22a.html. 1
+Qwen
+Team.
+Qwen-Image-2512
+model
+card.
+https://huggingface.co/Qwen/
+Qwen-Image-2512, 2025a. 8, 30
+Qwen Team.
+Qwen-Image-Edit-2511 model card.
+https://huggingface.co/Qwen/
+Qwen-Image-Edit-2511, 2025b. 8, 30
+Alec Radford, Jong Wook Kim, Chris Hallacy, Aditya Ramesh, Gabriel Goh, Sandhini Agarwal,
+Girish Sastry, Amanda Askell, Pamela Mishkin, Jack Clark, et al. Learning transferable visual
+models from natural language supervision. In International conference on machine learning, pages
+8748–8763. PMLR, 2021. 2, 3
+René Ranftl, Alexey Bochkovskiy, and Vladlen Koltun. Vision transformers for dense prediction. In
+Proceedings of the IEEE/CVF International Conference on Computer Vision, 2021. 21
+René Ranftl, Katrin Lasinger, David Hafner, Konrad Schindler, and Vladlen Koltun. Towards
+robust monocular depth estimation: Mixing datasets for zero-shot cross-dataset transfer. IEEE
+Transactions on Pattern Analysis and Machine Intelligence, 44(3):1623–1637, 2022. doi: 10.1109/
+TPAMI.2020.3019967. 21
+Chitwan Saharia, William Chan, Saurabh Saxena, Lala Li, Jay Whang, Emily L Denton, Kamyar
+Ghasemipour, Raphael Gontijo Lopes, Burcu Karagol Ayan, Tim Salimans, et al. Photorealistic
+text-to-image diffusion models with deep language understanding. Advances in neural information
+processing systems, 35:36479–36494, 2022. 8, 25
+Raghav Singhal, Zachary Horvitz, Ryan Teehan, Mengye Ren, Zhou Yu, Kathleen McKeown, and
+Rajesh Ranganath. A general framework for inference-time scaling and steering of diffusion
+models. arXiv preprint arXiv:2501.06848, 2025. 3
+Jiaming Song, Chenlin Meng, and Stefano Ermon. Denoising diffusion implicit models. In Inter-
+national Conference on Learning Representations, 2021a. URL https://openreview.net/
+forum?id=St1giarCHLP. 1
+Yang Song, Jascha Sohl-Dickstein, Diederik P Kingma, Abhishek Kumar, Stefano Ermon, and Ben
+Poole. Score-based generative modeling through stochastic differential equations. In International
+Conference on Learning Representations, 2021b. URL https://openreview.net/forum?id=
+PxTIG12RRHS. 1
+Michael Tschannen, Alexey Gritsenko, Xiao Wang, Muhammad Ferjad Naeem, Ibrahim Alabdul-
+mohsin, Nikhil Parthasarathy, Talfan Evans, Lucas Beyer, Ye Xia, Basil Mustafa, et al. SigLIP 2:
+Multilingual vision-language encoders with improved semantic understanding, localization, and
+dense features. arXiv preprint arXiv:2502.14786, 2025. 2, 3, 34
+13
+
+[[PAGE 14]]
+Yibin Wang, Zhimin Li, Yuhang Zang, Jiazi Bu, Yujie Zhou, Yi Xin, Junjun He, Chunyu Wang,
+Qinglin Lu, Cheng Jin, and Jiaqi Wang. UniGenBench++: A unified semantic evaluation benchmark
+for text-to-image generation. arXiv preprint arXiv:2510.18701, 2025. URL https://arxiv.
+org/abs/2510.18701. 8, 29
+Zhenyu Wang, Aoxue Li, Zhenguo Li, and Xihui Liu. GenArtist: Multimodal LLM as an agent for
+unified image generation and editing. Advances in Neural Information Processing Systems, 37:
+128374–128395, 2024. 3
+Chenfei Wu, Jiahao Li, Jingren Zhou, Junyang Lin, Kaiyuan Gao, Kun Yan, Sheng-ming Yin, Shuai
+Bai, Xiao Xu, Yilei Chen, Yuxiang Chen, Zecheng Tang, Zekai Zhang, Zhengyi Wang, An Yang,
+Bowen Yu, Chen Cheng, Dayiheng Liu, Deqing Li, Hang Zhang, Hao Meng, Hu Wei, Jingyuan
+Ni, Kai Chen, Kuan Cao, Liang Peng, Lin Qu, Minggang Wu, Peng Wang, Shuting Yu, Tingkun
+Wen, Wensen Feng, Xiaoxiao Xu, Yi Wang, Yichang Zhang, Yongqiang Zhu, Yujia Wu, Yuxuan
+Cai, and Zenan Liu. Qwen-Image technical report. arXiv preprint arXiv:2508.02324, 2025. URL
+https://arxiv.org/abs/2508.02324. 30
+Haoning Wu, Zicheng Zhang, Weixia Zhang, Chaofeng Chen, Liang Liao, Chunyi Li, Yixuan Gao,
+Annan Wang, Erli Zhang, Wenxiu Sun, Qiong Yan, Xiongkuo Min, Guangtao Zhai, and Weisi Lin.
+Q-Align: Teaching LMMs for visual scoring via discrete text-defined levels. In Proceedings of
+the 41st International Conference on Machine Learning, volume 235 of Proceedings of Machine
+Learning Research, pages 54015–54029. PMLR, 2024.
+URL https://proceedings.mlr.
+press/v235/wu24ah.html. 9, 33
+Xiaoshi Wu, Yiming Hao, Keqiang Sun, Yixiong Chen, Feng Zhu, Rui Zhao, and Hongsheng Li.
+Human preference score v2: A solid benchmark for evaluating human preferences of text-to-image
+synthesis. arXiv preprint arXiv:2306.09341, 2023. 1
+Enze Xie, Junsong Chen, Yuyang Zhao, Jincheng Yu, Ligeng Zhu, Chengyue Wu, Yujun Lin,
+Zhekai Zhang, Muyang Li, Junyu Chen, et al. SANA 1.5: Efficient scaling of training-time and
+inference-time compute in linear diffusion transformer. arXiv preprint arXiv:2501.18427, 2025. 1,
+3
+Jiazheng Xu, Xiao Liu, Yuchen Wu, Yuxuan Tong, Qinkai Li, Ming Ding, Jie Tang, and Yuxiao Dong.
+ImageReward: Learning and evaluating human preferences for text-to-image generation. Advances
+in Neural Information Processing Systems, 36:15903–15935, 2023. 1, 25
+Bangji Yang, Ruihan Guo, Jiajun Fan, Chaoran Cheng, and Ge Liu. M3: High-fidelity text-to-
+image generation via multi-modal, multi-agent and multi-round visual reasoning. arXiv preprint
+arXiv:2602.06166, 2026. URL https://arxiv.org/abs/2602.06166. 3
+Ling Yang, Zhaochen Yu, Chenlin Meng, Minkai Xu, Stefano Ermon, and Bin Cui. Mastering text-to-
+image diffusion: Recaptioning, planning, and generating with multimodal LLMs. In Proceedings
+of the 41st International Conference on Machine Learning, volume 235 of Proceedings of Machine
+Learning Research, pages 56704–56721. PMLR, 2024.
+URL https://proceedings.mlr.
+press/v235/yang24ai.html. 2, 3
+Xiangcheng Zhang, Haowei Lin, Haotian Ye, James Zou, Jianzhu Ma, Yitao Liang, and Yilun
+Du.
+Inference-time scaling of diffusion models through classical search.
+arXiv preprint
+arXiv:2505.23614, 2025. 3
+Le Zhuo, Liangbing Zhao, Sayak Paul, Yue Liao, Renrui Zhang, Yi Xin, Peng Gao, Mohamed Elho-
+seiny, and Hongsheng Li. From reflection to perfection: Scaling inference-time optimization for
+text-to-image diffusion models via reflection tuning. In Proceedings of the IEEE/CVF International
+Conference on Computer Vision, pages 15329–15339, 2025. 2, 3
+14
+
+[[PAGE 15]]
+A
+Method Details
+This section describes the default rules for constructing the visual program, verifying its predicates,
+and selecting refinement actions. Model checkpoints, numerical thresholds, and other implementation
+settings are provided in Appendix B.
+A.1
+Visual-Program Construction
+The parser converts the original prompt into object declarations and typed predicates for counts,
+attributes, spatial relations, exclusions, scene requirements, and visible text. The resulting program
+serves as the fixed specification for all subsequent candidates. Because an error in this specification
+could affect the entire refinement process, EPIC validates the program before generation begins.
+Compilation comprises MLLM parsing, deterministic normalization and validation, and conditional
+MLLM review. Normalization first removes representation artifacts that do not change the interpreted
+visual requirements. Examples include removing prompt framing phrases mistakenly parsed as
+objects, canonicalizing descriptive fields without changing their predicate types, and resolving
+duplicate predicate identifiers. These cleanup operations do not themselves trigger review.
+Other corrections may affect the predicate structure and are therefore recorded as fixes. They include
+removing duplicate object declarations, normalizing relation or attribute names, removing invalid self-
+relations, and adding declarations or existence requirements for referenced objects. Normalization
+also resolves redundant count constraints and conflicts between positive requirements and exclusions,
+including exclusion constraints whose object labels duplicate those of required objects. When an
+unsupported relation or attribute name cannot be resolved deterministically, the validator records a
+warning instead of silently changing the requirement.
+An MLLM reviewer is invoked only if the normalization and validation report contains a fix or
+warning. It examines the normalized program against the source prompt and either approves it or
+returns a corrected program. The reviewed program is normalized once more before being finalized.
+Thus, review is conditional on a detected issue rather than performed at every refinement round.
+The prompt rewriter separately requests eight alternative phrasings of the original prompt. Empty,
+duplicate, and source-identical rewrites are discarded. If none remain, the source prompt is used
+as the sole pool entry. Thus, the final pool R = {rj}M
+j=1 contains between one and eight prompts.
+An initial prompt is selected deterministically using the program identifier and seed. Subsequent
+resampling prefers unused rewrites and reuses the pool when necessary. A single scene instruction is
+appended unless the prompt explicitly requests a grid or multiple panels.
+A.2
+Predicate-State Computation
+For a candidate image, each predicate is evaluated using the visual evidence appropriate to its
+type. The verifier returns a state in {satisfied, uncertain, violated} and a verification score where
+applicable. Scores support state assignment, action selection, retry decisions, and fallback ranking.
+The verifier may reuse detections, masks, image features, and depth estimates across predicates, but
+evaluates each requirement separately.
+Object selection and spatial relations.
+For an object with a positive exact count of N, the verifier
+selects up to N detections with the highest confidence. Otherwise, it uses the highest-confidence
+detection. A spatial predicate is evaluated from the selected detections of its subject and reference
+objects. Their masks are combined by union; a bounding box is rasterized when a valid mask is
+unavailable. The resulting object footprint has mask Mo, tight bounding box Bo = (x−
+o , y−
+o , x+
+o , y+
+o ),
+and centroid co = (cx
+o, cy
+o). For depth relations, do is the arithmetic mean of the regionwise mean
+depths, not the pixel mean over the union mask. Depth preprocessing is specified in Appendix B.3.
+Define clip(x) = min(1, max(0, x)). The normalized overlap of one-dimensional intervals is
+Ω([a, b], [c, d]) =
+clip
+max(0, min(b, d) −max(a, c))
+max(1, min(b −a, d −c))
+
+.
+15
+
+[[PAGE 16]]
+For subject and reference masks, J denotes mask intersection over union, I denotes overlap relative
+to the smaller mask, and C denotes containment conflict:
+J = |Ms ∩Mr|
+|Ms ∪Mr|,
+I =
+|Ms ∩Mr|
+min(|Ms|, |Mr|),
+C = max
+|Ms ∩Mr|
+|Ms|
+, |Ms ∩Mr|
+|Mr|
+
+.
+Each relation is assigned a score qr ∈[0, 1] using the rules in Table 6. The default state thresholds
+are 0.60 for satisfaction and 0.35 for uncertainty: a score below 0.35 is treated as violated.
+Table 6: Spatial relation scores used by the default verifier. All scores are clipped to [0, 1]. The
+constants are those used in the main experiments.
+Relation
+Verification score
+Left/right/
+above/below
+Let a be the requested axis and b the orthogonal axis, with image lengths La, Lb. Signed
+centroid and edge gaps ∆c, ∆e increase when the required order holds. For left of, ∆c =
+cx
+r −cx
+s and ∆e = x−
+r −x+
+s . Define uc = clip(0.5 + ∆c/(0.50La)), ue = clip((∆e +
+0.02La)/(0.14La)), and ub = clip(0.75Ωb + 0.25 clip(1 −|∆b|/(0.55Lb))), where Ωb
+is orthogonal interval overlap and ∆b = cb
+r −cb
+s. The base score is qbase = clip(0.45uc +
+0.35ue + 0.20ub). A weighted penalty p combines overlap along the requested axis, mask
+overlap I, and containment conflict C, using weights 0.05, 0.45, and 0.30, respectively. For
+left/right relations, it additionally incorporates support contact uon with weight 0.35. The score
+is qr = clip(qbase(1 −p)).
+Near
+Let D denote the image diagonal, and let δedge be the Euclidean distance between boxes after
+overlapping horizontal and vertical gaps are set to zero. Then qr = clip(0.45 clip(1 −∥cs −
+cr∥/(0.18D)) + 0.55 clip(1 −δedge/(0.18D))).
+Inside/in
+Both predicates use bounding box containment: qr = clip(0.80|Bs ∩Br|/|Bs|+0.201[cs ∈
+Br]).
+Overlapping/
+intersecting
+The score combines mask intersection over union and overlap relative to the smaller mask:
+qr = clip(0.65J + 0.35I).
+On
+For each column x where the subject and reference boxes overlap, let bs(x) be the lowest subject
+mask pixel, and set τ = max(1, 0.02H) for image height H. Among reference pixels with
+y ≥bs(x) −τ, let y∗
+r(x) be the topmost one. A column is valid when both bs(x) and y∗
+r(x)
+exist. For valid columns, define ℓx = clip(1 −|y∗
+r(x) −bs(x)|/τ). Let ℓbe the mean of ℓx
+over valid columns, and let v be the fraction of horizontally overlapping box columns that are
+valid. Then uon = clip(0.70ℓ+ 0.30v), qbase = clip(0.55uon + 0.25Ωx + 0.20qabove),
+and qr = clip(qbase −0.25|Ms ∩Mr|/|Ms|).
+In front of/
+behind
+If either object lacks depth evidence, the score is zero. Otherwise, let ∆d be positive when
+the requested depth order holds, A = max(Ωx, Ωy), and qnear be the near score. With
+us = clip(0.60A + 0.40qnear), the score is qr = clip(clip(∆d/28.0)(0.80 + 0.20us)).
+Counts and attributes.
+Object counts are obtained from detected instances after removing duplicate
+proposals. Two confidence levels yield strong and weak counts. An exact count is satisfied when both
+agree with the required number, uncertain when the target lies between them, and violated otherwise.
+Existence and lower-bound requirements are evaluated from the same detections. Further detection
+and filtering settings are given in Appendix B.3.
+Attribute predicates compare selected object crops against text queries for appearance, pattern,
+material, pose, state, and actions. The lowest score across the selected object instances determines
+the aggregate attribute score. Action predicates initially follow this region and text scoring procedure.
+Once all other predicate families cease to block acceptance, a crop-based MLLM verifier evaluates the
+action requirements directly. Its categorical judgments replace the initial scores and states according
+to the rules in Appendix B.3.
+Scene, exclusion, and visible text.
+Scene predicates are first evaluated from detections of scene or
+background regions. When suitable detections are unavailable, the verifier uses image and residual
+16
+
+[[PAGE 17]]
+background scores. Exclusion checks search for forbidden objects and discount detections that can be
+explained by a required object’s attribute. A residual detection still contributes evidence of a violation.
+Visible text is evaluated by an MLLM using the requested string and candidate image rather than
+by exact OCR matching. The score aggregation and state mapping for these checks are specified in
+Appendix B.3.
+A.3
+Refinement Policy
+When several predicates block acceptance, the controller orders them by their verification states and
+predicate types. Violated predicates precede uncertain predicates. Within each state, the type order is
+count, spatial relation, attribute, exclusion, global scene, and visible text. Lower verification scores
+break remaining ties. The controller considers predicates in this order and applies the first eligible
+refinement rule; a predicate can be skipped when the corresponding edit requires conditions that are
+not yet met.
+The ordering reflects dependencies between corrections. Missing or incorrect object counts can
+prevent meaningful evaluation of other properties. Layout changes are considered before attribute
+changes because resampling may replace or move existing objects. Exclusions follow attributes
+within the same severity level, but removal of a forbidden object has no separate requirement that
+other objects be stable. Scene changes are attempted only after the required foreground composition is
+established. Visible text is placed last because it generally requires a different correction mechanism.
+Editing is reserved for failures for which a localized modification is supported by the current image.
+Specialized addition and removal rules apply to exact count predicates only, and require plausible
+detections for every required object category. The controller can add missing instances of an already
+detected category or remove a single excess instance. It resamples when a required category is
+absent, when more than one excess instance would need removal, or when a lower-bound count fails.
+Exclusion failures can independently trigger removal of a forbidden object. Attribute edits require
+satisfied count predicates for the subject and, for directed actions, the target object. Spatial relation
+errors normally trigger resampling instead of repositioning objects. A scene edit is considered only
+when object, count, attribute, spatial, and exclusion requirements no longer block acceptance.
+The policy also restricts repeated edits on the same failure for a given rewrite. A removal operation is
+attempted at most once for a matching target and operation. For an unsuccessful attribute or scene
+edit, its verified output serves as the reference for a possible retry. A retry requires exactly one
+matching failed edit and an improvement in the target state or satisfaction, or an increase of at least
+0.12 in the mean target verification score relative to that output. Object addition follows a different
+rule: another attempt is permitted only if the remaining count deficit has decreased from that recorded
+at the previous failed attempt. Once a predicate is satisfied, it no longer blocks acceptance. Otherwise,
+the controller resamples when further editing is not eligible.
+Edit instructions refer to the selected requirement and ask the editor to limit unrelated changes.
+Addition instructions specify the missing instances and any relevant spatial relations. Removal
+instructions target excess or forbidden objects while retaining required instances. Attribute edits
+request a change to the target property, whereas scene edits ask for a change to the background or
+environment while keeping the subjects intact. Representative templates are given in Appendix B.2.
+A.4
+Limited Auditor Override and Fallback
+A limited MLLM auditor handles cases in which the modular verifier continues to reject a candidate
+despite potentially adequate visual evidence. The auditor is eligible only when every remaining
+blocking predicate belongs to an allowed family and has remained unsatisfied for at least two
+consecutive rounds within the current trajectory. A fresh resampling action resets this persistence
+history. Repeated calls for an unchanged set of eligible blocking predicate identifiers are suppressed.
+Eligible requirements include color, material, shape, pattern, pose, state, actions, and contrastive size
+attributes; global scene requirements; and the spatial relations in, inside, and on. Contrastive size is
+eligible only when it compares at least two distinct object identifiers with at least two distinct size
+values. Counts, exclusions, visible text, and other spatial relations, including directional and depth
+relations, are not eligible. The auditor receives the candidate image, original prompt, and remaining
+17
+
+[[PAGE 18]]
+failed requirements. It can override either uncertain or violated predicate states, but accepts the
+candidate only if it judges all remaining requirements to be satisfied.
+If no candidate satisfies the program gate or receives an auditor override within the execution
+budget, EPIC returns a fallback from the verified candidate history. Candidates are compared
+lexicographically by the numbers of satisfied count, spatial, visible text, exclusion, attribute, and
+global scene predicates, in that order. Remaining ties are broken by the total number of satisfied
+predicates, the mean verification score of unsatisfied predicates, and the earlier refinement round. An
+unavailable verification score contributes zero to this mean. Fallback outputs are recorded as budget
+exhausted rather than accepted candidates.
+A.5
+Tool Extensions and Controller Design
+New detectors, segmenters, depth estimators, text recognizers, or region–text scorers can replace
+verifier backends if they preserve the predicate-state interface. A new predicate family additionally
+needs typed arguments, an evidence-to-state mapping, dependencies, and routing rules.
+The deterministic policy allows the ablations in Table 10 to isolate modular feedback and structured
+routing without controller training. These ablations do not establish optimality or replace a comparison
+with a learned policy. We have not compared against an RL-trained controller or generator under
+matched conditions.
+Learning action selection and stopping from recorded trajectories is a direction for future work.
+B
+Implementation Details
+We describe the default configuration used in the main experiments. Unless stated otherwise, ablations
+change only the component under study while preserving the remaining setup. The provenance of the
+archived reliability audit is discussed separately in Appendix G.2.
+B.1
+Model and Runtime Setup
+Image models and execution budget.
+In the main GenEval2 comparison, each independent run is
+limited to B = 32 image-model executions. Both initial generation and subsequent generation or
+editing calls count toward this budget. We use black-forest-labs/FLUX.2-klein-9B for both
+generation and image-conditioned editing at 1024 × 1024 resolution. Both modes use four inference
+steps with guidance scale 1.0. FLUX.2-dev (Black Forest Labs, 2025) is used only as a separate
+single-pass reference.
+Baseline configuration.
+For T2I-Copilot and RAISE, we use their official implementations and
+replace the interfaces to the image model and MLLM with the same FLUX.2-Klein-9B and Qwen3-
+VL-32B backends used by EPIC, where applicable. Their agent loops, stopping rules, refinement
+policies, and candidate selection procedures follow the respective baseline implementations. This
+comparison holds the principal model backbones fixed while retaining the methods’ distinct control
+strategies.
+Sampling and prompt variation.
+The default base seed is sbase = 42 for the first independent
+sample of each prompt. For independent sample index i beginning at zero, the base seed is 42 + i.
+An image-model execution at round t, indexed from one, uses
+zt = RandIntsbase+t−1(0, 231 −1),
+where RandInts denotes a pseudorandom integer drawn from a generator initialized with seed s.
+This schedule is shared by generation and editing, rather than assigning distinct offsets to the two
+operations. The random generator is instantiated on the CPU for generation and on CUDA for editing
+when available.
+At the start of each run, an MLLM rewriter requests eight alternative prompts intended to preserve
+the source requirements. Empty, duplicate, and source-identical outputs are discarded, so the final
+number of usable rewrites can be smaller than eight. Initial generation and resampling select from
+this pool as described in Appendix A.1. If no usable rewrite remains, the original prompt is used.
+18
+
+[[PAGE 19]]
+Table 7: Representative instructions for the four editing operations. The full instruction depends on
+the selected predicate and includes clauses that discourage changes outside the target requirement.
+Operation
+Representative instruction
+Add object
+“Add ⟨n⟩more ⟨object⟩so that ⟨count requirement⟩.” If relevant, specify the required
+relation to another object.
+Remove object
+“Remove only the extra ⟨object⟩, preferably a secondary or background instance.” For exact
+count correction, also specify the remaining required count. For an exclusion, remove the
+forbidden object without requiring a count target; distinguish duplicates from the primary
+subject.
+Change attribute
+“Change the ⟨object⟩so that it is ⟨value⟩.” The requested property can be a color, material,
+shape, pattern, size, pose, visible state, or action involving another object.
+Change scene
+“Change only the background and surrounding environment so the scene clearly reads as
+⟨scene value⟩.” Preserve the existing subjects, their arrangement, and other required proper-
+ties.
+Each resampling call generates a new image with its own seed; no intermediate denoising trajectory
+is reused.
+Ablation configurations.
+The default system combines modular predicate verification with a
+rule-based refinement policy. Our ablations replace the modular verifier with an MLLM verifier,
+randomize the policy, disable resampling or editing, or remove prompt rewriting. In the Random
+policy variant, the target predicate and action are sampled at random. Disabling resampling retains
+the initial generation but restricts subsequent image-model calls to editing. Other variants are defined
+by the corresponding component changes described in Sec. 4.3.
+Hardware and runtime measurement.
+Development and evaluation used NVIDIA RTX A6000
+48GB and RTX 6000 Ada Generation 48GB GPUs. Each image generation pipeline ran on one
+48GB GPU, while the shared Qwen3-VL-32B vLLM service ran separately on two 48GB GPUs. The
+runtime values in Table 9 correspond to the main GenEval2 T = 0 full cost log collected with the
+image pipeline on an RTX 6000 Ada Generation GPU. We omit timings for experiments conducted
+across heterogeneous machines.
+The recorded runtime includes image generation and editing, predicate verification, auditor requests,
+client-observed MLLM latency including queueing, and local initialization or loading performed
+during the run. The timer ends after saving the selected candidate and preceding internal artifacts, but
+before the final summary and result logs are serialized. Starting the separately hosted vLLM service
+is not included in the measurement.
+B.2
+Editing and MLLM Components
+Image-conditioned editing.
+Editing uses the native instructional editing mode of the FLUX.2-Klein
+checkpoint. Given the current image It, selected predicate, and instruction ut, the editor returns
+It+1 = Eθ(It, ut; zt),
+where zt is the round seed. The input is converted to RGB, and the output retains the original
+resolution. We do not supply a separate inpainting mask, bounding box, or denoising strength.
+Instead, the instruction identifies the intended change and requests that the remaining image content
+be retained.
+Table 7 illustrates the principal instruction patterns. The exact wording depends on the predicate
+and its object relations. For example, addition instructions can include a relation involving either
+the added subject or the reference object; removal instructions omit count wording for an exclusion
+predicate. All variants append instructions to preserve the existing subjects, framing, and other
+requirements not targeted by the edit.
+MLLM
+components.
+All
+language
+and
+multimodal
+components
+use
+Qwen/
+Qwen3-VL-32B-Instruct through an OpenAI-compatible vLLM endpoint. The main GenEval2
+19
+
+[[PAGE 20]]
+Table 8: Default MLLM prompt templates used by EPIC for visual program construction, prompt
+rewriting, and the limited auditor.
+Component
+Prompt template and output schema
+Visual-program parser
+System instruction: “You are a visual-program compiler for text-to-image prompts.” Compile
+the user prompt into a fixed visual program for deterministic visual checks.
+Preserve
+explicit object identity, counts, attributes, including action-related attributes and their
+targets, spatial relations, global scene constraints, visible text, and relation direction. Use
+supported predicate names only; declare canonical objects once; represent multiplicity
+through count constraints rather than per-instance objects unless the prompt explicitly
+distinguishes instances. User template: “Compile the following user prompt into the structured
+visual program schema. user_prompt: ⟨prompt⟩.” Output schema: parser_reasoning,
+source_prompt, objects, at_least_count_constraints, exclusion_constraints,
+exact_count_constraints,
+relation_constraints,
+attribute_constraints,
+global_scene_constraints, and text_constraints; empty buckets are returned as
+empty lists. Object records include object_id, label, optional proposal_text, aliases,
+and description; constraint records contain the referenced object IDs plus the relevant count,
+relation, attribute, scene value, or visible-text fields.
+Visual-program review
+and repair
+System instruction:
+“You are a reviewer and repairer for a structured visual pro-
+gram that was compiled from a text-to-image prompt.”
+Treat the normalized candidate
+as a starting point, not as ground truth.
+Check object declarations, object-ID consis-
+tency, count attachment, action-related attribute targets, relation direction, supported pred-
+icate names, self-relations, self-targeted action-related attributes, unsupported type/size at-
+tributes, and exclusions that are not explicit absence requests.
+User template:
+pro-
+vide original_prompt, normalization_report, and candidate_visual_program.
+Output schema: approved_candidate, review_reasoning, detected_issues, and
+reviewed_program. If the candidate is already correct, return an equivalent reviewed program;
+otherwise return a repaired program.
+Prompt rewriter
+System instruction: “You are a prompt rewriter for a text-to-image model.” Given one original
+prompt, return exactly N rewritten prompts that are more descriptive and visually concrete while
+preserving the exact meaning. Preserve every explicit detail including object identity, count,
+attributes, including action roles, spatial relations, background, visible text, medium, and style.
+Do not add new salient objects or object-level attributes that are not stated or directly implied.
+Prefer one coherent scene and vary style, framing, mood, or scene detail across rewrites. User
+template: “Original prompt: ⟨prompt⟩. Return exactly N rewritten prompts as JSON with one
+key named rewritten_prompts.” Output schema: rewritten_prompts: list of strings.
+Limited in-loop audi-
+tor
+System instruction: “You are reviewing one candidate image against a short list of visual
+checks.” Decide whether every listed check is visually satisfied while the image still matches the
+original prompt. Treat the listed checks as the focus, but fail if broader prompt mismatches make
+the image clearly wrong. Prefer failure when a listed color, material, pattern, shape, size, action-
+related attribute, relation, or visible object is wrong or too unclear to verify confidently. User
+template: provide the candidate image, user_prompt, and checks_to_verify. Output
+schema: all_checks_passed, short_reason, and check_reasoning.
+configuration uses temperature T = 0 and seed 42. The model is used for initial parsing, conditional
+program review, prompt rewriting, visible-text verification, late verification of action predicates, and
+the limited auditor override. Parser, reviewer, rewriter, and auditor requests use structured function
+calling. If a structured request is retried, its seed is incremented by the retry index.
+The visible-text and action verifiers use temperature zero, a timeout of 180 seconds, and input
+images resized to a maximum side length of 1024 pixels. Their output limits are 96 and 128 tokens,
+respectively.
+MLLM prompt templates.
+Table 8 summarizes the default prompt templates and structured
+outputs for the MLLM components used for visual-program construction, prompt rewriting, and the
+limited auditor. The parser system prompt additionally includes few-shot examples instantiating the
+same schema.
+20
+
+[[PAGE 21]]
+B.3
+Verifier Backends and Thresholds
+The default verifier combines detector outputs, region and text similarity, geometric measurements,
+and a limited set of MLLM checks. Shared visual features and detections are cached across predicates
+for each candidate image.
+Object proposals and counts.
+We use SAM3 (Carion et al., 2026) with text prompting to detect
+and segment object instances, with a minimum proposal confidence of 0.30. Overlapping proposals
+for the same object are deduplicated when their intersection divided by the smaller mask area is at
+least 0.85, using box overlap when masks are unavailable. Connected duplicates are merged by the
+union of their masks or boxes, and their confidence is set to the maximum of the merged proposals.
+Nearly identical proposals assigned to different object identifiers are further resolved in favor of the
+higher-confidence proposal when intersection over the smaller region is at least 0.95, intersection
+over union is at least 0.90, and the ratio of the smaller to larger area is at least 0.85. No additional
+mask area threshold is applied to counting proposals.
+Count states are based on the strong and weak detection counts described in Appendix A.2. Spatial and
+attribute verification use selected instances from these proposals. For an object with a positive exact
+count of N, up to the N highest-confidence instances are selected; otherwise, the highest-confidence
+instance is used.
+Region and text scoring.
+We use google/siglip2-base-patch16-224 to evaluate object at-
+tributes and provide image and scene similarity scores. For each selected instance, the bounding
+rectangle of its mask is expanded by 20 pixels and cropped from the original RGB image. The
+background within the crop is retained, and black padding is applied to obtain a square input. If no
+valid mask is available, the detection box defines the crop.
+For each attribute query q, we evaluate three text formulations: “a photo of q,” “a close-up photo of
+q,” and “q.” The sigmoid of each model logit is used as a compatibility score. We take the maximum
+across formulations and alternative queries for the same attribute. When the requirement applies to
+multiple selected instances, the minimum score across instances is used. These scores are mapped to
+predicate states using the family-specific thresholds listed below.
+Depth evidence.
+Depth-sensitive relations use MiDaS DPT Large (Ranftl et al., 2022, 2021). The
+predicted depth map is interpolated to the image resolution, normalized to its own minimum and
+maximum, inverted, and converted to an eight-bit range of [0, 255], where smaller values indicate
+nearer regions. This is a relative depth representation, not metric depth. The depth assigned to an
+instance is the mean over its mask or, when no mask is available, its bounding box. For an object
+represented by multiple instances, these region means are averaged equally. Spatial relation scores
+use this representation as specified in Table 6.
+Action verification.
+Action requirements initially use the same SigLIP2 scores as other attributes.
+Once all non-action requirements are satisfied, an MLLM verifies each remaining action directly
+from a crop. For a directed action, the crop covers the union of the subject and target regions, with
+padding equal to 10% of the union box dimensions on each side, clipped to the image boundaries.
+Actions without a target use the subject box. The MLLM maps true, false, and null to satisfied,
+violated, and uncertain, with corresponding scores 1, 0, and 0.5. For multiple subject instances, any
+violation makes the aggregate predicate violated; otherwise, an uncertain instance makes it uncertain.
+Visible text is also evaluated by an MLLM returning a categorical judgment, rather than by exact
+OCR matching. Its null judgment corresponds to uncertain, but has no continuous score.
+Scene verification.
+Scene predicates first consider SAM3 proposals corresponding to the requested
+scene or background. Let W, H denote image dimensions. The union of foreground masks is dilated
+by
+r = max(4, round(0.01 min(W, H)))
+pixels. A scene proposal is retained if its region outside the dilated foreground occupies at least
+10% of the image. When no qualifying proposal is found, the verifier evaluates the full image using
+SigLIP2. It also evaluates a residual background image when that region covers at least 10% of the
+image. The residual image is formed by replacing foreground pixels with the mean RGB color of the
+21
+
+[[PAGE 22]]
+background. Full-image and residual scores are combined with weights 0.45 and 0.55, renormalized
+over available terms. Proposal evidence uses satisfaction and uncertainty thresholds 0.65/0.35; the
+SigLIP2 fallback uses 0.60/0.35.
+Exclusion verification.
+A forbidden category is checked using its corresponding proposals. Some
+apparent forbidden detections may instead describe attributes of required objects. To avoid treating
+them as independent instances, the verifier identifies positive objects whose attribute values share
+tokens with the forbidden label or its aliases. A forbidden proposal is compared with these positive
+regions and treated as overlapping attribute evidence only when intersection over the smaller region
+is at least 0.90, area similarity is at least 0.70, and intersection over union is at least 0.75.
+Let ρ denote the fraction of the forbidden proposal not explained by the overlapping positive region,
+and let c be its confidence. Its effective confidence is zero if ρ ≤0.10, and cρ otherwise. The
+maximum remaining effective confidence determines the state: satisfied below 0.35, uncertain from
+0.35 up to 0.65, and violated at or above 0.65.
+Decision thresholds.
+The other default satisfaction and uncertainty thresholds are 0.65/0.35 for
+object evidence, 0.60/0.35 for attributes, 0.55/0.35 for initial action scores, and 0.60/0.35 for spatial
+relations. The initial action thresholds are not used for the late MLLM judgments, which are mapped
+directly to discrete states. The color attribute verifier uses SigLIP2 scores without a separate color
+classifier.
+C
+Additional GenEval2 Results
+C.1
+Main Full Cost Log
+Table 9: Full GenEval2 cost log at T = 0. FLUX.2-dev (Black Forest Labs, 2025) is a separate
+single-pass reference. All wall-clock seconds in this table were measured under the same runtime
+setup on an RTX 6000 Ada Generation 48GB GPU. Cost is reported per prompt; Exec. counts
+image-model executions, kTok in/out reports MLLM input/output tokens in thousands, and Img.
+counts MLLM image inputs. For cost columns, best and second-best values among inference-time
+methods are shown in bold and underlined, respectively; missing cost entries are not ranked.
+Method
+Cost / prompt
+Accuracy (%)
+Exec. ↓
+Call ↓
+kTok
+in/out ↓
+Img. ↓
+Sec. ↓
+GM ↑
+AM ↑
+Obj. ↑
+Attr. ↑
+Cnt. ↑
+Pos. ↑
+Verb ↑
+FLUX.2-dev
+1.00
+–
+–
+–
+66.1
+42.09
+83.34
+96.04
+95.12
+65.52
+73.81
+51.06
+FLUX.2-Klein-9B
+1.00
+–
+–
+–
+4.31
+34.16
+79.06
+95.82
+88.86
+57.55
+75.13
+37.55
+Inference-time scaling with FLUX.2-Klein-9B
+BoN+NVILA
+32.0
+–
+–
+–
+153.1
+41.60
+82.38
+97.10
+91.10
+61.55
+80.39
+44.83
+T2I-Copilot
+1.24
+4.48
+12.61/
+2.59
+1.24
+127.3
+36.56
+81.19
+95.91
+93.29
+59.25
+77.84
+58.49
+RAISE
+19.8
+9.12
+38.60/
+10.78
+7.12
+718.4
+52.23
+86.28
+97.18
+95.59
+68.47
+86.57
+46.42
+EPIC
+13.6
+2.53
+8.08/
+1.12
+0.36
+175.6
+71.46
+90.25
+96.70
+92.15
+85.03
+81.13
+41.58
+Table 9 expands the compact main GenEval2 table with the full cost log for the T = 0 setting. Unlike
+the additional experiments below, all wall-clock seconds in this table were measured under the same
+runtime setup, so this is the only appendix table that reports runtime.
+C.2
+Baseline Behavior in the GenEval2 Budget Sweep
+The budget sweeps in Figure 3b were conducted independently of the main comparison in Table 1.
+Minor run-to-run variation was observed even with the same seeds and MLLM decoding temperature
+(T = 0).
+Figure 3b reports realized rather than maximum image-model executions because adaptive methods
+can terminate before exhausting the budget. This distinction is important for interpreting T2I-Copilot.
+In our automatic setting, its internal quality evaluator often marks the current image as complete after
+22
+
+[[PAGE 23]]
+Table 10: Detailed GenEval2 ablation results at T = 0. This table expands Table 2 with MLLM
+input/output tokens, image inputs, and accuracy by atom type. Cost is reported per prompt; Exec.
+counts image-model executions, kTok in/out reports MLLM input/output tokens in thousands, and
+Img. counts MLLM image inputs.
+Method
+Cost / prompt
+Accuracy (%)
+Exec. ↓
+Call ↓
+kTok
+in/out ↓
+Img. ↓
+GM ↑
+AM ↑
+Obj. ↑
+Attr. ↑
+Cnt. ↑
+Pos. ↑
+Verb ↑
+FLUX.2-Klein-9B
+1.00
+–
+–
+–
+34.16
+79.06
+95.82
+88.86
+57.55
+75.13
+37.55
+EPIC
+13.6
+2.53
+8.08/
+1.12
+0.36
+71.46
+90.25
+96.70
+92.15
+85.03
+81.13
+41.58
+w/o modular
+verifier
+5.75
+7.94
+18.18/
+2.80
+5.94
+63.73
+87.74
+95.73
+93.74
+77.97
+79.76
+39.94
+Random policy
+16.5
+3.76
+10.79/
+1.44
+1.33
+65.89
+89.16
+96.95
+91.85
+81.65
+81.51
+43.24
+w/o resampling
+17.0
+4.12
+11.83/
+1.56
+1.82
+63.98
+87.35
+96.04
+90.27
+79.27
+77.35
+36.21
+w/o editing
+18.9
+2.23
+7.31/
+1.09
+0.00
+64.03
+89.15
+96.81
+90.44
+82.52
+81.04
+39.04
+w/o rewrites
+17.8
+1.47
+6.71/
+0.50
+0.23
+59.71
+86.66
+96.08
+89.64
+78.39
+77.91
+38.11
+Table 11: GenEval2 prompt-level accuracy (%) by atomicity at T = 0. All variants follow the
+shared setup in Sec. 4.1 except for the ablated component. The w/o modular verifier variant keeps
+visual-program parsing but obtains all predicate states from an MLLM given the current image and
+visual program.
+Method
+3
+4
+5
+6
+7
+8
+9
+10
+FLUX.2-Klein-9B
+63.17
+55.11
+38.78
+34.27
+23.22
+21.66
+19.90
+17.19
+EPIC
+89.24
+89.69
+78.59
+74.60
+71.19
+62.04
+57.96
+48.39
+w/o modular
+verifier
+85.02
+78.75
+71.26
+70.57
+57.14
+53.86
+53.25
+40.01
+Random policy
+85.76
+83.81
+81.45
+76.24
+60.00
+53.82
+49.85
+36.20
+w/o resampling
+84.02
+82.23
+71.52
+69.86
+58.42
+54.16
+51.27
+40.40
+w/o editing
+89.64
+80.46
+78.68
+66.74
+55.43
+55.01
+48.79
+37.47
+w/o rewrites
+76.44
+79.26
+69.47
+58.55
+52.52
+55.85
+49.69
+35.88
+the initial generation or after only a small number of refinement steps. As a result, increasing the
+maximum budget rarely increases the realized number of image-model executions, and the method
+remains in a low-cost but low-GM region. This behavior suggests that adaptive termination is useful
+only when the internal completion signal is well aligned with compositional prompt satisfaction.
+BoN+NVILA improves prompt-level accuracy by sampling and reranking multiple candidates, but it
+provides no targeted feedback about which prompt requirements remain unsatisfied. RAISE improves
+alignment more substantially through multi-round requirement-driven refinement, but uses more
+Qwen3-VL calls and tokens than EPIC in our shared setting. These trends support the use of explicit
+predicate states for deciding not only whether to continue refinement, but also which refinement
+action to take.
+C.3
+Ablation Details
+Table 10 reports the full ablation breakdown omitted from the compact main-text table, including
+MLLM image inputs, token usage, and atom-type scores. Table 11 reports the same ablations by
+prompt atomicity.
+The w/o modular verifier variant keeps the visual-program parser fixed, but replaces the modular
+predicate verifier with one MLLM verifier call per verification step. The MLLM receives the current
+image and visual program, scores all predicates, and returns the same discrete predicate states
+used by the action selector. This variant reduces prompt-level accuracy and substantially increases
+token usage, indicating that the visual-program structure alone is not sufficient: modular perception
+23
+
+[[PAGE 24]]
+Table 12: GenEval2 results at MLLM decoding temperature T = 0.15. ∆P is the gain in prompt-
+level accuracy over single-pass FLUX.2-Klein-9B, in percentage points. We report per-prompt
+inference cost and accuracy gain per unit of cost. Exec. counts image-model executions, and kTok
+is the Qwen3-VL-32B input/output token total in thousands. Best and second-best values among
+inference-time methods are shown in bold and underlined, respectively; missing cost entries are not
+ranked.
+Method
+Accuracy (%)
+Cost
+Gain / cost
+GM ↑
+∆P ↑
+AM ↑
+Exec. ↓
+Call ↓
+kTok ↓
+∆P /Exec. ↑
+∆P /Call ↑
+∆P /kTok ↑
+FLUX.2-Klein-9B
+34.16
+–
+79.06
+1.0
+–
+–
+–
+–
+–
+Inference-time scaling with FLUX.2-Klein-9B
+BoN+NVILA
+41.60
++7.44
+82.38
+32.0
+–
+–
+0.23
+–
+–
+T2I-Copilot
+35.51
++1.35
+80.57
+1.22
+4.43
+15.0
+1.11
+0.30
+0.09
+RAISE
+52.81
++18.65
+86.42
+19.9
+9.13
+49.9
+0.94
+2.04
+0.37
+EPIC
+68.79
++34.63
+89.38
+13.9
+2.48
+9.1
+2.49
+13.96
+3.79
+Table 13: GenEval2 prompt-level accuracy (%) by atomicity at MLLM decoding temperature
+T = 0.15. FLUX.2-dev (Black Forest Labs, 2025) is included as a larger single-pass generator
+reference. Best and second-best scores are shown in bold and underlined, respectively.
+Method
+3
+4
+5
+6
+7
+8
+9
+10
+FLUX.2-dev
+73.24
+65.58
+48.95
+47.56
+31.58
+30.70
+21.41
+17.74
+FLUX.2-Klein-9B
+63.17
+55.11
+38.78
+34.27
+23.22
+21.66
+19.90
+17.19
+Inference-time scaling with FLUX.2-Klein-9B
+BoN+NVILA
+75.72
+64.70
+52.05
+44.12
+28.06
+28.03
+23.64
+16.49
+T2I-Copilot
+57.97
+56.69
+37.19
+36.01
+31.91
+26.01
+19.87
+18.41
+RAISE
+90.59
+75.67
+56.02
+60.79
+34.43
+43.74
+31.59
+29.68
+EPIC
+83.54
+84.12
+83.40
+72.80
+63.70
+61.34
+55.77
+45.69
+evidence provides a more effective predicate-state signal with lower token cost than asking an MLLM
+to judge all predicates from the full image at each refinement round.
+The policy and action ablations further show that predicate states must be paired with an appropriate
+controller. The Random policy variant selects both the blocking target and next action type at
+random, reducing GM while increasing image-model executions. Removing resampling forces all
+post-initial refinement to use editing, which is less reliable for global layout, count, or object-set
+failures. Removing editing disables localized correction, which is useful for attributes and localized
+count or exclusion failures. These results show that the controller should route different predicate
+failures to different computation types rather than simply continue refinement.
+Finally, removing prompt rewrites causes the largest ablation drop despite increasing realized image-
+model executions. This suggests that repeatedly sampling from a single prompt wording gives less
+useful exploration than drawing candidates from a pool of prompt rewrites while keeping the original
+visual program fixed as the acceptance criterion. The atomicity-wise breakdown shows that the full
+controller has the highest GM at atomicities 4 and 7–10, with its clearest advantages on the more
+complex prompts.
+C.4
+Stochastic MLLM Decoding
+Tables 12 and 13 report additional GenEval2 results with stochastic MLLM decoding at T = 0.15.
+EPIC remains the best inference-time method, reaching a prompt-level accuracy of 68.79 and a
++34.63 point improvement over single-pass FLUX.2-Klein-9B. It also retains the highest GM gain
+per unit of cost, using fewer image-model executions, MLLM calls, and tokens than RAISE. By
+atomicity, EPIC is second-best at atomicity 3 and best from atomicity 4 to 10, again showing that
+predicate-state refinement is most useful when many prompt requirements must be jointly satisfied.
+24
+
+[[PAGE 25]]
+Table 14: GenEval2 results with FLUX.2-Klein-4B at T = 0. FLUX.2-Klein-4B is used as both
+generator and editor, and Qwen3-VL-32B is used as the MLLM. This table also includes the single-
+pass FLUX.2-Klein-9B result as a reference. Cost is reported per prompt; Exec. counts image-model
+executions, kTok in/out reports MLLM input/output tokens in thousands, and Img. counts MLLM
+image inputs. Best and second-best values among FLUX.2-Klein-4B-based inference-time methods
+are shown in bold and underlined, respectively; for cost columns, lower is better and missing entries
+are not ranked.
+Method
+Cost / prompt
+Accuracy (%)
+Exec. ↓
+Call ↓
+kTok
+in/out ↓
+Img. ↓
+GM ↑
+AM ↑
+Obj. ↑
+Attr. ↑
+Cnt. ↑
+Pos. ↑
+Verb ↑
+FLUX.2-Klein-9B
+1.00
+–
+–
+–
+34.16
+79.06
+95.82
+88.86
+57.55
+75.13
+37.55
+FLUX.2-Klein-4B
+1.00
+–
+–
+–
+25.11
+73.07
+90.92
+81.73
+51.91
+68.22
+28.01
+Inference-time scaling with FLUX.2-Klein-4B
+BoN+NVILA
+32.0
+–
+–
+–
+32.75
+77.09
+93.25
+84.93
+55.46
+75.15
+33.59
+T2I-Copilot
+1.19
+4.37
+12.16/
+2.54
+1.19
+30.38
+77.94
+93.76
+90.05
+54.62
+78.23
+49.03
+RAISE
+22.3
+10.3
+44.41/
+12.30
+8.33
+46.32
+83.49
+95.20
+92.53
+64.98
+83.02
+46.01
+EPIC
+17.0
+2.75
+9.06/
+1.24
+0.79
+58.84
+85.52
+93.83
+86.61
+77.82
+78.20
+38.63
+Table 15: GenEval2 prompt-level accuracy (%) by atomicity with FLUX.2-Klein-4B at T = 0.
+FLUX.2-Klein-4B is used as both generator and editor, and Qwen3-VL-32B is used as the MLLM.
+The single-pass FLUX.2-Klein-9B result is included as a reference. Best and second-best scores
+among FLUX.2-Klein-4B-based inference-time methods are shown in bold and underlined, respec-
+tively.
+Method
+3
+4
+5
+6
+7
+8
+9
+10
+FLUX.2-Klein-9B
+63.17
+55.11
+38.78
+34.27
+23.22
+21.66
+19.90
+17.19
+FLUX.2-Klein-4B
+44.21
+46.09
+31.63
+27.03
+16.02
+15.63
+11.52
+8.80
+Inference-time scaling with FLUX.2-Klein-4B
+BoN+NVILA
+62.85
+57.33
+39.46
+36.92
+22.32
+17.72
+18.27
+7.10
+T2I-Copilot
+54.99
+56.65
+33.28
+34.76
+22.93
+16.88
+14.13
+9.43
+RAISE
+80.69
+72.22
+49.69
+50.14
+33.22
+32.53
+28.74
+23.32
+EPIC
+78.29
+80.53
+65.67
+66.91
+51.56
+51.40
+39.47
+36.92
+C.5
+FLUX.2-Klein-4B Generator
+Tables 14 and 15 report additional GenEval2 results using FLUX.2-Klein-4B (Black Forest Labs,
+2026a) as both generator and editor with Qwen3-VL-32B at T = 0. The smaller single-pass generator
+starts below FLUX.2-Klein-9B, but EPIC raises prompt-level accuracy from 25.11 to 58.84 and
+AM score from 73.07 to 85.52. Compared with RAISE, EPIC improves prompt-level accuracy by
+12.52 points while using fewer image-model executions, MLLM calls, tokens, and image inputs. By
+atomicity, EPIC is best from atomicity 4 to 10 and second-best at atomicity 3.
+D
+Additional Benchmarks and Audits
+D.1
+DrawBench
+Table 16 reports results on DrawBench (Saharia et al., 2022), using VQAScore (Li et al., 2024),
+ImageReward (Xu et al., 2023), and HPS-v3 (Ma et al., 2025b). On DrawBench, EPIC improves
+VQAScore from 0.856 for single-pass FLUX.2-Klein-9B to 0.896, close to the best compared
+inference-time method, RAISE, at 0.898, while using fewer image-model executions, MLLM calls,
+tokens, and image inputs. This suggests that predicate-driven refinement can improve broad semantic
+prompt-image alignment beyond GenEval2. However, ImageReward and HPS-v3 do not improve:
+BoN+NVILA achieves the highest scores on both preference-oriented metrics, and EPIC remains
+below the single-pass generator. This pattern is consistent with the design of EPIC, which targets
+semantic controllability and prompt requirement satisfaction rather than generic preference-reward
+25
+
+[[PAGE 26]]
+Table 16: DrawBench results at T = 0. All methods follow the shared setup in Sec. 4.1. Cost is
+reported per prompt, where Exec., Call, kTok, and Img. denote image-model executions, MLLM
+calls, MLLM input/output tokens in thousands, and MLLM image inputs, respectively. For cost
+columns, lower is better; for alignment and preference metrics, higher is better. Best and second-best
+values among non-single-pass methods are shown in bold and underlined, respectively; missing cost
+entries are not ranked.
+Method
+Cost
+Alignment and preference metrics
+Exec. ↓
+Call ↓
+kTok
+in/out ↓
+Img. ↓
+VQAScore ↑
+ImageReward ↑
+HPS-v3 ↑
+FLUX.2-Klein-9B
+1.00
+–
+–
+–
+0.856
+1.206
+11.01
+BoN+NVILA
+32.0
+–
+–
+–
+0.887
+1.271
+11.12
+T2I-Copilot
+1.02
+4.04
+10.19/
+2.21
+1.02
+0.855
+1.196
+8.14
+RAISE
+14.4
+6.49
+26.16/
+7.95
+4.47
+0.898
+1.194
+11.01
+EPIC
+7.07
+3.57
+8.35/
+1.10
+0.37
+0.896
+1.038
+10.61
+Table 17: Original GenEval (GenEval1) accuracy (%) at T = 0. Cost is reported per prompt under
+the shared accounting in Sec. 4.1. Lower is better for cost columns, and higher is better for accuracy.
+Best and second-best values among non-single-pass methods are shown in bold and underlined,
+respectively; missing cost entries are not ranked.
+Method
+Efficiency
+Accuracy (%)
+Exec. ↓
+Call ↓
+kTok
+in/out ↓
+Img. ↓
+Overall ↑
+Single ↑
+Two ↑
+Cnt. ↑
+Color ↑
+Pos. ↑
+Attr. ↑
+FLUX.2-Klein-9B
+1.00
+–
+–
+–
+85.0
+100.0
+96.0
+80.0
+91.0
+72.0
+71.0
+BoN+NVILA
+32.0
+–
+–
+–
+96.4
+100.0
+100.0
+98.1
+97.3
+92.0
+91.0
+T2I-Copilot
+1.04
+4.08
+10.00/
+2.09
+1.04
+86.0
+99.4
+95.2
+70.0
+90.4
+87.0
+74.0
+RAISE
+11.2
+4.87
+18.56/
+5.51
+2.87
+96.3
+100.0
+99.5
+94.4
+97.1
+96.5
+90.5
+EPIC
+1.65
+2.06
+7.42/
+0.74
+0.06
+90.0
+99.1
+96.0
+87.2
+89.1
+91.0
+77.5
+optimization. The independent quality and human analyses in Appendices F.2 and F.1 qualify this
+interpretation: some Q-Align deficits are significant, although overall human comparisons are not.
+Figure 5 provides additional qualitative examples, including five GenEval2 compositional prompts
+and two DrawBench prompts.
+D.2
+Original GenEval
+Table 17 reports results on the original GenEval benchmark. EPIC reaches 90.0% overall accu-
+racy while using only 1.65 image-model executions, 2.06 MLLM calls, and 7.42/0.74k MLLM
+input/output tokens per prompt. Its original GenEval score is lower than BoN+NVILA and RAISE,
+but we treat this benchmark as secondary because it is now substantially saturated and affected
+by benchmark drift. In particular, the original GenEval evaluator uses a fixed pipeline based on
+Mask2Former (Cheng et al., 2022) and CLIP scores (Ghosh et al., 2023), which can under-recognize
+outputs from current high-fidelity generators. We therefore use these results as an additional reference
+point rather than the main evidence for compositional alignment, and rely on GenEval2 for the
+primary evaluation because it was designed to address such drift (Kamath et al., 2025).
+D.3
+Original GenEval Post-hoc Audit
+Among 227 EPIC outputs marked negative by the original GenEval evaluator, an independent
+GPT-5.5 audit judges 190 (83.7%) as satisfying the evaluated requirements and 37 as unsatisfied
+(Table 18). Reported GenEval scores are unchanged. This judged-satisfied fraction is conditional on
+audited evaluator-negative judgments, not a false-negative rate over all reference-positive images.
+Disagreements across all GenEval categories, including color attribution, counting, and position
+(Figure 6), are consistent with evaluator drift and support GenEval2 as the primary evaluation.
+26
+
+[[PAGE 27]]
+FLUX.2-Klein-9B
+BoN+NVILA
+T2I-Copilot
+RAISE
+EPIC (ours)
+Prompt: six flowers in front of a umbrella
+Prompt: three white violins and three sparkling horses
+Prompt: seven candles, and a wooden cow jumping over a metal kangaroo
+Prompt: two birds to the left of a white clock, and four stone giraffes
+Prompt: seven wooden rabbits, and three green horses in front of a striped chair
+Prompt: 35mm macro shot a kitten licking a baby duck, studio lighting
+Prompt: Five cars on the street
+Figure 5: Additional qualitative examples across GenEval2 and DrawBench prompts. The first five
+rows are GenEval2 compositional prompts, and the last two rows are DrawBench prompts. Each row
+uses the same prompt across five generation or refinement methods.
+27
+
+[[PAGE 28]]
+Table 18: Post-hoc audit of EPIC outputs marked negative by the original GenEval evaluator. The
+audit was conducted with GPT-5.5 and was not used to change the reported GenEval scores in Table 17.
+The last column is the fraction judged satisfied among audited evaluator-negative judgments.
+Audit subset
+Judged
+satisfied
+Judged
+unsatisfied
+Total
+Satisfied (%)
+All audited negatives
+190
+37
+227
+83.7
+Color attribution
+75
+15
+90
+83.3
+Colors
+29
+12
+41
+70.7
+Counting
+35
+6
+41
+85.4
+Position
+32
+4
+36
+88.9
+Two objects
+16
+0
+16
+100.0
+Single object
+3
+0
+3
+100.0
+Color attribution
+Prompt: a photo of an orange
+donut and a yellow stop sign
+Reason: Stop sign not found.
+Color attribution
+Prompt: a photo of a green tennis
+racket and a black dog
+Reason: Not green; brown racket
+detected.
+Color attribution
+Prompt: a photo of a white toilet
+and a red apple
+Reason: Not red; pink apple
+detected.
+Color attribution
+Prompt: a photo of an orange
+giraffe and a white baseball glove
+Reason: Not white; brown glove
+detected.
+Colors
+Prompt: a photo of a black teddy
+bear
+Reason: Teddy bear not found.
+Colors
+Prompt: a photo of a blue carrot
+Reason: Carrot not found.
+Counting
+Prompt: a photo of three apples
+Reason: Only two apples
+counted.
+Counting
+Prompt: a photo of four
+microwaves
+Reason: Only three microwaves
+counted.
+Position
+Prompt: a photo of a toothbrush
+below a pizza
+Reason: Toothbrush not found.
+Position
+Prompt: a photo of a cake below
+a baseball bat
+Reason: Baseball bat not found.
+Two objects
+Prompt: a photo of a baseball bat
+and a fork
+Reason: Baseball bat not found.
+Single object
+Prompt: a photo of a backpack
+Reason: Backpack not found.
+Figure 6: Representative cases judged satisfied by GPT-5.5 after being marked negative by the
+original GenEval evaluator. Each panel shows the generated image, prompt, and original evaluator’s
+failure reason.
+28
+
+[[PAGE 29]]
+E
+Generalization and Robustness
+This section reports natural-language evaluation, generation-seed stability, and transfer to another
+generator/editor family. Unless specified otherwise, the image backbone is FLUX.2-Klein-9B.
+E.1
+Natural-language Generalization on UniGenBench++
+We evaluate one final image per method on all 600 English Short prompts in UniGenBench++ (Wang
+et al., 2025), using the benchmark’s official Qwen3-VL-32B evaluation model. The benchmark
+has 1,813 binary testpoints across 10 primary dimensions. All methods use the same prompts and
+testpoints, with one generation run and one evaluator run per method.
+Table 19 reports three aggregates: testpoint accuracy weights testpoints equally; mean per-prompt
+accuracy averages within each prompt before averaging across prompts; prompt exact pass requires
+every testpoint in a prompt to pass.
+Table 19: UniGenBench++ results (%) over 1,813 testpoints and 600 prompts.
+Method
+Testpoint accuracy
+Mean per-prompt
+Prompt exact pass
+Direct generation
+82.13
+81.07
+61.17
+BoN+NVILA
+82.40
+81.71
+63.00
+RAISE
+85.88
+85.15
+69.50
+T2I-Copilot
+86.71
+85.80
+70.33
+EPIC
+83.89
+83.34
+64.50
+Two-sided paired randomization tests on per-prompt accuracy use Holm correction over all 10 method
+pairs. None of EPIC’s four comparisons is significant at 0.05: its point estimate is above direct
+generation and BoN+NVILA but below the agentic baselines.
+Table 20 gives the primary-dimension breakdown. No comparison involving EPIC is significant after
+Holm correction over the 100 pair-by-dimension tests, so its Text Generation and Action leads are
+descriptive.
+Table 20: UniGenBench++ primary-dimension testpoint accuracy (%). N is the number of testpoints;
+bold marks the highest estimate.
+Dimension
+N
+Direct
+BoN+NVILA
+RAISE
+T2I-Copilot
+EPIC
+Style
+250
+98.00
+98.80
+98.40
+98.80
+98.40
+World Knowledge
+158
+94.30
+92.41
+95.57
+96.84
+91.14
+Attribute
+234
+82.05
+86.32
+88.89
+88.46
+84.19
+Action
+263
+82.13
+82.13
+80.61
+82.51
+83.27
+Relationship
+197
+85.79
+87.82
+89.85
+90.86
+84.77
+Compound
+194
+81.96
+82.47
+84.54
+86.60
+78.87
+Grammar
+187
+75.40
+71.66
+83.42
+83.96
+81.82
+Logical Reasoning
+109
+57.80
+53.21
+66.06
+73.39
+64.22
+Entity Layout
+134
+88.81
+87.31
+94.03
+88.06
+88.81
+Text Generation
+87
+41.38
+47.13
+51.72
+52.87
+60.92
+E.2
+Independent DrawBench Requirement Diagnostic
+We complement the full-prompt DrawBench results in Table 16 with an independently constructed
+Soft-TIFA-style diagnostic (Hu et al., 2023). GPT-5.6 Sol decomposes the original prompts with-
+out seeing EPIC’s visual programs. The diagnostic scores 703 image-checkable requirements
+from 199/200 prompts using Qwen3-VL-32B-Instruct (Bai et al., 2025), at temperature 0 with
+top_logprobs=20. Each score is the first-token probability of Yes or the correct count. We aggre-
+gate these probabilities with the same GM/AM rules as in Sec. 4.1.
+EPIC improves GM over direct generation and BoN+NVILA under two-sided paired Wilcoxon
+signed-rank tests with Holm correction over four baseline comparisons (p < 0.05); differences from
+29
+
+[[PAGE 30]]
+Table 21: DrawBench requirement-level GM and AM scores (0–100), computed from 703 indepen-
+dently derived requirements across 199 prompts.
+Method
+GM
+AM
+Direct generation
+65.32
+81.44
+BoN+NVILA
+70.05
+84.13
+T2I-Copilot
+73.79
+87.23
+RAISE
+78.77
+89.53
+EPIC
+77.62
+88.78
+the agentic baselines are not significant. The diagnostic excludes subjective, abstract, or holistic
+requirements and therefore complements the full-prompt VQAScore and human evaluation.
+E.3
+Five-seed Stability on a Fixed GenEval2 Subset
+We use 240 fixed GenEval2 prompts, sampled with seed 42 as 30 prompts at each atomicity from 3 to
+10. Generation seeds are {0, 1, 2, 3, 4}, paired across methods. All methods use FLUX.2-Klein-9B,
+with agentic MLLM temperature 0, at most 32 image-model executions, and Qwen3-VL-32B-Instruct
+Soft-TIFA evaluation.
+Table 22: Five-seed GenEval2 results on a fixed subset of 240 prompts. Prompt-level and atom-level
+accuracy (%) are reported as mean ± sample SD across five paired generation seeds.
+Method
+Prompt acc.
+Atom acc.
+Direct generation
+35.69 ± 1.89
+79.53 ± 0.64
+T2I-Copilot
+34.41 ± 0.73
+81.01 ± 0.37
+RAISE
+49.39 ± 2.64
+85.10 ± 0.79
+EPIC
+65.88 ± 2.32
+88.85 ± 0.66
+EPIC leads every compared method in all five seeds on this fixed subset. RAISE’s scores include
+24/1,200 runs (2.00%) that fall back to the original prompt after an LLM timeout.
+E.4
+Transfer to Qwen-Image Generation and Editing
+We evaluate 240 GenEval2 prompts, 30 at each atomicity from 3 to 10, using Qwen-Image-
+2512 (Qwen Team, 2025a) as the generator and Qwen-Image-Edit-2511 (Qwen Team, 2025b)
+as the editor, from the Qwen-Image family (Wu et al., 2025). Methods share the same subset and
+image backbones; EPIC uses a Qwen3-VL-32B controller. This extends the FLUX.2-Klein-4B
+comparison in Appendix C.5 to another generator family.
+Table 4 in the main text reports the results. These point estimates are reported without a paired
+significance test.
+F
+Visual Quality and Human Evaluation
+F.1
+Blinded Human Quality and Alignment Evaluation
+Study design and sessions.
+We compare EPIC with direct FLUX.2-Klein-9B generation,
+BoN+NVILA, T2I-Copilot, and RAISE on all 200 DrawBench prompts. Each comparison pairs the
+final EPIC image with the final image from one baseline for the same prompt, giving 200 × 4 = 800
+unique image pairs. Each pair is assigned to three distinct evaluation sessions, giving 2,400 pair
+evaluations and 4,800 judgments across the two criteria.
+A total of 25 volunteers participated across 40 evaluation sessions of 60 pairs each. Each session
+contains 15 pairs per baseline and 60 distinct prompts. Method identities are hidden, the images
+are labeled Image A and Image B, and left/right placement is randomized. Participants received no
+compensation.
+30
+
+[[PAGE 31]]
+Participant-facing instructions.
+Figure 7 shows the evaluation interface. Visual quality is pre-
+sented as Question 1 and prompt alignment as Question 2, with the original prompt shown beneath
+the alignment question. Each question offers Image A, Tie, and Image B. The on-screen evaluation
+instructions are reproduced below.
+Question 1: Visual quality. Without considering prompt alignment, which image has better
+overall visual quality? Consider visual coherence, visual cleanliness, and visible artifacts
+using the criteria below.
+• Visual coherence: Do the objects, shapes, anatomy, perspective, lighting, and textures
+form a structurally consistent image?
+• Visual cleanliness: Does the image look clear, well-resolved, and polished, without
+distracting blur, noise, muddiness, or unfinished regions?
+• Visible artifacts: Are there malformed, duplicated, fused, or broken objects, unnatural
+boundaries, editing seams, repeated patterns, ghosting, or corrupted text?
+Question 2: Prompt alignment. Which image better satisfies the given prompt? Consider
+every object, attribute, count, relation, action, and style.
+Preference analysis.
+Table 23 reports tie-adjusted preference, (W + 0.5T)/(W + T + L), where
+W, T, and L are EPIC wins, ties, and baseline wins. Individual 95% confidence intervals use
+10,000 prompt-cluster bootstrap resamples. Significance is assessed separately using two-sided exact
+sign tests on prompt-level net wins, excluding zero net outcomes, with Holm correction over four
+comparisons per criterion. Thus the three ratings for one prompt are not treated as independent
+samples.
+Table 23: Human preference for EPIC on DrawBench (%; 600 ratings per baseline and criterion).
+Ties receive half credit. Brackets show individual 95% prompt-cluster bootstrap intervals.
+Baseline
+Quality [95% CI]
+Alignment [95% CI]
+Direct
+51.3 [47.7, 55.0]
+54.1 [50.1, 58.0]
+BoN+NVILA
+46.9 [43.1, 50.8]
+49.0 [45.3, 52.7]
+T2I-Copilot
+52.0 [48.3, 55.7]
+47.7 [43.9, 51.5]
+RAISE
+48.2 [44.8, 51.7]
+46.7 [42.9, 50.4]
+The bootstrap intervals describe tie-adjusted preferences, whereas significance is assessed using
+Holm-corrected prompt-level sign tests. No overall comparison is significant after Holm correction.
+These results do not establish equivalence between methods.
+31
+
+[[PAGE 32]]
+Figure 7: Human evaluation interface for the blinded DrawBench comparison. Method names
+are hidden behind Image A and Image B. Participants answer separate visual-quality and prompt-
+alignment questions, each with Image A, Tie, and Image B options.
+32
+
+[[PAGE 33]]
+F.2
+No-reference Final-image Quality
+We evaluate all 800 GenEval2 and 200 DrawBench final images per method with Q-Align’s quality
+task (q-future/one-align) (Wu et al., 2024). The evaluator receives no prompt and returns a
+score from 1 to 5. Table 5 reports mean scores.
+Two-sided paired Wilcoxon tests use Holm correction over all 10 method pairs within each benchmark.
+At p < 0.05, EPIC scores lower than direct generation, BoN+NVILA, and T2I-Copilot and higher
+than RAISE on GenEval2. On DrawBench, it scores significantly lower than BoN+NVILA and
+RAISE; its differences from direct generation and T2I-Copilot are not significant.
+F.3
+Quality and Alignment Across Refinement Checkpoints
+The initial checkpoint is the first generated candidate, middle is the candidate at the trajectory’s
+middle round, and final is the selected output. Selection can return an earlier candidate, so these
+checkpoints need not be chronological. We recover paired checkpoints for 800 GenEval2 and 191/200
+DrawBench prompts.
+Table 24 reports Q-Align quality and full-prompt VQAScore (Li et al., 2024) alignment. All
+checkpoints for a prompt are scored in the same VQAScore batch.
+Table 24: Checkpoint means and selected-final minus initial differences. Q-Align measures quality;
+VQAScore measures alignment.
+Benchmark (n)
+Metric
+Initial
+Middle
+Final
+∆
+GenEval2 (800)
+Q-Align
+4.8247
+4.8054
+4.7934
+−0.0313
+VQAScore
+0.8254
+0.8182
+0.8803
++0.0549
+DrawBench (191)
+Q-Align
+4.6921
+4.7135
+4.7092
++0.0171
+VQAScore
+0.8813
+0.8764
+0.8964
++0.0151
+Two-sided paired Wilcoxon tests with Pratt handling of zero differences find both GenEval2 changes
+significant at nominal p < 0.01, and neither DrawBench change significant at 0.05. The DrawBench
+final mean differs from Table 5 because only 191 trajectories are recoverable. These comparisons
+describe observed trajectories and do not isolate a causal effect of editing.
+G
+Parser and Verifier Reliability
+G.1
+Source-requirement Coverage and Parser Ablation
+GPT-5.6 Sol compares each original prompt with the final compiled visual program. A program is
+complete only if it preserves every source requirement, allowing equivalent or compositional repre-
+sentations. Missing or contradicted requirements, parser failures, and unrelated salient foreground
+objects make it incomplete. The rubric includes subjective and holistic requirements, even when they
+are excluded from the image-checkable diagnostic in Appendix E.2.
+Table 25: Source-requirement coverage of compiled programs. Requirement errors include omitted
+requirements and incorrect predicate bindings. Explicit parser failures are reported separately.
+Benchmark
+N
+Complete
+Requirement
+errors
+Parser failures
+Coverage
+GenEval2
+800
+781
+19
+0
+97.63%
+DrawBench
+200
+147
+44
+9
+73.50%
+Pooled
+1,000
+928
+63
+9
+92.80%
+GenEval2’s 19 incomplete programs comprise 15 missing actions and four incorrect relation bindings.
+DrawBench omissions concentrate on pose, style, roles, and holistic composition.
+Parser-backbone ablation.
+Replacing Qwen3-VL-32B-Instruct with GPT-5.6 Sol on the same
+200 DrawBench prompts increases completeness from 73.50% to 82.00% and removes the nine
+33
+
+[[PAGE 34]]
+explicit parser failures. The parser prompt, schema, normalization, conditional-review policy, and
+coverage criterion are fixed. The difference is significant under a two-sided exact McNemar test
+(p < 0.01); conditional review adds no further coverage gain. This is a single-run comparison,
+and the replacement parser and audit reference use the same model, so shared-model bias remains
+possible.
+G.2
+Stratified Predicate-verifier Reliability Audit
+We audit a stratified sample of 1,000 candidate–predicate decisions from 32,510 saved verifier records
+across GenEval2 and DrawBench. Strata combine benchmark, detailed predicate family, and verifier
+state, covering initial, edited, and resampled candidates.
+GPT-5.6 Sol receives only the image and predicate, with verifier outputs and method metadata hidden.
+Its judgments serve as reference labels; the 10 uncertain judgments are excluded from precision/recall.
+A positive verifier decision is satisfied; violated and uncertain are non-positive.
+Table 26: Population-weighted predicate-verifier audit (%). Audit n includes reference-uncertain
+records; precision and recall exclude them and use inverse-stratum weights.
+Predicate family
+Audit n
+Precision
+Recall
+Object existence
+30
+100.0
+55.4
+Exact count
+60
+87.5
+76.1
+Attribute
+324
+98.5
+51.0
+Action / semantic role
+60
+80.9
+36.7
+Spatial relation
+433
+94.3
+57.9
+Global scene / style
+61
+100.0
+61.2
+Visible text
+30
+100.0
+85.1
+Exclusion
+2
+100.0
+100.0
+Pooled
+1,000
+91.7
+61.8
+Weights are Nh/nh for population and sample sizes in stratum h. For the pooled estimates, 10,000
+stratified bootstrap resamples give 95% intervals of [88.6, 94.8] for precision and [58.3, 64.9] for
+recall. The intervals account for record strata but do not additionally cluster predicates from the same
+image. Recall is lowest for action/role predicates. The exclusion estimate is especially uncertain
+because it is based on only two records.
+Provenance and scope.
+The saved decisions were produced with the same SigLIP2 scorer (Tschan-
+nen et al., 2025) used in the main experiments (Appendix B.3). The GenEval2 records come from
+retained shorter trajectories; the estimates characterize these saved decisions.
+34
+
+[[PAGE 35]]
+H
+Additional Limitations and Broader Impacts
+Visual-program and verifier dependence.
+EPIC relies on a fixed visual program throughout
+inference. If the parser produces a semantically wrong but well-formed program, later refinement
+rounds may optimize the wrong requirements. Conditional review is triggered by validation issues
+and may miss these semantic errors. Verification can fail on small or occluded objects, unusual
+viewpoints, rare attributes, or geometric relations. False negatives can cause unnecessary refinement
+or budget exhaustion; false positives can cause premature acceptance.
+Override, scope, and evaluation.
+The limited auditor can resolve some persistent verification
+failures, but its errors can also cause premature acceptance. Its eligibility rules are specified in
+Appendix A.4. EPIC is limited by its predicate vocabulary, rule-based policy, and generator/editor
+capabilities, and requires additional compute over single-pass generation. Its gains are less consistent
+on natural-language prompts than on GenEval2. Additional languages and interactive settings remain
+to be evaluated.
+Quality and controller scope.
+The alignment gains coexist with Q-Align deficits against some
+baselines and a small measured GenEval2 trajectory trade-off (Appendices F.2 and F.3). Training-free
+here means that inference uses pretrained components without training the controller, generator, or
+editor for this task.
+Broader impacts.
+As discussed in Sec. 5, improved controllability can support creative, educational,
+and accessibility applications, but also make misleading or harmful content easier to tailor. Inherited
+model biases and misuse risks motivate safety filters, content provenance, and deployment policies.
+35

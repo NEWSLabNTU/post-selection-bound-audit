@@ -1,0 +1,2 @@
+nvidia-smi -L >/dev/null
+CUDA_VISIBLE_DEVICES= /home/thsxw/cl464/venv310/bin/python -I -B /tmp3/thsxw_wf/wf1206_walk_01/service/cards.py show t:project 2>&1 | tail -n 12

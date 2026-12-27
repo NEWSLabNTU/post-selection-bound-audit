@@ -1,0 +1,1542 @@
+[[PAGE 1]]
+TFMAdapter: Lightweight Instance-Level Adaptation of
+Foundation Models for Forecasting with Covariates
+Afrin Dange
+Indian Institute of Technology Bombay
+Centre for Machine Intelligence and Data Science
+Mumbai, MH, India
+dangeafrin@iitb.ac.in
+Sunita Sarawagi
+Indian Institute of Technology Bombay
+Department of Computer Science and Engineering
+Mumbai, MH, India
+sunita@iitb.ac.in
+Abstract
+Time Series Foundation Models (TSFMs) have recently achieved
+state-of-the-art performance in univariate forecasting on new time
+series simply by conditioned on a brief history of past values. Their
+success demonstrates that large-scale pretraining across diverse
+domains can acquire the inductive bias to generalize from temporal
+patterns in a brief history. However, most TSFMs are unable to
+leverage covariates—future-available exogenous variables critical
+for accurate forecasting in many applications—due to their domain-
+specific nature and the lack of associated inductive bias.
+We propose TFMAdapter, a lightweight, instance-level adapter
+that augments TSFMs with covariate information without fine-
+tuning. Instead of retraining, TFMAdapter operates on the lim-
+ited history provided during a single model call, learning a non-
+parametric cascade that combines covariates with univariate TSFM
+forecasts. However, such learning would require univariate fore-
+casts at all steps in the history, requiring too many calls to the
+TSFM. To enable training on the full historical context while lim-
+iting TSFM invocations, TFMAdapter uses a two-stage method: (1)
+generating pseudo-forecasts with a simple regression model, and
+(2) training a Gaussian Process regressor to refine predictions using
+both pseudo- and TSFM forecasts alongside covariates.
+Extensive experiments on real-world datasets demonstrate that
+TFMAdapter consistently outperforms both foundation models and
+supervised baselines, achieving a 24–27% improvement over base
+foundation models with minimal data and computational overhead.
+Our results highlight the potential of lightweight adapters to bridge
+the gap between generic foundation models and domain-specific
+forecasting needs.
+CCS Concepts
+• Computing methodologies →Machine learning algorithms.
+Keywords
+Time Series Forecasting, Covariates, Foundation Models, Adapta-
+tion, Regression, Gaussian Processes
+ACM Reference Format:
+Afrin Dange and Sunita Sarawagi. 2025. TFMAdapter: Lightweight Instance-
+Level Adaptation of Foundation Models for Forecasting with Covariates. In
+Proceedings of the 34th ACM International Conference on Information and
+This work is licensed under a Creative Commons Attribution 4.0 International License.
+CIKM ’25, Seoul, Republic of Korea
+© 2025 Copyright held by the owner/author(s).
+ACM ISBN 979-8-4007-2040-6/2025/11
+https://doi.org/10.1145/3746252.3761272
+Knowledge Management (CIKM ’25), November 10–14, 2025, Seoul, Republic of
+Korea. ACM, New York, NY, USA, 10 pages. https://doi.org/10.1145/3746252.
+3761272
+1
+Introduction
+Time Series Foundation Models (TSFMs) [17] have recently been
+demonstrated to provide state-of-the-art accuracy in long-term
+forecasting for new time series just by conditioning on a history of
+past time series values as input context. These models are trained
+on vast amounts of time series data from diverse domains, includ-
+ing energy, climate, web traffic, economics, finance, transportation,
+nature, and healthcare [28]. Due to their extensive training corpora,
+these foundation models acquire the appropriate inductive biases
+to generate quality forecasts with just a forward pass on the his-
+tory of past time series values. These models even surpass custom
+supervised methods in univariate forecasting.
+Time series forecasting can be categorized into three primary
+settings: univariate forecasting, multivariate forecasting, and fore-
+casting with covariates. While most foundation models excel in
+univariate settings, only a few extend to multivariate forecasting,
+and even fewer integrate covariates. Covariates—exogenous vari-
+ables such as weather conditions, economic indicators, and promo-
+tional events—are available for future time steps and often provide
+a critical context for improving forecast accuracy. Unlike historical
+time series values, covariates can be available in advance, allowing
+models to anticipate future variations that are not evident from past
+trends alone. Despite their significance, most existing foundation
+models do not support covariates, because covariates are highly
+domain-specific, and the covariates of one time series may be totally
+unrelated with those of another.
+Moirai [28] is one of the few foundation models incorporating
+covariates, but it does not adequately exploit the information in
+covariates. We show in Section 5.1 that even when the true label is
+provided as a covariate, the model fails to leverage the oracle signal
+to generate a perfect forecast. This reveals a fundamental limitation
+in current foundation models: their inability to effectively harness
+exogenous information.
+Our goal is to design an adapter that enhances the forecasting
+capabilities of foundation models by integrating covariates. In order
+to retain the ease of usage of multi-tenancy foundation models, we
+require that the adapter be instance-level, that is depend only on the
+historical data that is provided to the foundation model during one
+invocation. This makes our goal different from two recent models,
+ChronosX [3] and TTM [10], that require updating the parameters
+of the TSFM with domain-specific time series data that goes beyond
+0Code is available at https://github.com/AfrinDange/tfmadapter.
+arXiv:2509.13906v1  [cs.LG]  17 Sep 2025
+
+[[PAGE 2]]
+CIKM ’25, November 10–14, 2025, Seoul, Republic of Korea
+Afrin Dange and Sunita Sarawagi
+Figure 1: Overall TFMAdapter Approach. (1) Windows are selected based on the variance of true values to generate labeled data
+for training the pseudo-forecast Generator G. (2) The Foundation Model M produces forecasts over these windows, which,
+along with true values, serve as training data for the Generator. (3) The trained Generator generates pseudo-forecasts for all
+time steps. (4) The Adapter A is trained using pseudo-forecasts, covariates, and true values for time steps in history. (5) The
+trained Adapter predicts the final forecast by integrating covariate signals with the Foundation Model’s predictions. Additional
+features are omitted for brevity.
+the limited history provided to the TSFM during inference. With
+instance-level learning, we seek to learn to cascade the covariates
+with the univariate forecasts of the TSFM, using the limited labeled
+data in the history. Such learning poses significant challenges. First,
+labeled data is limited and will require univariate forecasts at each
+step in the historical data. Second, foundation models are compu-
+tationally expensive, requiring careful consideration for invoking
+them to generate such intermediate forecasts. Lastly, time series
+data is dynamic in nature, requiring the model to adapt to temporal
+variations without overfitting to specific patterns.
+We present TFMAdapter, a method of training lightweight Gauss-
+ian Processes to combine forecasts from the TSFM with covariates.
+Our main technical novelty lies in how we harness the entire his-
+tory while making only a small number of calls to the TSFM. We
+achieve this via a two-stage method. In the first stage, we train a
+single-variable regression model to generate pseudo forecasts for
+the entire historical context. These pseudo-forecasts provide the
+complete feature set of the entire history by serving as a proxy
+for time steps where foundation model forecasts are not generated.
+In the second stage, we train a lightweight supervised regression
+model that integrates both the foundation model’s forecast and the
+covariates, essentially to capture their relationship and refine the
+final predictions. We evaluate our approach on forecasting with
+covariates and demonstrate that our adaptation method achieves
+superior performance compared to supervised methods trained
+using only the historical context provided as input in the example,
+and foundation models without fine-tuning.
+Contributions. Our contributions are as follows:
+• We identify and analyze the limitations of existing founda-
+tion models in harnessing covariates for time series forecast-
+ing.
+• We propose an instance-level lightweight adaptation method
+that enables foundation models to harness covariates without
+fine-tuning them.
+• We present a novel two-stage method of harnessing the en-
+tire history in an instance to train the adapter while making
+a small number of calls to the TSFM.
+• We demonstrate the efficacy of our approach through ex-
+periments with several real datasets, showcasing significant
+improvements over several baseline methods.
+2
+Related Work
+2.1
+Emergence of Time Series Foundation
+Models
+Time series forecasting has traditionally relied on statistical meth-
+ods such as ARIMA [4] and ETS [14]. These methods offer inter-
+pretability and work well for stationary and seasonal data. However,
+they struggle with capturing complex dependencies and adapting
+to dynamic, high-dimensional datasets.
+Deep learning introduced more expressive models for time series
+forecasting. Models like N-BEATS [21], N-HiTS [5], TCN [6], and
+TiDE [8] leverage MLPs and convolutional networks to capture
+hierarchical and long-range dependencies. Recurrent architectures
+
+[[PAGE 3]]
+TFMAdapter: Lightweight Instance-Level Adaptation of Foundation Models for Forecasting with Covariates
+CIKM ’25, November 10–14, 2025, Seoul, Republic of Korea
+such as LSTM [13] and GRU [7] further enhanced forecasting by
+explicitly modeling sequential dependencies. Methods like DeepAR
+[24] and LSTNet [16] showcased the effectiveness of these recurrent
+models in handling time series data with complex temporal patterns.
+Following the emergence of Transformers [26], these models
+became the preferred choice for sequence modeling beyond NLP.
+Transformer-based forecasting models such as Informer [31, 32],
+Autoformer [29], and FEDformer [33] were proposed to handle
+long-range dependencies. PatchTST [19] improved on these by in-
+troducing patching that divides time series into fixed-length patches
+of size 𝑝, reducing sequence length from 𝑁to ⌈𝑁/𝑝⌉. Attending
+to patches of time series helps capture temporal patterns better.
+More importantly, it demonstrated that Transformers trained on
+one dataset could generalize well to new datasets, showcasing their
+capability for transfer learning in time series forecasting. This in-
+sight led to foundation models for time series, which are pretrained
+on large-scale datasets and exhibit generalization to unseen time
+series.
+2.2
+Transformer-based Foundation Models
+Foundation models based on transformers are built on the three
+architectural variations:
+Encoder-only: Encoder-only foundation models leverage bidi-
+rectional attention by utilizing masked reconstruction for pretrain-
+ing. Moirai [28] is pretrained by masking tokens primarily in the
+forecast horizon. It also handles multivariate forecasting by append-
+ing each series’s context and masked tokens into one sequence.
+Multiple series and their time steps are distinguished using a vari-
+ate ID and time ID. Forecasting with covariates follows a similar
+approach. Moment [12] is a general-purpose time series foundation
+model pretrained with random masking of input tokens. Unlike
+Moirai, Moment heavily relies on fine-tuning or linear probing for
+forecasting and time series classification tasks. The reconstruction
+head pretrained alongside the encoder can be used directly for
+imputation and anomaly detection tasks.
+Decoder-only: Decoder-only foundation models are typically
+pretrained using next-value prediction and perform inference au-
+toregressively for sequences longer than the patch size. TimesFM
+[9], a decoder-only foundation model, is pretrained using a fixed in-
+put patch size (𝑝input = 32) and a fixed output patch size (𝑝output =
+128). Lag-Llama [23] builds upon the LLaMA architecture [25] and
+incorporates lag features during tokenization instead of utilizing
+patching. Incorporating lag features requires an extended history
+based on the number of lag features and does not reduce the se-
+quence length.
+Encoder-Decoder: TimeGPT [11] is a proprietary foundation
+model based on the standard transformer architecture proposed by
+[26]. Although it handles covariates, the specifics of the implemen-
+tation are not provided. Chronos [2] utilizes T5 architecture [22]
+and quantizes continuous time series values into discrete tokens us-
+ing uniform binning. The latest version, Chronos-bolt, incorporates
+patching at the input of the encoder and performs direct multi-step
+forecasting 1.
+1https://aws.amazon.com/blogs/machine-learning/fast-and-accurate-zero-shot-
+forecasting-with-chronos-bolt-and-autogluon/
+2.3
+Foundation Models Harnessing Covariates
+Tiny Time Mixers (TTM) [10] are foundation models based on
+MLPs. TTM offers fine-tuning a linear head for incorporating co-
+variates. The only foundation model that incorporates covariates
+in its architectures is Moirai [28]. Figure 2 illustrates how Moirai
+incorporates covariates for forecasting. ChronosX [3] uses MLP
+blocks at the input and the output layer and requires fine-tuning
+to adapt covariates in foundation models2. In contrast, our method
+is targeted for instance-level adaptation using only the data in the
+history of the current instance.
+Figure 2: Input and output representation of Moirai for
+forecasting with covariates. For brevity, we assume patch
+size 𝑝= 1. The time series values {𝑦1,𝑦2, . . . ,𝑦𝐻} are avail-
+able as history along with covariates {𝑥𝑖
+1,𝑥𝑖
+2, . . . ,𝑥𝑖
+𝐻+1:𝐻+𝐹} for
+𝑖= {1, 2}.
+3
+Problem Definition
+We first define the time series forecasting problem and its common
+variants: univariate, multivariate, and forecasting with covariates.
+We then define our specific goal of instance-level adaptation of
+foundation models to handle covariates.
+3.1
+Forecasting Settings
+Consider a set of 𝑇time series, where 𝑌𝑡
+1:𝐻= {𝑦𝑡
+1,𝑦𝑡
+2, . . . ,𝑦𝑡
+𝐻} de-
+notes the sequence of 𝐻observed values for the 𝑡-th time series.
+The goal of time series forecasting is to predict the future 𝐹val-
+ues, ˆ𝑌𝑡
+𝐻+1:𝐻+𝐹= { ˆ𝑦𝑡
+𝐻+1, ˆ𝑦𝑡
+𝐻+2, . . . , ˆ𝑦𝑡
+𝐻+𝐹}. We categorize forecasting
+based on the input information.
+Univariate Forecasting: This involves predicting the future values
+of a single time series using only its past observations:
+ˆ𝑌𝐻+1:𝐻+𝐹= 𝑓(𝑌1:𝐻)
+Multivariate Forecasting: When multiple (𝑇> 1) time series
+are available up to time 𝐻, multivariate forecasting models predict
+the future values of a target series by considering the history of all
+available series:
+ˆ𝑌𝑡
+𝐻+1:𝐻+𝐹= 𝑓({𝑌𝑖
+1:𝐻: 𝑖= 1, 2, . . . ,𝑇})
+Forecasting with Covariates: This setting incorporates external
+variables, or covariates, denoted as X1:𝐻+𝐹= {x1, x2, . . . , x𝐻+𝐹},
+2We have not included ChronosX in evaluation as their code is not available yet.
+
+[[PAGE 4]]
+CIKM ’25, November 10–14, 2025, Seoul, Republic of Korea
+Afrin Dange and Sunita Sarawagi
+which are available across both the history and the forecast horizon.
+If these covariates are informative and correlated with the target
+time series, they can significantly enhance forecasting performance.
+The prediction is then based on both the history of the target series
+and the past and future values of the covariates:
+ˆ𝑌𝐻+1:𝐻+𝐹= 𝑓(𝑌1:𝐻, X1:𝐻+𝐹)
+3.2
+Instance-level Adapters for Forecasting with
+Covariates
+We assume the availability of a time series foundation model M that
+maps the history 𝑌1:𝐻directly to future values ˆ𝑌𝐻+1:𝐻+𝐹= M(𝑌1:𝐻)
+without requiring fine-tuning. However, most foundation models
+do not inherently incorporate covariates. Our objective is to en-
+able foundation models to effectively leverage covariates while
+preserving their strong generalization capabilities. To improve
+upon the univariate forecasts, we need to integrate information
+from covariates X1:𝐻+𝐹. For this we need to design an adapter
+A(M,𝑌1:𝐻, X1:𝐻+𝐹) that makes a limited number of calls to M,
+and leverages the history 𝑌1:𝐻only in the current instance to learn
+how to combine the univariate forecasts from the foundation model
+with the information in the covariates.
+The core challenge here is that generating sufficient, representa-
+tive training data for this combiner model is difficult. If we treat the
+combiner as a regression model, the history 𝑌1:𝐻provides the target
+output for training with inputs as the covariates and the forecasts
+from the TSFM M. However, we cannot obtain the forecasts from
+M on the entire history since M requires a certain minimum his-
+tory of data in order to make meaningful forecasts on a new series.
+Let ℎbe that minimum history. That leaves only 𝐻−ℎinstances
+for training the combiner, which may not suffice. A second chal-
+lenge is that M makes forecasts for 𝐹time-steps into the future. In
+order to get forecasts from M in the 𝐻−ℎspan, we may require
+multiple expensive calls. In the next section, we present our novel
+two-stage approach based on pseudo forecasts that harnesses the
+entire history for training the combiner, while making a constant
+number of calls to the M.
+4
+Our Approach: TFMAdapter
+We now present TFMAdapter, a lightweight instance-level adap-
+tation method designed to effectively harness covariates to aug-
+ment the predictions of pretrained time series foundation models,
+while making only a constant number of additional calls to M on
+subsets of the entire history. TFMAdapter operates in two stages.
+First, we generate pseudo-forecasts to simulate the behavior of the
+foundation model across the entire history. Second, we use these
+pseudo-forecasts, along with covariates and auxiliary features, to
+train a regression-based adapter that refines the foundation model’s
+outputs. The full procedure is outlined in Algorithm 1, and Figure 1
+presents an overview.
+4.1
+Stage I: Acquiring Labeled Data
+The first stage addresses the challenge of limited training data. To
+overcome this, we first construct a proxy dataset that approximates
+the foundation model’s forecast behavior over the entire history.
+Algorithm 1 Lightweight Adapter for Forecasting with Covariates
+Input: History 𝑌1:𝐻∈ℜ𝐻×1, Covariates X1:𝐻+𝐹∈ℜ(𝐻+𝐹)×𝑑
+Output: Forecast 𝑌∗
+𝐻+1:𝐻+𝐹∈ℜ𝐹×1
+Stage-I
+Acquire Labeled Data from the Foundation Model
+Partition ℎ: 𝐻into 𝑁= (𝐻−ℎ)/𝐹non-overlapping windows 𝑊𝑖=
+(ℎ𝑖+ 1,ℎ𝑖+𝐹) : 𝑖= 1 . . . 𝑁,
+⊲h is the minimum history to predict reasonable forecasts.
+for {𝑊𝑛}𝑁
+𝑛=1 do
+Compute 𝑍𝑛=
+𝑊𝑛−𝜇𝑦
+𝜎𝑦
+⊲𝜇𝑦and 𝜎𝑦are mean and standard deviation of 𝑌1:𝐻
+Compute ¯𝑍𝑛= 1
+𝐹
+Í𝐹
+𝑖=1 𝑍𝑛(𝑖)
+end for
+Retain 𝐾= 3 windows with the lowest, median, and highest ¯𝑍𝑛.
+Generate Pseudo-forecasts
+for each window (𝑊𝑖)𝐾
+𝑖=1 containing 𝑌ℎ𝑖+1:ℎ𝑖+𝐹do
+Compute ˆ𝑌ℎ𝑖+1:ℎ𝑖+𝐹= M(𝑌1:ℎ𝑖)
+⊲M is the foundation model
+end for
+Define feature set: 𝐹= {lag-L, positions} where:
+⊲L is the number of lag features
+lag-L(𝑦𝑡) = 𝑌𝑡−𝐿:𝑡−1,
+positions(𝑡) = sinusoidal(𝑡mod s) ∈ℜ𝑝
+⊲s is seasonality
+Construct training data:
+Xtrain =
+
+𝑌ℎ𝑖+1:ℎ𝑖+𝐹; lag-L(𝑌ℎ𝑖+1:ℎ𝑖+𝐹);
+positions(ℎ𝑖+ 1 : ℎ𝑖+ 𝐹)
+𝐾
+𝑖=1,
+𝑌train = [ ˆ𝑌ℎ𝑖+1:ℎ𝑖+𝐹]𝐾
+𝑖=1
+Train Pseudo-forecast Generator G on (Xtrain,𝑌train)
+Compute ˜𝑌1:𝐻= G(𝑌1:𝐻)
+˜𝑌𝐻+1:𝐻+𝐹= G(M(𝑌1:𝐻))
+Stage-II
+Train the Adapter Model
+Select optimal model A ∈GP(𝑚,𝑘) and features 𝑓⊆𝐹using valida-
+tion on (Xtrain = [ ˜𝑌1:𝐻; X1:𝐻; 𝑓],𝑌train = 𝑌1:𝐻)
+Train adapter model A on
+(𝑋train = [ ˜𝑌1:𝐻; X1:𝐻; 𝑓],
+𝑌train = 𝑌1:𝐻)
+Compute Final Forecast
+Compute forecast:
+𝑌∗
+𝐻+1:𝐻+𝐹= A( ˜𝑌𝐻+1:𝐻+𝐹, X𝐻+1:𝐻+𝐹, 𝑓)
+This allows us to train a regression model with features that mimic
+the foundation model’s predictions.
+To efficiently obtain diverse samples of the foundation model’s
+forecasts, we partition the available time series values 𝑌ℎ:𝐻—where
+ℎis the minimum historical context required by M to predict rea-
+sonable forecasts—into 𝑁non-overlapping windows of length 𝐹,
+with each window 𝑊𝑖= 𝑌ℎ𝑖+1:ℎ𝑖+𝐹starting at ℎ𝑖+ 1 such that 𝑌1:ℎ𝑖
+provides the context for forecasting with M. We normalize each
+window 𝑊𝑛using the mean 𝜇𝑦and standard deviation 𝜎𝑦of the
+entire history 𝑌1:𝐻, yielding 𝑍𝑛=
+𝑊𝑛−𝜇𝑦
+𝜎𝑦
+. We then compute the
+average z-score for each window: ¯𝑍𝑛= 1
+𝐹
+Í𝐹
+𝑖=1 𝑍𝑛(𝑖). This average
+z-score provides a measure of the window’s overall deviation from
+
+[[PAGE 5]]
+TFMAdapter: Lightweight Instance-Level Adaptation of Foundation Models for Forecasting with Covariates
+CIKM ’25, November 10–14, 2025, Seoul, Republic of Korea
+the mean 𝜇𝑦. We then select 𝐾= 3 representative windows, corre-
+sponding to the lowest, median, and highest average z-scores ¯𝑍𝑛,
+representing windows with low, medium, and high variability.
+The foundation model M is then invoked to produce forecasts
+for each selected window: ˆ𝑌ℎ𝑖+1:ℎ𝑖+𝐹= M(𝑌1:ℎ𝑖).
+These forecasts serve as targets for the pseudo-forecast genera-
+tor. For each time step 𝑡, we construct feature vectors comprising:
+(i) short-term lag features 𝑌𝑡−𝐿:𝑡−1 where 𝐿is the number of lag fea-
+tures, and (ii) sinusoidal positional encodings sinusoidal(𝑡mod 𝑠),
+where 𝑠denotes the seasonality of the time series.
+We employ Bayesian Ridge regression as the pseudo-forecast
+generator G, due to its ability to inherently capture uncertainty
+and impose prior distributions over parameters, making it ideal for
+limited training data. This generator is trained to predict forecast
+values for all time steps 𝑡∈[1, 𝐻].
+4.2
+Stage II: Training the Adapter
+In the second stage, we learn an adapter model that refines the
+foundation model’s univariate forecasts by leveraging covariates.
+This stage aims to learn the conditional distribution of the true
+time series values given the foundation model’s predictions and
+the available covariates.
+We model the adapter using Gaussian Processes (GPs), which are
+non-parametric and provide a closed-form solution of the posterior
+distribution. Specifically, we train the adapter, A ∈GP(𝑚,𝑘) to
+learn the mapping:
+𝑦𝑡= 𝑔( ˜𝑦𝑡, x𝑡, 𝑓𝑡) + 𝜖𝑡,
+𝜖𝑡∼N (0, 𝜎2
+𝑡)
+where 𝑦𝑡is the true time series value, ˜𝑦𝑡is the corresponding
+pseudo-forecast, x𝑡are the covariates, and 𝑓𝑡are the auxiliary fea-
+tures such as lag features and positional encodings. Here,𝑔is drawn
+from a GP prior and 𝜖𝑡represents observation noise.
+We define a composite kernel 𝑘(𝑧,𝑧′) = 𝑘1(𝑧1,𝑧′
+1) + 𝑘2(𝑧2,𝑧′
+2).
+Here, 𝑧= [𝑧1,𝑧2] where 𝑧1 is the concatenation of the pseudo-
+forecasts, lag features, and positional encodings, and 𝑧2 represents
+the covariates. 𝑘1 models the relationship between the pseudo-
+forecast and the target variable, and 𝑘2 models the direct influence
+of the covariates. We explore kernel choices such as Matern, RBF,
+and Linear, or a combination of these kernels.
+We reserve the latest 𝐹time steps, 𝐻−𝐹to 𝐻, for validation.
+We use this validation set to select the kernel and optimize its
+parameters. Once the optimal configuration is obtained, we train
+the adapter on the entire training dataset:
+𝑋train = [ ˜𝑌1:𝐻; X1:𝐻; 𝑓],
+𝑌train = 𝑌1:𝐻
+The predictive distribution for the forecast horizon is given by
+the GP posterior in closed-form:
+𝜇∗= 𝐾∗𝐾−1𝑌𝑡𝑟𝑎𝑖𝑛,
+Σ∗= 𝐾∗∗−𝐾∗𝐾−1𝐾𝑇
+∗,
+where 𝐾is the kernel matrix over training data, 𝐾∗between training
+and test data, and 𝐾∗∗over test data. The final forecast is:
+𝑌∗
+𝐻+1:𝐻+𝐹= 𝜇∗
+Uncertainty-based Filtering: By incorporating posterior predic-
+tive variance as an uncertainty estimate, we discard forecasts for
+which the variance𝑉𝑎𝑟(𝑦∗
+𝑡) exceeds a threshold (determined during
+validation) and revert to the foundation model’s univariate fore-
+cast for that time step. This step allows the adapter to avoid using
+covariates when they are unreliable.
+5
+Experiments
+In this section, we discuss our experimental settings and compre-
+hensively evaluate our method on real datasets against foundation
+models and supervised baselines.
+5.1
+Forecasting with Covariates Using Moirai
+Moirai is a popular time series foundation model capable of oper-
+ating in univariate, multivariate, and multivariate with covariates
+forecasting settings. While its univariate forecasting performance
+has been extensively evaluated, we investigate its capabilities in
+multivariate forecasting and forecasting with covariates.
+5.1.1
+Datasets. We conduct our experiments on four benchmark
+datasets: ETTh1, ETTh2, ETTm1, and ETTm2 [32]. The datasets,
+comprising both hourly (ETTh1, ETTh2) and 15-minute (ETTm1,
+ETTm2) time series, have been used in prior work to demonstrate
+Moirai’s effectiveness; it has also outperformed several supervised
+methods on them.
+Figure 3: Average accuracy of Moirai foundation models
+on ETT datasets for univariate, multivariate, and covariate-
+enhanced forecasting. The ideal accuracy (𝑦= 1) repre-
+sents the expected performance if true labels were fully
+utilized. The gap between actual and ideal accuracy sug-
+gests Moirai does not fully leverage covariates, whereas
+TFMAdapter achieves ideal accuracy.
+5.1.2
+Forecasting Settings. We evaluate three variants of the Moirai
+foundation model—small (13.8M parameters), base (91.4M parame-
+ters), and large (311M parameters)—across three settings:
+(1) Univariate Forecasting: Input: historical context 𝑌1:𝐻and
+output is forecasts ˆ𝑌𝐻+1:𝐻+𝐹= M(𝑌1:𝐻).
+(2) Multivariate Forecasting: Input: History of multiple time
+series (𝑌𝑙
+1:𝐻)7
+𝑙=1 and output is simultaneous forecasts of all
+( ˆ𝑌𝑙
+𝐻+1:𝐻+𝐹)7
+𝑙=1 = M((𝑌𝑙
+1:𝐻)7
+𝑙=1).
+(3) Forecasting with Covariates: To assess the model’s abil-
+ity to utilize covariates, we provide it with the history 𝑌1:𝐻
+along with covariates X1:𝐻+𝐹, where we intentionally set
+
+[[PAGE 6]]
+CIKM ’25, November 10–14, 2025, Seoul, Republic of Korea
+Afrin Dange and Sunita Sarawagi
+X1:𝐻+𝐹= 𝑌1:𝐻+𝐹. This approach provides the model with
+the true future values as covariates, allowing us to assess
+the potential performance gain when the oracle labels are
+available.
+Figure 3 presents the evaluation accuracy for different Moirai
+model variants across these forecasting settings. Accuracy is calcu-
+lated as 1 - SMAPE, averaged across the four ETT datasets. In this
+section, we report SMAPE by excluding time steps with zero true
+values. This is necessary in case of the ETT2 datasets, which contain
+many zeros. TFMAdapter achieves near-zero MAE by accurately
+predicting these zero values when given the oracle label; however,
+SMAPE reflects an inflated error due to a zero denominator when
+both the true and the forecasted value are zero, despite the high
+accuracy.
+Previous works [18, 30] have shown that multivariate forecast-
+ing can outperform univariate forecasting on the ETT datasets. We
+observe this trend only in the small Moirai model. Furthermore,
+providing future values as covariates should, in principle, lead to
+near-perfect accuracy. However, while incorporating these covari-
+ates does reduce MAE, particularly for the larger models, Moirai’s
+ability to effectively utilize this future information appears to be
+severely limited.
+5.2
+Evaluation on Covariates
+5.2.1
+Datasets. Electricity Price Forecasting (EPF) Datasets
+The EPF datasets are a standard benchmark of five distinct datasets
+for evaluating forecasting methods that incorporate covariates.
+Each dataset represents a unique electricity market, containing day-
+ahead electricity prices as the target variable and two covariates
+(continuous time series variables), which are day-ahead values
+of two influential external variables like load forecast, wind, or
+solar generation forecast. These datasets span six years of hourly
+data. We follow the train/validation/test split used by [20] for
+evaluation.
+ImputeBench Datasets The ImputeBench datasets [15] are a
+popular benchmark for missing value imputation. Each dataset
+in the benchmark contains multiple inter-related time series. These
+datasets span multiple domains, including climate, hydrology, en-
+ergy, sensor, and weather. To adapt these datasets for forecasting
+with covariates, for each target time series, we identify the 𝑘most
+highly correlated time series within the same dataset to use as co-
+variates. We carefully determine the history 𝐻and forecast horizon
+𝐹for evaluation based on the seasonality and the overall size of the
+dataset.
+5.2.2
+Experiment Setting. We experiment with the foundation mod-
+els, the adapter, and the baselines using only the history, 𝑌1:𝐻, and
+covariates X1:𝐻+𝐹available for each example. We have specified
+the length of history available to each model in Table 1, along with
+the forecast horizon, frequency of the dataset3, and the number
+of non-overlapping test windows created for evaluation. We train
+each baseline using the history 𝐻(as specified in Table 1) on a fore-
+casting setting of history=ℎwhere (ℎ< 𝐻) (see Algorithm 1) and
+forecast horizon=𝐹. We create training data for the history using
+rolling windows of size 𝐹with stride 1. Training is performed for
+31H = 1 hour, 30T = 30 minutes, 5T = 5 minutes, 1M = 1 month, 6H = 6 hours, 15T = 15
+minutes, 10T = 10 minutes, 1D = 1 day.
+Table 1: Description of Datasets Used for Evaluation.
+Dataset
+Test
+Windows
+Covariates
+Freq
+History
+Forecast
+Horizon
+EPF - BE
+728
+2
+1H
+672
+24
+EPF - DE
+728
+2
+1H
+672
+24
+EPF - FR
+363
+2
+1H
+672
+24
+EPF - NP
+728
+2
+1H
+672
+24
+EPF - PJM
+728
+2
+1H
+672
+24
+Air Quality
+10
+4
+1H
+672
+24
+Bafu
+30
+4
+30T
+960
+48
+Chlorine
+10
+10
+5T
+288
+24
+Climate
+30
+4
+1M
+672
+24
+Drift
+10
+4
+6H
+448
+28
+Electricity
+40
+4
+15T
+960
+96
+Meteo
+30
+4
+10T
+960
+96
+Temp
+30
+4
+1D
+768
+32
+a maximum of 1000 steps with a fixed batch size and a consistent
+random seed to ensure reproducibility. We keep the latest 𝐹values
+from 𝐻−𝐹to 𝐻as validation data for both supervised baselines
+and the adapter. We use Optuna to perform hyperparameter tun-
+ing. Foundation models are evaluated without fine-tuning. We use
+GIFT-Eval as the base evaluation framework for all experiments [1].
+5.2.3
+Evaluation Metrics. We evaluate models using three stan-
+dard metrics: Mean Absolute Error (MAE), Symmetric Mean Ab-
+solute Percentage Error (SMAPE), and Root Mean Squared Error
+(RMSE). Given the forecasted values { ˆ𝑦𝐻+1, ˆ𝑦𝐻+2, . . . , ˆ𝑦𝐻+𝐹} and
+their corresponding ground truth values {𝑦𝐻+1,𝑦𝐻+2, . . . ,𝑦𝐻+𝐹} for
+the forecast horizon 𝐹, these metrics are defined as follows:
+MAE = 1
+𝐹
+𝐻+𝐹
+∑︁
+𝑡=𝐻+1
+|𝑦𝑡−ˆ𝑦𝑡|
+SMAPE = 2
+𝐹
+𝐻+𝐹
+∑︁
+𝑡=𝐻+1
+|𝑦𝑡−ˆ𝑦𝑡|
+(|𝑦𝑡| + | ˆ𝑦𝑡|)
+RMSE =
+v
+u
+t
+1
+𝐹
+𝐻+𝐹
+∑︁
+𝑡=𝐻+1
+(𝑦𝑡−ˆ𝑦𝑡)2
+Each metric evaluates various aspects of forecast quality: MAE
+provides an intuitive measure of absolute errors, SMAPE offers a
+scale-invariant measure of error, and RMSE penalizes larger errors
+more heavily. SMAPE is mainly used in ablation studies to compare
+relative improvements across different settings.
+5.2.4
+Baseline. The baseline methods include established super-
+vised models that are trained directly on the forecasting task with-
+out leveraging pretrained foundation models.
+Regression We train a kernel regression model with an RBF
+kernel and L2 regularization strength of 𝛼= 1, 𝑓𝑘predicts the target
+value 𝑦𝑡= 𝑓𝑘(x𝑖, lag-L(𝑦𝑡)) autoregressively, using the covariates
+and lag features.
+TimeXer [27] is a transformer-based supervised forecasting
+model that supports covariates. It performs dual attention where the
+dependencies within the time series are captured by self-attention,
+and covariates are integrated using cross-attention. We use a single
+
+[[PAGE 7]]
+TFMAdapter: Lightweight Instance-Level Adaptation of Foundation Models for Forecasting with Covariates
+CIKM ’25, November 10–14, 2025, Seoul, Republic of Korea
+Table 2: Performance comparison of TFMAdapter, foundation models, and supervised baselines across multiple datasets. The
+best results are highlighted in green , and the second-best in yellow . TFMAdapter consistently improves the performance
+of foundation models by effectively incorporating covariates. Moirai does not improve when forecasting with covariates,
+suggesting it fails to utilize them effectively. Supervised models, TimeXer and NBEATSx, do not perform well due to limited
+data.
+Foundation Models
+Baseline
+Dataset
+Metric
+Chronos
+Adapter
+Chronos
+Univariate
+Moirai
+Adapter
+Moirai
+Covariate
+Moirai
+Univariate
+TimesFM
+Adapter
+TimesFM
+Univariate
+KReg
+TiDE
+NBE-
+ATSx-I
+TimeXer
+Air Quality
+MAE
+0.217
+0.756
+0.221
+0.628
+0.675
+0.222
+0.565
+0.252
+0.591
+0.583
+0.691
+RMSE
+0.680
+1.230
+0.680
+1.033
+1.099
+0.676
+0.977
+0.722
+0.941
+1.029
+1.023
+Bafu
+MAE
+0.135
+0.140
+0.136
+0.145
+0.135
+0.131
+0.133
+0.182
+0.238
+0.153
+0.253
+RMSE
+0.264
+0.280
+0.273
+0.281
+0.278
+0.264
+0.276
+0.336
+0.391
+0.292
+0.443
+Chlorine
+MAE
+0.012
+0.029
+0.011
+0.028
+0.026
+0.010
+0.018
+0.019
+0.048
+0.025
+0.040
+RMSE
+0.025
+0.051
+0.022
+0.053
+0.048
+0.022
+0.033
+0.038
+0.070
+0.057
+0.057
+Climate
+MAE
+0.322
+0.406
+0.351
+0.475
+0.474
+0.348
+0.474
+0.348
+0.381
+0.350
+0.455
+RMSE
+0.498
+0.634
+0.528
+0.692
+0.698
+0.533
+0.709
+0.489
+0.592
+0.539
+0.675
+Drift
+MAE
+0.043
+0.601
+0.043
+0.725
+0.738
+0.049
+0.352
+0.102
+0.344
+0.353
+0.474
+RMSE
+0.087
+0.814
+0.085
+0.953
+0.988
+0.102
+0.538
+0.233
+0.523
+0.494
+0.695
+EP-BE
+MAE
+6.376
+6.430
+6.586
+6.890
+6.732
+6.538
+6.587
+8.921
+10.373
+9.498
+10.565
+RMSE
+16.565
+16.531
+16.139
+16.968
+16.615
+16.883
+16.639
+20.537
+23.034
+19.881
+23.282
+EP-DE
+MAE
+4.328
+5.397
+4.382
+5.719
+5.652
+4.285
+5.526
+4.226
+9.264
+6.224
+8.608
+RMSE
+7.421
+8.976
+7.653
+9.626
+9.454
+7.423
+9.391
+7.498
+14.199
+10.107
+13.385
+EP-FR
+MAE
+4.610
+4.497
+4.976
+4.757
+4.815
+4.679
+4.547
+7.810
+7.764
+5.343
+7.806
+RMSE
+15.556
+16.392
+17.141
+16.150
+16.298
+15.090
+16.162
+21.462
+19.249
+16.134
+18.905
+EP-NP
+MAE
+1.916
+2.027
+2.010
+2.156
+2.140
+1.990
+2.114
+2.520
+3.664
+2.686
+3.485
+RMSE
+3.632
+3.816
+3.833
+3.988
+4.000
+3.822
+4.013
+4.308
+6.149
+4.865
+5.923
+EP-PJM
+MAE
+3.394
+3.621
+3.494
+3.869
+3.747
+3.499
+3.714
+4.025
+5.447
+4.207
+5.515
+RMSE
+5.561
+5.948
+5.771
+6.394
+6.176
+5.794
+6.040
+6.403
+8.703
+6.772
+8.888
+Electricity
+MAE
+0.276
+0.271
+0.293
+0.305
+0.301
+0.228
+0.218
+0.329
+0.381
+0.390
+0.412
+RMSE
+0.466
+0.458
+0.482
+0.489
+0.482
+0.372
+0.351
+0.515
+0.600
+0.618
+0.647
+Meteo
+MAE
+0.280
+0.348
+0.282
+0.394
+0.355
+0.277
+0.342
+0.274
+0.504
+0.431
+0.587
+RMSE
+0.463
+0.554
+0.456
+0.593
+0.547
+0.451
+0.540
+0.445
+0.740
+0.679
+0.883
+Temp
+MAE
+0.082
+0.196
+0.084
+0.360
+0.209
+0.086
+0.222
+0.078
+0.355
+0.358
+0.274
+RMSE
+0.115
+0.252
+0.117
+0.469
+0.268
+0.122
+0.285
+0.107
+0.482
+0.726
+0.356
+Average Performance
+Gain (in MAE)
+27.267%
+27.891%
+24.961%
+encoder layer with two attention heads and a feed-forward layer
+with a hidden dimension of 64. The model is trained with a patch
+size of 16 and a hidden size selected from 64, 128. We also optimize
+the dropout probability and learning rate.
+NBEATSx [20] extends the NBEATS [21] model by harnessing
+covariates. We train NBEATSx-I containing identity, seasonal, and
+trend stacks. This is an interpretable version of the model, whereas
+NBEATSx-G is a general version that uses only identity stacks.
+Each stack contains a single block and uses a two-layer MLP with a
+hidden size of 128. The model is trained with ReLU activations and
+a fixed hidden state size of 128. We optimize dropout probability
+and learning rate.
+TiDE [8] is an MLP-based supervised forecasting model that
+incorporates covariates. Given limited training data, we utilize a
+small model with a single encoder and decoder MLP layer. Addi-
+tionally, we tune the hidden state size of the MLP, the learning rate,
+and the dropout probability.
+5.2.5
+Foundation Models. We evaluate the following foundation
+models based on their strong performance across benchmarks and
+accessibility for experimentation.
+TimesFM [9] We use the latest public version 2.0 of TimesFM,
+supporting a context length of up to 2048 time steps and comprises
+500M parameters. Point forecasts from the model are used to gen-
+erate labeled examples for the pseudo-forecast generator.
+Chronos [2] We experiment with the latest version, specifically
+the Chronos-Bolt-Base model, which contains 205M parameters.
+This version incorporates patching and performs direct multi-step
+forecasting, improving efficiency for large histories and extended
+forecast horizons. We use the median of sampled predictions as
+labeled data.
+Moirai [28] We use version 1.1 of the Moirai base model, which
+has 91.4M parameters. Similar to Chronos, we utilize the median
+of sampled predictions as labeled data. Additionally, we evaluate
+Moirai in a forecasting-with-covariates setting, using the same
+covariates provided to the adapter method.
+
+[[PAGE 8]]
+CIKM ’25, November 10–14, 2025, Seoul, Republic of Korea
+Afrin Dange and Sunita Sarawagi
+5.2.6
+TFMAdapter. In all experiments, TFMAdapter uses a Bayesian
+Ridge regression model as the pseudo-forecast generator. It is trained
+to predict the foundation model’s forecasts using lag features, si-
+nusoidal position encodings, and the true time series values. The
+Adapter model is a Gaussian Process with kernels chosen from
+Matern, RBF, and Linear. The length scale and variance parameter of
+the kernels are optimized using validation. We use the closed-form
+posterior distribution for inference and use the obtained variance
+to filter highly uncertain forecasts. The threshold is tuned during
+validation.
+5.2.7
+Results. Table 2 reports the forecasting performance across
+several datasets, evaluated through MAE and RMSE. The results
+clearly indicate that foundation models equipped with TFMAdapter
+generally outperform both the base foundation models and the
+supervised baselines across a majority of the datasets. For instance,
+Chronos and TimesFM, when augmented with the adapter to lever-
+age covariates, achieve remarkable performance improvement on
+datasets such as Air Quality, Climate, Drift, EPF-DE, and Tem-
+perature. This highlights the efficacy of the adapter in effectively
+integrating covariates.
+Moirai does not exhibit a consistent and significant performance
+gain when forecasting with covariates. In some instances, forecast-
+ing with covariates even leads to degradation in performance com-
+pared to univariate forecasting. For example, on the Bafu, EP-DE,
+EP-PJM, Meteo, and Temperature datasets, Moirai’s performance
+with covariates is worse despite the adapter demonstrating an im-
+provement over the univariate forecasts.
+The supervised baselines, TimeXer, NBEATSx, and TiDE, gen-
+erally underperform compared to the foundation models. This is
+likely due to the limited amount of training data available to these
+models, highlighting the advantage of using pretrained foundation
+models. The Kernel Regression baseline performs notably well on
+the EPF-DE dataset.
+Indirect Comparison with ChronosX [3]. ChronosX is the latest
+foundation model that supports covariates with fine-tuning of MLP
+adapter layers. Since their code is not released, we present an indi-
+rect comparison by comparing our method with NBEATSx-G on
+the MASE metric that they used in [3].
+Table 3: Comparison of MASE for TFMAdapter, ChronosX and
+NBEATSx-G. Dataset-level adaptation results are from [3]
+Instance-level Adaptation
+Dataset-level Adaptation
+Chronos
+Adapter
+NBEATSx-G
+ChronosX
+NBEATSx-G
+0.666
+0.891
+0.420
+0.412
+NBEATSx-G outperforms ChronosX when fine-tuned at the
+dataset level, as shown in Table 3. However, since our method
+uses instance-level data, a direct comparison with ChronosX under
+dataset-level adaptation is not meaningful. We evaluate NBEATSx-
+G under instance-level adaptation. TFMAdapter achieves better per-
+formance than instance-level NBEATSx-G, suggesting TFMAdapter
+would likely outperform ChronosX if evaluated at the instance
+level.
+6
+Ablation Studies
+To systematically evaluate the impact of the design choices in
+TFMAdapter, we conduct ablation studies focusing on two key com-
+ponents: (1) the window selection strategy for invoking foundation
+models, and (2) the effectiveness of the pseudo-forecast generator in
+capturing the relationship between the true values and the forecasts
+generated by the foundation models.
+6.1
+Pseudo-forecasts
+To isolate the contribution of the pseudo-forecast generator, we per-
+form an ablation where it is removed from the architecture. Instead,
+the Adapter is trained directly using forecasts obtained from the
+foundation model. We further examine the impact of varying the
+amount of training data, which corresponds to increasing the num-
+ber of foundation model invocations. We experiment with 𝑘= 3, 5, 8
+foundation model invocations, which result in training data of size
+𝑘𝐹. SMAPE is used as the evaluation metric, and the reported results
+are averaged over all EPF and ImputeBench datasets.
+Figure 4: Impact of the Pseudo-Forecast Generator. Training
+with pseudo-forecasts achieves performance comparable to
+directly training the Adapter with forecasts obtained from
+the foundation model using 8𝐹training data, and outper-
+forms training with 3𝐹and 5𝐹training data.
+Figure 4 demonstrates that training the adapter using pseudo-
+forecasts achieves performance comparable to directly training
+the adapter on the foundation model’s forecasts obtained via 𝑘=
+8 invocations. When the adapter is trained directly on a limited
+amount of foundation model forecasts (𝑘= 3, 5), the performance is
+worse compared to using the pseudo-forecast generator, which itself
+uses 𝑘= 3 foundation model invocations to acquire labeled data for
+training. As it is a regression model with a closed-form solution,
+the pseudo-forecast generator offers a highly efficient means of
+leveraging the entire history and enabling the adapter to attain a
+level of performance comparable to using a significant number of
+computationally intensive foundation model invocations.
+6.2
+Window Selection
+The main purpose of the window selection mechanism is to provide
+representative samples within the history 𝐻that accurately capture
+the foundation model’s behavior. These samples are used as training
+
+[[PAGE 9]]
+TFMAdapter: Lightweight Instance-Level Adaptation of Foundation Models for Forecasting with Covariates
+CIKM ’25, November 10–14, 2025, Seoul, Republic of Korea
+data for the pseudo-forecast generator; thus, the accuracy of the
+pseudo-forecast generator heavily relies on the selected samples.
+We evaluate three window selection strategies:
+Given the forecasting setting where history is 𝐻, forecast horizon
+is 𝐹, and the minimum context required to forecast accurately is ℎ,
+we partition the interval [𝐻−ℎ, 𝐻] into non-overlapping windows
+of size 𝐹.
+(1) Latest selects the 𝑘= 3 most recent windows, specifically the
+windows spanning from time steps 𝐻−𝑘𝐹to 𝐻.
+(2) Random selects 𝑘= 3 windows uniformly at random.
+(3) Z-score selects three windows with the lowest, median, and
+highest average z-scores.
+Figure 5: Comparison of Window Selection Strategies. The
+final forecast accuracy is similar across strategies, with the
+Latest strategy slightly outperforming others. The Z-score
+strategy, however, yields higher-quality pseudo-forecasts.
+We evaluate these strategies by comparing both the final fore-
+casts and the pseudo-forecasts. Final forecasts are evaluated against
+the true values for the forecast horizon. Pseudo-forecast quality is
+evaluated against the true values for the history. We use SMAPE
+as the evaluation metric and average the results over all EPF and
+ImputeBench datasets.
+As depicted in Figure 5, the forecasting with covariates perfor-
+mance across Chronos, Moirai, and TimesFM remains relatively
+consistent regardless of the window selection strategy for acquiring
+training data for the pseudo-forecast generator. The latest strat-
+egy shows a marginal advantage. However, the quality of pseudo-
+forecasts, evaluated against the true values, varies significantly. The
+z-score strategy produces the most accurate pseudo-forecasts, but
+does not show significant improvement in the quality of the final
+forecasts. This suggests that producing pseudo-forecasts that more
+closely resemble the true data distribution does not necessarily
+improve the final forecasts, as the pseudo-forecasts may diverge
+from the predictive distribution of the foundation model.
+6.3
+Varying History & Forecast Horizon
+We further investigate the robustness of the Adapter by increasing
+both the history 𝐻and the forecast horizon 𝐹. This analysis helps
+to elucidate TFMAdapter’s performance in forecasting settings with
+longer historical contexts and forecast horizons. MAE is the re-
+ported evaluation metric, and the results are averaged across all
+EPF datasets.
+Table 4: Comparison of TFMAdapter and Foundation Models
+for varying history (H) and forecast horizon (F). The “Gain”
+indicates the % improvement in MAE achieved by the adapter.
+Model
+𝐻
+𝐹
+Adapter
+Univariate
+Gain
+Chronos
+672
+24
+4.14
+4.39
+5.67%
+96
+4.75
+5.32
+10.50%
+168
+5.11
+5.83
+11.84%
+1344
+24
+4.13
+4.37
+5.02%
+2016
+24
+4.22
+4.35
+2.79%
+Moirai
+672
+24
+4.26
+4.62
+7.38%
+96
+4.91
+5.42
+9.34%
+168
+5.16
+6.00
+13.13%
+1344
+24
+4.30
+4.54
+5.06%
+2016
+24
+4.34
+4.52
+3.90%
+TimesFM
+672
+24
+4.17
+4.50
+7.17%
+96
+4.88
+5.42
+10.04%
+168
+5.20
+5.93
+11.96%
+1344
+24
+4.17
+4.40
+4.73%
+2016
+24
+4.23
+4.38
+3.40%
+The results in Table 4 consistently demonstrate a performance
+gain for the adapter compared to the base foundation models across
+different historical contexts and forecast horizons. Although the
+magnitude of the gain varies for different configurations of 𝐻and
+𝐹, the adapter consistently provides an improvement in forecast-
+ing accuracy. This indicates that the adapter effectively leverages
+covariates across varying history and forecast horizon lengths.
+7
+Conclusion
+In this work, we examined the limitations of existing time series
+foundation models in leveraging covariates for forecasting. Our
+analysis revealed that even models such as Moirai, which are de-
+signed to support covariates, fail to effectively utilize them—even
+when oracle labels are provided. To address this, we proposed
+TFMAdapter, a lightweight two-stage adaptation method that aug-
+ments foundation models without modifying their parameters.
+TFMAdapter first generates pseudo-forecasts using a regression
+model trained on representative windows sampled from the history,
+where the labels for these windows are obtained by invoking the
+foundation model. These pseudo-forecasts are then combined with
+covariates and auxiliary features through a Gaussian Process-based
+Adapter to produce the final forecast. Our approach improves upon
+the base foundation models across a range of real-world datasets,
+outperforming both the foundation models themselves and super-
+vised baselines while incurring minimal computational overhead.
+These findings highlight the potential of adaptation techniques
+in bridging the gap between foundation and task-specific models.
+Future work could explore new methods for adapter models.
+
+[[PAGE 10]]
+CIKM ’25, November 10–14, 2025, Seoul, Republic of Korea
+Afrin Dange and Sunita Sarawagi
+Acknowledgement
+We acknowledge the support of the SBI Foundation Hub for Data Sci-
+ence & Analytics, and the Centre for Machine Intelligence and Data
+Science (C-MInDS) at the Indian Institute of Technology Bombay
+for providing financial support and infrastructure for conducting
+the research presented in this paper.
+GenAI Usage Disclosure
+Portions of this writing were refined using generative AI tools to
+enhance clarity and readability. Specifically, OpenAI’s ChatGPT,
+Google’s Gemini 2.5 Flash, and Grammarly’s AI writing assistant
+were used for editing. The authors retain full responsibility for the
+accuracy and integrity of all content presented in this paper.
+References
+[1] Taha Aksu, Gerald Woo, Juncheng Liu, Xu Liu, Chenghao Liu, Silvio Savarese,
+Caiming Xiong, and Doyen Sahoo. 2024. GIFT-Eval: A Benchmark for General
+Time Series Forecasting Model Evaluation. In NeurIPS Workshop on Time Series
+in the Age of Large Models. https://openreview.net/forum?id=Z2cMOOANFX
+[2] Abdul Fatir Ansari, Lorenzo Stella, Ali Caner Turkmen, Xiyuan Zhang, Pedro
+Mercado, Huibin Shen, Oleksandr Shchur, Syama Sundar Rangapuram, Sebas-
+tian Pineda Arango, Shubham Kapoor, Jasper Zschiegner, Danielle C. Mad-
+dix, Hao Wang, Michael W. Mahoney, Kari Torkkola, Andrew Gordon Wilson,
+Michael Bohlke-Schneider, and Bernie Wang. 2024.
+Chronos: Learning the
+Language of Time Series. Transactions on Machine Learning Research (2024).
+https://openreview.net/forum?id=gerNCVqqtR Expert Certification.
+[3] Sebastian Pineda Arango, Pedro Mercado, Shubham Kapoor, Abdul Fatir Ansari,
+Lorenzo Stella, Huibin Shen, Hugo Senetaire, Caner Turkmen, Oleksandr Shchur,
+Danielle C. Maddix, Michael Bohlke-Schneider, Yuyang Wang, and Syama Sundar
+Rangapuram. 2025. ChronosX: Adapting Pretrained Time Series Models with
+Exogenous Variables. arXiv:2503.12107 [cs.LG] https://arxiv.org/abs/2503.12107
+[4] G. E. P. Box and David A. Pierce. 1970. Distribution of Residual Autocorrelations
+in Autoregressive-Integrated Moving Average Time Series Models. J. Amer.
+Statist. Assoc. 65, 332 (1970), 1509–1526. http://www.jstor.org/stable/2284333
+[5] Cristian Challu, Kin G. Olivares, Boris N. Oreshkin, Federico Garza Ramirez, Max
+Mergenthaler Canseco, and Artur Dubrawski. 2023. NHITS: Neural Hierarchical
+Interpolation for Time Series Forecasting. Proceedings of the AAAI Conference on
+Artificial Intelligence 37, 6 (Jun. 2023), 6989–6997. doi:10.1609/aaai.v37i6.25854
+[6] Yitian Chen, Yanfei Kang, Yixiong Chen, and Zizhuo Wang. 2020.
+Prob-
+abilistic
+Forecasting
+with
+Temporal
+Convolutional
+Neural
+Network.
+arXiv:1906.04397 [stat.ML] https://arxiv.org/abs/1906.04397
+[7] Junyoung Chung, Caglar Gulcehre, KyungHyun Cho, and Yoshua Bengio. 2014.
+Empirical evaluation of gated recurrent neural networks on sequence modeling.
+arXiv preprint arXiv:1412.3555 (2014).
+[8] Abhimanyu Das, Weihao Kong, Andrew Leach, Shaan K Mathur, Rajat Sen, and
+Rose Yu. 2023. Long-term Forecasting with TiDE: Time-series Dense Encoder.
+Transactions on Machine Learning Research (2023). https://openreview.net/forum?
+id=pCbC3aQB5W
+[9] Abhimanyu Das, Weihao Kong, Rajat Sen, and Yichen Zhou. 2024. A decoder-
+only foundation model for time-series forecasting. In Forty-first International
+Conference on Machine Learning. https://openreview.net/forum?id=jn2iTJas6h
+[10] Vijay Ekambaram, Arindam Jati, Pankaj Dayama, Sumanta Mukherjee, Nam H
+Nguyen, Wesley M. Gifford, Chandra Reddy, and Jayant Kalagnanam. 2024. Tiny
+Time Mixers (TTMs): Fast Pre-trained Models for Enhanced Zero/Few-Shot
+Forecasting of Multivariate Time Series. In The Thirty-eighth Annual Conference
+on Neural Information Processing Systems.
+https://openreview.net/forum?id=
+3O5YCEWETq
+[11] Azul Garza, Cristian Challu, and Max Mergenthaler-Canseco. 2024. TimeGPT-1.
+arXiv:2310.03589 [cs.LG] https://arxiv.org/abs/2310.03589
+[12] Mononito Goswami, Konrad Szafer, Arjun Choudhry, Yifu Cai, Shuo Li, and Artur
+Dubrawski. 2024. MOMENT: A Family of Open Time-series Foundation Models.
+In Forty-first International Conference on Machine Learning. https://openreview.
+net/forum?id=FVvf69a5rx
+[13] Sepp Hochreiter and Jürgen Schmidhuber. 1997. Long short-term memory. Neural
+computation 9, 8 (1997), 1735–1780.
+[14] Rob J Hyndman, Anne B. Koehler, J. Keith Ord, and Ralph D. Snyder. 2008. Fore-
+casting with Exponential Smoothing. https://api.semanticscholar.org/CorpusID:
+116899117
+[15] Mourad Khayati, Alberto Lerner, Zakhar Tymchenko, and Philippe Cudré-
+Mauroux. 2020. Mind the Gap: An Experimental Evaluation of Imputation of
+Missing Values Techniques in Time Series. Proc. VLDB Endow. 13, 5 (2020),
+768–782. doi:10.14778/3377369.3377383
+[16] Guokun Lai, Wei-Cheng Chang, Yiming Yang, and Hanxiao Liu. 2018. Mod-
+eling Long- and Short-Term Temporal Patterns with Deep Neural Networks.
+arXiv:1703.07015 [cs.LG] https://arxiv.org/abs/1703.07015
+[17] Yuxuan Liang, Haomin Wen, Yuqi Nie, Yushan Jiang, Ming Jin, Dongjin Song,
+Shirui Pan, and Qingsong Wen. 2024. Foundation Models for Time Series Analysis:
+A Tutorial and Survey. In Proceedings of the 30th ACM SIGKDD Conference on
+Knowledge Discovery and Data Mining (Barcelona, Spain) (KDD ’24). Association
+for Computing Machinery, New York, NY, USA, 6555–6565. doi:10.1145/3637528.
+3671451
+[18] Yong Liu, Tengge Hu, Haoran Zhang, Haixu Wu, Shiyu Wang, Lintao Ma, and
+Mingsheng Long. 2024. iTransformer: Inverted Transformers Are Effective for
+Time Series Forecasting. In The Twelfth International Conference on Learning
+Representations. https://openreview.net/forum?id=JePfAI8fah
+[19] Yuqi Nie, Nam H Nguyen, Phanwadee Sinthong, and Jayant Kalagnanam. 2023.
+A Time Series is Worth 64 Words: Long-term Forecasting with Transformers.
+In The Eleventh International Conference on Learning Representations.
+https:
+//openreview.net/forum?id=Jbdc0vTOcol
+[20] Kin G. Olivares, Cristian Challu, Grzegorz Marcjasz, Rafał Weron, and Artur
+Dubrawski. 2023. Neural basis expansion analysis with exogenous variables:
+Forecasting electricity prices with NBEATSx. International Journal of Forecasting
+39, 2 (2023), 884–900. doi:10.1016/j.ijforecast.2022.03.001
+[21] Boris N. Oreshkin, Dmitri Carpov, Nicolas Chapados, and Yoshua Bengio. 2020. N-
+BEATS: Neural basis expansion analysis for interpretable time series forecasting.
+In International Conference on Learning Representations. https://openreview.net/
+forum?id=r1ecqn4YwB
+[22] Colin Raffel, Noam Shazeer, Adam Roberts, Katherine Lee, Sharan Narang,
+Michael Matena, Yanqi Zhou, Wei Li, and Peter J. Liu. 2020. Exploring the
+limits of transfer learning with a unified text-to-text transformer. 21, 1, Article
+140 (Jan. 2020), 67 pages.
+[23] Kashif Rasul, Arjun Ashok, Andrew Robert Williams, Arian Khorasani, George
+Adamopoulos, Rishika Bhagwatkar, Marin Biloš, Hena Ghonia, Nadhir Hassen,
+Anderson Schneider, Sahil Garg, Alexandre Drouin, Nicolas Chapados, Yuriy
+Nevmyvaka, and Irina Rish. 2023. Lag-Llama: Towards Foundation Models for
+Time Series Forecasting. In R0-FoMo:Robustness of Few-shot and Zero-shot Learning
+in Large Foundation Models. https://openreview.net/forum?id=jYluzCLFDM
+[24] David Salinas, Valentin Flunkert, and Jan Gasthaus. 2019. DeepAR: Probabilistic
+Forecasting with Autoregressive Recurrent Networks. arXiv:1704.04110 [cs.AI]
+https://arxiv.org/abs/1704.04110
+[25] Hugo Touvron, Thibaut Lavril, Gautier Izacard, Xavier Martinet, Marie-Anne
+Lachaux, Timothée Lacroix, Baptiste Rozière, Naman Goyal, Eric Hambro,
+Faisal Azhar, Aurelien Rodriguez, Armand Joulin, Edouard Grave, and Guil-
+laume Lample. 2023. LLaMA: Open and Efficient Foundation Language Models.
+arXiv:2302.13971 [cs.CL] https://arxiv.org/abs/2302.13971
+[26] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones,
+Aidan N. Gomez, Lukasz Kaiser, and Illia Polosukhin. 2023. Attention Is All
+You Need. arXiv:1706.03762 [cs.CL] https://arxiv.org/abs/1706.03762
+[27] Yuxuan Wang, Haixu Wu, Jiaxiang Dong, Guo Qin, Haoran Zhang, Yong Liu,
+Yunzhong Qiu, Jianmin Wang, and Mingsheng Long. 2024. TimeXer: Empowering
+Transformers for Time Series Forecasting with Exogenous Variables. In The
+Thirty-eighth Annual Conference on Neural Information Processing Systems. https:
+//openreview.net/forum?id=INAeUQ04lT
+[28] Gerald Woo, Chenghao Liu, Akshat Kumar, Caiming Xiong, Silvio Savarese,
+and Doyen Sahoo. 2024. Unified Training of Universal Time Series Forecasting
+Transformers. In Forty-first International Conference on Machine Learning. https:
+//openreview.net/forum?id=Yd8eHMY1wz
+[29] Haixu Wu, Jiehui Xu, Jianmin Wang, and Mingsheng Long. 2021. Autoformer:
+Decomposition Transformers with Auto-Correlation for Long-Term Series Fore-
+casting. In Advances in Neural Information Processing Systems, A. Beygelzimer,
+Y. Dauphin, P. Liang, and J. Wortman Vaughan (Eds.). https://openreview.net/
+forum?id=J4gRj6d5Qm
+[30] Yunhao Zhang and Junchi Yan. 2023. Crossformer: Transformer Utilizing Cross-
+Dimension Dependency for Multivariate Time Series Forecasting. In The Eleventh
+International Conference on Learning Representations. https://openreview.net/
+forum?id=vSVLM2j9eie
+[31] Haoyi Zhou, Jianxin Li, Shanghang Zhang, Shuai Zhang, Mengyi Yan, and Hui
+Xiong. 2023. Expanding the prediction capacity in long sequence time-series
+forecasting. Artificial Intelligence 318 (2023), 103886.
+[32] Haoyi Zhou, Shanghang Zhang, Jieqi Peng, Shuai Zhang, Jianxin Li, Hui Xiong,
+and Wancai Zhang. 2021. Informer: Beyond Efficient Transformer for Long Se-
+quence Time-Series Forecasting. In The Thirty-Fifth AAAI Conference on Artificial
+Intelligence, AAAI 2021, Virtual Conference, Vol. 35. AAAI Press, 11106–11115.
+[33] Tian Zhou, Ziqing Ma, Qingsong Wen, Xue Wang, Liang Sun, and Rong Jin. 2022.
+FEDformer: Frequency enhanced decomposed transformer for long-term series
+forecasting. In Proc. 39th International Conference on Machine Learning (ICML
+2022) (Baltimore, Maryland).

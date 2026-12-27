@@ -1,0 +1,313 @@
+PC_START 2026-12-12T14:44:05.390552+08:00
+SCRIPT D:\Codex\2026-10-23\task-5\cl829_mtr_formal_training_entry\exec\eval_4090_production_20261212\remote\read_mtr_attn.sh
+SCRIPT_SHA256 b09707b23d2c07e6ac73325431563903b8813c6846dc1733e86c3c702998fba1
+--- remote output ---
+0, 12211 MiB
+1, 24 MiB
+attention_cuda.cpython-310-x86_64-linux-gnu.so
+attention_utils.py
+attention_utils_v2.py
+__init__.py
+src
+"""
+Mostly copy-paste from https://github.com/dvlab-research/DeepVision3D/blob/master/EQNet/eqnet/ops/attention/attention_utils_v2.py
+"""
+
+import torch
+from torch.autograd import Function, Variable
+
+try:
+    from unitraj.models.mtr.ops.attention import attention_cuda
+except ImportError:
+    try:
+        from attention import attention_cuda
+    except ImportError:
+        print("Cannot import attention_cuda for MTR. Please check the cuda compilation.")
+        pass
+
+""" Attention computation code v1."""
+
+
+class AttentionWeightComputation(Function):
+    """
+    Generate the attention weight matrix based on:
+        * the generated attention pair index (total_query_num, local_size);
+        * query features (total_query_num, nhead, hdim)
+        * key features (total_key_num, nhead, hdim)
+    Generate the attention weight matrix.
+        * (total_query_num, local_size)
+    """
+
+    @staticmethod
+    def forward(ctx,
+                query_batch_cnt: torch.Tensor,
+                key_batch_cnt: torch.Tensor,
+                index_pair_batch: torch.Tensor,
+                index_pair: torch.Tensor,
+                query_features: torch.Tensor,
+                key_features: torch.Tensor):
+        """
+        :param ctx:
+        :param query_batch_cnt: A integer tensor with shape [bs], indicating the query amount for each batch.
+        :param key_batch_cnt: A integer tensor with shape [bs], indicating the key amount of each batch.
+        :param index_pair_batch: A integer tensor with shape [total_query_num], indicating the batch
+            index of each query.
+        :param index_pair: A integer tensor with shape [total_query_num, local_size]
+            We ignore those index whose value is -1.
+        :param query_features: A float tensor with shape [total_query_num, nhead, hdim]
+        :param key_features: A float tensor with shape [total_key_num, nhead, hdim]
+        :return:
+            output: A float tensor with shape [total_query_num, local_size, nhead]
+        """
+        assert query_batch_cnt.is_contiguous()
+        assert key_batch_cnt.is_contiguous()
+        assert index_pair_batch.is_contiguous()
+        assert index_pair.is_contiguous()
+        assert query_features.is_contiguous()
+        assert key_features.is_contiguous()
+
+        b = query_batch_cnt.shape[0]
+        total_query_num, local_size = index_pair.size()
+        total_key_num, nhead, hdim = key_features.size()
+
+        # Need to ensure that every tensor in query features have an output.
+        assert total_query_num == query_features.shape[0]
+
+        output = torch.cuda.FloatTensor(total_query_num, local_size, nhead).zero_()
+
+        attention_cuda.attention_weight_computation_wrapper(
+            b, total_query_num, local_size, total_key_num, nhead, hdim,
+            query_batch_cnt, key_batch_cnt, index_pair_batch,
+            index_pair, query_features, key_features,
+            output)
+        ctx.for_backwards = (
+            b, total_query_num, local_size, total_key_num, nhead, hdim,
+            query_batch_cnt, key_batch_cnt, index_pair_batch,
+            index_pair, query_features, key_features
+        )
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        """
+        Args:
+            ctx:
+            grad_out: [total_query_num, local_size, nhead]
+        Returns:
+            grad_query_features:  [total_query_num, nhead, hdim]
+            grad_key_features: [total_key_num, nhead, hdim]
+        """
+        (b, total_query_num, local_size, total_key_num, nhead, hdim,
+         query_batch_cnt, key_batch_cnt, index_pair_batch,
+         index_pair, query_features, key_features) = ctx.for_backwards
+
+        grad_query_features = Variable(torch.cuda.FloatTensor(
+            total_query_num, nhead, hdim).zero_())
+        grad_key_features = Variable(torch.cuda.FloatTensor(
+            total_key_num, nhead, hdim).zero_())
+
+        grad_out_data = grad_out.data.contiguous()
+        attention_cuda.attention_weight_computation_grad_wrapper(
+            b, total_query_num, local_size, total_key_num, nhead, hdim,
+            query_batch_cnt, key_batch_cnt, index_pair_batch,
+            index_pair, query_features, key_features,
+            grad_out_data, grad_query_features.data, grad_key_features.data)
+        return None, None, None, None, grad_query_features, grad_key_features
+
+
+attention_weight_computation = AttentionWeightComputation.apply
+
+
+class AttentionValueComputation(Function):
+    """
+    Generate the attention result based on:
+        * the generated attention pair index (total_query_num, local_size);
+        * value features (total_key_num, nhead, hdim)
+        * attn_weight (total_query_num, local_size, nhead)
+    Generate the attention result.
+        * (total_query_num, nhead, hdim)
+    """
+
+    @staticmethod
+    def forward(ctx,
+                query_batch_cnt: torch.Tensor,
+                key_batch_cnt: torch.Tensor,
+                index_pair_batch: torch.Tensor,
+                index_pair: torch.Tensor,
+                attn_weight: torch.Tensor,
+                value_features: torch.Tensor):
+        """
+        :param ctx:
+        :param query_batch_cnt: A integer tensor with shape [bs], indicating the query amount for each batch.
+        :param key_batch_cnt: A integer tensor with shape [bs], indicating the key amount of each batch.
+        :param index_pair_batch: A integer tensor with shape [total_query_num], indicating the batch
+            index of each query.
+        :param index_pair: A integer tensor with shape [total_query_num, local_size]
+            We ignore those index whose value is -1.
+        :param attn_weight: A float tensor with shape [total_query_num, local_size, nhead]
+        :param value_features: A float tensor with shape [total_key_num, nhead, hdim]
+        :return:
+            output: A float tensor with shape [total_query_num, nhead, hdim]
+        """
+        assert query_batch_cnt.is_contiguous()
+        assert key_batch_cnt.is_contiguous()
+        assert index_pair_batch.is_contiguous()
+        assert index_pair.is_contiguous()
+        assert attn_weight.is_contiguous()
+        assert value_features.is_contiguous()
+
+        b = query_batch_cnt.shape[0]
+        total_query_num, local_size = index_pair.size()
+        total_key_num, nhead, hdim = value_features.size()
+
+        # Need to ensure that every tensor in query features have an output.
+        assert total_query_num == attn_weight.shape[0]
+
+        output = torch.cuda.FloatTensor(total_query_num, nhead, hdim).zero_()
+
+        attention_cuda.attention_value_computation_wrapper(
+            b, total_query_num, local_size, total_key_num, nhead, hdim,
+            query_batch_cnt, key_batch_cnt, index_pair_batch,
+            index_pair, attn_weight, value_features,
+            output)
+        ctx.for_backwards = (
+            b, total_query_num, local_size, total_key_num, nhead, hdim,
+            query_batch_cnt, key_batch_cnt, index_pair_batch,
+            index_pair, attn_weight, value_features
+        )
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        """
+        Args:
+            ctx:
+            grad_out: [total_query_num, nhead, hdim]
+        Returns:
+            grad_attn_weight:  [total_query_num, local_size, nhead]
+            grad_value_features: [total_key_num, nhead, hdim]
+        """
+        (b, total_query_num, local_size, total_key_num, nhead, hdim,
+         query_batch_cnt, key_batch_cnt, index_pair_batch,
+         index_pair, attn_weight, value_features) = ctx.for_backwards
+
+        grad_attn_weight = Variable(torch.cuda.FloatTensor(
+            total_query_num, local_size, nhead).zero_())
+        grad_value_features = Variable(torch.cuda.FloatTensor(
+            total_key_num, nhead, hdim).zero_())
+
+        grad_out_data = grad_out.data.contiguous()
+        attention_cuda.attention_value_computation_grad_wrapper(
+            b, total_query_num, local_size, total_key_num, nhead, hdim,
+            query_batch_cnt, key_batch_cnt, index_pair_batch,
+            index_pair, attn_weight, value_features,
+            grad_out_data, grad_attn_weight.data, grad_value_features.data)
+        return None, None, None, None, grad_attn_weight, grad_value_features
+
+
+attention_value_computation = AttentionValueComputation.apply
+==== REF
+"""Acceptance-only PyTorch backwards for the unchanged MTR attention v2 forwards."""
+
+from contextlib import contextmanager
+from unittest.mock import patch
+
+import numpy as np
+import torch
+
+
+def edges(key_counts, query_batch, pairs):
+    """Return flat slot, query and global key arrays in original slot order."""
+    cpu_pairs = pairs.detach().cpu().numpy().astype(np.int64, copy=False)
+    counts = key_counts.detach().cpu().numpy().astype(np.int64, copy=False)
+    batch = query_batch.detach().cpu().numpy().astype(np.int64, copy=False)
+    if np.any(batch < 0) or np.any(batch >= len(counts)):
+        raise ValueError('Out-of-range attention query batch')
+    offsets = counts.cumsum() - counts
+    flat = np.flatnonzero(cpu_pairs.ravel() >= 0)
+    queries = flat // pairs.shape[1]
+    local_keys = cpu_pairs.ravel()[flat]
+    if np.any(local_keys >= counts[batch[queries]]):
+        raise ValueError('Out-of-range local attention key')
+    return flat, queries, local_keys + offsets[batch[queries]]
+
+
+def tensor_indices(indices, like):
+    return torch.as_tensor(indices, dtype=torch.int64, device=like.device)
+
+
+def group_sum(output, targets, values):
+    """Gather in stable per-target order and sum without CUDA scatter/atomics."""
+    if len(targets) == 0:
+        return output
+    order = np.argsort(targets, kind='stable')
+    keys, starts, counts = np.unique(targets[order], return_index=True, return_counts=True)
+    heads, dim = output.shape[1:]
+    working_elements = 2 << 20
+    for degree in np.unique(counts):
+        groups = np.flatnonzero(counts == degree)
+        group_limit = max(1, working_elements // (int(degree) * heads * dim))
+        offsets = np.arange(degree)
+        for start in range(0, len(groups), group_limit):
+            selection = groups[start:start + group_limit]
+            positions = order[(starts[selection, None] + offsets[None]).ravel()]
+            terms = values(positions).reshape(len(selection), int(degree), heads, dim)
+            output.index_copy_(0, tensor_indices(keys[selection], output), terms.sum(dim=1))
+    return output
+
+
+def weight_backward(key_counts, query_batch, pairs, query, key, cotangent):
+    flat, queries, keys = edges(key_counts, query_batch, pairs)
+    gradient = cotangent.reshape(-1, cotangent.shape[-1])
+
+    def values(inputs, source_ids, positions):
+        features = inputs.index_select(0, tensor_indices(source_ids[positions], inputs))
+        coefficients = gradient.index_select(0, tensor_indices(flat[positions], gradient))
+        return features * coefficients.unsqueeze(-1)
+
+    dq = group_sum(torch.zeros_like(query), queries, lambda positions: values(key, keys, positions))
+    dk = group_sum(torch.zeros_like(key), keys, lambda positions: values(query, queries, positions))
+    return dq, dk
+
+
+def value_backward(key_counts, query_batch, pairs, weights, value, cotangent):
+    flat, queries, keys = edges(key_counts, query_batch, pairs)
+    heads, dim = value.shape[1:]
+    coefficients = weights.reshape(-1, heads)
+    da = torch.zeros_like(coefficients)
+    chunk_rows = max(1, (2 << 20) // (heads * dim))
+    for lo in range(0, len(flat), chunk_rows):
+        region = slice(lo, lo + chunk_rows)
+        g = cotangent.index_select(0, tensor_indices(queries[region], cotangent))
+        v = value.index_select(0, tensor_indices(keys[region], value))
+        da.index_copy_(0, tensor_indices(flat[region], da), (g * v).sum(dim=-1))
+
+    def contributions(positions):
+        g = cotangent.index_select(0, tensor_indices(queries[positions], cotangent))
+        a = coefficients.index_select(0, tensor_indices(flat[positions], coefficients))
+        return g * a.unsqueeze(-1)
+
+    dv = group_sum(torch.zeros_like(value), keys, contributions)
+    return da.reshape_as(weights), dv
+
+
+def _weight_backward(ctx, grad):
+    _, key_counts, batch, pairs, query, key = ctx.for_backwards[6:]
+    return (None, None, None, None, *weight_backward(key_counts, batch, pairs, query, key, grad))
+
+
+def _value_backward(ctx, grad):
+    _, key_counts, batch, pairs, weight, value = ctx.for_backwards[6:]
+    return (None, None, None, None, *value_backward(key_counts, batch, pairs, weight, value, grad))
+
+
+@contextmanager
+def replacement(v2):
+    """Replace backward methods in this test process. Forward methods remain the same objects."""
+    with patch.object(v2.AttentionWeightComputation, 'backward', staticmethod(_weight_backward)), \
+            patch.object(v2.AttentionValueComputation, 'backward', staticmethod(_value_backward)):
+        yield
+
+--- end ---
+SSH_EXIT 0
+PC_END 2026-12-12T14:44:06.076807+08:00

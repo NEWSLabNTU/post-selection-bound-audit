@@ -1,0 +1,26 @@
+"""Scope: R11, authoritative decisions, prior synthetic records and the administrative receipt."""
+import hashlib,sys,datetime,os
+import importlib.util
+from pathlib import Path
+def digest(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+print('start', datetime.datetime.now().astimezone().isoformat(),sys.version)
+files=[["cl_mainline_private_20261226\\debt_r11_review_1227_01\\REVIEW_SPLIT_AND_CERTIFY_20261227.md","e1e93f3a77ab7f20f9b9859a987a39d39e428509a57ed7d6cad0801eee90057b"],["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP03_r11_THREE_TABLES.md","ca401504b7d6e5c74956f9f0c6c1560bfc0a0d1e23bcdcc2096b2cde73d2d7bb"],["cl_mainline_private_20261226\\cl_dg_1227\\JUDGEMENT_CODEX_GATES_AND_SOURCE_20261227.md","943411490c09dc6318dc39d4f2e75ab8fa5efaae68c3b375ddcbcbb1613530dc"],["cl_mainline_private_20261226\\cl_dg_1227\\split_and_certify_check.py","bcbb63135e7526feadb222c393b379e0a494cc978a5cb05b52f1277252b89b75"],["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP02_r9_MERGED_FINAL.md","f999b832ea3dc0e5b8d2e737be3fb065ad46001a0da3b0e88b0cc69d5e9d7519"],["cl_mainline_owner_20261227\\OWNER_SIGN_SUPP02_R9_1146_20261227.txt","fbf5c6ece160403d48274cbf0902ed2a1df71f76e690a443dbc40a3f8d758227"],["cl_mainline_board_dense_20261222\\codex_science_20261226\\MAINLINE_BOARD_6_20261226_r6.md","3cfbdde57f7dfade2d2ba19ef901415b99fad9455a28c3747ab02ce72bdc1258"],["cl_mainline_consult_deepen_20261225\\LEDGER_SNAPSHOT_20261225.txt","d4e86dcc186b25fbb060bd905dcf70edecf62122ce4c559b24bda430947db979"],["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5.md","437734ff7c761bb9885ffed0dcf5667ec95dd25efc2ce2b08c86283b2561510e"],["cl1329_keyan11\\da29\\r2\\collect_01\\fit29\\cl298_core.py","9fd6ea7099520865658a11ed7e69f6f1ea9faf876ed0be0392ec96b2d83a4468"],["cl_mainline_private_20261226\\cl_dg_1227\\debt_ledger_check.py","79c955638cb7a64270003dda26d36866c8ea08425157595bc13e6087045f0f4f"],["cl_mainline_coord_resume_20261226\\takeover\\RECEIPT_WOMD_FOUR_FIELDS_PC_20261227.md","7cafeb8f3f482e7512023d9fbb2fd59216c3f5cbf84438187e42350af17cadce"],["cl1329_keyan11\\da29\\r2\\collect_01\\fit29\\cl259_core.py","cbd7725a2a193e5c922b9d16951b07b9d937097992de75c05d666c466d319bae"],["cl_mainline_private_20261226\\loss_split_20261226\\LOSS_SPLIT_AND_OWN_MENU_REVIEW_20261226.md","7d7a5c3867867261b89b7425b67ddc3a010306f91015cb4f95cc930ec48f3d0e"],["cl_mainline_private_20261226\\debt_r11_review_1227_01\\records\\qr_test.txt","1d17b18565833e89f5341a3590d315a1a78065223467bdbec0a6ec8c7a9138f2"],["cl_mainline_private_20261226\\debt_r11_review_1227_01\\swap_check.py","3bb21f11dc0148f512441adcb2d47d92b45c2069fde5e60e01fec8d79f510bc8"],["cl_mainline_private_20261226\\debt_r11_review_1227_01\\records\\swap_check.txt","bbe4b48d6d7d9cc17f7d1c810181ae2888d586370d861fdd2f15dfafb0cc1aee"],["cl_mainline_private_20261226\\debt_r11_review_1227_01\\joint.py","e146ab3cc2e2f8aa8c11648b6ac76dcf0418d8384c3e92695cf5064d7df57b72"],["cl_mainline_private_20261226\\debt_r11_review_1227_01\\records\\joint.txt","4c4488ecea05e0d14af1e41dc29352bf602b90ceb0e2a2050e6c4b6b45e907b1"],["cl_mainline_private_20261226\\debt_r11_review_1227_01\\records\\anchor.txt","c933e152c38ff317708adaf5e4fcc39d9d4369099bf9d9a998beb2a236708f90"],["cl_mainline_private_20261226\\debt_r11_review_1227_01\\moment.py","4e0d72f6326064c6806591afb48622aea4f2a9d2fc9bfb96eab2fde56c568641"],["cl_mainline_private_20261226\\debt_r11_review_1227_01\\records\\moment.txt","bf79163490b675ba932c3c9e02c9985f10629386e119fc86d634ff0dd81fce5f"],["cl_mainline_private_20261226\\debt_r11_review_1227_01\\trace.py","a41a19dc1bd35a1937a348cfca21f1c45e13767d59b9067c3d2c0855e9206f4a"],["cl_mainline_coord_resume_20261226\\takeover\\RECEIPT_WOMD_FIRST_ID_241_20261227.md","b4344e450048d7c8b57ed836ce0a34e6b49f3d53d32abcd71d7380703b752b9d"],["cl958_reviewer_tools_v6\\r3\\gate_all.py","9524f93ead4df66a3d5192bc10c8dd373b52763812d21c19dc0d4c66a8fc17b6"],["cl635_skills_release_active\\DISPATCH_CHECK_DISCIPLINE_v4.md","32c8f793190bff5e4130a0aaa5a7db752058df03c5a4b7c2397db01b887e53cd"]]
+for i,(f,s) in enumerate(files,1):
+    p=Path(f)
+    if i in (1,2,3,5,11,14,24):
+        matches=[]
+        for suf in ['',*['_'+str(j) for j in range(2,14)]]:
+            r=p.with_name('CLAIMS_'+p.stem+suf+'.txt')
+            if r.is_file():
+                lines=r.read_text(encoding='utf-8-sig').splitlines()
+                if 'draft sha256 after fill: '+s in lines:matches.append((str(r),lines[-1],digest(r)))
+        print(i,'expected matching RESULT: PASS, observed',matches)
+        assert any(v=='RESULT: PASS' for _,v,_ in matches)
+    print(i,'expected',s,'actual',digest(f),p.name)
+    assert digest(f)==s
+for k in ['research-core','research-analysis']:
+    print('skill',k,digest(Path.home()/'.codex'/'skills'/k/'SKILL.md'))
+for k in ('numpy','scipy','numba','requests','httpx','gmpy2','mpmath','openai'):
+    print('package',k,bool(importlib.util.find_spec(k)))
+print('local capacity',os.cpu_count())
+print('RESULT: PASS')

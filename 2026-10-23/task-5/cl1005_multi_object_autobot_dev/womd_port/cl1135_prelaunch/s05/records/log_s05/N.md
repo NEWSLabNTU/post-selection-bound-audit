@@ -1,0 +1,10 @@
+# made-up access log
+
+## 第 1 条
+
+{"kind": "start", "purpose": "something else"}
+{"kind": "broken, of another purpose"
+文字
+{"kind": "start", "time": "2026-12-14T11:17:26+08:00", "purpose": "CL1005-WOMD-multi-object-single-read", "mode": "standin", "what": "AutoBot WOMD multi-object supplementary analysis: one scan of the WOMD evaluation labels for seeds 20261006, 20261007, 20261008 together; labels stay in the memory of one process", "host": "241", "run_root": "/home/thsxw/cl131/cl1005_multiobj/womd/cl1135/s05/reh/formal/root", "scenarios": 5867, "deploy_sha256": "c870ea671892d7ed1a2df2c4b809cb251d54ce3715c436e1d327d080ef3cec73", "config_sha256": "59e2513624d5fc502934e0e7d4ab32670c6da7a518b8dc82ddd172f7ac02a0fc", "owner_ruling_sha256": "9515de3024b705da9e98ea99d2bc9bf2e1c4227728705ed3f17bd15ede26887f", "openings_allowed": 1}
+{"kind": "end", "time": "2026-12-14T11:39:37+08:00", "purpose": "CL1005-WOMD-multi-object-single-read", "start_line_sha256": "b466c3b2b48cdb573d41b7899ce52c7bb80a92ef456f269c1d4c609cb658e8ef", "exit_code": "未启动", "outcome": "not_started", "stage": "门拒绝", "label_openings": 0, "report_sha256": "9e86311b62678b08c02d0b6df482229db2c5e59d77ab4cf54ec9c20f8791d876", "results_main_sha256": null, "results_descriptive_sha256": null, "server_log_sha256": null, "access_record_sha256": null, "rerun": "none; labels are not reopened"}
+{"kind": "start", "time": "2026-12-14T11:39:38+08:00", "purpose": "CL1005-WOMD-multi-object-single-read", "mode": "standin", "what": "AutoBot WOMD multi-object supplementary analysis: one scan of the WOMD evaluation labels for seeds 20261006, 20261007, 20261008 together; labels stay in the memory of one process", "host": "241", "run_root": "/home/thsxw/cl131/cl1005_multiobj/womd/cl1135/s05/reh/formal/root", "scenarios": 5867, "deploy_sha256": "c870ea671892d7ed1a2df2c4b809cb251d54ce3715c436e1d327d080ef3cec73", "config_sha256": "59e2513624d5fc502934e0e7d4ab32670c6da7a518b8dc82ddd172f7ac02a0fc", "owner_ruling_sha256": "9515de3024b705da9e98ea99d2bc9bf2e1c4227728705ed3f17bd15ede26887f", "openings_allowed": 1}

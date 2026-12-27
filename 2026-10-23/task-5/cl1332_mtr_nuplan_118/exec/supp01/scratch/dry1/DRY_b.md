@@ -1,0 +1,236 @@
+# MTR nuPlan 07、06：超过 1 mm 的动作全部查过，原因查明
+
+Tier 2 - 错了会让一项装批比较带着没查明的差异进评分申请；不读标签，重算即可恢复 [N01]。
+Action: none
+
+写于 2026-12-24 08:49。执行会话：Claude Code。依据补充 01 [C02] 和负责人授权原话存档 [C03]。服务器命令都经 `run118.py` 发出 [C01]。
+
+## 结论
+
+1. 两份生产账之间差超过 1 mm 的动作，07 的 2,475 个、06 的 2,127 个，全部重算过；两颗五条判据都全过 [C10][C11][C12]。**原因查明：单精度舍入，经地图折线选取放大。** 按补充 01，这项比较可以进评分申请 [C02]。
+2. 换成双精度后，同样这些动作的最大差从 181.4566 mm 降到 1.7e-10 mm（07）[C13]，从 355.1496 mm 降到 1.6e-10 mm（06）[C14]。折线选择变了的动作从 2,482 个和 2,134 个都降到 0 [C15][C16]。
+3. 07 那个真的换了首选的动作（窗 `878e6a20`）也查明了：单精度下两种装批差 77.1 mm，双精度下差 1e-10 mm，首选相同 [C18]。它的折线选择在单精度下变了，在双精度下没变 [C18]。
+4. 08 的脚本备好了：两卡对照、证书账用两张卡、两份账跑完后自动接全量比较和查因。都在本机测过，没有为 08 上服务器 [C40][N02]。
+5. 上一份报告有一句的凭据要更正，结论不变，见“更正”一节 [C50]。
+
+没有读标签，没有评分 [C17]。08 还差两样：第 40 轮检查点，和写着两份生产作业摘要的放行件 [C40]。
+
+## 第 0 步
+
+摘要与给定值一致 [C02]，旁边的 CLAIMS 文件最后一行是 `RESULT: PASS` [C04]。有一处和补充 01 的说法不同，不影响做法：
+
+- 补充 01 说 06 的证书账“当时用两张卡跑” [C05]。报告里写的是一张 4090，10 小时 25 分 [C06]；用两张卡的是噪声账，每张卡一份 [C07]。两卡对照逐位相同这一点属实 [C07]。所以“一份证书账由两张卡一起算”是 08 第一次用，账本程序要改，改法见“08 的准备”。
+
+## 选了哪些动作
+
+规则和总数在运行前写定 [C20][C21]。
+
+|　|07|06|
+|---|---:|---:|
+|被查：64 条轨迹最大差超过 1 mm 的全部动作 [C22]|2,475|2,127|
+|和全量比较的个数|相等|相等|
+|陪测 [C23][C24]|4,954|4,263|
+|涉及的窗 / 正式账里的批|900 / 2,052|870 / 1,926|
+
+陪测里有换了首选但没超过 1 mm 的 5 个动作，其余从同一批里按固定间隔取 [C20]。每个动作都放回它原来那一批里重算，次序和批长不变 [C25]。
+
+## 五条判据
+
+判定程序一字未改 [C26]。判据自带的五个反例，两颗都 5 / 5 被拒 [C12]。
+
+|条|07|06|
+|---|---|---|
+|F1 单精度重算与两份存档逐位相同|过，7,429 个动作|过，6,390 个动作|
+|F2 被查动作的差重现（都超过 0.1 mm）|过|过|
+|F3 双精度下两种装批的差不超过 0.001 mm|过，最大 1.7e-10 mm|过，最大 1.6e-10 mm|
+|F4 双精度下折线选择不变|过，变 0 个|过，变 0 个|
+|F5 双精度模型算的是同一个函数（中位差不超过 0.1 mm）|过，0.0297 和 0.0297 mm|过，0.0297 和 0.0297 mm|
+
+- 单精度下超过 1 mm 的动作里，折线选择变了的：07 有 2,475 / 2,475 个，06 有 2,127 / 2,127 个 [C19][C28]。
+- 折线选择没变、但差超过 0.1 mm 的：07 有 7 个，最大 0.1234 mm；06 有 6 个，最大 0.1234 mm [C29][C35]。
+- 陪测动作里超过 0.1 mm 的：07 有 11 个，最大 0.9111 mm；06 有 11 个，最大 0.9111 mm [C36][C37]。陪测同样五条全过。
+
+## 换了首选的 6 个动作
+
+派发要求：正式账里前两名的概率差，不超过这个动作最大概率变化的 2 倍。6 个都满足 [C30][C31]。
+
+|种子|窗号前 8 位 / 动作行号|被查还是陪测|前两名概率差|最大概率变化|64 条最大差（mm）：单精度 → 双精度|双精度下两种装批首选|
+|---|---|---|---:|---:|---|---|
+|07|`eb92779e` / 763|陪测|3e-08|2.4e-07|0.03433 → 1e-10|相同|
+|07|`ff32d9b4` / 867|陪测|1.7e-06|1.6e-06|0.02103 → 1e-10|相同|
+|07|`878e6a20` / 2917|被查|0.058|0.123|77.11 → 1e-10|相同|
+|06|`41030099` / 955|陪测|1.5e-07|4.5e-07|0.03253 → 1e-10|相同|
+|06|`ca4ccac6` / 205|陪测|7.2e-07|3.6e-06|0.02289 → 1e-10|相同|
+|06|`0759e6e3` / 10|陪测|3.4e-06|1.8e-06|0.01908 → 1e-10|相同|
+
+## 运行
+
+|　|07（GPU1）|06（GPU0）|
+|---|---|---|
+|起止（服务器时间）[C32][C33]|12-24 07:23:32 → 11:59:59|12-24 07:23:32 → 11:59:59|
+|分几部分|11|10|
+|预计 / 实际前向用时|4 小时 35 分 / 1 小时 10 分|4 小时 10 分 / 1 小时 09 分|
+|出错重跑 / 等显存|0 次 / 0 次|0 次 / 0 次|
+
+选动作这一步只用 CPU，两颗各用了 36 分钟 [C34]。
+
+## 08 的准备
+
+步骤写在 `STEPS_SEED08_r2.md` [C40]。和 07 相比有三处新东西，**请过目**：
+
+- **两卡对照。** 核对时 GPU0 上多跑两份账：正式装批、证书装批各一份，和 GPU1 的同名账逐位比 18,832 个动作 [C41]。规则照 06 的 K4。两份都逐位相同，才写下通过文件。
+- **证书账用两张卡。** 账本程序加了一个可选的“第二张卡” [C42]：GPU1 上 8 个进程照旧；有通过文件、而且那一刻 GPU0 空余不少于 8,192 MiB，再在 GPU0 上加 8 个。仍是一份作业、一份账、一个摘要，读回和评分不变。有进程出错，就退回一张卡续跑。
+- **自动串接。** 两份账读回都通过，就跑全量比较，再按比较得到的个数跑这一套查因 [C43]。哪一步不过，就停在哪一步。
+
+07 的证书账一张共用卡跑了 23 小时多 [C05]。08 用两张卡，按进程数加倍粗算，约减一半；没有实测 [N03]。
+
+|本机测试（替身模型，占位检查点）|结果|
+|---|---|
+|两卡账本程序：两张卡和一张卡写出的账逐字节相同；坏一个进程后一张卡续完 [C44]|18 / 18|
+|成套脚本：等显存、续跑、停在该停的地方 [C45]|37 / 37|
+|两份启动脚本从头到尾预演 [C46]|18 / 18|
+|两卡对照作业和 06 实际跑过的那一对比字段 [C47]|11 / 11|
+
+占位检查点和测试用的放行件是我造的，不交付、不会发出 [N03]。替身不能说明真实模型的数值，真机上的两卡对照要等 08 核对那一次 [N03]。
+
+## 更正
+
+上一份报告 [C50] 写“两份全量比较的退出码都是 0”，引用的是日志里的 `FULL_EXIT 0` 两行。脚本那一行先取时间、再取退出码，退出码会被冲成 0，所以那两行不管成败都写 0 [C51]。07 两份账的 `READBACK_EXIT 0` 也是这样。
+
+结论不变，凭据换成程序自己打印的：全量比较是 `NAMED_VALUES 3 of 3 hold`、`4 of 4 hold` [C52][C53]，读回是 `READBACK PASS`、问题 0 [C54]。那份报告本来就用后者证明读回通过。08 的脚本已改，并加了“读回失败必须记成失败”的用例 [C45]。已交付的那份不改。
+
+## 自己处理的工程问题
+
+- **启动脚本第一版没起来。** 一个相对路径把 06 的文件夹建到了 07 的文件夹里，脚本自己停住，什么都没有启动 [C60]。原因是我没有先整体预演。改成绝对路径、在本机预演 6 / 6 之后重发，两颗 07:23 起跑 [C61][C62]。
+- 118 上因此多了一个空文件夹 `cause_full_s07/cause_full_s06`，没有删 [C60]。
+- 两卡对照作业那项核对，第一次有一条没过：我拿 06 的进程数作参照，而 07 起正式核对已改成两进程。参照改对后重跑，第一次的输出留着 [C48]。
+- 占位。
+
+## 验收
+
+|条|结果|必须不过的例|
+|---|---|---|
+|a 单精度重算逐位等于两份存档 [C10]|过|自带造假 F1；替身换权重，被拒 [C63]|
+|b 被查个数与全量比较一致 [C22]|过|写定的数少 1，前向之前就停；结果少一个动作，合并拒绝 [C63]|
+|c 双精度差不超过 0.001 mm，地图选择不变 [C10]|过|自带造假 F2 到 F5，被拒 [C12]|
+|d 换首选动作的概率差不超过 2 倍 [C30][C31]|过，6 / 6|自检里把概率变化改小，被拒 [C63]|
+|e 在原来的批里重算 [C25]|过|由 a 的反例覆盖|
+
+验收计划和程序摘要在第一次运行之前记下 [C20][C64]。
+
+## 前提文件节
+
+底单由共用扫描脚本从本会话记录生成 [C70]。下面是前提行，其余是背景或工具 [N04]。
+
+|前提文件|如果它不同，哪条不成立|
+|---|---|
+|`FAKE_RECORD.txt` [C10]|结论 1、2、3|
+|`supp01_wait_plan_01.txt` [C22][C23][C24]|被查个数、陪测、概率差那一条|
+|`diag_full_s07.py`、`diag_full_s06.py` 和差异文件 [C25]|重算用的是原来的批|
+|`judge_float64_r2.py` [C26]|判据一字未改|
+|`s07_all_watch_09.txt` [C52]|“更正”一节|
+
+应有却不存在的文件：无 [N04]。
+
+## 破坏性命令扫描
+
+扫描输出在 `SCAN_FAKE.txt` [C70]。试跑用占位。 [N05]
+
+## 文件
+
+```
+T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt  b394c6c9f99976acca598586362f4db7dae0a35ded0669a968d5a5777c48a62d
+T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\records\supp01_wait_plan_01.txt  a4b790790abeb7e65279e58f4b5d6d79da0c38ad25d29b4f8c785531f18dfd39
+T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\records\supp01_start_cause_full_01.txt  315a39aebad7500ce6e78798b1280179b43ac0ead19dfa8ff11f28c57845f970
+T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\records\supp01_start_cause_full_03.txt  504295c5db0b1c16fe707f6785b40bfc0f0d816be22af49be299978dbabfcfc8
+T5\cl1332_mtr_nuplan_118\exec\supp01\ACCEPTANCE_PLAN_SUPP01.md  1db6d0d78841b96a5c4ccc54b2ca5c6421f0d2c3ffcd17c6e4a1ccdb23dfa06a
+T5\cl1332_mtr_nuplan_118\exec\supp01\SUMS_BEFORE_START.txt  0ad52664635a7a655be0cf2ab6fd8a56d2c32bb7d04984982ba7017561426f1c
+T5\cl1332_mtr_nuplan_118\exec\supp01\SUMS_BEFORE_START_r3.txt  09836405e7b827c01a7b579620a9b27655a78d7f3b68a53136dd07325c730776
+T5\cl1332_mtr_nuplan_118\exec\supp01\start_r3\START_CAUSE_FULL_r3.sh  189640e7287091abe67530c44ff1a8dc7e20e0c7ac22c52091f9689cb0890a7c
+T5\cl1332_mtr_nuplan_118\exec\supp01\tools\plan_cause.py  ee5251cdde6873d5246fc40cc1a2bac869233a11f3bf5ea00a2c912da642fb5b
+T5\cl1332_mtr_nuplan_118\exec\supp01\tools\diag_full_s07.py  1cbd67c92aee1a6cc3586cac2dba30be4cb47abd196cfa6d2e1abda0f2ebb359
+T5\cl1332_mtr_nuplan_118\exec\supp01\tools\diag_full_s06.py  d7c1c320317c8ae6bad11ef9610758fc715e31ca844041e265397c57ae73ba82
+T5\cl1332_mtr_nuplan_118\exec\supp01\tools\DIFF_diag_full_s07.txt  138be22bd348e2e75b3dd5c93600f041ffc473fef567ad5525a2602f89d6073d
+T5\cl1332_mtr_nuplan_118\exec\supp01\tools\DIFF_diag_full_s06.txt  0c229e2efaa063a52318d0d354e87b03be2eb54378064b174b074eaac24e7852
+T5\cl1332_mtr_nuplan_118\exec\supp01\tools\merge_cause.py  7da3366842fb9ffdd4f95ff3290b13cc78ac9a28a414628e33d1885d47cb9a15
+T5\cl1332_mtr_nuplan_118\exec\supp01\TEST_CAUSE_t6.txt  889f8f241dffaf3ea97f2e10b6db95bca442684fa7c903f08976c9535ee15861
+T5\cl1332_mtr_nuplan_118\exec\supp01\TEST_START.txt  bc8b67cbf349dcf6e17aedb2b1794ca9cfdc1c11ff49c98fb7597aa9c2737e5e
+T5\cl1332_mtr_nuplan_118\exec\kit08\STEPS_SEED08_r2.md  55b3fa3366009d2f189691ead2694297e3f6626d10f9853fcce331799e5ac922
+T5\cl1332_mtr_nuplan_118\exec\kit08\two_card_ledger.py  5ab4aabf0a7fba0fdd3762b531ccdeab9ee36beef5d5004525883a69f58f0285
+T5\cl1332_mtr_nuplan_118\exec\kit08\judge_k4.py  87bacccb81a75feab38d727ad2a9dc3960564b38c62d6b086296f3d9c30ba7d0
+T5\cl1332_mtr_nuplan_118\exec\kit08\make_seed_r4.py  e721923e42882762814417972d92e4dff13ba26d6d1554a6ddc9705a072c7b58
+T5\cl1332_mtr_nuplan_118\exec\kit08\make_set_r3.py  6cfeeb1c1643cf97d45824fd7889d5ca1250583434567edf741893432be21d6b
+T5\cl1332_mtr_nuplan_118\exec\kit08\DIFF_make_seed_r4.py.txt  d8d101e6a00ccb1124f493460d872aa96f788dec9ce81b36ca37aca010b7b0d4
+T5\cl1332_mtr_nuplan_118\exec\kit08\DIFF_make_set_r3.py.txt  9da0bb1765830053c46258b86c701159d91e84cf2b45d43781e64e27a8f464da
+T5\cl1332_mtr_nuplan_118\exec\kit08\check_gpu0_jobs.py  a76b9bbcc36e9b9bbbe667a226548b8ba9ab4ce148542793447fd30ed32134e8
+T5\cl1332_mtr_nuplan_118\exec\kit08\test_two_cards.py  d172f2ea69454af70f18092da758ece781a02bfbdd82a6193cda8ba356660ad9
+T5\cl1332_mtr_nuplan_118\exec\kit08\test_set_r5.py  190e8bccec55b758161786ac0e424883ee0b24bafc119f374feb505ba316f8ce
+T5\cl1332_mtr_nuplan_118\exec\kit08\test_start_s08.py  d06663e1a6891551485e8d2426427ab010558c44fc860b0d24d7eef974dbfb06
+T5\cl1332_mtr_nuplan_118\exec\kit08\records\TEST_TWO_CARDS.txt  02919727a9b9cba2045228b6d9eefba074f9aa8b19c4490e0778319f9e339c23
+T5\cl1332_mtr_nuplan_118\exec\kit08\records\TEST_SET_r5.txt  d936edf273c48e57be67cb843ad929ff3d5320580706e9f31c77a22aee3df57a
+T5\cl1332_mtr_nuplan_118\exec\kit08\records\TEST_START_S08.txt  7a8b2d716269880af7abe83bd7097d80fc8dcfd50c233845e6722031fc4201f4
+T5\cl1332_mtr_nuplan_118\exec\kit08\records\CHECK_GPU0_JOBS_r2.txt  0984a0b3d051cfa14a1cad6482d7538897a9e79686f35798551c5a4155e1a107
+T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\SCAN_FAKE.txt  2f00684ecb9d8c213e3c128076bfbe2dfe11b8dbabd9ff04e247a72daeb05628
+```
+
+```claims
+C01 | exec | T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\tools\run118.py | 93539e52c6ca30c27ad929c420a6a795622567e7ae5ccc0c633a513a4d710bf6
+C02 | sha | T5\cl1332_mtr_nuplan_118\SUPP01_MTR_NUPLAN_118_FULL_COMPARE_CAUSE_20261224.md | 8fcfe8abdbaf81bafed7c4eed45a545556d17c9d3b419f994102b576bf08bc65
+C03 | ruling | T5\cl1332_mtr_nuplan_118\exec\OWNER_MT118_01.txt | 8 | contains "不读标签，不评分"
+C04 | output | T5\cl1332_mtr_nuplan_118\CLAIMS_SUPP01_MTR_NUPLAN_118_FULL_COMPARE_CAUSE_20261224.txt | regex ^RESULT: PASS$ | exactly 1
+C05 | line | T5\cl1332_mtr_nuplan_118\SUPP01_MTR_NUPLAN_118_FULL_COMPARE_CAUSE_20261224.md | 53 | contains "06 当时用两张卡跑，两卡对照逐位相同"
+C06 | line | T5\cl829_mtr_formal_training_entry\exec\eval_4090_production_20261212\REPORT_CL1017_27_K4_CERT_ZERO_GATES_S06_20261213.md | 63 | contains "一颗种子、2,915 个窗口、一张 4090"
+C07 | line | T5\cl829_mtr_formal_training_entry\exec\eval_4090_production_20261212\REPORT_CL1017_27_K4_CERT_ZERO_GATES_S06_20261213.md | 19 | contains "所以噪声按放行件用两张卡跑"
+C10 | output | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | regex ^PASS F[1-5]  | exactly 10
+C11 | output | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | regex ^VERDICT cause established: single-precision rounding, amplified by map selection$ | exactly 2
+C12 | output | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | regex ^SELFTEST 5/5$ | exactly 2
+C13 | line | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | 40 | contains "FACT largest gap between the packings, mm: single 181.4566 double 1.7e-10"
+C14 | line | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | 85 | contains "FACT largest gap between the packings, mm: single 355.1496 double 1.6e-10"
+C15 | line | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | 41 | contains "FACT changed selections: single 2482 actions, double 0 actions"
+C16 | line | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | 86 | contains "FACT changed selections: single 2134 actions, double 0 actions"
+C17 | output | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | regex labels_read": true | exactly 0
+C18 | output | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | regex ^CHANGED_TOP1 .*"window": "878e6a207fb5cddfcbf35a1a89c0565abb63c8f3bc1250200c9f6be06fa6f383" | exactly 1
+C19 | line | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | 42 | contains "FACT above 1 mm in single: 2475, of these with a changed selection 2475"
+C28 | line | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | 87 | contains "FACT above 1 mm in single: 2127, of these with a changed selection 2127"
+C29 | line | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | 43 | contains "FACT above 0.1 mm in single without changed selection: 7, largest 0.1234 mm"
+C35 | line | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | 88 | contains "FACT above 0.1 mm in single without changed selection: 6, largest 0.1234 mm"
+C36 | line | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | 29 | contains "FACT companions: 11 above 0.1 mm, largest 0.9111 mm"
+C37 | line | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | 74 | contains "FACT companions: 11 above 0.1 mm, largest 0.9111 mm"
+C20 | sha | T5\cl1332_mtr_nuplan_118\exec\supp01\ACCEPTANCE_PLAN_SUPP01.md | 1db6d0d78841b96a5c4ccc54b2ca5c6421f0d2c3ffcd17c6e4a1ccdb23dfa06a
+C21 | exec | T5\cl1332_mtr_nuplan_118\exec\supp01\tools\plan_cause.py | ee5251cdde6873d5246fc40cc1a2bac869233a11f3bf5ea00a2c912da642fb5b
+C22 | output | T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\records\supp01_wait_plan_01.txt | regex ^COUNT EQUAL  | exactly 2
+C23 | line | T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\records\supp01_wait_plan_01.txt | 19 | contains "PLAN {"batches_of_the_formal_ledger": 2052, "companions": 4954"
+C24 | line | T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\records\supp01_wait_plan_01.txt | 51 | contains "PLAN {"batches_of_the_formal_ledger": 1926, "companions": 4263"
+C25 | sha | T5\cl1332_mtr_nuplan_118\exec\supp01\tools\DIFF_diag_full_s07.txt | 138be22bd348e2e75b3dd5c93600f041ffc473fef567ad5525a2602f89d6073d
+C26 | exec | T5\cl829_mtr_formal_training_entry\exec\eval_4090_production_20261212\tools\judge_float64_r2.py | 85876d5573cf3e6c072c2eaa2804c71422ad450a34b1bbe7be461b380e02302f
+C30 | line | T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\records\supp01_wait_plan_01.txt | 18 | contains "MARGIN_RULE 3 of 3 changed actions hold"
+C31 | line | T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\records\supp01_wait_plan_01.txt | 50 | contains "MARGIN_RULE 3 of 3 changed actions hold"
+C32 | line | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | 27 | contains "CAUSE_END s07 JUDGE_EXIT 0"
+C33 | line | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\FAKE_RECORD.txt | 72 | contains "CAUSE_END s06 JUDGE_EXIT 0"
+C34 | output | T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\records\supp01_wait_plan_01.txt | regex ^2026-12-24T07:59:3[59]\+08:00 plan exit 0$ | exactly 2
+C40 | sha | T5\cl1332_mtr_nuplan_118\exec\kit08\STEPS_SEED08_r2.md | 55b3fa3366009d2f189691ead2694297e3f6626d10f9853fcce331799e5ac922
+C41 | sha | T5\cl1332_mtr_nuplan_118\exec\kit08\judge_k4.py | 87bacccb81a75feab38d727ad2a9dc3960564b38c62d6b086296f3d9c30ba7d0
+C42 | sha | T5\cl1332_mtr_nuplan_118\exec\kit08\two_card_ledger.py | 5ab4aabf0a7fba0fdd3762b531ccdeab9ee36beef5d5004525883a69f58f0285
+C43 | sha | T5\cl1332_mtr_nuplan_118\exec\kit08\make_set_r3.py | 6cfeeb1c1643cf97d45824fd7889d5ca1250583434567edf741893432be21d6b
+C44 | output | T5\cl1332_mtr_nuplan_118\exec\kit08\records\TEST_TWO_CARDS.txt | regex ^ALL_HOLD 18 of 18 | exactly 1
+C45 | output | T5\cl1332_mtr_nuplan_118\exec\kit08\records\TEST_SET_r5.txt | regex ^SUMMARY 37/37 | exactly 1
+C46 | output | T5\cl1332_mtr_nuplan_118\exec\kit08\records\TEST_START_S08.txt | regex ^ALL_HOLD 18 of 18 | exactly 1
+C47 | output | T5\cl1332_mtr_nuplan_118\exec\kit08\records\CHECK_GPU0_JOBS_r2.txt | regex ^ALL_HOLD 11 of 11 | exactly 1
+C48 | output | T5\cl1332_mtr_nuplan_118\exec\kit08\records\CHECK_GPU0_JOBS_first_reference_wrong.txt | regex ^NOT_ALL 8 of 9 | exactly 1
+C50 | sha | T5\cl1332_mtr_nuplan_118\exec\REPORT_MTR_NUPLAN07_LEDGERS_118_20261224_r2.md | 5072027865c0d9db633a54d9e28a41c7666e60ac113148dc33ebc798af8cbd14
+C51 | line | T5\cl1332_mtr_nuplan_118\exec\compare_s07\START_FULL_COMPARE_S07_r2.sh | 422 | contains "echo "$(date -Is) FULL_EXIT $?""
+C52 | line | T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\records\s07_all_watch_09.txt | 48 | contains "NAMED_VALUES 3 of 3 hold"
+C53 | line | T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\records\s07_all_watch_09.txt | 62 | contains "NAMED_VALUES 4 of 4 hold"
+C54 | output | T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\records\s07_all_watch_09.txt | regex ^READBACK PASS .*"n_problems": 0 | exactly 2
+C60 | sha | T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\records\supp01_start_cause_full_01.txt | 315a39aebad7500ce6e78798b1280179b43ac0ead19dfa8ff11f28c57845f970
+C61 | line | T5\cl829_mtr_formal_training_entry\exec\eval_4090_118_20261212\records\supp01_start_cause_full_03.txt | 53 | contains "START_DONE"
+C62 | output | T5\cl1332_mtr_nuplan_118\exec\supp01\TEST_START.txt | regex ^ALL_HOLD 6 of 6 | exactly 1
+C63 | output | T5\cl1332_mtr_nuplan_118\exec\supp01\TEST_CAUSE_t6.txt | regex ^ALL_HOLD 14 of 14 | exactly 1
+C64 | sha | T5\cl1332_mtr_nuplan_118\exec\supp01\SUMS_BEFORE_START_r3.txt | 09836405e7b827c01a7b579620a9b27655a78d7f3b68a53136dd07325c730776
+C70 | sha | T5\cl1332_mtr_nuplan_118\exec\supp01\scratch\dry1\SCAN_FAKE.txt | 2f00684ecb9d8c213e3c128076bfbe2dfe11b8dbabd9ff04e247a72daeb05628
+N01 | nocode | 分级说明
+N02 | nocode | 本次没有做的事，由我逐条核过派发后写下
+N03 | nocode | 占位输入和替身的性质，由我说明
+N04 | nocode | 底单各行的分类由我判断
+N05 | nocode | 对扫描输出的归类说明
+```

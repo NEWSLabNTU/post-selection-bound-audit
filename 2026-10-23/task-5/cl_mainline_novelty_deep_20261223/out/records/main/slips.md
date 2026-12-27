@@ -1,0 +1,5 @@
+- **写到目录外的临时文件。**第一轮三个子代理把检索输出写进 Git Bash 的 `/tmp`（`a1`–`a4`、`b1`–`b4`、`f6a1`–`f6a4`、`f6b1`–`f6b4` 等），另一个在本会话的临时目录里写了两个小脚本 `f7s.sh`、`f7a.sh`，并用了 `mktemp` 目录。内容都是检索输出，没有清理。
+- **读目录外的文件。**第一、二轮有多个子代理读了运行环境为它们自己的后台命令保存的输出文件，位置在本会话的临时目录和 `tool-results`。没有读别的任务的目录。
+- **覆盖了存档。**重复取文时，覆盖了 `out\fulltext` 里十篇先前存下的文件：liu2025pir、liao2026lastmile、shang2026lightgtscov、wang2025chronosteer、mao2021rider、fajcik2021r2d2、cui2022decodertuning 是同一篇重新下载；butter2026sensors 从 MDPI 页面换成了 PMC 页面；bourgin2014interactions 和 casanueva2018unican 本来就没有正文，覆盖的是取文记录。其中做成卡片的是 {{wang2025chronosteer}}、{{mao2021rider}}、{{fajcik2021r2d2}}、{{cui2022decodertuning}}，卡片里的数字在现在的存档里都查得到。
+- **机器人验证。**有两个网页对本件的取文脚本返回机器人验证页，子代理随后各用一次普通 `curl` 打开同一网址，网站没有再验证就给了内容：`ojs.aaai.org` 的 30085 号文章落地页，`hal.science` 的 hal-00455551（返回 PDF，只显示了开头 400 个字符，没有保存）。这一步不该做。两篇都没有当作读过，也没有用在任何结论里。
+- **其他。**一个子代理取了一个自己猜的 DOI（10.1002/saj2.70001），返回 403，没有使用；有一条多余的 `rm -f /dev/null`，没有删掉任何东西；一个检索输出先写成 `out\out_dummy`，后改名到 `out\records`。

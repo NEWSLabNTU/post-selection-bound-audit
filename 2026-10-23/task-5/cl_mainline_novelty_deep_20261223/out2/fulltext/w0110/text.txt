@@ -1,0 +1,2275 @@
+[[PAGE 1]]
+DriveAnchor: Progressive Anchor-based Flow Learning
+for Autonomous Driving Planning
+Limin Yan1∗†, Haoyun Tang1,2∗, Yutao Qiu1,3, Hongqing Liu1, Zhandong Mei2, Haoyu Xu1§
+1Meituan
+2Xi’an Jiaotong University
+3Beijing Institute of Technology
+Corresponding authors: yanlimin03@meituan.com
+xuhaoyu06@meituan.com
+Project page: https://driveanchor-meituan.github.io/
+ABSTRACT
+Autonomous-driving planners must generate route- and maneuver-compliant trajectories under
+a limited decoder-call budget while adapting offline to black-box static-collision feedback. We
+propose DriveAnchor, a three-stage framework built around a shared vocabulary of recorded
+trajectories and a continuous trajectory interface. The vocabulary supports flow-matching (FM)
+residual learning, Energy Field (EF) corridor-conditioned initialization, and anchor-guided
+zeroth-order reward fine-tuning. The reward update operates in trajectory space without policy
+likelihoods or reward gradients, enabling offline adaptation of a deterministic decoder. On
+sampled nuPlan scenarios, EF guidance and reward fine-tuning each improve the mean closed-
+loop score. On the same cases, the official pretrained Diffusion Planner scores higher with our
+reward update than with supervised fine-tuning. We further integrate the trajectory generator
+into a real vehicle’s planning pipeline and demonstrate its operation on urban roads. On 10,000
+held-out internal scenarios, under the original non-EF prior and a fixed two-call FM budget,
+reward fine-tuning reduces short- and long-horizon static candidate collision rates from 27.22%
+and 56.54% to 2.94% and 7.15%, respectively, and improves 8-s best-of-set minADE from
+2.27 to 1.34 m. In a separate junction diagnostic on checkpoints before Stage 3, one and two
+EF calls raise corridor-guidance satisfaction from 22.10% to 74.13% and 87.92%, respectively.
+Additional ablations support the vocabulary size and the anchor-guided sampling configuration.
+On NVIDIA Drive Orin, two EF calls and two FM calls take 2.06 ms per scene on average.
+Code and deployment videos are available on the project page.
+1
+INTRODUCTION
+A driving planner must generate trajectories that follow route and maneuver requests, select one for execution,
+and operate within a limited computation budget. A logged ego trajectory records one realized behavior,
+while the same scene may admit several plausible alternatives. Even a planner with a high mean score on
+a fixed simulation benchmark can fail in a new situation on the road. After deployment, developers need to
+address such failures promptly, often with only a few logs, since collecting corrective demonstrations takes
+time. These requirements call for a planning framework that connects diverse trajectory generation, explicit
+control, feedback-driven adaptation, and deployment.
+These requirements meet at the trajectory interface. A control request changes where the decoder should
+start, while collision feedback indicates how its outputs should improve. For deterministic decoders, learning
+from this feedback is challenging: black-box collision checks may be non-differentiable, and the decoder does
+not directly provide the policy likelihoods used by stochastic reward-fine-tuning methods (Black et al., 2024;
+Zhang et al., 2025b; Xue et al., 2025; Liu et al., 2025a). Exploration must also remain possible when the
+current model generates similar candidates.
+∗Equal contribution.
+†Lead corresponding author.
+§Co-corresponding author.
+1
+arXiv:2606.00519v3  [cs.RO]  21 Nov 2026
+
+[[PAGE 2]]
+DriveAnchor integrates scene encoding, controllable generation, reward adaptation, and candidate selection
+through a shared vocabulary of recorded trajectories. During FM training, locally perturbed anchors form trajectory
+starting states, so local anchor–demonstration pairs teach the decoder corrections across this structured distribution.
+The three stages use this representation to learn FM residual corrections, construct EF corridor-conditioned starts,
+and explore reward improvements around decoded outputs. At deployment, EF and FM compose through a
+small number of forward calls, followed by candidate selection.
+Our contributions are threefold:
+An integrated framework for controllable planning and targeted adaptation. A common trajectory interface
+connects supervised generation, corridor control, and black-box static-collision reward learning, and allows
+the corridor request or the decoder alone to be adapted.
+A shared anchor prior for generation and reward exploration. Anchors serve as noisy FM starting states
+and provide reward-query directions independently of decoder-output diversity. We derive a likelihood-free
+trajectory-space update and characterize its expectation through a local, directionally smoothed surrogate ob-
+jective in trajectory space.
+System evaluation and controlled analysis. We evaluate complete planners on matched nuPlan scenarios,
+demonstrate urban-road deployment with Orin runtime measurements, and use controlled internal experiments
+to assess Stage 3 and EF.
+2
+RELATED WORK
+Generative planning and structured priors.
+Diffusion and flow-matching models (Lipman et al., 2023;
+Liu et al., 2023; Albergo & Vanden-Eijnden, 2023; Chen & Lipman, 2024) have been applied to trajectory
+generation and planning (Janner et al., 2022; Zheng et al., 2025; Tan et al., 2025). End-to-end planners combine
+scene representations with trajectory prediction (Hu et al., 2023; Jiang et al., 2023; Cheng et al., 2024), while
+anchor-based methods represent possible futures through candidate trajectories, goals, or intentions (Chai et al.,
+2020; Zhao et al., 2021; Shi et al., 2022). Goal-conditioned Transformers unify prediction and planning with
+feasibility and interaction terms (Selzer & Flohr, 2026), and uncertainty-aware modules adapt prediction and
+ego planning to challenging agents in hybrid learning/rule-based planners (Chen et al., 2025b). DiffusionDrive
+combines multimodal anchors with truncated denoising (Liao et al., 2025), and DiffusionDriveV2 uses intra-
+and inter-anchor GRPO to improve generated trajectories (Zou et al., 2025). SparseDrive selects among parallel
+planning candidates with a collision-aware rescoring module (Sun et al., 2025), and BridgeDrive formulates
+the refinement from a coarse anchor to a plan as a diffusion bridge (Liu et al., 2025b). DriveAnchor trains FM
+from locally perturbed trajectory anchors and reuses the vocabulary to guide corridor-based initialization and
+define exploration directions for trajectory-space reward updates.
+Controllable generation.
+Classifier-free guidance combines conditional and unconditional predictions to steer
+generation (Ho & Salimans, 2021), while cost-based guidance uses objective gradients during sampling (Zhong
+et al., 2023b;a). Int2Planner conditions multimodal planning on route intention points and has been deployed on
+real vehicles (Chen et al., 2025a). DriveAnchor instead learns a correction conditioned on the corridor geometry
+and current trajectory, and draws multimodality from the trajectory vocabulary rather than from intention points.
+EF is trained by regression and guides initialization through a forward pass at deployment.
+RL fine-tuning of generative models.
+Reward-aligned fine-tuning includes RLHF (Ouyang et al., 2022) and
+GRPO (Shao et al., 2024), which estimates advantages within a sampled group and optimizes a clipped likelihood-
+ratio objective. DDPO (Black et al., 2024), ReinFlow (Zhang et al., 2025b), and DanceGRPO (Xue et al., 2025)
+optimize stochastic generative policies without differentiating the reward function. Flow-GRPO (Liu et al.,
+2025a) introduces stochastic flow transitions through an ODE-to-SDE conversion. Applying these approaches
+requires a probability model that our deterministic FM decoder does not directly provide. MeZO (Malladi
+et al., 2023) instead studies zeroth-order fine-tuning in parameter space, ZPG estimates policy gradients from
+preference queries without reward inference (Zhang & Ying, 2025), and Guided ES (Maheswaranathan et al.,
+2019) shapes the search distribution using surrogate-gradient directions. RL has also been applied directly to
+driving planners: CarPlanner trains a consistent autoregressive policy with a generation-selection scheme at
+nuPlan scale (Zhang et al., 2025a), and NeuralParker learns a continuous-trajectory parking policy validated on
+a real vehicle (Wang et al., 2026). ReCogDrive fine-tunes a diffusion planner with group-relative advantages
+on denoising-transition likelihoods (Li et al., 2026), and Raw2Drive trains actor–critic driving policies through
+aligned world-model rollouts (Yang et al., 2025). DriveAnchor instead constructs exploration directions from
+nearby vocabulary trajectories and propagates the resulting output-space signal to the model parameters through
+the decoder Jacobian, without policy likelihoods or environment rollouts.
+2
+
+[[PAGE 3]]
+3
+METHOD
+Figure 1: DriveAnchor training and deployment for the internal experiments. Stage 1 (120M samples) learns
+residual corrections from perturbed local anchor–GT pairs. Stage 2 (7.5M samples) buckets the data by dedicated
+scenario type, continues training FM on the bucketed data, and trains EF per scenario; the two are trained jointly
+with separate supervision, and EF predictions are not used as FM training inputs. Stage 3 (2.5M samples) perturbs
+FM outputs, queries their rewards, and fine-tunes FM with a stop-gradient ZO signal. At inference, EF supplies
+initial trajectories to the reward-fine-tuned FM decoder, followed by residual screening and downstream selection;
+reward queries and ZO updates are performed offline.
+Given a scene and a corridor request, DriveAnchor generates candidates by repeatedly correcting continuous
+trajectories. A fixed vocabulary provides reference trajectories for training and reward exploration; EF and
+FM share the trajectory representation passed between modules. At deployment, the scene is encoded once,
+EF adjusts the initialization, and FM refines it for downstream selection. Figure 1 shows the internal pipeline.
+All ZO reward queries and parameter updates occur offline. We use “FM decoder” for the learned module
+and “residual correction” for its inference operation.
+3.1
+STAGE 1: FM PRETRAINING
+A shared scene-conditioned FM decoder is trained on local anchor–GT pairs induced by a vocabulary of M=2,398
+anchors. The vocabulary is built by iterative farthest-point sampling (Qi et al., 2017) over a historical cor-
+pus H of 100M+ frames:
+A = FPS
+
+{a∗
+k}|H|
+k=1, M
+
+,
+a∗
+k ∈RT ×2
+(1)
+Trajectories are flattened to 2T-dimensional vectors for distances and inner products. The corpus is temporally
+disjoint from training and evaluation data. For each GT trajectory x1, we select its KGT nearest vocabulary
+anchors as pairing partners; the local GT pairing count KGT is the number of nearest anchors paired with each
+GT trajectory, fixed to KGT = 50 throughout. Stage 1 constructs training pairs only from these anchors. We
+first perturb the selected anchor, ˜x0 = a + εin, and then sample the linear path:
+xt = (1 −t) ˜x0 + t x1,
+t ∼Uniform(0, 1)
+(2)
+The perturbed anchor defines the path’s starting state; scene features s provide conditioning.
+The noise εin used in FM training is sampled as follows. In Stages 1 and 2, noise is drawn uniformly from a ball,
+and a perturbed trajectory is accepted only if its nearest vocabulary anchor remains unchanged, so the perturbed
+start still belongs to the same anchor. Appendix J.2 discusses the sampling procedure further.
+Let Fθ denote the FM decoder: it takes the current trajectory xt ∈RT ×2, the time t ∈[0, 1], and the scene
+features s, and outputs a predicted remaining displacement Fθ(xt, t, s) ∈RT ×2 toward the target trajectory x1.
+The time-conditioned decoder learns this displacement using the regression term retained in all stages:
+Lres(θ) = E
+
+ℓSL1(Fθ(xt, t, s), x1 −xt)
+
+.
+(3)
+3
+
+[[PAGE 4]]
+Here ℓSL1 denotes the coordinate-mean SmoothL1 loss. For the linear-path velocity target v⋆= x1 −˜x0,
+the residual satisfies
+x1 −xt = (1 −t)v⋆.
+(4)
+At inference, each FM call updates the trajectory:
+Tθ(x, s) ≜x + Fθ(x, 0, s).
+(5)
+Starting from a raw anchor or an EF output, we repeatedly apply Tθ, using the previous output as input and resetting
+t = 0 at each call. This performs iterative residual correction. Section 4.5 evaluates the effect of repeated calls.
+3.2
+STAGE 2: EF POST-TRAINING
+EF predicts an initialization correction ∆aEF ∈RT ×2 from the current trajectory, corridor request, and static-
+geometry features of the shared scene encoder. The corridor polygon and designated exit specify the maneuver.
+EF outputs a correction vector rather than a scalar energy.
+Control-request construction.
+The corridor polygon and designated exit are constructed from the naviga-
+tion route, map geometry, and current ego state, independently of the recorded ground-truth trajectory; the
+ground truth need not satisfy the corridor request. The six corridor presets and their geometric construction
+are detailed in Appendix J.1 (Figure 4).
+One EF call followed by one FM call gives:
+˜aEF = aanchor + ∆aEF,
+afinal = Tθ(˜aEF, s).
+(6)
+EF passes its continuous output directly to FM, without vocabulary rematching. Further FM calls follow Eq. (5).
+Training and composition.
+Stage 2 first buckets the training data by dedicated scenario type, then continues
+training FM on the bucketed data and trains EF specifically for each scenario. The two are trained jointly with
+separate targets: corridor corrections for EF and anchor–demonstration residuals for FM. Both use a frozen
+scene encoder and a shared trainable trajectory projector. FM training does not use EF predictions as inputs.
+At inference, EF can refine its output repeatedly before passing it to FM.
+Stage 3 decodes raw anchors during training. Composing EF with the trained FM decoder therefore requires
+generalization to EF-adjusted inputs. We test whether the EF+FM composition is effective through candidate
+quality after EF initialization and final-output guidance satisfaction.
+Training objective.
+Let touchP(a) indicate that the trajectory enters the polygon or starts inside it, with an ad-
+ditional permitted-entry-side check for lane changes. Let insidereq(a) indicate occupancy at a specified time when
+that optional check is enabled, nexit(a) count exits, and eexit(a) identify the edge used for a single exit. The time
+check is part of label construction, not an extra EF input, and is always true when disabled. The geometric label is
+good(a) = touchP(a) ∧insidereq(a)
+∧
+
+nexit(a) = 0 ∨(nexit(a) = 1 ∧eexit(a) = Ek)
+
+.
+(7)
+A trajectory can satisfy the request by remaining inside the polygon after entry; if it leaves, it must use the
+designated exit. We evaluate the geometric criterion separately for unperturbed vocabulary entries and noisy
+inputs. The former define the reference pool Agood = {b ∈A : good(b)}, while the latter determine which
+supervision branch to use. For a nonempty reference pool,
+δ∗(anoisy) =
+0,
+good(anoisy),
+b∗(anoisy) −anoisy,
+otherwise,
+b∗(anoisy) ∈arg
+min
+b∈Agood
+1
+T
+T
+X
+t=1
+∥bt −anoisy,t∥2.
+(8)
+EF uses mean pointwise Euclidean distance to retrieve references and SmoothL1 with kinematic losses to
+learn their displacements.
+3.3
+STAGE 3: RL FINE-TUNING
+Stage 3 samples starting anchors uniformly from the full vocabulary and adapts the decoder’s outputs using
+black-box static-collision feedback. We use “RL fine-tuning” as shorthand for RL-inspired zeroth-order reward fine-
+tuning; the update does not use policy likelihoods or policy gradients. We seek to maximize expected output reward:
+J(θ) = Es∼ρ, x0∼A[R(s, Tθ(x0, s))]
+(9)
+4
+
+[[PAGE 5]]
+where ρ is the scene distribution and R is a black-box reward. Reward differences under anchor-guided output
+perturbations provide the learning signal. Its expectation is the gradient of a query-local smoothed surrogate
+(Eq. (16)), providing a surrogate update direction for optimizing J.
+Sampling from the full vocabulary extends reward feedback beyond Stage 1’s GT-neighbor pairs, and neighboring
+vocabulary trajectories provide multiple exploration directions even when the decoder generates only one tra-
+jectory. The resulting signal is backpropagated through the trajectory output to model parameters, without
+differentiating the reward function.
+Stage 3 neighbor retrieval.
+For the current model output ai, compute Euclidean distances to the full vocabulary.
+Excluding zero-distance entries gives A+
+i = {b ∈A : ∥b −ai∥2 > 0}. Retrieve its nearest N anchors:
+N(ai) = TopNearestN(A+
+i ; ai),
+N = min(NZO, |A+
+i |).
+(10)
+Step 1: Direction Retrieval and Sampling.
+For a sampled starting anchor x0,i, generate ai = Tθ(x0,i, s)
+and retrieve N nearest anchors bij ̸= ai using Eq. (10). Construct
+σi = 1
+N
+N
+X
+j=1
+∥bij −ai∥2,
+uij =
+bij −ai
+∥bij −ai∥2
+,
+zij
+i.i.d.
+∼N(0, 1),
+eaij = ai + σizijuij.
+(11)
+The mean neighbor distance σi sets the perturbation scale, while the Gaussian scalar zij samples both signs of
+each neighbor direction. Neighbors, directions, and scale remain fixed within each estimate.
+Step 2: Reward Querying.
+Evaluate ri = R(s, ai) and erij = R(s, eaij). Higher reward is better:
+R(s, a) =
+min{j ∈{0, . . . , T −1} : collision at waypoint j},
+if a collision occurs,
+T + 1,
+otherwise,
+(12)
+Collision checks cover static obstacles and road boundaries.
+Step 3: Directional Signal Estimation.
+ˆgi =
+1
+Nσi
+N
+X
+j=1
+[R(s, eaij) −R(s, ai)]zijuij.
+(13)
+Step 4: Policy Update.
+Treating ˆgi as a stop-gradient constant, the RL loss and combined training objective are:
+LRL(θ) = −1
+|B|
+X
+i∈B
+sg(ˆgi)⊤ai,
+L(θ) = LFM(θ) + β LRL(θ)
+(14)
+where LFM combines the residual regression term Lres with the kinematic penalties (Appendix B). The update
+uses a finite-difference learning signal, as in zeroth-order methods such as SPSA (Spall, 1992) and ES (Salimans
+et al., 2017). Here, perturbations are constructed in trajectory space using vocabulary directions. The weight
+β balances reward learning with the FM training objective.
+Local interpretation of the update.
+For a fixed query, scene, and set of directions, let α shift the mean of the
+one-dimensional radial smoothing distribution. The smoothed reward and the expected estimator satisfy
+Qij,σi(α) = EzR(s, ai + (α + σiz)uij),
+E[ˆgi | s, ai, {uij}, σi] = 1
+N
+N
+X
+j=1
+Q′
+ij,σi(0)uij.
+(15)
+The prime denotes differentiation with respect to α, evaluated at α = 0, so the perturbation distribution re-
+mains centered at the current trajectory ai. This identity holds for bounded measurable rewards, including the
+piecewise-constant collision reward. It relates the expected signal to derivatives of directionally smoothed rewards.
+Appendix K gives the proof, variance bound, and connection to parameter updates.
+Local reward objective.
+Fixing the current output and its neighbor directions, define the locally smoothed
+reward:
+Hi(∆) = 1
+N
+N
+X
+j=1
+EzR
+ s, ai + (u⊤
+ij∆+ σiz)uij
+
+,
+∇∆Hi(0) = E[ˆgi | s, ai, {uij}, σi].
+(16)
+Hi averages rewards under directional exploration with shifted radial means, rather than evaluating the full
+trajectory ai + ∆. When ∇∆Hi(0) ̸= 0, a sufficiently small step along this exact gradient increases the fixed
+5
+
+[[PAGE 6]]
+local surrogate. This differs from ZPG (Zhang & Ying, 2025), which targets the policy gradient of the global
+objective: our estimator is unbiased for the gradient of the query-dependent surrogate Hi, and its expected signal
+lies in the span of the N retrieved directions. For sufficiently smooth rewards and small perturbations, this signal
+approximates a directionally weighted reward gradient; its connection to ∇J requires the conditions in Appendix K.
+3.4
+TRAINING PIPELINE AND INFERENCE
+For EF-initialized configurations, the decoding start x(0)
+k
+denotes the EF-refined trajectory; for the original-prior
+configuration, it is the raw vocabulary anchor. The FM call count is an inference-time budget: every call reuses
+the same decoder at t = 0, so latency can be traded for correction quality without retraining (Section 4.5).
+All stages retain FM regression. Stage 2 jointly trains EF and FM; Stage 3 freezes EF-specific weights ϕ
+and adds reward learning to FM. The encoder and vocabulary remain fixed. The FM parameters θ include
+the shared trajectory projector, so Stage 3 can still change EF’s input–output mapping through this projec-
+tor. Algorithm 1 summarizes training.
+Internal inference and candidate selection.
+We decode all M = 2,398 anchors in parallel. For initial trajectory
+x(0)
+k , let x(1)
+k
+= Tθ(x(0)
+k , s) and ∆(2)
+k
+= Fθ(x(1)
+k , 0, s). We retain the Ksel = 50 candidates with the smallest
+∥∆(2)
+k ∥2. This residual measures how much the decoder would change its first-call output, indicating proximity
+to a fixed point rather than collision safety; screening therefore costs at most one extra FM forward pass and
+no reward queries. The downstream selector rejects candidates that fail kinematic, static-collision, or dynamic
+time-to-collision (TTC) checks, then ranks survivors by safety, efficiency, and comfort. In the production-release
+configuration, a rule-based planner takes over if none pass. The real-vehicle demonstration configuration reported
+in Section 4.3 instead decodes six sampled anchors without residual screening and does not include this rule-based
+fallback planner. All internal metrics in Sections 4.4–4.6 are computed on candidates before this selector, over
+either the full pool or the residual-screened Top-Ksel subset, and they involve static geometry only; the public
+nuPlan score in Section 4.2 instead evaluates the single executed plan in closed loop.
+4
+EXPERIMENTS
+We first evaluate the complete planner on nuPlan and demonstrate real-vehicle deployment, then use controlled
+internal studies to examine Stage 3, EF initialization, decoding calls, and candidate screening; further abla-
+tions are in the appendix.
+4.1
+EXPERIMENTAL SETUP
+Public evaluation and deployment.
+We evaluate nuPlan (Caesar et al., 2021) Val14 and Test14-hard using
+a sampled subset of scenarios per benchmark and simulation mode. Methods within each paired comparison
+share scenario lists, and all use official closed-loop scoring. Non-reactive (NR) simulation replays logged traffic;
+reactive (R) simulation uses IDM-driven vehicles. The nuPlan model is trained with a vocabulary of 3,000
+anchor trajectories, each represented by 40 waypoints at 10 Hz including the current state. It generates 3,000
+candidates with two EF calls and two FM calls (EF×2, FM×2), then selects one execution trajectory using
+the score head. We also test the generator on urban roads and measure its runtime on NVIDIA Drive Orin.
+Appendix A details the public evaluation protocol and scenario sampling.
+Internal data and training.
+The main internal Stage 1, Stage 2, and Stage 3 experiments use 120M, 7.5M, and
+2.5M samples, respectively, with disjoint training and evaluation cases. The main candidate evaluation uses 10,000
+test scenes, with 2,398 trajectories decoded per scene. The ZO sampling and vocabulary ablations (Tables 11
+and 12) use a separate intersection dataset. Of its approximately 100,000 scenes, 1,000 are reserved for testing.
+Metrics and comparisons.
+The nuPlan closed-loop score evaluates the executed plan on a 0–100 scale (higher
+is better), combining collision safety, drivable-area and driving-direction compliance, route progress, TTC, speed-
+limit compliance, and comfort (Appendix A). Internal candidate analyses evaluate trajectories before downstream
+selection. For trajectory accuracy in meters, we use
+ADE = 1
+H
+H
+X
+t=1
+∥ˆat −a∗
+t ∥2,
+FDE = ∥ˆaH −a∗
+H∥2
+(17)
+minADE/FDE is the minimum over the candidate set, evaluated at 3 s and 8 s. Static collision rates cover
+obstacles and road boundaries over the first 40 or all 80 waypoints (R < 40 or R < 80); mean reward
+6
+
+[[PAGE 7]]
+averages Eq. (12). EF satisfaction measures the fraction meeting Eq. (7). FM×n denotes n residual-correction
+calls; FMRL uses the reward-fine-tuned decoder. We fix the FM call count when comparing training stages
+and report EF initialization separately.
+RL/ZO comparison setup.
+We compare the deterministic FM update with trajectory-space GRPO/DPO-inspired
+surrogates and standard ZO under matched query budgets; implementation details are given in Appendices D
+and C, and results in Appendix I.
+4.2
+CLOSED-LOOP EVALUATION
+EF and Stage 3 in closed loop.
+With the score head and downstream processing fixed, enabling EF (DriveAnchor
+BASE) raises the mean closed-loop score of the executed plans from 72.46 to 74.27 (Table 1). Fine-tuning only the
+decoder in Stage 3 (+RL) raises the mean to 74.74. For context, the paired-subset scores of DriveAnchor BASE
+exceed those of the reference planners in three of the four settings and overall, while PlanTF scores higher on
+non-reactive Test14-hard (69.70 vs. 64.01); the reference planners are evaluated on the original 100-scenario lists.
+In a separate evaluation of 21,082 internal closed-loop cases, reward fine-tuning yields 215 net additional passes.
+Nudging and lane changing show the largest pass-rate gains among the reported categories (Appendix A.2).
+Lane changing.
+Across the 25 lane-changing cases in Table 2, EF raises the mean score by 4.89 points, with
+the largest gain on reactive Test14-hard (+15.52). Stage 3 adds another 1.42 points on average, with its largest
+gain on non-reactive Test14-hard. When road tests reveal a rare lane-change failure, collecting enough corrective
+demonstrations takes time. DriveAnchor gives developers two ways to address such a failure. They can adjust
+the corridor request supplied to EF without retraining the model, or use reward feedback on a small set of
+existing logs to fine-tune the decoder in Stage 3.
+Table 1: nuPlan closed-loop scores. DP: Diffusion Planner; BASE: DriveAnchor with EF; DP: public is the
+official pretrained checkpoint, DP: limited-data is trained on the same frames as our initial FM decoder, and SFT
+is supervised fine-tuning; +RL: our Stage 3 anchor-guided ZO update. Shading marks our method in the top block
+and our Stage 3 update in the lower blocks. Top block: reference planners on the original 100-scenario lists per
+setting, with Overall as the mean of the four settings; the DriveAnchor BASE row repeats its paired result and
+pair-weighted Overall from the bottom block for reference, so it is evaluated on different scenario lists. Lower
+blocks: 393 paired scenario–mode pairs (Appendix A.1), with Overall as the pair-weighted mean; differences in
+the text use unrounded values. Bold: best within each block. ∗: input includes a pre-searched reference line or
+additional proposals. –: not reported, not evaluated, or a setting is missing.
+Val14
+Test14-hard
+Method
+NR ↑
+R ↑
+NR ↑
+R ↑
+Overall
+PlanTF (Cheng et al., 2024)
+84.72
+76.95
+69.70
+61.61
+73.25
+UrbanDriver (Scheel et al., 2022)
+68.57
+64.11
+50.40
+49.95
+58.26
+STR2-CPKS-800M w/o refine.∗
+65.16
+–
+52.57
+–
+–
+PDM-Open∗(Dauner et al., 2023)
+53.53
+54.24
+33.51
+35.83
+44.28
+Diffusion-ES w/o LLM (Yang et al., 2024)
+50.00
+–
+–
+–
+–
+GameFormer w/o refine. (Huang et al., 2023)
+13.32
+8.69
+7.08
+6.69
+8.95
+DriveAnchor BASE (ours)
+84.89
+82.14
+64.01
+65.95
+74.27
+DP: limited-data
+80.07
+78.77
+58.50
+61.05
+69.62
+DP: public
+92.23
+79.44
+73.54
+68.75
+78.53
+DP + SFT
+89.51
+79.52
+73.63
+70.10
+78.23
+DP + RL (ours)
+92.23
+79.44
+74.36
+68.93
+78.79
+DriveAnchor w/o EF
+81.34
+79.94
+64.13
+64.35
+72.46
+DriveAnchor BASE
+84.89
+82.14
+64.01
+65.95
+74.27
+DriveAnchor + RL (ours)
+83.11
+81.98
+66.90
+66.89
+74.74
+Limited-data Diffusion Planner.
+We train the base DriveAnchor FM decoder for two epochs and Diffusion
+Planner (DP) (Zheng et al., 2025) for three epochs on the same initial frames. With its EF and score head trained,
+DriveAnchor BASE scores higher in all four settings, with an overall lead of 4.65 points (Table 1).
+Adapting pretrained Diffusion Planner.
+The official DP checkpoint achieves a higher overall score than
+DriveAnchor BASE. Starting from that checkpoint, we compare supervised fine-tuning (SFT) with our anchor-
+guided Stage 3 update. Both fine-tune the decoder for two epochs on the same logs and retain DP’s native inference
+pipeline (Appendix A.1). Stage 3 scores 0.25 points above the original checkpoint and 0.56 above SFT overall.
+7
+
+[[PAGE 8]]
+Table 2: Lane-changing closed-loop scores for the paired subset of Table 1. Differences quoted in the text use
+unrounded values. Bold marks the best result within each group; shaded rows apply our Stage 3 reward update.
+Val14
+Test14-hard
+Method
+NR
+R
+NR
+R
+Overall
+DP: limited-data
+61.82
+94.70
+54.04
+67.29
+68.97
+DP: public
+59.62
+79.78
+77.44
+81.49
+77.16
+DP + SFT
+31.11
+81.87
+76.99
+81.12
+73.98
+DP + RL (ours)
+59.62
+79.79
+77.45
+81.52
+77.17
+DriveAnchor w/o EF
+96.47
+90.30
+76.55
+60.92
+77.24
+DriveAnchor BASE
+96.42
+92.33
+74.81
+76.44
+82.13
+DriveAnchor + RL (ours)
+95.86
+93.25
+78.64
+76.55
+83.54
+The largest gain over the checkpoint is on non-reactive Test14-hard (+0.83 points). On lane-changing cases, the
+mean scores are 77.16 for the original checkpoint, 73.98 for SFT, and 77.17 for Stage 3.
+4.3
+REAL-VEHICLE DEPLOYMENT
+DriveAnchor is integrated into a real vehicle’s planning and execution pipeline and tested on urban roads. The
+system is deployed on thousands of autonomous vehicles operating in urban areas across dozens of cities, with
+millions of kilometers accumulated and 99% of the mileage driven autonomously. To balance trajectory diversity
+and the real-time compute budget, the on-vehicle configuration randomly samples six anchors from the vocabulary,
+applies EF-guided initialization and FM refinement to each, and passes the six candidates to a rule-based
+downstream selector, which chooses the trajectory to execute. The reported road tests and accompanying videos
+use a demonstration configuration without a rule-based fallback planner, distinct from the production-release
+configuration described in Section 3.4. Figure 2 shows test environments with intersections, pedestrians, two-
+wheelers, and surrounding vehicles. Deployment configurations, full videos of each scenario, and the complete
+on-road recording are available on the project page (https://driveanchor-meituan.github.io/).
+On-vehicle runtime.
+In a separate timing measurement on NVIDIA Drive Orin using float16, two EF calls
+and two FM calls take 2.06 ms/scene on average. This measures the trajectory-generation module, excluding
+the encoder and downstream selector.
+Figure 2: Four anonymized real-vehicle deployment scenarios: (a) short-window lane change, (b) pedestrian
+crossing, (c) parallel left turn, and (d) construction zone. Top: forward-camera frame. Bottom: the planner’s
+bird’s-eye view at the same moment, with the selected trajectory in blue.
+4.4
+CONTROLLED INTERNAL CANDIDATE ANALYSIS
+Table 3 reports full-candidate results on the 10,000-scenario internal evaluation set. We compare checkpoints at
+fixed FM call counts to assess Stage 3, then vary EF initialization to examine its effect on candidate quality.
+At a fixed two-call FM budget, Stage 3 reduces short-/long-horizon candidate collision from 27.22%/56.54%
+to 2.94%/7.15% and improves minADE@80 from 2.27 to 1.34 m. Adding one EF call to the reward-fine-tuned
+decoder (FMRL×2 →EF×1+FMRL×2) improves short-horizon collision (2.94% →1.88%) and minADE@80
+(1.34 →0.95 m) but increases long-horizon collision (7.15% →8.73%), and, on a separate junction set, raises
+corridor-guidance satisfaction; Section 4.5 gives the experimental details. This reveals a horizon-dependent
+accuracy–collision trade-off. Replacing FM with FMRL under EF initialization again reduces both collision
+rates and minADE.
+8
+
+[[PAGE 9]]
+Table 3: Main internal results on 10,000 randomly selected scenarios. Stage 3 comparisons fix the prior type and
+FM call count. EF (†) changes the initialization, and additional calls increase inference computation. Collision
+rates are fractions; bold marks the best result within each prior group.
+Original prior
+EF-modified prior (†)
+Metric
+FM×2
+FMRL×2
+EF×1
++ FM×1
+EF×1
++ FMRL×1
+EF×1
++ FMRL×2
+Trajectory Accuracy (m)
+minADE@30 ↓
+0.35
+0.25
+0.56
+0.28
+0.22
+minFDE@30 ↓
+0.80
+0.54
+1.27
+0.55
+0.44
+minADE@80 ↓
+2.27
+1.34
+2.35
+1.25
+0.95
+minFDE@80 ↓
+4.42
+2.82
+4.44
+2.65
+1.87
+Candidate static collision
+Short-horizon collision ↓
+0.2722
+0.0294
+0.1313
+0.0423
+0.0188
+Long-horizon collision ↓
+0.5654
+0.0715
+0.2627
+0.1178
+0.0873
+Reward
+Mean reward ↑
+59.22
+78.46
+70.13
+77.14
+78.87
+4.5
+EF GUIDANCE AND DECODING-CALL ANALYSIS
+EF calls and guidance satisfaction.
+On a separate 10,000-scene junction set, each configuration evaluates
+2,398 candidates per scene, corresponding to 23,980,000 candidate evaluations. Before Stage 3, one and two
+EF calls raise guidance satisfaction from 22.10% to 74.13% and 87.92%; with the final checkpoint and two
+FMRL calls fixed, they raise final-output satisfaction from 62.02% to 70.31% and 73.42%. Thus, repeated
+EF corrections improve request satisfaction.
+FM calls after EF initialization.
+On a separate diagnostic list, each additional FM call after EF initialization
+further lowers long-horizon static collision at the final Stage 3 checkpoint, with diminishing returns and saturation
+after three calls (Table 15). The full checkpoint-by-call analysis is in Appendix I.
+4.6
+CANDIDATE SCREENING
+Residual screening and candidate quality.
+Among the 50 candidates with the smallest residuals, Stage 3 with
+two FM calls lowers long-horizon collision from 27.80% to 2.24% and raises mean reward from 71.05 to
+80.48 (Appendix I.1, Table 9).
+5
+CONCLUSION AND LIMITATIONS
+DriveAnchor connects FM generation, EF control, and zeroth-order reward adaptation through a shared trajectory
+vocabulary. The same anchors serve as FM priors, EF references, and ZO exploration directions. EF initialization
+with reward fine-tuning yields the lowest trajectory errors and short-horizon static collision rate (Table 3). On
+matched nuPlan scenarios with the score head fixed, EF raises the mean closed-loop score and Stage 3 raises
+it further. On the official pretrained Diffusion Planner, Stage 3 also scores higher than supervised fine-tuning
+under the same adaptation budget. We demonstrated a DriveAnchor generator on urban roads in a six-candidate
+configuration with rule-based trajectory selection. As road tests reveal new long-tail cases, we can continue
+to adapt the existing planner by adjusting the corridor constraints supplied to EF or by fine-tuning its decoder
+offline in Stage 3 using a small set of existing logs.
+Limitations and future work.
+DriveAnchor relies on a fixed trajectory vocabulary to structure generation and
+exploration. Its coverage depends on the source data and may be limited for rare maneuvers or unfamiliar road
+layouts; expanding the vocabulary to cover such cases is a natural extension. The current Stage 3 reward focuses
+on static obstacles and road boundaries; incorporating dynamic interactions, for example through uncertainty-
+aware handling of challenging agents (Chen et al., 2025b), would better align reward adaptation with interactive
+driving. The ZO analysis characterizes only local optimization behavior under its stated assumptions and does
+not guarantee global convergence; the global structure of the reward landscape remains to be studied. Our public
+evaluation uses one sampled scenario subset per benchmark and simulation mode; larger evaluation sets and
+repeated sampling would better test stability and representativeness, and targeted component adaptation warrants
+a study of case-repair efficiency. Our Diffusion Planner comparisons cover a same-frame limited-data setting and
+the adaptation of a public checkpoint; training DriveAnchor at the data scale of public pretrained planners remains
+to be evaluated. Interaction-rich closed-loop benchmarks such as Bench2Drive (Jia et al., 2024) would further
+test whether the gains transfer to interactive decision-making. A matched reward-weighted regression control
+9
+
+[[PAGE 10]]
+would further isolate the value of anchor-guided directions, and conditioning neighbor selection and perturbation
+ranges on ego speed and interaction cues is a natural extension of the exploration design.
+ACKNOWLEDGMENTS
+This work was conducted at Meituan Autonomous Driving. We thank the Meituan Autonomous Driving team
+for their support and helpful discussions.
+REFERENCES
+Michael Samuel Albergo and Eric Vanden-Eijnden. Building normalizing flows with stochastic interpolants. In
+International Conference on Learning Representations (ICLR), 2023. URL https://openreview.net/
+forum?id=li7qeBbCR1t.
+Kevin Black, Michael Janner, Yilun Du, Ilya Kostrikov, and Sergey Levine. Training diffusion models with
+reinforcement learning.
+In International Conference on Learning Representations (ICLR), 2024.
+URL
+https://openreview.net/forum?id=YCWjhGrJFD.
+Holger Caesar, Juraj Kabzan, Kok Seang Tan, Whye Kit Fong, Eric Wolff, Alex Lang, Luke Fletcher, Oscar
+Beijbom, and Sammy Omari. nuPlan: A closed-loop ML-based planning benchmark for autonomous vehicles.
+In CVPR 2021 Workshop on Autonomous Driving: Perception, Prediction and Planning (ADP3), 2021. URL
+https://arxiv.org/abs/2106.11810.
+Yuning Chai, Benjamin Sapp, Mayank Bansal, and Dragomir Anguelov. MultiPath: Multiple probabilistic anchor
+trajectory hypotheses for behavior prediction. In Proceedings of the Conference on Robot Learning (CoRL),
+volume 100, pp. 86–99. PMLR, 2020. URL https://proceedings.mlr.press/v100/chai20a.
+html.
+Ricky T. Q. Chen and Yaron Lipman. Flow matching on general geometries. In International Conference on
+Learning Representations (ICLR), 2024. URL https://openreview.net/forum?id=g7ohDlTITL.
+Xiaolei Chen, Junchi Yan, Wenlong Liao, Tao He, and Pai Peng. Int2Planner: An intention-based multi-
+modal motion planner for integrated prediction and planning. In Proceedings of the AAAI Conference on
+Artificial Intelligence, volume 39, pp. 14558–14566, 2025a. doi: 10.1609/aaai.v39i14.33595. URL https:
+//arxiv.org/abs/2501.12799.
+Yuheng Chen, Yesheng Zhang, and Xu Zhao. Uncertainty-aware module for trajectory prediction and ego-
+planning of challenging agents in autonomous driving. In IEEE International Conference on Real-time
+Computing and Robotics (RCAR), pp. 1167–1172, 2025b. doi: 10.1109/RCAR65431.2025.11139566. URL
+https://ieeexplore.ieee.org/document/11139566.
+Jie Cheng, Yingbing Chen, Xiaodong Mei, Bowen Yang, Bo Li, and Ming Liu. Rethinking imitation-based
+planners for autonomous driving. In Proceedings of the IEEE International Conference on Robotics and
+Automation (ICRA), pp. 14123–14130, 2024. doi: 10.1109/ICRA57147.2024.10611364. URL https:
+//ieeexplore.ieee.org/document/10611364.
+Daniel Dauner, Marcel Hallgarten, Andreas Geiger, and Kashyap Chitta.
+Parting with misconceptions
+about learning-based vehicle motion planning. In Proceedings of The 7th Conference on Robot Learning
+(CoRL), volume 229, pp. 1268–1281. PMLR, 2023. URL https://proceedings.mlr.press/v229/
+dauner23a.html.
+Jonathan Ho and Tim Salimans. Classifier-free diffusion guidance. In NeurIPS 2021 Workshop on Deep
+Generative Models and Downstream Applications, 2021. URL https://openreview.net/forum?
+id=qw8AKxfYbI.
+Yihan Hu, Jiazhi Yang, Li Chen, Keyu Li, Chonghao Sima, Xizhou Zhu, Siqi Chai, Senyao Du, Tianwei Lin,
+Wenhai Wang, Lewei Lu, Xiaosong Jia, Qiang Liu, Jifeng Dai, Yu Qiao, and Hongyang Li. Planning-oriented
+autonomous driving. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR), pp. 17853–17862, 2023. URL https://openaccess.thecvf.com/content/CVPR2023/
+html/Hu_Planning-Oriented_Autonomous_Driving_CVPR_2023_paper.html.
+Zhiyu Huang, Haochen Liu, and Chen Lv. GameFormer: Game-theoretic modeling and learning of transformer-
+based interactive prediction and planning for autonomous driving. In Proceedings of the IEEE/CVF International
+Conference on Computer Vision (ICCV), pp. 3880–3890, 2023. doi: 10.1109/ICCV51070.2023.00361. URL
+https://arxiv.org/abs/2303.05760.
+Michael Janner, Yilun Du, Joshua Tenenbaum, and Sergey Levine. Planning with diffusion for flexible behavior
+synthesis. In Proceedings of the 39th International Conference on Machine Learning (ICML), volume 162, pp.
+9902–9915. PMLR, 2022. URL https://proceedings.mlr.press/v162/janner22a.html.
+Xiaosong Jia, Zhenjie Yang, Qifeng Li, Zhiyuan Zhang, and Junchi Yan. Bench2Drive: Towards multi-ability
+benchmarking of closed-loop end-to-end autonomous driving. In Advances in Neural Information Processing
+10
+
+[[PAGE 11]]
+Systems (NeurIPS) Datasets and Benchmarks Track, 2024.
+URL https://arxiv.org/abs/2406.
+03877.
+Bo Jiang, Shaoyu Chen, Qing Xu, Bencheng Liao, Jiajie Chen, Helong Zhou, Qian Zhang, Wenyu Liu, Chang
+Huang, and Xinggang Wang.
+VAD: Vectorized scene representation for efficient autonomous driving.
+In Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV), pp. 8340–8350,
+2023.
+URL https://openaccess.thecvf.com/content/ICCV2023/html/Jiang_VAD_
+Vectorized_Scene_Representation_for_Efficient_Autonomous_Driving_ICCV_
+2023_paper.html.
+Yongkang Li, Kaixin Xiong, Xiangyu Guo, Fang Li, Sixu Yan, Gangwei Xu, Lijun Zhou, Long Chen, Haiyang
+Sun, Bing Wang, Kun Ma, Guang Chen, Hangjun Ye, Wenyu Liu, and Xinggang Wang. ReCogDrive: A
+reinforced cognitive framework for end-to-end autonomous driving. In International Conference on Learning
+Representations (ICLR), 2026. URL https://arxiv.org/abs/2506.08052.
+Bencheng Liao, Shaoyu Chen, Haoran Yin, Bo Jiang, Cheng Wang, Sixu Yan, Xinbang Zhang, Xiangyu
+Li, Ying Zhang, Qian Zhang, and Xinggang Wang.
+DiffusionDrive: Truncated diffusion model for
+end-to-end autonomous driving. In Proceedings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition (CVPR), pp. 12037–12047, 2025. URL https://openaccess.thecvf.com/
+content/CVPR2025/html/Liao_DiffusionDrive_Truncated_Diffusion_Model_for_
+End-to-End_Autonomous_Driving_CVPR_2025_paper.html.
+Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maximilian Nickel, and Matthew Le. Flow matching
+for generative modeling. In International Conference on Learning Representations (ICLR), 2023. URL
+https://openreview.net/forum?id=PqvMRDCJT9t.
+Jie Liu, Gongye Liu, Jiajun Liang, Yangguang Li, Jiaheng Liu, Xintao Wang, Pengfei Wan, Di Zhang,
+and Wanli Ouyang.
+Flow-GRPO: Training flow matching models via online RL.
+In Advances in
+Neural Information Processing Systems (NeurIPS), volume 38, pp. 40783–40818. Curran Associates,
+Inc., 2025a.
+URL https://proceedings.neurips.cc/paper_files/paper/2025/hash/
+3a10c46572628d58cb44fb705f25cbbf-Abstract-Conference.html.
+S. Liu, W. Chen, W. Li, Z. Wang, L. Yang, J. Huang, Y. Zhang, Z. Huang, Z. Cheng, and H. Yang.
+BridgeDrive: Diffusion bridge policy for closed-loop trajectory planning in autonomous driving. arXiv
+preprint arXiv:2509.23589, 2025b. URL https://arxiv.org/abs/2509.23589.
+Xingchao Liu, Chengyue Gong, and Qiang Liu. Flow straight and fast: Learning to generate and transfer
+data with rectified flow. In International Conference on Learning Representations (ICLR), 2023. URL
+https://openreview.net/forum?id=XVjTT1nw5z.
+Niru Maheswaranathan, Luke Metz, George Tucker, Dami Choi, and Jascha Sohl-Dickstein. Guided evolutionary
+strategies: Augmenting random search with surrogate gradients. In Proceedings of the 36th International
+Conference on Machine Learning (ICML), volume 97, pp. 4264–4273. PMLR, 2019. URL https://
+proceedings.mlr.press/v97/maheswaranathan19a.html.
+Sadhika Malladi, Tianyu Gao, Eshaan Nichani, Alex Damian, Jason Lee, Danqi Chen, and San-
+jeev Arora.
+Fine-tuning language models with just forward passes.
+In Advances in Neural In-
+formation Processing Systems (NeurIPS), volume 36, pp. 53038–53075, 2023.
+doi:
+10.52202/
+075280-2308. URL https://proceedings.neurips.cc/paper_files/paper/2023/hash/
+a627810151be4d13f907ac898ff7e948-Abstract-Conference.html.
+Long Ouyang, Jeffrey Wu, Xu Jiang, Diogo Almeida, Carroll Wainwright, Pamela Mishkin, Chong
+Zhang, Sandhini Agarwal, Katarina Slama, Alex Ray, John Schulman, Jacob Hilton, Fraser Kel-
+ton,
+Luke Miller,
+Maddie Simens,
+Amanda Askell,
+Peter Welinder,
+Paul F. Christiano,
+Jan
+Leike,
+and Ryan Lowe.
+Training language models to follow instructions with human feed-
+back.
+In Advances in Neural Information Processing Systems (NeurIPS), volume 35, pp. 27730–
+27744, 2022. URL https://proceedings.neurips.cc/paper_files/paper/2022/hash/
+b1efde53be364a73914f58805a001731-Abstract-Conference.html.
+Charles Ruizhongtai Qi, Li Yi, Hao Su, and Leonidas J. Guibas. PointNet++: Deep hierarchical feature learning
+on point sets in a metric space. In Advances in Neural Information Processing Systems (NeurIPS), vol-
+ume 30, pp. 5099–5108, 2017. URL https://proceedings.neurips.cc/paper/2017/hash/
+d8bf84be3800d12f74d8b05e9b89836f-Abstract.html.
+Rafael
+Rafailov,
+Archit
+Sharma,
+Eric
+Mitchell,
+Christopher
+D.
+Manning,
+Stefano
+Ermon,
+and
+Chelsea Finn.
+Direct preference optimization:
+Your language model is secretly a reward
+model.
+In Advances in Neural Information Processing Systems (NeurIPS), volume 36, pp. 53728–
+53741, 2023. URL https://proceedings.neurips.cc/paper_files/paper/2023/hash/
+a85b405ed65c6477a4fe8302b5e06ce7-Abstract-Conference.html.
+11
+
+[[PAGE 12]]
+Tim Salimans, Jonathan Ho, Xi Chen, Szymon Sidor, and Ilya Sutskever. Evolution strategies as a scalable
+alternative to reinforcement learning. arXiv preprint arXiv:1703.03864, 2017. URL https://arxiv.org/
+abs/1703.03864.
+Oliver Scheel, Luca Bergamini, Maciej Wołczyk, Bła˙zej Osi´nski, and Peter Ondrúška. Urban Driver: Learning to
+drive from real-world demonstrations using policy gradients. In Proceedings of the 5th Conference on Robot
+Learning (CoRL), volume 164, pp. 718–728. PMLR, 2022. URL https://proceedings.mlr.press/
+v164/scheel22a.html.
+Constantin Selzer and Fabian B. Flohr. PlanTRansformer: Unified prediction and planning with goal-conditioned
+transformer. In IEEE Intelligent Vehicles Symposium (IV), pp. 1340–1347. IEEE, 2026. doi: 10.1109/IV66570.
+2026.11624123. URL https://ieeexplore.ieee.org/document/11624123.
+Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao Song, Xiao Bi, Haowei Zhang, Mingchuan Zhang,
+Y. K. Li, Y. Wu, and Daya Guo. DeepSeekMath: Pushing the limits of mathematical reasoning in open language
+models. arXiv preprint arXiv:2402.03300, 2024. URL https://arxiv.org/abs/2402.03300.
+Shaoshuai Shi, Li Jiang, Dengxin Dai, and Bernt Schiele. Motion transformer with global intention localiza-
+tion and local movement refinement. In Advances in Neural Information Processing Systems (NeurIPS),
+volume 35, pp. 6531–6543, 2022. URL https://papers.nips.cc/paper_files/paper/2022/
+hash/2ab47c960bfee4f86dfc362f26ad066a-Abstract-Conference.html.
+James C. Spall. Multivariate stochastic approximation using a simultaneous perturbation gradient approximation.
+IEEE Transactions on Automatic Control, 37(3):332–341, 1992. doi: 10.1109/9.119632. URL https:
+//ieeexplore.ieee.org/document/119632.
+Wenchao Sun, Xuewu Lin, Yining Shi, Chuang Zhang, Haoran Wu, and Sifa Zheng. SparseDrive: End-to-end
+autonomous driving via sparse scene representation. In IEEE International Conference on Robotics and
+Automation (ICRA), pp. 8795–8801, 2025. doi: 10.1109/ICRA55743.2025.11128800.
+Tianyi Tan, Yinan Zheng, Ruiming Liang, Zexu Wang, Kexin Zheng, Jinliang Zheng, Jianxiong Li, Xianyuan
+Zhan, and Jingjing Liu. Flow matching-based autonomous driving planning with advanced interactive behavior
+modeling. In Advances in Neural Information Processing Systems (NeurIPS), volume 38, pp. 38310–38335.
+Curran Associates, Inc., 2025. URL https://proceedings.neurips.cc/paper_files/paper/
+2025/hash/36d1e8aa9ceec3b781682bf5e63c31bf-Abstract-Conference.html.
+Zihan Wang, Bai Huang, Yang Guan, Xiao Li, Haoyu Xu, Naizheng Wang, and Shengbo Eben Li. NeuralParker:
+A reinforcement learning planner for irregular parking environments. arXiv preprint arXiv:2608.24485, 2026.
+URL https://arxiv.org/abs/2608.24485.
+Zeyue Xue, Jie Wu, Yu Gao, Fangyuan Kong, Lingting Zhu, Mengzhao Chen, Zhiheng Liu, Wei Liu, Qiushan
+Guo, Weilin Huang, and Ping Luo. DanceGRPO: Unleashing GRPO on visual generation. arXiv preprint
+arXiv:2505.07818, 2025. URL https://arxiv.org/abs/2505.07818.
+Brian Yang, Huangyuan Su, Nikolaos Gkanatsios, Tsung-Wei Ke, Ayush Kumar Jain, Jeff Schneider, and Katerina
+Fragkiadaki. Diffusion-ES: Gradient-free planning with diffusion for autonomous and instruction-guided driving.
+In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), pp. 15342–
+15353, 2024. doi: 10.1109/CVPR52733.2024.01453. URL https://arxiv.org/abs/2402.06559.
+Zhenjie Yang, Xiaosong Jia, Qifeng Li, Xue Yang, Maoqing Yao, and Junchi Yan. Raw2Drive: Reinforcement
+learning with aligned world models for end-to-end autonomous driving (in CARLA v2). In Advances in Neural
+Information Processing Systems (NeurIPS), 2025. URL https://arxiv.org/abs/2505.16394.
+Dongkun Zhang, Jiaming Liang, Ke Guo, Sha Lu, Qi Wang, Rong Xiong, Zhenwei Miao, and Yue Wang.
+CarPlanner: Consistent auto-regressive trajectory planning for large-scale reinforcement learning in autonomous
+driving. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), pp.
+17239–17248, 2025a. URL https://arxiv.org/abs/2502.19908.
+Qining Zhang and Lei Ying. Zeroth-order policy gradient for reinforcement learning from human feedback
+without reward inference. In International Conference on Learning Representations (ICLR), 2025. URL
+https://openreview.net/forum?id=cmYScmfu4Q.
+Tonghe Zhang, Chao Yu, Sichang Su, and Yu Wang. ReinFlow: Fine-tuning flow matching policy with online rein-
+forcement learning. In Advances in Neural Information Processing Systems (NeurIPS), volume 38, pp. 106282–
+106319. Curran Associates, Inc., 2025b. URL https://proceedings.neurips.cc/paper_files/
+paper/2025/hash/98d6f928497d9eaad9f320fb2db3040d-Abstract-Conference.
+html.
+Hang Zhao, Jiyang Gao, Tian Lan, Chen Sun, Ben Sapp, Balakrishnan Varadarajan, Yue Shen, Yi Shen, Yuning
+Chai, Cordelia Schmid, Congcong Li, and Dragomir Anguelov. TNT: Target-driven trajectory prediction. In
+Proceedings of the 2020 Conference on Robot Learning (CoRL), volume 155, pp. 895–904. PMLR, 2021. URL
+https://proceedings.mlr.press/v155/zhao21b.html.
+12
+
+[[PAGE 13]]
+Yinan Zheng, Ruiming Liang, Kexin Zheng, Jinliang Zheng, Liyuan Mao, Jianxiong Li, Weihao Gu, Rui Ai,
+Shengbo Eben Li, Xianyuan Zhan, and Jingjing Liu. Diffusion-based planning for autonomous driving with
+flexible guidance. In International Conference on Learning Representations (ICLR), 2025. URL https:
+//openreview.net/forum?id=wM2sfVgMDH. Oral.
+Ziyuan Zhong, Davis Rempe, Yuxiao Chen, Boris Ivanovic, Yulong Cao, Danfei Xu, Marco Pavone, and Baishakhi
+Ray. Language-guided traffic simulation via scene-level diffusion. In Proceedings of The 7th Conference on
+Robot Learning (CoRL), volume 229, pp. 144–177. PMLR, 2023a. URL https://proceedings.mlr.
+press/v229/zhong23a.html.
+Ziyuan Zhong, Davis Rempe, Danfei Xu, Yuxiao Chen, Sushant Veer, Tong Che, Baishakhi Ray, and Marco Pavone.
+Guided conditional diffusion for controllable traffic simulation. In Proceedings of the IEEE International
+Conference on Robotics and Automation (ICRA), pp. 3560–3566, 2023b. doi: 10.1109/ICRA48891.2023.
+10161463. URL https://ieeexplore.ieee.org/document/10161463.
+Jialv Zou, Shaoyu Chen, Bencheng Liao, Zhiyu Zheng, Yuehao Song, Lefei Zhang, Qian Zhang, Wenyu Liu,
+and Xinggang Wang. DiffusionDriveV2: Reinforcement learning-constrained truncated diffusion modeling
+in end-to-end autonomous driving. arXiv preprint arXiv:2512.07745, 2025. URL https://arxiv.org/
+abs/2512.07745.
+A
+EVALUATION PROTOCOL AND INTERNAL EXPERIMENTAL SETUP
+nuPlan evaluation protocol.
+We evaluate Val14 and Test14-hard in non-reactive (NR) and reactive (R) closed-
+loop simulation: NR replays logged traffic, while R uses nuPlan’s official IDM configuration. The nuPlan
+score ranges from 0 to 100 (higher is better) and combines collision safety, drivable-area and driving-direction
+compliance, route progress, TTC, speed-limit compliance, and comfort. The adapter constructs EF requests only
+from the navigation route, map boundaries, and current ego state; logged future actors used for offline reward
+calculation are not inputs to the generator or deployed planner.1
+Public-model configuration.
+The public model uses 3,000 anchor trajectories, each with 40 two-dimensional
+waypoints, giving a vocabulary of shape 3,000 × 40 × 2. The nuPlan BASE configuration uses two EF calls
+followed by two FM calls. The score head uses anchor geometry, encoded scene context, and a 50-dimensional
+route-corridor representation to provide scores for selecting a single execution trajectory.
+A.1
+PUBLIC TRAINING AND ADAPTATION DETAILS
+Evaluation data.
+We sampled 100 distinct scenarios per setting with a fixed seed for the original baseline
+evaluation. The paired comparison of DP and DriveAnchor uses 393 scenario–mode pairs (99/98/99/97 for Val14
+NR/R and Test14-hard NR/R), and we average the scores over these pairs. The exclusions include one completed
+Val14 R episode omitted during analysis. The native changing_lane label identifies 3/6/8/8 cases across the
+four settings. An asterisk in the table denotes a pre-searched reference line or additional proposals.
+DriveAnchor training and deployment.
+We train the base FM decoder on 21,365 nuPlan frames for two
+epochs. We sample 4,608 of these frames (21.57%) and use them to train EF for seven epochs and the nuPlan
+score head for 12 epochs. The EF ablation keeps the FM call count, score head, and downstream processing fixed.
+DriveAnchor reward fine-tuning.
+Stage 3 starts from BASE and fine-tunes the FM decoder for two epochs
+on the same 4,608 frames (9,216 optimizer updates). The encoder, EF, and score head remain frozen. For each
+scene, four trajectories serve as query centers, each with 16 anchor-guided exploration directions. Evaluating
+the centers and their perturbations requires 68 reward queries per scene.
+The reward checks the 40 waypoints of each trajectory. Its safety term is the index of the first footprint collision
+or drivable-area violation, or 41 when the trajectory has no violation. A five-point bonus is added when its arc
+length exceeds 90% of the logged target’s arc length. The internal 8-s reward is defined in Eq. (12).
+An MSE penalty against the frozen BASE model limits changes to its predicted trajectories. The MSE and
+ZO weights are 1 and 0.01, respectively. We train with AdamW at learning rate 10−6, zero weight decay, and
+gradient clipping at 1. Relative parameter L2 change and maximum absolute change are bounded by 0.001. On
+fixed monitoring samples, waypoint displacement is limited to 0.1 m RMS and 0.5 m maximum. Evaluation
+uses the decoder checkpoint after the second epoch.
+1Official metric configuration and IDM configuration.
+13
+
+[[PAGE 14]]
+Diffusion Planner baselines.
+The limited-data baseline uses the official DP implementation and the same 21,365
+frames as initial FM training. It is trained for three epochs with batch size 16 (4,008 optimizer updates), using
+three layers of hidden dimension 192 and the joint ego/neighbor prediction objective. Its 39 future waypoints at
+10 Hz correspond to DriveAnchor’s 40-point representation including the current state. We evaluate the final-epoch
+EMA checkpoint with the same downstream geometry, speed, risk, and IDM safety rules as DriveAnchor.
+The official pretrained DP retains its native 8-s prediction, 80 future waypoints, ten DPM sampling steps,
+and single ego proposal.
+Adapting pretrained DP.
+DP+SFT and DP+RL start from the official checkpoint. Both freeze the encoder
+and train the decoder on 4,096 frames for two epochs, with effective batch size 16 and 512 optimizer updates.
+The frames are sampled with fixed seeds from reserved nuPlan logs with complete temporal coverage. Su-
+pervision targets and map/agent features are extracted from these logs. Adaptation training, validation, and
+public evaluation use disjoint recording groups.
+DP+RL applies the Stage 3 anchor-guided ZO update using the reward, optimizer, and update bounds described
+above. Its MSE target is the original model’s joint prediction under the same sampling seed; trajectory changes
+are checked over DP’s full prediction horizon. We evaluate the second-epoch checkpoint with native DP inference
+in FP32, with TF32 disabled. On all 400 episodes, before restricting to the paired subset, the overall scores of
+the official, SFT, and Stage 3 checkpoints are 78.74, 78.28, and 78.75, respectively.
+A.2
+INTERNAL EXECUTED-PLAN REGRESSION EVALUATION
+Table 4 reports the overall change in the number of passing cases and the breakdown for selected scenario
+categories. Passing cases rise from 9,441 to 9,656: 969 cases change from failure to success and 754 from success
+to failure, a net gain of 215. The evaluation covers nudging, lane changing, merging, intersection turns, overtaking,
+yielding, and emergency braking, and measures the plan executed after downstream selection.
+Table 4: Internal closed-loop pass rates before and after reward adaptation (%); changes are in percentage points
+(pp). Category rows show selected categories and do not sum to the overall row.
+Category
+Cases
+Before
+After
+∆pp
+Additional passes
+Overall
+21,082
+44.78
+45.80
++1.02
++215
+Nudge
+5,373
+41.43
+44.43
++3.00
++161
+Lane change
+3,047
+40.11
+42.14
++2.03
++62
+Exchange-area merge
+750
+46.67
+47.87
++1.20
++9
+Intersection turn
+3,084
+68.81
+69.07
++0.26
++8
+Other
+3,290
+40.33
+39.42
+−0.91
+−30
+A.3
+INTERNAL CANDIDATE EVALUATION PROTOCOL
+Data provenance.
+Stage 1 covers intersections, roundabouts, lane changes, and ramp merges; Stage 2 data are
+bucketed by dedicated scenario type and cover all EF polygon presets. We construct A by FPS on a separate
+corpus of 100M+ frames collected outside the training and evaluation periods. The stage-wise data counts in
+Section 4.1 exclude pretraining of the inherited frozen encoder, whose full data volume is unavailable.
+Evaluation and initialization.
+The case-disjoint splits and dataset sizes are specified in Section 4.1. Table 3
+and the cross-maneuver RL comparisons use the main 10,000-scene list; junction-guidance and training-curve
+diagnostics use separate lists. Tables 11 and 12 use the smaller intersection-specific dataset and its 1,000
+held-out evaluation scenarios, rather than the main evaluation list. ZO statistics aggregate across ranks. The
+shared initialization is the main Stage 2 EF/FM checkpoint; the N = 16 reference in Table 13 retains the
+main training and evaluation settings.
+Comparison protocol.
+Stage 3 comparisons hold the prior and FM call count fixed and optimize the combined
+FM, kinematic, and reward objective in Eq. (14). Shared upstream projections remain trainable in EF-initialized
+configurations. Main-table results come from single training runs; reported noise-repetition SDs do not estimate
+training-seed variability. Appendix D specifies the alternative RL updates.
+Metric details.
+Candidate metrics aggregate over the decoded vocabulary and test scenes before downstream
+selection; residual-screened subsets are reported separately. The horizons use waypoint indices 0–39 and 0–79,
+respectively. Dynamic-agent collisions are outside the static reward and collision metrics.
+14
+
+[[PAGE 15]]
+Consistency of reward and collision statistics.
+Eq. (12) uses zero-based indexing with T = 80: a colliding
+candidate receives the index j ∈{0, . . . , 79} of its first collision, and a collision-free candidate receives 81. With
+pS = P(R < 40) and pL = P(R < 80), the mean reward is therefore bounded by 40(pL −pS) + 81(1 −pL)
+from below and 39pS + 79(pL −pS) + 81(1 −pL) from above. All statistics in Table 3 are computed on the
+same full candidate pool (10,000 scenes, 2,398 candidates each) before screening and selection, and the reported
+means are direct averages without normalization. Every mean lies inside its admissible interval (Table 5).
+Table 5: Mean reward in Table 3 and the interval implied by the corresponding short- and long-horizon collision
+rates.
+Configuration
+Admissible interval
+Reported mean
+FM×2
+[46.93, 68.98]
+59.22
+FMRL×2
+[76.89, 79.68]
+78.46
+EF×1+FM×1
+[64.98, 75.22]
+70.13
+EF×1+FMRL×1
+[74.48, 79.07]
+77.14
+EF×1+FMRL×2
+[76.67, 80.07]
+78.87
+Training dynamics.
+Figure 5 tracks learning across the three stages. During reward fine-tuning, the FM loss
+stays close to the frozen baseline, while collision metrics level off late in training. Figure 9 shows Stage 3 loss
+and gradient diagnostics; Appendix J.2 provides the remaining training visualizations.
+B
+TRAINING PROCEDURE
+In Algorithm 1, ϕ denotes only EF-specific weights; the trajectory projector is shared by EF and FM (Section 3.4).
+Algorithm 1 DriveAnchor training pipeline (internal configuration). Stage 3 applies the query construction to
+each scene in a batch.
+Require: FM decoder Fθ and reset map Tθ, Energy Field module EFϕ, training data D, reward function R
+Require: Anchor table A = {a∗
+k} (pre-built via FPS from historical corpus), neighbors N, RL weight β
+1: Stage 1 (FM Pretraining): Train Fθ on D with LFM {anchor-conditioned residual FM}
+2: Stage 2 (EF Post-training): Jointly train Fθ and EFϕ on 7.5M Stage 2 training samples with LFM + LEF
+(encoder frozen); fix ϕ after Stage 2 training {shared frozen features; separate trajectory inputs}
+3: Stage 3 (RL Fine-tuning): Starting from Stage 2 checkpoint with ϕ frozen:
+4: for each training batch B = {(si, x1,i)} ⊂D do
+5:
+For each scene i, sample ki ∼Uniform({1, . . . , M}), set x0,i = a∗
+ki, and generate ai = Tθ(x0,i, si)
+{starts sampled from the full vocabulary}
+6:
+Retrieve {bij}N
+j=1 ←N(ai) from A {top-k distance lookup on FM output}
+7:
+Compute the query-adaptive scale and directions, draw independent zij, and generate eaij via Eq. (11)
+8:
+Query ri = R(si, ai) and all erij = R(si, eaij) {GridMap collision detection}
+9:
+Compute ˆgi via Eq. (13) {detach from graph}
+10:
+Compute LFM from local anchor–GT pairs and noisy interpolation (Eqs. (2)–(3)), with the configured
+kinematic schedule
+11:
+L ←LFM(θ) −
+β
+|B|
+P
+i∈B sg(ˆgi)⊤ai {optimize FM objective; EF-specific ϕ frozen}
+12:
+Update θ using AdamW with gradient ∇θL
+13: end for
+Regression scaling and kinematic scheduling.
+The coordinate-mean SmoothL1 loss is ℓSL1(p, q) =
+(2T)−1 P2T
+k=1 ρ(pk −qk), where ρ(e) = e2/2 for |e| < 1 and ρ(e) = |e| −1/2 otherwise. The FM objec-
+tive is LFM = 0.005 Lres,impl + χkinLFM
+kin . Here Lres,impl includes the reduction and pairing weights below, and
+χkin controls kinematic-loss activation. FM regression is retained in all three stages.
+The FM and EF heads use a default regression weight of wreg = 0.005. Let T = 80 be the number of trajectory
+points, distinct from the ZO direction count N. Denoting the reduced primary SmoothL1 loss by ℓtop1 and the
+mean neighborhood SmoothL1 loss by ℓ50, the FM implementation computes
+Lres,impl = T(2ℓtop1 + ℓ50),
+wregLres,impl = 0.8ℓtop1 + 0.4ℓ50.
+The EF regression contribution is 2TwregℓEF = 0.8ℓEF. These coefficients apply to the already-reduced losses,
+rather than to individual coordinates independently. Kinematic losses are summed with their own per-term
+coefficients and receive no additional factor of wreg.
+15
+
+[[PAGE 16]]
+In the main Stage 3 experiment, FM kinematic penalties are enabled only in the final epoch: χkin = 0 in earlier
+epochs and χkin = 1 in the final epoch. The RL weight is β = 0.2.
+C
+ZO SAMPLING CONFIGURATIONS
+Reward queries and budget.
+Eq. (12) uses zero-based waypoint indices: for T = 80, collision rewards are
+0–79 and the collision-free reward is 81. Perturbed outputs are scored directly, without another decoder call or
+flow-time assignment. The unperturbed reward is shared across directions, requiring N + 1 queries per output,
+or |B|(N + 1) per batch with a common N, before additional filtering or resampling. Delaying a collision also
+increases reward, so we report collision rates alongside mean reward.
+For an FM output x ∈R160, let bj be its jth nearest vocabulary anchor and sk(x) = k−1 Pk
+j=1 ∥bj −x∥2. Both
+samplers set their scale from raw L2 distances in trajectory space. The standard ZO implementation recovers
+this scale by multiplying its internally normalized distances by
+√
+T, where T = 80 is the number of trajectory
+points. Thus, the two methods use the same distance units and scale rule; their scales agree when evaluated
+at the same query with the same neighbor pool.
+Neighbor-scaled standard ZO sampling.
+The standard ZO configuration uses k = N = 16. With λ =
+s16(x) and independent ξj ∼N(0, I160),
+uj = ξj/∥ξj∥2,
+exj = x + λuj.
+(18)
+The perturbations have fixed length λ, so E∥exj −x∥2
+2 = λ2.
+Anchor-guided sampling.
+Anchor neighbors follow the nonzero-distance convention in Eq. (10). The anchor-
+guided configuration uses k = 16, matching the main experiments.
+With σ = s16(x) and independent
+zj ∼N(0, 1),
+uj =
+bj −x
+∥bj −x∥2
+,
+exj = x + σzjuj.
+(19)
+The scalar Gaussian permits exploration in both signs of each anchor direction, with E∥exj −x∥2
+2 = σ2.
+Both methods use 17 reward queries per center, including the unperturbed trajectory, without filtering or re-
+sampling. Although they share the scale s16(x) at a fixed query with a common neighbor pool, they differ
+in both direction and radial distribution.
+D
+BASELINE ADAPTATIONS FOR THE FM DECODER
+The following GRPO-inspired and DPO-inspired baselines adapt group-relative updates and preference learning
+to the anchor-conditioned deterministic FM decoder. They use the surrogate objectives defined below rather than
+the original likelihood-based objectives. Let xi be a decoded trajectory, ri = R(s, xi) its detached reward, and sg
+denote stop-gradient. Gradients do not pass through group construction, pair selection, or reward evaluation.
+GRPO-inspired group-relative updates.
+We form candidate groups from seed anchors and nearby vocabu-
+lary entries, decode each candidate, and evaluate its reward. We then select the group with the largest reward
+standard deviation. For its G entries, let σr and ¯r denote the sample standard deviation and mean reward,
+respectively.
+The update is
+Ai =
+ri −¯r
+max(σr, εr),
+ggrp
+i
+=
+1
+G −1
+X
+j̸=i
+Aj −Ai
+max(∥xj −xi∥2
+2, εd)(xj −xi),
+Lgrp = −1
+|I|
+X
+i∈I
+sg(ggrp
+i
+)⊤xi.
+(20)
+Here εr = 10−4 and εd = 10−6 are numerical floors; groups with σr < εr contribute zero. I includes all
+entries unless the collision-only option is enabled, in which case it includes only colliding entries. This update
+retains group-relative reward normalization, using pairwise trajectory directions and a linear surrogate in place of
+policy-likelihood ratios and clipping. Because it differs from the Gaussian radial estimator used in Stage 3, the
+expectation identity derived for that estimator does not establish a corresponding identity for this baseline.
+16
+
+[[PAGE 17]]
+DPO-inspired preference regression (Rafailov et al., 2023).
+Among the sampled decoded trajectories, let P
+and N denote the collision-free and colliding sets, respectively. We pair each colliding trajectory with its nearest
+collision-free trajectory. For trajectory dimension D, the regression objective is
+j∗(i) = arg min
+j∈P ∥xi −xj∥2
+2,
+di = D−1∥xi −sg(xj∗(i))∥2
+2,
+Lpref =
+1
+|N|
+X
+i∈N
+sg(wi)di.
+(21)
+The base weight is wi = min(1, τ/(di + ε)), where τ is a positive scale and ε is a numerical floor. An optional
+severity factor assigns larger weights to earlier collisions. The loss is zero when no valid positive–negative pair
+exists or when the number of negative samples falls below the configured minimum. Both the collision-free
+targets and the weights are detached. This objective encourages higher-quality outputs through regression; it
+does not use DPO’s reference-policy log-ratio or logistic preference objective.
+E
+NETWORK ARCHITECTURE
+Table 6 summarizes the modules. The scene encoder is pretrained and frozen throughout all three stages. FM is
+trained in every stage, while EF is trained in Stage 2. In the internal experiments, the batched trajectory output
+before screening has shape [B, 2,398, 160], with B scenes and 80 × 2 coordinates per candidate.
+F
+GRIDMAP-ACCELERATED COLLISION DETECTION
+Checking all N+1 trajectories against every obstacle costs O((N+1) · T · |O|). We accelerate these checks
+in two stages. (1) Build: rasterize road boundaries and static objects into a coarse 2D grid (10 m/cell) using
+Bresenham traversal, and store the IDs of overlapping obstacles in each cell. (2) Query: project each ego
+oriented bounding box (OBB) onto the grid, retrieve nearby obstacles, and run precise OBB intersection tests.
+Once a collision is detected, we skip the remaining waypoints of that trajectory. The grid thus filters obstacle
+candidates before the geometric checks.
+G
+STAGE 2 EF POST-TRAINING: KINEMATIC CONSTRAINT CONFIGURATION
+Empty reference pools.
+When Agood is empty, satisfactory noisy inputs retain zero targets; the remaining
+inputs are masked out of EF regression. If all targets are masked, EF regression contributes zero loss while
+other training objectives remain active.
+We use two penalty forms for the six constraints. For upper-bound constraints (speed, acceleration, curvature,
+and lateral acceleration), the sigmoid-based penalty is zero below the threshold and bounded above. It has a
+nonzero gradient just above the threshold but a kink at the boundary:
+Lmax(x, xmax) = E[ReLU(sigmoid(x −xmax) −0.5)]
+(22)
+For smoothness constraints (jerk, lateral jerk), we use a ReLU-squared penalty that strongly penalizes large
+violations:
+Lsmooth(x, xmax) = E
+
+max(0, |x| −xmax)2
+(23)
+Table 7 details the six losses, their ego-history context, threshold constants, and final loss weights after scaling.
+H
+TRAINING COMPUTE
+All three stages of the main internal experiments run on A100-80G GPUs with PyTorch 2.3 and AdamW (lr= 10−5,
+weight decay 0.01, batch size 128/GPU). Stage 1 uses 120M samples, and Stage 2 jointly trains EF and FM
+on 7.5M samples. Stage 3 performs zeroth-order reward fine-tuning on 2.5M samples using 64 GPUs. Table 8
+reports elapsed training time and GPU·hours for each stage.
+17
+
+[[PAGE 18]]
+Table 6: Network architecture and training hyperparameters for the main internal experiments.
+Module
+Parameter
+Value
+Shared Encoder (frozen throughout training)
+Input streams
+ego, moving/static obstacles, road graph, traffic light
+Transformer layers
+6
+Token dim (dmodel)
+384
+Attention heads
+6
+Output projection
+MLP(384 →256)
+Output shape
+[B, 634, 256]
+Anchor Vocabulary & Shared Projector
+Vocabulary size M
+2,398 trajectories
+Anchor dim
+80 × 2 = 160
+Trajectory projector (shared)
+MLP(160 →256); shared by FM and EF
+MLP block
+Linear →LayerNorm →GELU →Linear →Dropout
+FM Decoder (trainable in all stages)
+Cross-attention heads
+2
+dmodel
+256
+Residual head
+MLP(256 →256) →MLP(256 →160)
+FM supervision
+Residual regression, target = x1 −xt (Eq. (3))
+Inference passes
+2 (FM×2)
+After screening
+[B, Ksel, 160], with Ksel = 50
+EF Decoder (Stage 2 trainable)
+EF input
+50-dim request (scene + 49-dim region)
+Scene projector
+MLP(1 →128)
+Region projector
+MLP(49 →128)
+Fusion projector
+concat(128, 128, 256) →MLP(512 →256)
+Cross-attention heads
+2
+dmodel
+256
+EF output head
+MLP(256 →256) →MLP(256 →160)
+EF supervision
+SmoothL1; branch on good(anoisy) (Eq. (8))
+Training Hyperparameters
+Optimizer
+AdamW, lr = 10−5, batch 128/GPU
+FM / EF regression weight
+0.005
+RL loss weight β
+0.2
+ZO neighbors N
+16
+RL retrieval
+Full-vocabulary top-N; no ϵ filter
+Kinematic constraints
+speed, accel, jerk, curvature, lat-accel, lat-jerk
+Table 7: Kinematic constraint loss configuration for Stage 2 EF post-training. “History” indicates how many
+ego-history frames are concatenated as input; “threshold” is the per-constraint bound; “weight” is the product of
+the base weight and the loss scale coefficient. The penalty forms are defined in Eqs. (22) and (23).
+Constraint
+Ego history
+Threshold
+Effective weight
+Speed upper bound
+1 frame
+vmax = 25.0 m/s
+1.0 × 0.1 = 0.1
+Acceleration upper bound
+2 frames
+amax = 4.5 m/s2
+0.01 × 0.01 = 1 × 10−4
+Jerk smoothness
+3 frames
+jmax = 4.5 m/s3
+0.001 × 0.1 = 1 × 10−4
+Curvature upper bound
+2 frames
+κmax = 0.4339 m−1
+0.005 × 0.1 = 5 × 10−4
+Lateral acceleration bound
+2 frames
+alat,max = 1.0 m/s2
+0.01 × 0.005 = 5 × 10−5
+Lateral jerk smoothness
+3 frames
+jlat,max = 1.0 m/s3
+0.001 × 0.1 = 1 × 10−4
+Table 8: Training compute per stage for the main internal experiments.
+Stage
+GPUs
+Wall time
+GPU·Hours
+Stage 1 (FM Pretraining)
+32×A100-80G
+28.2 h
+902
+Stage 2 (EF Post-training)
+32×A100-80G
+16.9 h
+541
+Stage 3 (RL Fine-tuning)
+64×A100-80G
+3.8 h
+243
+18
+
+[[PAGE 19]]
+I
+ABLATION STUDIES
+I.1
+RESIDUAL-SCREENED CANDIDATE QUALITY
+The following table gives the full residual-screening comparison referenced in Section 4.6. The statistics are
+computed before the downstream selector.
+Table 9: Results for the Top-Ksel candidates selected in each scene by the second-call residual norm (Section 3.4),
+before the downstream selector. Short- and long-horizon collision rates are fractions. Each column corresponds to
+the same configuration in Table 3. The first two columns use the original prior; the last three use EF initialization.
+Bold indicates the best result within each group.
+Metric
+FM×2
+FMRL×2
+EF×1+FM×1
+EF×1+FMRL×1
+EF×1+FMRL×2
+Short-horizon ↓
+0.1373
+0.0047
+0.2276
+0.0264
+0.0062
+Long-horizon ↓
+0.2780
+0.0224
+0.4024
+0.0842
+0.0441
+Mean reward ↑
+71.05
+80.48
+63.22
+78.54
+80.14
+FM*2
+FMRL*2
+EF*1+FM*1
+EF*1+FMRL*1
+Figure 3: Example trajectories from the residual-selected Top-Ksel candidates under four configurations, before
+the downstream selector. Spatial coordinates are in meters.
+I.2
+STAGE 3 TRANSFER ACROSS MANEUVER SUBSETS
+We fine-tune Stage 3 on lane-change (Lac) or junction (Jct) subsets and evaluate transfer to the other subset.
+Both maneuver types are present in the shared base-stage training data, so transfer here concerns the fine-tuning
+subset. Results are collision rates after one and two FM calls (%, mean±SD over three repetitions with different
+noise samples). GRPO-inspired and DPO-inspired use the deterministic FM surrogates in Appendix D rather
+than the original likelihood objectives.
+Among the three compared update rules, ZO achieves the lowest mean collision rate in three of the four combina-
+tions of transfer direction and call count. DPO-inspired is lowest for Lac→Jct with two calls (1.44%, compared
+with 1.57% for ZO). Under the shared base-stage initialization, the strongest transfer result therefore depends
+on the maneuver direction and decoding budget.
+I.3
+ANCHOR-GUIDED VERSUS STANDARD ZO EXPLORATION
+Tables 11 and 12 report lightweight ablations on a smaller, intersection-specific dataset containing approximately
+100,000 scenarios. Evaluation uses 1,000 held-out scenarios excluded from training. These experiments use a
+19
+
+[[PAGE 20]]
+Table 10: Collision rates after Stage 3 transfer between maneuver subsets on 10,000 evaluation scenarios (%,
+mean±SD over three repetitions with different noise samples). Baselines use the adaptations described in the text.
+Direction
+ZO (ours)
+GRPO-
+inspired
+DPO-
+inspired
+Jct→Lac, FM×1
+4.41±0.60
+6.65±0.96
+7.04±0.61
+Jct→Lac, FM×2
+1.77±0.55
+3.75±0.90
+3.72±0.59
+Lac→Jct, FM×1
+3.49±0.68
+7.07±0.90
+5.02±1.05
+Lac→Jct, FM×2
+1.57±0.58
+3.80±0.50
+1.44±0.43
+shared Stage 2 initialization and a separate reward-fine-tuning setting from the main experiment; their absolute
+collision rates are therefore not directly comparable to Table 3.
+Table 11 tests whether the complete anchor-guided sampling configuration improves on standard ZO. Both use
+N = 16, 17 reward queries per center, and the same neighbor-distance scale rule. Evaluation generates candidates
+with one EF call followed by one FM call, using FMRL after reward fine-tuning. Anchor-guided ZO improves
+all four metrics relative to Stage 2 initialization and standard ZO; standard ZO lowers collision but increases
+trajectory error. This comparison supports the sampling configuration, but does not isolate direction selection:
+the variants differ in both direction distribution and radial perturbation, with standard ZO using a fixed radius
+and anchor-guided ZO using a signed Gaussian scalar (Appendix C).
+Table 11: ZO exploration comparison on 1,000 held-out scenarios from the smaller intersection-specific
+dataset, with statistics aggregated across ranks. Candidate generation uses EF×1+FM×1 before fine-tuning
+and EF×1+FMRL×1 afterward. Both ZO variants start from the shared Stage 2 checkpoint and use N = 16.
+Long-horizon static collision rates (R < 80) are reported for all 2,398 candidates and the Top-50 candidates
+selected per scene by residual norm, with the additional screening call described in Section 3.4.
+Metric ↓
+Before fine-tuning
+Standard ZO
+N = 16
+Anchor ZO
+N = 16
+minADE@80 (m)
+1.65
+1.78
+1.50
+minFDE@80 (m)
+3.97
+4.34
+3.47
+All-candidate collision (%)
+3.06
+1.97
+0.28
+Top-50 collision (%)
+2.80
+1.11
+0.44
+I.4
+VOCABULARY AND NEIGHBOR-COUNT ABLATIONS
+Vocabulary size and construction.
+Using EF×1+FMRL×1 on the 1,000 held-out scenarios from the smaller
+intersection-specific dataset, we vary vocabulary construction (FPS or K-means) and size M. Each vocabulary
+configuration undergoes a separate Stage 3 reward-fine-tuning run from the shared Stage 2 initialization using
+its corresponding vocabulary; the vocabulary is not merely replaced at evaluation time. Increasing the FPS
+vocabulary from 100 to 2,398 anchors lowers long-horizon collision from 0.54% to 0.28% (Table 12). FPS
+and K-means perform similarly for M ≥500, while K-means is lower at M = 100; increasing from 2,000
+to 2,398 anchors yields a 0.01-percentage-point gain.
+Table 12: Vocabulary construction and size ablation on 1,000 held-out scenarios from the smaller intersection-
+specific dataset with EF×1+FMRL×1. Each vocabulary configuration is separately reward-fine-tuned from the
+shared Stage 2 initialization. Values are long-horizon static candidate collision rates (R < 80, %) before the
+selector, reported as mean±SD over three repetitions with different noise samples.
+M
+100
+500
+1,000
+2,000
+2,398
+FPS (ours)
+0.54±0.03
+0.38±0.01
+0.33±0.01
+0.29±0.01
+0.28±0.01
+K-means
+0.47±0.02
+0.37±0.01
+0.32±0.01
+0.29±0.01
+–
+Number of anchor neighbors.
+The N = 4 and N = 8 runs use a smaller ablation training set, while N = 16
+reuses the main training setting; all configurations are evaluated on the same 10,000 scenes. Increasing N from
+4 to 8 lowers short- and long-horizon collision from 27.52%/56.75% to 3.04%/7.69% (Table 13). This change
+also increases the query budget and changes the direction set and distance scale; the N = 16 main result uses
+different training settings and is listed separately as a reference.
+Vocabulary sampling and kinematic feasibility.
+We use all 2,398 anchors in the internal trajectory vocabulary
+as sampling centers. Each anchor contains 80 XY waypoints. For each center x, we retrieve its 16 nearest
+neighbors from the full vocabulary, excluding itself, and construct unit directions uj = (bj −x)/∥bj −x∥2
+20
+
+[[PAGE 21]]
+Table 13: Ablation on the number of anchor neighbors N, initialized from the main experiment’s trained Stage 2
+checkpoint containing EF and FM. Collision rates are measured on the same 10,000 held-out scenes; arrows
+compare N = 8 and N = 4 trained with the smaller dataset. The N=16 row reuses the FMRL×2 result from
+Table 3 as a reference and uses different training data.
+N
+Short-horizon
+Long-horizon
+Mean reward
+4
+0.2752
+0.5675
+59.10
+8
+0.0304↓
+0.0769↓
+78.25↑
+16 (main-table reference)
+0.0294
+0.0715
+78.46
+in flattened trajectory space. We evaluate Gaussian perturbations
+y = x + λzuj,
+z ∼N(0, 1),
+λ ∈{1, 5, 10, 20}.
+Here λ controls the perturbation scale of the entire trajectory; the realized perturbation distance is λ|z|. All
+original anchors are included without feasibility filtering.
+We evaluate the perturbed trajectories using a time interval h = 0.1 s and the following discrete constraints:
+max
+t
+
+yt+1 −yt
+h
+
+2
+≤25 m/s,
+max
+t
+
+yt+2 −2yt+1 + yt
+h2
+
+2
+≤4.5 m/s2.
+Only differences within the trajectory are checked. For each center–direction pair, we compute the feasible
+interval along y = x + quj and integrate its Gaussian probability analytically. Table 14 reports the mean
+probability over all 2,398 × 16 center–direction pairs.
+Table 14: Mean probability of satisfying both discrete speed and acceleration constraints under Gaussian
+perturbations around all 2,398 anchors, using 16 nearest-neighbor directions per anchor.
+Perturbation scale λ
+1
+5
+10
+20
+Feasibility probability (%)
+97.43
+96.81
+94.38
+84.85
+The mean feasibility probability decreases as the perturbation scale increases, from 97.43% at λ = 1 to 84.85%
+at λ = 20. This diagnostic measures discrete speed and acceleration feasibility, not collision avoidance or
+closed-loop safety.
+I.5
+ADDITIONAL TRAINING DIAGNOSTICS
+RL training progress and decoding calls.
+Each configuration applies EF once, then calls FM consecutively
+with t = 0 reset at every call. The table reports collision percentages over all generated candidates before Top-Ksel
+filtering. Epochs correspond to checkpoints from one training run, rather than independent training seeds.
+Table 15: Long-horizon static collision rates (R < 80, %) over all generated candidates on a separate 10,000-scene
+diagnostic list, distinct from the main evaluation list of Table 3. Each configuration applies one EF call, followed
+by the number of FM calls shown in the column heading; post-RL rows use the corresponding FMRL checkpoint.
+Epoch
+FM ×1 FM ×2 FM ×3 FM ×4
+Epoch FM ×1 FM ×2 FM ×3 FM ×4
+Before RL
+26.71
+20.62
+16.37
+13.40
+–
+–
+–
+–
+–
+0
+18.19
+10.36
+5.69
+3.60
+6
+2.02
+0.55
+0.37
+0.35
+1
+6.72
+1.26
+0.57
+0.43
+7
+1.90
+0.52
+0.36
+0.35
+2
+3.54
+0.88
+0.52
+0.41
+8
+1.93
+0.52
+0.35
+0.34
+3
+2.96
+0.78
+0.54
+0.44
+9
+1.91
+0.51
+0.34
+0.34
+4
+2.60
+0.70
+0.41
+0.36
+10
+1.94
+0.53
+0.35
+0.34
+5
+2.27
+0.67
+0.42
+0.36
+11
+1.91
+0.52
+0.34
+0.34
+J
+ADDITIONAL FIGURES
+J.1
+EF POLYGON PRESETS
+EF request encoding.
+The request is encoded as 50 values: one scene type, 16 interleaved (x, y, enterable)
+vertex triples, and one region-expansion flag. The 49-dimensional region block, which includes the expansion flag,
+is projected separately from the scene type. Vertices 0–7 trace the left boundary forward, and vertices 8–15 trace
+the right boundary backward. The designated forward exit is therefore edge 7, connecting vertices 7 and 8 under
+21
+
+[[PAGE 22]]
+(a) Lane keep (straight)
+(b) Intersection straight
+(c) Intersection right turn
+(d) Lane change (current lane)
+(e) Lane change (target lane)
+(f) Hard-end short lane change
+Figure 4: EF polygon presets for six driving scenarios. The geometric label checks entry into the corridor and
+allows at most one exit through the designated edge. An optional label-construction check requires the trajectory
+to remain inside at a specified time. The hard-end short lane-change preset (bottom right) limits the requested
+maneuver to a short spatial window. Spatial coordinates are in meters.
+zero-based indexing. For a lane-change request that starts outside the polygon, both endpoints of the first entry
+edge must be marked enterable; a trajectory that starts inside automatically passes this entry check. The feature
+has no separate exit-index or time scalar. The optional time gate in Eq. (7) is applied when constructing labels.
+J.2
+TRAINING AND VISUALIZATION
+Input perturbations.
+The vocabulary defines a Voronoi partition (Figure 6). For each selected anchor a in the
+d = 2T dimensional training representation, we use midpoint nearest-neighbor tests to construct an approximate
+neighbor set B(a) and set the proposal scale. Let dmin(a) denote the distance to the nearest other anchor in the
+full vocabulary, and dmax(a) the largest distance to a neighbor in B(a). The radii are
+Rmax =
+√
+d,
+Rin = min{0.49dmin(a), Rmax},
+Rprop = max{Rin, min{0.5dmax(a), Rmax}}.
+Sample independent ξ ∼N(0, Id) and U ∼Uniform(0, 1), then propose y = a + RpropU 1/dξ/∥ξ∥2, which is
+uniform within the proposal ball. Accept y only if an exact Euclidean 1-NN query over the full fixed vocabulary
+returns a; otherwise retry, up to eight attempts. If every attempt fails, sample uniformly from the ball of radius Rin.
+The approximate set B(a) therefore determines the proposal scale, while the full-vocabulary query verifies cell
+membership. Missing approximate neighbors cannot weaken this acceptance check. The fallback also remains in
+the source cell because Rin ≤dmin(a)/2. This guarantee applies only to the perturbed start, not to all interpolated
+22
+
+[[PAGE 23]]
+0
+20000 40000 60000 80000100000
+Step
+0.135
+0.140
+0.145
+0.150
+0.155
+0.160
+0.165
+0.170
+Loss
+Stage 1: FM Loss
+0
+5000
+10000
+15000
+20000
+Step
+1.0
+1.5
+2.0
+2.5
+3.0
+3.5
+4.0
+Loss
+Stage 2: EF Loss
+0
+2
+4
+6
+8
+10
+12
+Epoch
+62.5
+65.0
+67.5
+70.0
+72.5
+75.0
+77.5
+Mean Reward
+Stage 3: Mean Reward
+0
+20
+40
+60
+80
+First Collision Timestep
+0.000
+0.005
+0.010
+0.015
+0.020
+Density
+Collision Timestep Dist.
+FM
+FM+RL
+Figure 5: Training diagnostics. From left to right: Stage 1 FM loss, Stage 2 total loss, Stage 3 mean reward, and
+first-collision time-step histograms. The reward curve contains 13 saved evaluations, whose indices differ from
+the epoch labels in Table 15. The histograms use a separate 10,000-scene diagnostic set; each model evaluates
+2,398 candidates per scene, corresponding to 23,980,000 candidate evaluations, with a common count scale. They
+show collision indices 0–78, omitting index 79 and the no-collision value 81; index 80 is unused. They do not
+represent the main evaluation set in Table 3.
+xt or to driving safety. The proposal radius approximates the cell’s scale rather than its boundary, and finite
+rejection sampling with fallback is not uniform over the entire cell. The figure illustrates these geometric regions,
+not empirical sample densities; Figure 7 shows trajectory examples from the local-noise comparison.
+-Ball (Sparse)
+-Ball (Dense)
+Voronoi (Sparse)
+Voronoi (Dense)
+Correct
+Overlap
+Figure 6: ϵ-ball regions and Voronoi partitions for dense and sparse anchors. Blue points have a unique assignment,
+orange crosses have multiple assignments, and gray points are uncovered; white-bordered circles mark anchors. ϵ-
+balls leave overlaps and gaps, whereas nearest-anchor assignment, with consistent tie-breaking, provides complete,
+non-overlapping coverage in both anchor regimes.
+(a) With local input noise
+(b) Without local input noise
+Figure 7: Stage 1 examples from a separate local-noise comparison. The left configuration uses ball perturbations
+and produces distinct trajectory modes; the right omits these perturbations and produces more concentrated outputs.
+These qualitative examples do not isolate the effect of the Voronoi acceptance rule or quantify mode coverage.
+Spatial coordinates are in meters.
+K
+EXPECTATION OF THE ANCHOR-GUIDED ESTIMATOR
+For the current query, write λ = σi. The following analysis conditions on its retrieved neighbors, directions, and
+scale, treating them as fixed and excluding derivatives through their dependence on the query. Fix a scene s, query
+23
+
+[[PAGE 24]]
+0
+5000
+10000
+15000
+20000
+Step
+1.0
+1.5
+2.0
+2.5
+3.0
+3.5
+4.0
+Loss
+Total Loss
+0
+5000
+10000
+15000
+20000
+Step
+0.195
+0.200
+0.205
+0.210
+0.215
+Loss
+FM Regression Loss
+0
+5000
+10000
+15000
+20000
+Step
+0.5
+1.0
+1.5
+2.0
+2.5
+3.0
+3.5
+4.0
+Loss
+EF Regression Loss
+0
+5000
+10000
+15000
+20000
+Step
+1.5
+2.0
+2.5
+3.0
+3.5
+4.0
+4.5
+5.0
+Loss
+1e
+5
+Speed Limitation
+0
+5000
+10000
+15000
+20000
+Step
+0.00000
+0.00025
+0.00050
+0.00075
+0.00100
+0.00125
+0.00150
+0.00175
+0.00200
+Loss
+Acceleration Limitation
+0
+5000
+10000
+15000
+20000
+Step
+0.0001
+0.0002
+0.0003
+0.0004
+0.0005
+0.0006
+0.0007
+0.0008
+Loss
+Curvature Limitation
+0
+5000
+10000
+15000
+20000
+Step
+0.0025
+0.0030
+0.0035
+0.0040
+0.0045
+0.0050
+0.0055
+0.0060
+Loss
+Jerk Limitation
+0
+5000
+10000
+15000
+20000
+Step
+0.0000
+0.0002
+0.0004
+0.0006
+0.0008
+0.0010
+0.0012
+0.0014
+0.0016
+Loss
+Lateral Accel. Limitation
+0
+5000
+10000
+15000
+20000
+Step
+0.00048
+0.00050
+0.00052
+0.00054
+0.00056
+0.00058
+Loss
+Lateral Jerk Limitation
+Stage 2: EF Post-training 
+ All Loss Terms
+Figure 8: Stage 2 EF post-training losses over 21.6K steps using 7.5M samples. Top row (blue): total, FM
+regression, and EF regression losses. Bottom two rows (red): six kinematic losses for violations of speed,
+acceleration, curvature, jerk, lateral acceleration, and lateral jerk limits.
+0
+1000
+2000
+3000
+4000
+5000
+6000
+Step
+0.17
+0.18
+0.19
+0.20
+0.21
+0.22
+0.23
+Loss
+FM Loss (RL vs Baseline)
+FM+RL
+FM (baseline)
+0
+1000
+2000
+3000
+4000
+5000
+6000
+Step
+0.02
+0.03
+0.04
+0.05
+0.06
+0.07
+Loss
+RL Loss
+0
+1000
+2000
+3000
+4000
+5000
+6000
+Step
+0.30
+0.32
+0.34
+0.36
+0.38
+0.40
+Grad Norm
+Gradient Norm
+Figure 9: Stage 3 training over 5.8K steps. Left: FM regression loss for the RL-fine-tuned model (red) and the
+frozen pre-Stage 3 baseline (gray); the two remain close. Center: RL surrogate loss (LRL). Right: gradient norm.
+Stage 3 combines FM regression with the black-box static collision reward and enables kinematic losses only in
+the final epoch.
+x = ai, and nonzero neighbor directions uj = uij. Assume that the reward is bounded and measurable. For
+hj(q) = R(s, x + quj) and the Gaussian density ϕλ(v) = (2πλ2)−1/2 exp(−v2/(2λ2)), write
+Qj,λ(α) =
+Z
+R
+hj(q)ϕλ(q −α) dq.
+Differentiating the Gaussian kernel is justified by boundedness of hj and integrability of the kernel deriva-
+tive.
+At α = 0,
+Q′
+j,λ(0) =
+Z
+hj(q) q
+λ2 ϕλ(q) dq = 1
+λEz[hj(λz)z] = 1
+λEz[(hj(λz) −hj(0))z].
+This proves Eq. (15) without differentiating the collision oracle. The factor z arises from differentiating the
+Gaussian kernel and weights the reward difference by the signed radial sample.
+Meaning and ascent of the local surrogate.
+For this appendix derivation, we rename the query ai as x
+and the retrieved directions uij as uj. Eq. (16) can then be written as Hx(∆) = N −1 P
+j Qj,λ(u⊤
+j ∆). The
+24
+
+[[PAGE 25]]
+chain rule and the kernel identity above give
+∇∆Hx(0) = 1
+N
+X
+j
+Q′
+j,λ(0)uj = E[ˆg | s, x, {uj}].
+Convolving a bounded reward with a one-dimensional Gaussian gives a smooth function. With the query and
+direction pool fixed, Hx is therefore smooth in ∆. Let h = ∇Hx(0). Then
+Hx(ηh) = Hx(0) + η∥h∥2 + O(η2).
+Thus, following the expected direction in trajectory space locally increases Hx whenever h ̸= 0 and η > 0 is
+sufficiently small. Individual noisy updates need not improve it monotonically.
+Connection to parameter updates.
+Fix a training batch B and reference parameters θ0. Write ai(θ) =
+Tθ(x0,i, si) and xi = ai(θ0), and hold each query’s retrieved neighbors, directions, and scale fixed. The
+corresponding parameter-space surrogate for this batch is
+Hθ0,B(θ) = 1
+|B|
+X
+i∈B
+Hxi
+ ai(θ) −xi
+
+.
+At a differentiability point of the decoder, the chain rule gives the exact conditional identity
+−Ez[∇θLRL(θ0)] = 1
+|B|
+X
+i
+Dθai(θ0)⊤∇Hxi(0) = ∇θHθ0,B(θ0).
+The stop-gradient implementation therefore estimates the gradient of this fixed batch surrogate, accounting for
+the shared parameters. As the reference parameters change, the surrogate also changes; the identity does not
+establish one global objective for the entire training process. Let g = ∇Hθ0,B(θ0) and ℓ= ∇LFM(θ0), where
+the latter includes the retained kinematic term. For an ordinary gradient step, the expected combined direction
+is d = βg −ℓ, and the first-order change in the surrogate is
+g⊤d = β∥g∥2 −g⊤ℓ.
+A strict first-order gain requires positive alignment between the surrogate gradient and the combined update
+direction. A finite-step improvement bound in expectation additionally requires smoothness, a sufficiently small
+step, and controlled estimator variance.
+Define the reward-survival event Ct(y) = {R(s, y) > t} for t = 0, . . . , T. For t < T, it means no collision
+through predicted-waypoint index t. The sentinel convention gives CT = CT −1, both denoting safety over all T
+waypoints; T is not an additional checked waypoint. The integer collision-step reward in Eq. (12) admits
+the tail-sum representation
+R(s, y) =
+T
+X
+t=0
+1{Ct(y)},
+Hx(∆) = 1
+N
+N
+X
+j=1
+T
+X
+t=0
+Pr
+z {Ct(x + (u⊤
+j ∆+ λz)uj)}.
+Thus, Hx sums collision-free probabilities over the checked waypoints, with one additional full-horizon term from
+the sentinel convention, so it also rewards delaying a collision. The full-horizon collision-free output fraction under
+this oracle is Jsafe(θ) = Es,x01{CT (Tθ(x0, s))}. Increasing the collision-step surrogate does not necessarily
+increase the probability of remaining collision-free over the full horizon. If the reward were instead S(s, y) =
+1{CT (y)}, the same estimator identity would hold, and the local surrogate would equal the average collision-free
+candidate probability. This alternative illustrates the identity; it is not the reward used in our implementation.
+Conditional variance.
+If |R(s, y) −R(s, x)| ≤B for all queried y, independent radial draws give
+E∥ˆgi −Eˆgi∥2
+2 ≤B2
+Nλ2 .
+Here all expectations are conditional on the fixed query and direction pool. For the reward in Eq. (12), the
+conservative bound B = T + 1 also covers collisions at step zero. For a composite reward with additional
+kinematic penalties, the expectation identity applies under the stated boundedness assumption, but the collision-
+probability interpretation and the choice B = T + 1 do not transfer. A bound for the actual composite reward
+must be established separately. Using m independent draws per direction changes the denominator to Nmλ2
+and requires Nm + 1 oracle queries.
+25
+
+[[PAGE 26]]
+Smooth-reward special case.
+If R(s, ·) has a globally bounded third derivative with operator norm at most
+L3, Taylor expansion gives
+Eˆgi = Gi∇R(s, ai) + bi,
+Gi = 1
+N
+X
+j
+uiju⊤
+ij,
+∥bi∥2 ≤1
+2L3λ2.
+The factor 1/2 follows from E[z4]/6 = 1/2. Gi is positive semidefinite with trace one and rank at most N; it
+is generally not an orthogonal projector. The rank bound follows because its range lies in span{uij}N
+j=1. This
+is a restriction on the query-local output-space signal, not on all effects of a shared-parameter network update.
+This Taylor statement does not apply to the raw collision-step reward.
+Scope of the result.
+Eq. (16) defines a scalar objective for a fixed query. Updating the query and retrieving new
+neighbors changes this local objective, and the resulting objectives need not correspond to one globally smoothed
+function. Moreover, probing each direction separately need not capture the interactions in the combined trajectory
+x + ∆. Ascent of the local surrogate alone therefore guarantees neither an increase in the true expected reward
+nor a larger safe-output fraction. Global ZO-SGD convergence would require a separate argument.
+Exploration subspace.
+For a fixed query, the estimate lies in the span of the retrieved directions, whose
+dimension is at most 16 when N = 16 in the 160-dimensional trajectory space. Orthogonal directions receive
+no direct signal from this query. The following feasibility analysis concerns speed and acceleration constraints;
+it does not establish obstacle avoidance or feasibility for every model-generated query.
+Directional feasibility probability.
+Convex combinations of trajectories satisfying the same convex finite-
+difference constraints are feasible, but signed Gaussian extrapolations need not remain in their convex hull. More
+generally, for any query x and constraint set F, a certified interval {x + quj : Lj ≤q ≤Uj} ⊆F gives
+Pr{x + λzuj ∈F} ≥Φ(Uj/λ) −Φ(Lj/λ).
+(24)
+Here Φ is the standard normal CDF. Equality holds when [Lj, Uj] is the entire feasible intersection with the line;
+an empty intersection has probability zero. When Lj ≤0 ≤Uj, write Lj = −r−
+j and Uj = r+
+j for nonnegative
+radii to obtain a violation bound Φ(−r−
+j /λ) + Φ(−r+
+j /λ). The bound follows because Lj ≤λz ≤Uj implies
+feasibility. Averaging over directions and queries bounds the expected fraction of feasible candidates, but
+individual batches may differ from that expectation.
+For position trajectories with uniform step h, internal speed and acceleration constraints take the form
+∥D1y∥2,∞≤25,
+∥D2y∥2,∞≤4.5,
+where D1 and D2 include h−1 and h−2, respectively. Each time-indexed constraint along y = x + quj is a scalar
+quadratic inequality ∥bt + qct∥2 ≤c2
+max. Intersecting its feasible intervals over time and constraint type gives
+[Lj, Uj] exactly, or an empty set. No isotropy or Gaussian assumption about the anchor directions is needed;
+the Gaussian is the radial sampling construction. The argument also applies to third-difference jerk constraints
+if those definitions are adopted, but jerk is not evaluated here.
+26

@@ -25,7 +25,9 @@ def main():
     if ev == 'open' and num != last + 1:
         raise SystemExit('next number is %d, not %d' % (last + 1, num))
     if ev == 'close' and num != last:
-        raise SystemExit('last entry is %d, not %d' % (last, num))
+        if num not in nums or num > last:
+            raise SystemExit('entry %d not found' % num)
+        ev = 'close_late'
     rec = {'event': 'reserved_before_open' if ev == 'open' else 'closed', 'number': num, 'purpose': PURPOSE, 'split': 'dev',
            'task': TASK, 'timestamp': datetime.datetime.now().astimezone().isoformat()}
     rec.update(extra)
@@ -34,6 +36,9 @@ def main():
         add += '\n'
     if ev == 'open':
         add += '\n## 第 %d 条（CL1005，%s）\n' % (num, PURPOSE)
+    if ev == 'close_late':
+        later = sorted(x for x in nums if x > num)
+        add += '\n## 第 %d 条（续，CL1005，结束记录；第 %d–%d 条为他线在本条开启之后追加）\n' % (num, later[0], later[-1])
     add += json.dumps(rec, ensure_ascii=False, sort_keys=True) + '\n'
     with open(LOG, 'ab') as f:
         f.write(add.encode('utf-8'))

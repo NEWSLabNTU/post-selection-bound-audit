@@ -1,0 +1,10 @@
+set -eu
+cd /mnt/evo/thsxw/unitraj_av2_v1/data/dev_cl447_wayformer/code
+sha256sum -c - <<'EOF'
+4bf6687104d073b0db88e860990cc34ac23adda50635cbd634b8dd74ae364780  cl133_guard.py
+651d30308687b7a7b72e28f8a3cb97b4f3824d9132df71b1b8ce534dee0d3af7  base_dataset_provenance_cl133.py
+10f28c9462d3c48c784a3b3fe90f5b3ee6174cad63f928b9b5ffaed56c9022a0  run_full_wayformer_h5.py
+cb660212e6e3434d929a10f609ed4fc4ccce131204fee399ff953c14e40211db  wf_native.py
+EOF
+sha256sum cl133_guard.py base_dataset_provenance_cl133.py run_full_wayformer_h5.py wf_native.py
+grep -nE 'sdc_id|moving_distance <|center_objects_id' base_dataset_provenance_cl133.py

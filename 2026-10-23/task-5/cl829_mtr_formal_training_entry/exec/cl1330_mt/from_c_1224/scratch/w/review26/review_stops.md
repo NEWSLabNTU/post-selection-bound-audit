@@ -1,0 +1,64 @@
+## review_stops
+CHECKED
+- Version reviewed: code/seed41.py d3b638d1, which was changed at 21:54 while I was reading. My copy matches it, and all .py files in code/ were still the same at 23:11. Everything below ran on my copy, on made-up data. All paths are under C:/Users/12254/AppData/Local/Temp/claude/s/424216203035/scratchpad/w/review26/c_break (called M below). Driver: drive.py with hooksC.py; outputs in M/runs, o*.txt and sw_*.txt.
+- Older test output: records/final/run41_no_C.txt still names seed41 a290d51d, the version before the last edit, as I read it at about 21:55. It has to be run again for the final package.
+- The repeated stage after a C stop uses exactly the labels in memory. runs/again_watch_01/own.jsonl: the digest of truth plus annotations is the same at both takes and at the end of both stages (34f0dee1bc7da3cb), and it is the same list object. The source was replaced by an object that reports any call, and none came. 2 label files were opened, each once.
+- Sealed files of the first stage never change. At every HOLD and at the end of every run I compared all digests in the record folders with those at the HOLD before: no difference in 34 runs. The repeated stage and its finish folders are always new folders.
+- Death at every seal of the repeated stage (sweep.sh, 22 runs: at each of the 11 seals, just before and just after the log line). Up to the seal of C the first stage counts, C is named open, and it takes the owner's accept. From C_product on the second stage counts, with only its own files. Receipts matched files in all 22, no mixing of two stages, 2 label files opened, each once.
+- What joint41.py takes: only the folders and receipts in HANDED, with a digest check. After an adopted repeat that is stage_02 alone. After F_differs or accept it is stage_01 alone, without C. After a death it is the one stage that last_state() names. Read in the code, and seen in the runs and in state26.
+- Byte equality at a larger size: 300 generated windows, run41 C_again (big_C_again.txt, gen300). For 06 all 8 F files of stage_01 and stage_02 have equal digests and the hand-over has rc 0. For 07 the second stage gives the same F and F_statistics digests as the first. The run was cut by my own 580 s limit in the third stage of 07, so its three FAIL lines come from that cut. The full 5,858 windows were not tried.
+- Changed number in the repeated stage after a C stop: refused, with the records named, and 'stage' is no longer offered (read in run41_C_moved.txt). unread.py: a record that cannot be read is never taken as equal, and a record of F not written again is not taken.
+- The words at each HOLD agree with supplement section 2: C_failed stage/accept, F_differs accept/end, stage_failed stage/end (only end if the scan itself broke), records_open finish/accept/end (no accept while F_product is open), acceptance_refused check/accept/end (no accept without a verdict), receipt_not_written finish.
+- 'end' after an acceptance without a verdict loses nothing. runs/silent_end_01: check, still no verdict, end, exit 20; the same line again closes with acceptance 0, judged none, open empty and no close order. Only the owner may say this 'end', so the watch guide should tell him it is harmless there.
+- Same place again: stage_failed carries file, line and function of the fault. For C the state name and the number of HOLD files are enough to know it is the second time.
+- One case where a label file may be opened again: if reading the annotations itself raised, the 'stage' of a stage_failed asks for them once more (labels41.py, by its own description). The truth scan is never repeated. This cannot happen after a C stop.
+- Messages: faults carry class, place and fixed words only. In all HOLD, STATE, HANDED and .out texts I read there is no label value and no window name. run41 checks the same for every administrative file.
+- My own deviations: (1) one non-recursive listing of the scratch folder w, which was not named to me; it showed the first 80 entry names, nothing was opened. (2) A stray 'rm -f /dev/null' in one command; the null device was checked afterwards and works, no file was touched. (3) For about 40 seconds three of my jobs ran at once, and every parent starts its three prelabel processes side by side.
+
+### review_stops 1 [blocks] After stage_failed the repeated stage replaces an F that was already sealed, without comparing the two; another F is handed over with no word
+WHERE code/seed41.py lines 218-228 (run); the comparison exists only in no_C, lines 196-212
+SCENARIO The first stage reads and seals the whole F journal, then the fit fails (a MemoryError, for example). HOLD stage_failed; the session answers 'stage' by itself, as supplement section 2 allows. If one truth value in memory is now different, the second stage seals another F, and that one becomes the main result. This is the dispatch's own example, 'one number changed in the recomputation must stop', but on the path where C had not yet begun. It needs the memory to change by itself, so it is very unlikely, but the program holds the proof on disk and does not look at it.
+EVIDENCE M/runs/fit_moved_01 (output M/o4.txt), faults stage + moved_truth (1e-9 m in one value), answer stage. stage_01/F = d4ee9f14..., stage_02/F = be3c178a..., both with a 'sealed' line in STORE_20261006.jsonl. Result: exit 0, acceptance 0, judged none, open [], differs [], 'F ACCEPTED, C accepted'. All four signs of supplement section 1 are good.
+REMEDY In run(), keep the folders of stages that broke off. When a later stage returns, set self.differs = unlike(sealed(those), sealed(self.folders)); if it is not empty, hold as F_differs with accept/end. My trial (patch.py, M/pkg_fix, about 8 lines) stops with differs ['F'] in M/o_fix1.txt. Only this scenario and the next one were run with it, not the whole suite.
+
+### review_stops 2 [fix] After a death the closing forgets that F came out differently, if the repeated stage broke off before its F_product
+WHERE code/seed41.py lines 381-382 and 411 (last_state): differs is formed only over stages that hold F_product
+SCENARIO C breaks off, 'stage' is given, the second stage seals a different F and then fails in the fit. The program holds with F_differs ['F'], and the process dies while it waits. The same line then asks the owner to let the seed through and names only open ['C']. He is not told that the recomputation gave another F, and HANDED says differs []. The numbers handed over are still those of the first stage.
+EVIDENCE M/runs/differs_lost_01 (M/o3.txt): HOLD_20261006_02.json has differs ["F"]. The closing says {"open":["C"],"rc":3,"state":"a person may let it through"} without differs, and HANDED has 'differs': [].
+REMEDY Form differs in last_state() over all stage folders, not only those in found. The same trial patch gives differs ['F'] in the message, in STATE and in HANDED (M/o_fix2.txt).
+
+### review_stops 3 [fix] One passing fault in an F analysis of the repeated stage throws that stage away, C included; finish() is not tried and the HOLD does not name the record
+WHERE code/seed41.py lines 203-209 (no_C)
+SCENARIO C breaks off once and the session uses its one 'stage'. The second stage seals C whole, but the endpoint collection fails once. In a first stage finish() repairs this by itself; here it is not called. HOLD 2 says C_failed again, so the session may not answer any more, although one finish() would do. If the owner answers accept, C is lost for that seed. The text gives only F_not_whole, with neither the record nor the second folder.
+EVIDENCE M/runs/second_ends_01 (M/o1.txt): HOLD 02 = state C_failed, fault {category F_not_whole, kind none, where []}, differs [], folders ['stage_01']. After accept: acceptance 3, open ['C'], although stage_02 holds C, C_product and C_profile. The same kind of fault in a first stage is repaired without a person in run41 by_itself.
+REMEDY After self.stage() returns, call self.finish(new) up to BY_ITSELF times while records are open, then compare (the first edit, e01, did this). Put the names of the missing records into the HOLD.
+
+### review_stops 4 [fix] 'check' does not run the acceptance again once an open record was let through; it runs finish() and asks the owner a second time
+WHERE code/seed41.py line 263 back to line 231: the loop 'while staged.unfinished(out)' starts again
+SCENARIO One analysis can never be made. The owner answers accept at records_open, and the acceptance then refuses or gives no verdict. The session answers 'check', as the table allows. Instead of the acceptance, F and C are opened again for another finish(), and HOLD records_open comes back, which the owner must accept again before any acceptance runs. Without a verdict 'check' is the only word the session has, so this happens although nothing new is wrong. No result is lost.
+EVIDENCE M/runs/check_open_01 (M/o5.txt): accept, check, then HOLD 03 records_open with a new folder finish_03, accept, HOLD 04, accept. M/runs/silent_open_01 shows the same with rc -1 at HOLD 02.
+REMEDY Remember what was let through: at accept store let = set(unfinished(out)), and loop only while set(unfinished(out)) - let is not empty.
+
+### review_stops 5 [note] The closing uses the same word when the acceptance gave no verdict and when the owner must answer
+WHERE code/seed41.py lines 473 and 481: both end with 'acceptance_refused'
+SCENARIO After a death the same line is given again and the acceptance process is killed (memory, for example). Exit 10, last word acceptance_refused, no hold digest and no advice. It ends with the same word as the case that needs the owner's accept, while here giving the line again is enough.
+EVIDENCE M/closeno.py on M/runs/for_close_01 with an acceptance that returns -1: nothing is said, category acceptance_refused raised at seed41.py line 473, HANDED not there. In the owner's case the line 'a person may let it through' with hold and order comes first (M/o3.txt).
+REMEDY Give rc == -1 its own word, for example 'acceptance_gave_no_verdict', and say in the watch guide that the same line may be given again.
+
+### review_stops 6 [note] The HOLD for a C stop does not say where C broke
+WHERE code/seed41.py line 196 (where=[] always); code/staged_r11.py line 473 keeps only the class name
+SCENARIO C fails because the disk is full, or because one shard has a wrong digest. The HOLD says only OSError or Refused. The session spends its single 'stage' at once, into the same full disk, and the owner then has to choose between stage and accept without knowing whether a repeat can help.
+EVIDENCE Every HOLD 01 in M/o1.txt and M/o3.txt: fault {category 'C', kind 'OSError', where []}. For stage_failed the same HOLD gives file, line and function (M/o4.txt). The STORE log also has only the kind.
+REMEDY Keep c.fault(e) of the C error (places and fixed words only) and put it into the HOLD. At the least, let the watch guide say: look at the free space before answering 'stage'.
+
+### review_stops 7 [note] A repeated stage without F_decision replaces a first stage that has it, and only a HELD line tells
+WHERE code/seed41.py lines 348-350 (gives_back leaves F_decision out)
+SCENARIO C stops, 'stage' is given, and in the second stage F_decision cannot be written under either of its two names. The second stage is taken, and the acceptance says the three quantities 'were not kept', although stage_01 holds them, sealed. The later table by projection would be thought impossible.
+EVIDENCE M/runs/no_decision_01: HANDED acceptance 0, folders ['stage_02'], no F_decision among the receipts, CHECK 'HELD F_decision: absent, the three quantities per window were not kept'. runs/no_decision_01/root/records_20261006/stage_01 was complete before.
+REMEDY No change of the choice is needed. Say in the hand-over line, or in the delivery, that the record lies in the earlier stage; its header names the same F digest, so it can be used.
+
+### review_stops 8 [note] The acceptance plan names another state and other words than the program
+WHERE ACCEPTANCE_PLAN_r2.md, row C1, against code/seed41.py line 196
+SCENARIO The plan says the program stops at 'certificate_failed' and allows stage, accept and end. The program stops at 'C_failed' and allows stage and accept, which is what supplement section 2 orders. A watch guide written from the plan would wait for a state that never comes and offer 'end', which the program ignores without a word.
+EVIDENCE records/final/run41_no_C.txt: allowed [['stage','accept'],['stage','accept']], state C_failed.
+REMEDY Take names and words for the watch guide from the program, and note the difference from the plan in the delivery.

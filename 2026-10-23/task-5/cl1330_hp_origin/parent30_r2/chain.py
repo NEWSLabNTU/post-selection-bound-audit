@@ -1,0 +1,161 @@
+"""PC-only synthetic. No production launcher, signing service, research object or real registration."""
+from pathlib import Path
+import tempfile,sys,os,subprocess,shutil,sqlite3
+from types import SimpleNamespace as NS
+from datetime import date
+from dataclasses import asdict
+from hashlib import sha256
+D=Path(__file__).resolve().parent
+R=D.parent/'ac2'
+K=D.parents[1]/'cl1330_keyan10/q6'
+if len(sys.argv)>1:
+    import custody30
+    client=custody30.current()
+    t=client.authorized_order()
+    import site_entry as s,q6,wire30,accounting_service as service
+    from custody30.channel import C,H,birth
+    assert client.claim_unused_once(s.QUOTA,t)
+    def bind(pid):
+        return s.Binding(t.identity,t.plan.run,pid,birth(pid),t.ev,C(t.run_fields),t.bundle,t.branch,H(C(asdict(t.plan))))
+    r,w=os.pipe()
+    pid=os.fork()
+    if not pid:
+        os.close(w)
+        b=bind(os.getpid())
+        assert os.read(r,65)==b.fingerprint().encode()
+        os.close(r)
+        try:
+            runtime=client.reader_for(b)
+            assert runtime.verify_immutable_bundle(b.bundle,t.run_fields)
+            assert runtime.verify_process(b.pid,b.birth,b.fingerprint())
+            assert runtime.verify_permissions(s.QUOTA,b,t.signatures)
+            account=service.Accounting(b,runtime.counter_key,wire30.Remote(b,runtime.exchange))
+            auth=q6.PinnedAuthority(runtime.owner_key,runtime.counter_key,account,runtime.policy)
+            session=q6.Session(t.plan,auth,t.signatures,q6.Posix())
+            session.preflight(s.EXTENDED,t.run_fields['run_root'],t.plan.order,t.plan.release,caller_run=b.run)
+            account.start(t.identity,t.plan,session.messages)
+            marker=dict(pid=b.pid,binding=b.fingerprint(),example=True)
+            account.link_reader(marker)
+            receipt=session.write(b'wholly synthetic no samples')
+            assert receipt['readback'] is False and session.phase=='done'
+            os._exit(0)
+        except RuntimeError:
+            if sys.argv[1]=='bad-signature':os._exit(31)
+            raise
+    os.close(r)
+    b=bind(pid)
+    argv=[x.decode() for x in Path('/proc/self/cmdline').read_bytes().split(b'\0')[:-1]]
+    assert client.observe_and_bind(b,argv)
+    os.write(w,b.fingerprint().encode())
+    os.close(w)
+    _,status=os.waitpid(pid,0)
+    client.record_exit(pid,status,os.waitstatus_to_exitcode(status))
+    assert client.collect_separately(b,status)==0
+    assert 'ho_label' not in sys.modules and 'site_bootstrap' not in sys.modules
+    sys.exit(0)
+
+sys.path[:0]=[str(D),str(R),str(K)]
+import site_entry as s,q6,desk_link,receiver30_r2 as receiver,custody30
+from custody30.channel import pair,H,C,birth
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as Key
+from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat
+def pub(k):return k.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw).hex()
+assert H((K/'receiver30_r2.py').read_bytes())==custody30.RECEIVER
+assert H((K/'test30_r2.py').read_bytes())=='568e8c8a6492584f32fc593ce3bd2e24c0460a466faa5fe95cacce17d9bfdea2'
+schema=(K/'test30_r2.py').read_text('utf8').split("db.executescript('''")[1].split("'''")[0]
+def trial(case):
+ with tempfile.TemporaryDirectory() as td:
+    tmp=Path(td)
+    root=tmp/'ordinary'/'root'
+    root.mkdir(parents=True)
+    v=tmp/'env'
+    sp=v/('lib/python%d.%d/site-packages'%sys.version_info[:2])
+    pkg=sp/'custody30'
+    shutil.copytree(D/'custody30',pkg)
+    (v/'bin').mkdir()
+    exe=v/'bin/python'
+    exe.symlink_to(sys.executable)
+    (v/'pyvenv.cfg').write_text('home = '+str(Path(sys.executable).parent)+'\ninclude-system-site-packages = true\n')
+    keys=['invented-%05d'%i for i in range(4817)]
+    ident=H(os.urandom(24))
+    start='synthetic only'
+    plan=q6.Plan(ident,H(b'synthetic release'),H('\n'.join(keys).encode()),str(tmp/'toy'),
+        str(root/'WRITE_RECEIPT.json'),(str(root),),s.EXTENDED)
+    inp=C(dict(identity=ident,run=ident,plan_hash=H(C(asdict(plan))),index_rows=[dict(window_id=k) for k in keys],
+               tokens={'fiction':[b'invented'.hex()]},stats={}))
+    fd=os.memfd_create('invented')
+    os.write(fd,inp)
+    os.lseek(fd,0,0)
+    own=Key.generate()
+    ctr=Key.generate()
+    anchor=dict(receiver=custody30.RECEIVER,bundle=custody30.BUNDLE,pid=os.getpid(),uid=os.getuid(),
+        birth=birth(os.getpid()),owner=pub(own),counter=pub(ctr),input_fd=fd,input_sha256=H(inp))
+    p=pkg/'peer.json'
+    p.write_bytes(C(anchor));p.chmod(0o400);pkg.chmod(0o500)
+    fields=dict(mode='real',run_dir=str(root.parent),run_root=str(root),parent_sha256=ident,
+        evidence_program_sha256=ident,config_sha256=ident,release_sha256=plan.release,shared_log_start_line_sha256=H(start.encode()))
+    msg=[C(dict(domain='CL1230-Q6-v1',plan=asdict(plan),count=1,op=op,target=target,expiry='2027-06-30'))
+         for op,target in (('mkdir',plan.leaf),('exclusive',plan.leaf+'/WINDOW_ERRORS_MAIN.npz'))]
+    sigs=[own.sign(m) for m in msg]
+    if case=='bad-signature':sigs[1]=own.sign(b'not the ticket')
+    t=NS(identity=ident,independent_run=ident,ev=fields['run_dir']+'_launch/20260101T010101',plan=plan,
+         branch=case if case in ('A','C') else 'C',run_fields=fields,before=b'invented',after=b'invented after',
+         original_config=b'not real',start=start,manifest=R.with_suffix('.tsv').read_bytes(),bundle=custody30.BUNDLE,signatures=sigs)
+    db=sqlite3.connect(':memory:',isolation_level='IMMEDIATE')
+    db.execute("PRAGMA foreign_keys=ON")
+    # Original Counter requires delete/persist/wal. Use a temporary disk database.
+    db.close()
+    db=sqlite3.connect(tmp/'fixture.sqlite',isolation_level='IMMEDIATE')
+    db.executescript(schema)
+    db.execute("insert into counted values(19,'prior','unrelated','invented')")
+    db.commit()
+    class Synth:
+        def authenticate_order(self,o):return o is t and o.identity==ident
+        def admit_original_slot(self,*args):
+            return NS(quota=s.QUOTA,identity=ident,run=ident,line=H(start.encode()),first_closed=True,
+                only_this_start=True,slot_exclusive=True,evaluations=0,operations=0,unknown=0,other_issuances=0)
+        def observe_parked(self,b,cmd):
+            self.b=b
+            self.g=NS(identity=ident,binding=b,independent_run=ident,plan=plan,signatures=sigs,expiry='2027-06-30',
+                owner_key=custody30.public(pub(own)),counter_key=custody30.public(pub(ctr)),sign_counter=ctr.sign,
+                attest_peer=lambda peer,x:peer==(b.pid,os.getuid()) and x==b,
+                verify_authority_and_clock=lambda quota,x:x==b and quota==s.QUOTA,
+                verify_isolation_and_expiry=lambda p,e:p==plan and e=='2027-06-30',
+                check_closed_first_and_exclusive_second=lambda q,line:q==s.QUOTA and line==H(start.encode()),
+                confirm_original_log_and_access_marker=lambda x,event:x==b and event==dict(pid=b.pid,binding=b.fingerprint(),example=True),
+                exterior_receipt_sha256=lambda p:H(Path(p).read_bytes()) if p==plan.receipt else None)
+            return self.g,NS(attest_isolated_namespace=lambda p:p==plan,taipei_today_and_acceptance=lambda:(date(2026,12,20),None))
+        def exit_observed(self,pid,status,rc):
+            self.rc=rc
+            return pid==self.b.pid and rc==(31 if case=='bad-signature' else 0)
+        def post_check_in_ordinary_domain(self,b,status):
+            if self.rc==31:
+                assert db.execute('select count(*) from evaluation').fetchone()==(0,)
+                assert not Path(plan.leaf).exists()
+                return 0
+            # Synthetic exterior receipt only. No read of the retained path.
+            receipt=Path(plan.receipt).read_bytes()
+            assert len(receiver.reconcile(db,self.g,pid=b.pid,birth=b.birth,verified_outer=(self.rc==0),
+              first_half_sha=H(start.encode()),receipt_sha=H(receipt),main_seal_sha=H(b'toy only'),
+              verified_check=(decode_ok(receipt))))==64
+            assert [row[0] for row in db.execute('select sequence from counted where run=? order by sequence',(ident,))]==[20,21]
+            return 0
+    def decode_ok(raw):
+        import json
+        x=json.loads(raw)
+        return x['status']=='written' and x['readback'] is False and x['counts']==[20,21]
+    a,b=pair()
+    a.settimeout(12)
+    args=['python','-I','-B',str(Path(__file__).resolve()),case]
+    try:
+        with subprocess.Popen(args,executable=str(exe),env={'PATH':str(exe.parent)+':/usr/bin:/bin'},cwd=R,stdin=b,pass_fds=(fd,)) as proc:
+            b.close()
+            # Transport has the actual fixture UID and kernel command line, never the 241 launcher.
+            result=desk_link._transport(a,(proc.pid,os.getuid()),args,t,Synth(),db)
+            assert result==0 and proc.wait(timeout=10)==0
+    finally:
+        pkg.chmod(0o700)
+        os.close(fd)
+        db.close()
+    print('PASS synthetic fork + isolated interpreter + current + parked PID + Ed25519 + r2 + exit:',case,flush=True)
+for case in ('A','C','bad-signature'):trial(case)

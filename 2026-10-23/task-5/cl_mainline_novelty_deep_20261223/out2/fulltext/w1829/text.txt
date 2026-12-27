@@ -1,0 +1,1175 @@
+[[PAGE 1]]
+Closed-Loop Refinement and Execution for Learned Driving Planners
+Huaijin Hu1, Shanting Wang1, Zhongyu Mo1, and Andreas A. Malikopoulos2, Senior Member, IEEE
+Abstract— Learning-based
+driving
+planners
+are
+usually
+trained and evaluated in open loop against logged trajectories.
+In closed loop, a trajectory with small displacement error can
+still stall the vehicle, steer it into a conflict with surrounding
+agents, or be executed with abrupt braking. We introduce
+Closed-Loop Refinement and Execution (CLRE), a hierarchical
+receding-horizon control framework designed to mitigate these
+failure modes while leaving the upstream planner frozen and
+adding no new learned model. The upper layer treats the nomi-
+nal trajectory as a reference and solves a finite-horizon optimal
+control problem that trades route progress against interaction
+with predicted agents. Solving it from several initializations
+gives a candidate set, and a prediction-conditioned oriented-
+bounding-box (OBB) feasibility test retains only candidates
+whose minimum predicted OBB clearance over the horizon
+meets a threshold. The lower layer executes the lowest-cost
+survivor, or a route-centerline backup when none remains,
+through the tracking controller supplied with the planner,
+augmented by a range-based speed bound and a saturated
+proportional braking law. In closed-loop simulation on the 220-
+route Bench2Drive validation set with VAD as the upstream
+planner, CLRE raises the driving score from 42.26 to 55.89
+and route completion from 55.69 to 71.51, and reduces collision
+events from 117 to 97.
+I. INTRODUCTION
+End-to-end autonomous driving has emerged as an alter-
+native to conventional modular pipelines by learning driving
+decisions directly from sensor observations and scene repre-
+sentations. Methods such as UniAD [1] and VAD [2] predict
+a short-horizon ego trajectory that is subsequently converted
+into vehicle commands by a downstream tracking controller.
+These planners are commonly trained and evaluated in open
+loop against logged expert trajectories. However, accurate
+open-loop trajectory prediction does not necessarily imply
+reliable closed-loop execution.
+In closed loop each executed action changes the next
+observation, so planning errors accumulate. Open-loop and
+closed-loop performance can be substantially misaligned [3],
+Li et al. [4] showed that open-loop displacement metrics can
+be largely explained by the ego status alone, and NeuroN-
+CAP [5] reported that planners with strong open-loop per-
+formance still collide in interactive scenarios. Bench2Drive
+makes the point sharper by testing end-to-end systems in
+This research was supported in part by NSF under Grants CNS-2401007,
+CMMI-2348381, IIS-2415478, and in part by MathWorks.
+1Huaijin
+Hu,
+Shanting
+Wang,
+and
+Zhongyu
+Mo
+are
+with
+the
+Systems Engineering Program, Cornell University, Ithaca, NY 14853
+USA
+(emails:
+hh833@cornell.edu;
+sw997@cornell.edu;
+zm73@cornell.edu).
+2Andreas A. Malikopoulos is with the Applied Mathematics, Systems
+Engineering, Robotics, Mechanical Engineering, Electrical and Computer
+Engineering, and Civil & Environmental Engineering, Cornell University,
+Ithaca, NY, USA. (email: amaliko@cornell.edu).
+closed-loop CARLA scenarios, where collisions, stalling, and
+route incompletion all count against the score [6]. In this
+work, we focus on three practically important failure modes
+that arise when learned trajectories are executed in closed
+loop: insufficient route progress or stalling, motion toward
+predicted conflicts, and abrupt longitudinal intervention.
+Several lines of work try to improve closed-loop planning.
+One line modifies the learned planner itself, for example
+through a kinematic refinement network [7] or online test-
+time adaptation [8]. Such approaches improve closed-loop
+behavior but modify or adapt the learned planning stack.
+Another line explicitly optimizes or refines trajectories at
+deployment. Examples include coupling learned prediction
+with differentiable planning [9], tracking learned waypoints
+with model predictive control (MPC) [10], handling multi-
+modal prediction uncertainty through chance constraints [11],
+test-time trajectory search with a frozen learned scorer [12],
+and finite-horizon optimization with interaction-aware geo-
+metric representations [13], [14]. These methods improve
+trajectories through optimization, with interaction and safety
+handled through objective terms, probabilistic constraints, or
+method-specific verification mechanisms. Runtime monitors
+can instead provide a separate check on a learned plan and
+invoke fallback when necessary [15]. Such monitoring can
+reject an unsafe nominal plan, but does not by itself generate
+alternative refined candidates.
+Supervising a nominal policy with a separate safety layer
+is well established in control. Predictive safety filters, control
+barrier functions, and reachability-based methods modify
+or override nominal inputs to maintain prescribed safety
+conditions [16], [17], and barrier certificates [18] and safety-
+prioritized receding-horizon control [19] have been applied
+to vehicle coordination. These methods check safety against
+an explicit model of the environment. A learned driving stack
+instead supplies its own predictions of surrounding agents, so
+any runtime condition built on them inherits their limitations.
+These gaps motivate our approach. We propose the Closed-
+Loop Refinement and Execution (CLRE) framework, which
+keeps the upstream planner frozen and adds no new learned
+model. Unlike waypoint-tracking MPC or runtime filters that
+operate on a single nominal plan, CLRE first refines the
+plan to recover progress and reduce predicted interactions,
+and then independently screens the resulting candidates with
+a prediction-conditioned oriented-bounding-box(OBB) feasi-
+bility test. The lower layer executes the selected candidate
+with additional intervention when needed.
+The main contributions of this paper are the following.
+• We propose CLRE, a training-free framework that im-
+proves the closed-loop behavior of a frozen learned
+arXiv:2610.00992v2  [eess.SY]  3 Oct 2026
+
+[[PAGE 2]]
+planner through trajectory refinement, OBB feasibility
+testing, and execution-level intervention.
+• We develop a receding-horizon refinement method that
+balances nominal-path tracking, route progress, and
+predicted-agent interaction, followed by an OBB fea-
+sibility test that screens the resulting candidates against
+predicted agent motion.
+• We introduce an execution layer with a forward-range
+speed bound, backup policy, and saturated braking,
+and evaluate the complete framework on Bench2Drive
+through ablation, sensitivity, and cross-planner studies.
+The remainder of this paper is organized as follows: Sec-
+tion II formulates the receding-horizon refinement problem
+and Section III constructs the objective, the OBB feasibility
+test, and the execution layer. Section IV reports closed-loop
+benchmark results. Finally, we draw concluding remarks in
+Section V.
+II. PROBLEM FORMULATION
+A. Vehicle Model and Constraints
+At each closed-loop replanning instant, indexed by t ∈N,
+CLRE optimizes the ego motion over a horizon of N inter-
+vals with time step ∆t. The prediction index k ∈{0, . . . , N}
+denotes the number of steps ahead of the current replanning
+instant, so that k∆t is the corresponding prediction time
+relative to t.
+All planar positions, headings, and geometric scene infor-
+mation used in the refinement problem are represented in
+a local coordinate frame Ft fixed at the current ego pose.
+As shown in Fig. 1, the first position coordinate points to
+the right of the vehicle and the second points forward. The
+heading angle is measured clockwise from the forward axis.
+The predicted ego state is
+xk|t =
+h
+p⊤
+k|t
+ψk|t
+vk|t
+i⊤
+∈R4,
+where pk|t ∈R2 is the planar ego position in Ft, ψk|t is the
+heading angle, and vk|t is the longitudinal speed. Since Ft
+is fixed at the current ego pose, the initial state satisfies
+p0|t = [0 0]⊤,
+ψ0|t = 0,
+v0|t = vt,
+(1)
+where vt is the measured ego speed at replanning instant t.
+The control input is uk|t = [ak|t ck|t]⊤∈R2, where ak|t
+is the longitudinal acceleration and ck|t is the path curvature.
+For a kinematic bicycle model with wheelbase L and steering
+angle δ, the path curvature satisfies c = tan(δ)/L [20],
+with the steering angle defined positive to the right. Instead
+of deriving the curvature bound from a steering limit, we
+impose a prescribed curvature limit cmax directly, which
+corresponds to a minimum turning radius of 1/cmax.
+The admissible state and input constraints are
+0 ≤vk|t ≤vmax,
+k = 0, . . . , N,
+amin ≤ak|t ≤amax,
+k = 0, . . . , N −1,
+|ck|t| ≤cmax,
+k = 0, . . . , N −1,
+(2)
+right
+forward
+𝑝𝑘|𝑡
+𝑣𝑘|𝑡
+𝑎𝑘|𝑡
+𝜓𝑘|𝑡
+𝑐𝑘|𝑡
+Fig. 1.
+Local coordinate frame, ego state, and control variables used for
+trajectory refinement. The frame is fixed at the ego pose at replanning instant
+t. The positive position axes point rightward and forward, and positive
+curvature corresponds to a right turn.
+where vmax is the maximum longitudinal speed and amin
+and amax are the minimum and maximum longitudinal
+accelerations.
+Using curvature as the lateral input, we describe the ego
+motion by the continuous-time kinematic model ˙v = a, ˙ψ =
+vc, and ˙p = v[sin ψ cos ψ]⊤, which is discretized over the
+refinement interval ∆t using a semi-implicit Euler scheme:
+vk+1|t = vk|t + ak|t∆t,
+ψk+1|t = ψk|t + vk+1|tck|t∆t,
+pk+1|t = pk|t + vk+1|t∆t
+sin ψk+1|t
+cos ψk+1|t
+
+,
+(3)
+for k = 0, . . . , N −1.
+Definition 1 (Nominal trajectory). At replanning instant t,
+the frozen learned planner produces the nominal trajectory
+τ nom
+t
+= (pnom
+1|t , . . . , pnom
+M|t ), where pnom
+j|t
+∈R2 is the planner-
+predicted ego position at relative prediction time j∆tnom,
+expressed in Ft, and ∆tnom is the planner waypoint interval.
+The nominal trajectory serves as a reference for refinement
+and is not assumed to satisfy the vehicle dynamics (3) or the
+state and input constraints (2).
+At each replanning instant, CLRE also receives the
+surrounding-agent motion predictions provided by the frozen
+upstream planner, the local lane-boundary geometry, and the
+navigation route. We denote this information collectively by
+Et. All information in Et is available at replanning instant t
+and future ground-truth agent states are not used.
+B. Receding-Horizon Refinement Problem
+The nominal and refined trajectories span the same pre-
+diction horizon. The refinement interval ∆t is chosen such
+that ∆tnom = q∆t with q ∈N>0, and therefore N = qM
+and N∆t = M∆tnom.
+Define the predicted state and control sequences as xt =
+(x0|t, . . . , xN|t) and ut = (u0|t, . . . , uN−1|t). For a given
+control sequence ut, the corresponding state sequence xt is
+generated recursively from (1) and (3).
+The refinement objective depends on the predicted ego
+trajectory, the control sequence, the nominal planner output,
+
+[[PAGE 3]]
+and the environment information available at the replanning
+instant t. For compactness, we write
+Jt(xt, ut) := J(xt, ut; τ nom
+t
+, Et) ,
+(4)
+with its individual terms defined in Section III.
+The finite-horizon trajectory-refinement problem is
+min
+ut
+Jt(xt, ut)
+s.t.
+(1), (2), (3).
+(5)
+For a candidate control sequence ut and its resulting state
+trajectory xt, the corresponding refined position trajectory
+is τ ref
+t
+= (p1|t, . . . , pN|t). After candidate selection, the
+selected refined trajectory is downsampled to the waypoint
+rate expected by the downstream tracking controller. Since
+∆tnom = q∆t, the resulting reference sequence is τ exec
+t
+=
+(pq|t, p2q|t, . . . , pMq|t). This waypoint sequence is passed to
+the execution layer of Section III-G.
+III. SOLUTION APPROACH
+A. Overview
+The overall CLRE architecture is shown in Fig. 2. The
+following subsections construct the refinement objective,
+candidate-selection test, and execution layer used to solve
+and execute the refinement problem of Section II-B.
+B. Trajectory-Level Terms
+Let rt ∈R2 denote the route target point provided by
+the upstream route planner, expressed in Ft. The local route
+direction is
+gt =
+
+
+
+
+
+rt
+∥rt∥2
+,
+∥rt∥2 > 1 m,
+h
+0
+1
+i⊤
+,
+otherwise,
+∥gt∥2 = 1,
+(6)
+and its unit normal is nt = [gt,2, −gt,1]⊤.
+a) Point-wise Nominal Tracking: Let ˜pnom
+k|t
+denote the
+piecewise-linear interpolation of p0|t, pnom
+1|t , . . . , pnom
+M|t at rel-
+ative time k∆t. We define
+jpt =
+N
+X
+k=1
+HδH
+pk|t −˜pnom
+k|t
+
+2
+
+,
+(7)
+where HδH(·) is the Huber loss with transition threshold δH.
+This term anchors the refinement to the time-parameterized
+motion proposed by the learned planner, thereby retaining
+its local driving intent. The Huber loss penalizes small
+deviations quadratically but grows only linearly for larger de-
+viations, allowing the refinement to depart from the nominal
+trajectory when the other objective terms favor a substantially
+different motion.
+b) Geometric Path Commitment: Point-wise tracking
+constrains both where the ego travels and when it reaches
+each nominal waypoint. To preserve the nominal path ge-
+ometry without imposing the same timing, we additionally
+define
+jct = γt
+N
+X
+k=1
+min
+ζ∈Pnom
+t
+pk|t −ζ
+
+2 ,
+(8)
+where Pnom
+t
+is the nominal path sampled at 0.4 m arc-length
+intervals and extended by 45 m, which equals Nvmax∆t,
+along its terminal tangent. If the nominal path is too short to
+define a terminal tangent, gt is used instead. The extension
+prevents the finite nominal endpoint from acting as an
+artificial stopping point.
+The commitment gate is γt = [1 + exp(−βγ(st −¯s))]−1,
+where st
+= (pnom
+M|t −p0|t)⊤gt is the nominal forward
+displacement along the route direction. βγ > 0 controls the
+steepness of the gate, and ¯s is the displacement at which
+γt = 1/2. When the nominal trajectory exhibits little forward
+progress, γt decreases, reducing the influence of a short or
+stalled nominal path on the refinement.
+c) Forward Progress: The preceding terms retain in-
+formation from the nominal planner but do not themselves
+encourage the vehicle to advance when that planner becomes
+overly conservative or stalls. We therefore introduce
+jprog = −
+ pN|t −p0|t
+⊤gt.
+(9)
+Minimizing jprog rewards terminal displacement in the route
+direction. Since ∥gt∥2 = 1 and vk|t ≤vmax under (2),
+|jprog| ≤Nvmax∆t.
+C. Interaction-Level Terms
+Let It denote the set of surrounding agents retained from
+the upstream planner. For each i ∈It, CLRE uses the
+highest-probability motion mode, linearly interpolated onto
+the refinement grid from the agent’s current position. An
+offline check on the development windows showed that
+enforcing clearance against all modes with probability at
+least 0.1 increased the fraction of windows with no fea-
+sible candidate from 11.2% to 22.6%. We therefore retain
+top-1 screening in the current implementation, while the
+confidence ρi modulates the soft interaction cost in (11).
+Uncertainty-aware multimodal screening is left to future
+work.
+During optimization, the ego footprint is represented by
+three overlapping disks distributed along its longitudinal axis.
+Compared with a single centered disk, this representation
+captures the longitudinal extent of the vehicle more ac-
+curately while retaining a simple distance-based geometry
+for optimization. For each predicted agent, outer and inner
+ellipses define the interaction regions shown in Fig. 3.
+For ego disk d, let ∆li,d
+1,k|t and ∆li,d
+2,k|t denote the longi-
+tudinal and lateral relative coordinates in the agent-aligned
+frame. For σ ∈{out, in}, define
+ηi,σ
+k|t =
+min
+d∈{1,2,3}
+v
+u
+u
+t
+ 
+∆li,d
+1,k|t
+Ri,σ
+1
+!2
++
+ 
+∆li,d
+2,k|t
+Ri,σ
+2
+!2
+,
+(10)
+where Ri,σ
+1
+and Ri,σ
+2
+are the longitudinal and lateral ellipse
+radii. Hence, ηi,σ
+k|t = 1 corresponds to the ellipse boundary,
+ηi,σ
+k|t > 1 to separation, and ηi,σ
+k|t < 1 to penetration of the
+interaction region by at least one ego disk.
+We use ϕβ(z) = β−1 log(1 + exp(βz)) as a smooth
+approximation of [z]+ = max(z, 0). In the interaction terms
+
+[[PAGE 4]]
+Agent prediction
+Nominal 
+trajectory
+Receding-horizon
+refinement
+Lane boundaries
+Candidates
+Frozen 
+upstream 
+planner
+Multi-view 
+images
+&
+Ego state
+&
+Route 
+command
+Feasibility 
+test
+None 
+feasible
+Feasible
+Backup policy
+Tracking controller
+Steering
+&
+Throttle
+Saturated braking
+Brake
+Vehicle
+Closed-loop feedback & new observation
+Reference
+waypoints
+Speed bound
+Radar
+Fig. 2.
+Overview of CLRE. Gray blocks are supplied unchanged with the upstream planner, colored blocks are introduced by CLRE, and dark blocks
+denote sensor inputs and the vehicle.
+Fig. 3.
+Outer and inner interaction regions around a predicted agent.
+below, z = 1 −η. The penalty is therefore small outside
+an interaction ellipse and increases continuously as the ego
+footprint moves inside it.
+a) Predicted-Agent Interaction: Let ρi be the probabil-
+ity assigned to the selected motion mode of agent i. The
+interaction cost is
+jint =
+X
+i∈It
+ρi
+N
+X
+k=1
+h
+woutϕβout
+
+1 −ηi,out
+k|t
+
++ winϕβin
+
+1 −ηi,in
+k|t
+ i
+.
+(11)
+The weights wout, win ≥0 set the relative importance of
+the two interaction regions, while βout, βin > 0 control the
+sharpness of their softplus penalties. The outer ellipse intro-
+duces an anticipatory penalty before the ego approaches the
+agent closely, whereas the tighter inner ellipse penalizes near-
+contact motion more strongly. Together, they shape candidate
+trajectories away from predicted conflicts without imposing a
+hard collision constraint inside the refinement problem. The
+confidence weight ρi is not used in the feasibility test of
+Section III-F.
+b) Road-Boundary Proximity: Let {bℓ}Nb
+ℓ=1 denote sam-
+pled points on the retained solid lane boundaries. We define
+jbnd =
+N
+X
+k=1
+ϕβbnd
+
+mbnd −
+min
+ℓ=1,...,Nb
+pk|t −bℓ
+
+2
+
+, (12)
+where mbnd > 0 is the prescribed boundary-proximity mar-
+gin and βbnd > 0 controls the sharpness of the penalty. The
+cost increases as the refined trajectory enters the prescribed
+margin, discouraging motion toward solid boundaries and
+non-drivable regions.
+c) Lateral Corridor Regulation: The road-boundary
+term depends on the locally available boundary geometry.
+We additionally use a route-aligned corridor to limit large
+lateral departures from the navigation direction. The lateral
+displacement is ek|t = |(pk|t−p0|t)⊤nt|, with corresponding
+cost
+jcor =
+N
+X
+k=1
+max
+ ek|t −¯y, 0
+2 ,
+(13)
+where ¯y is the corridor half-width and deviations beyond
+it are increasingly penalized. This term complements the
+explicit boundary cost by preventing the optimizer from ex-
+ploiting large lateral excursions in pursuit of route progress.
+D. Ego-Motion-Level Terms
+a) Speed Regularization: Let vnom
+t
+denote the speed
+reference obtained from the mean spacing of consecutive
+nominal waypoints divided by ∆tnom, restricted to a pre-
+scribed speed interval. We define
+jv =
+N
+X
+k=1
+max
+ vk|t −vnom
+t
+, 0
+2 .
+(14)
+This one-sided penalty prevents the optimizer from obtaining
+additional route progress simply by driving substantially
+faster than the nominal plan. Speeds below vnom
+t
+are not
+penalized, allowing the refinement to slow the vehicle when
+required by predicted interactions or road geometry.
+b) Input Regularization: To discourage rapidly varying
+control profiles and unnecessarily sharp steering, we define
+jsm =
+N−1
+X
+k=1
+h ∆ak|t
+2 + λc
+ ∆ck|t
+2i
++ λ0
+N−1
+X
+k=0
+c2
+k|t, (15)
+where ∆ak|t = ak|t −ak−1|t and ∆ck|t = ck|t −ck−1|t,
+and λc, λ0 ≥0 weight curvature variation and curvature
+magnitude, respectively.
+
+[[PAGE 5]]
+E. Solution of the Refinement Problem
+Combining the preceding terms, the refinement objective
+introduced in (4) is
+Jt = wptjpt + wctjct + wprogjprog + jint
++ wbndjbnd + wcorjcor + wvjv + wsmjsm.
+(16)
+The weights are nonnegative, fixed offline, and reported in
+Section IV-E.
+Problem (5) is nonconvex and piecewise differentiable,
+and we generate candidate trajectories using Adam [21]. In
+the numerical implementation, the acceleration and curvature
+variables are clamped to their admissible bounds before
+each rollout, and the speed is projected onto [0, vmax] after
+each Euler update. These projections serve as numerical
+safeguards for constraint handling.
+Eight behavior-structured initializations are used to ex-
+plore different local solutions, including nominal-following,
+braking, progress-oriented, accelerate-then-coast, and lateral-
+avoidance behaviors. When available, the control sequence
+selected at the previous replanning instant is used as an
+additional warm-start initialization, shifted forward by one
+refinement step each time an interval ∆t has elapsed. Its
+unoptimized shifted version is also retained for candidate
+evaluation.
+Because Adam is run for a fixed number of iterations on a
+nonconvex objective, we claim that each solve produces a lo-
+cally refined candidate but not the exact global solution. The
+numerical sensitivity of candidate selection and feasibility to
+larger iteration budgets is evaluated in Section IV-F.
+F. Prediction-Conditioned OBB Feasibility Test
+Because agent interaction enters the refinement objec-
+tive through soft penalties, each candidate is additionally
+screened using oriented bounding boxes (OBBs). For a given
+candidate, let Bego
+k|t and Bi
+k|t denote the ego OBB and the
+predicted OBB of agent i at step k, respectively.
+We define dOBB(B1, B2) as the signed box-to-box clear-
+ance: positive for separated boxes and negative for overlap-
+ping boxes. For separated boxes, the Euclidean box-to-box
+clearance is computed as the minimum distance from the
+corners of each box to the other box, which is exact for
+rectangles. For overlapping boxes, the penetration depth is
+computed using the separating-axis construction [22].
+The minimum predicted clearance of a candidate over the
+refinement horizon is
+gap =
+min
+i∈It
+k=1,...,N
+dOBB
+
+Bego
+k|t , Bi
+k|t
+
+.
+(17)
+A candidate is feasible if gap ≥ϵ, where ϵ > 0 is the
+prescribed clearance threshold. Among feasible candidates,
+the one with the smallest Jt is selected. If a completed
+refinement solve returns no feasible candidate, the backup
+policy of Section III-G is used. As the test is evaluated
+against predicted agent motion, feasibility is prediction-
+conditioned rather than a formal safety certificate, which
+means prediction errors can invalidate the clearance estimate.
+CLRE reduces this exposure through receding-horizon re-
+planning and the prediction-independent radar intervention
+in Section III-G.
+G. Execution Layer
+The execution layer converts the selected reference way-
+points into steering, throttle, and brake commands. The
+baseline steering controller tracks the reference waypoints,
+so the optimized acceleration and curvature sequence is
+used only during refinement and is not applied directly
+to the vehicle. The baseline throttle PID is retained, and
+longitudinal execution is augmented as described below.
+a) Backup Policy: If a completed refinement solve
+returns no feasible candidate, the reference waypoints are
+generated from the navigation-route centerline. The mea-
+sured ego speed at entry to the backup episode is latched and
+used as the longitudinal reference until a feasible candidate
+becomes available.
+b) Forward-Range Speed Bound:
+A forward-facing
+radar provides a planner-independent longitudinal speed ceil-
+ing. After filtering returns to a forward corridor, let dt denote
+the range to the closest retained return and vclose
+t
+its measured
+closing rate, with vclose
+t
+> 0 indicating a closing obstacle.
+The speed ceiling is active only when vclose
+t
+> 0.
+Using a stationary-obstacle stopping-distance approxima-
+tion based on the current measured range, we define
+vTr + v2
+2abr
+≤max(dt −dmin, 0).
+where abr > 0 is the assumed braking deceleration. The
+largest admissible speed is therefore
+vsafe
+t
+= −abrTr +
+p
+(abrTr)2 + 2abr max(dt −dmin, 0).
+If no retained return is closing, vsafe
+t
+= +∞.
+Let vref
+t
+denote the speed implied by the selected refer-
+ence waypoints, or the latched speed during backup. The
+commanded speed is vcmd
+t
+= min(vref
+t , vsafe
+t
+).
+For a closing return, the measured time to collision is
+TTCt = dt/vclose
+t
+. If it remains below a prescribed emer-
+gency threshold for a fixed number of consecutive control
+updates, full braking is applied.
+c) Saturated Proportional Braking: With ∆vt = vt −
+vcmd
+t
+, the normalized brake command is
+ubr
+t = sat[0,1]
+ ∆vt −∆vmin
+∆vmax −∆vmin
+
+,
+where sat[0,1](·) denotes saturation to [0, 1], and ∆vmin and
+∆vmax are the brake-onset and full-brake thresholds. Full
+braking is also applied when vcmd
+t
+falls below the stopping-
+speed threshold. Otherwise, the baseline longitudinal PID
+controller computes the throttle command using vcmd
+t
+as its
+target.
+IV. SIMULATION RESULTS
+A. Simulation Setup
+We evaluate CLRE on Bench2Drive v0.0.4 [6] with
+CARLA 0.9.15. The main evaluation uses VAD [2] on all
+
+[[PAGE 6]]
+TABLE I
+OVERALL CLOSED-LOOP PERFORMANCE.
+Method
+Routes DS ↑
+RC ↑
+SR ↑
+Coll. ↓
+VAD [2]
+220
+42.26 55.69
+20.91%
+117
+CLRE-VAD
+220
+55.89 71.51 28.64%
+97
+UniAD [1]
+11
+30.34 58.97
+0.00%
+17
+CLRE-UniAD
+11
+40.81 61.00
+9.09%
+9
+DriveTransformer [23]
+11
+39.20 85.40
+9.09%
+20
+CLRE-DriveTransformer
+11
+52.30 71.14
+9.09%
+5
+220 official validation routes, covering 44 different scenarios,
+while ablations use the first 36 routes. We report Driving
+Score (DS), Route Completion (RC), Success Rate (SR), and
+total collision events following Bench2Drive.
+The refinement horizon is 3 s, with M = 6, ∆tnom =
+0.5 s, N = 12, and ∆t = 0.25 s. We use vmax = 15 m/s,
+[amin, amax] = [−6, 2.5] m/s2, cmax = 0.2 m−1, and the
+OBB clearance threshold is ϵ = 0.05 m. The ellipse radii are
+obtained by enlarging the agent half-length and half-width
+by the 1.3 m ego-footprint disk radius and by margins of
+0.6/0.4 m for the outer ellipse and 0.05 m for the inner
+ellipse. Adam uses a learning rate of 0.06, with 70 iterations
+for each cold start and 25 for the warm start.
+The execution layer adds a forward radar only for the
+forward speed bound and the emergency braking condition.
+The navigation route is provided by the benchmark, and
+the lane boundaries and surrounding-agent predictions are
+obtained from the frozen upstream planner without ground-
+truth future states.
+Geometric and horizon parameters are determined by
+vehicle geometry, planner sampling, and prescribed design
+margins. The objective weights and braking thresholds are
+heuristic parameters chosen manually during method devel-
+opment, rather than optimized against benchmark perfor-
+mance, and are frozen for all reported evaluations. Sec-
+tion IV-E evaluates local sensitivity around this nominal
+setting rather than using it for tuning.
+B. Closed-Loop Performance
+Table I summarizes the closed-loop results. On the 220-
+route VAD cohort, CLRE improves DS and RC by 13.63
+and 15.83 points, respectively, with paired bootstrap 95%
+confidence intervals of [10.10, 17.20] and [12.01, 19.86] and
+p < 10−12 by sign tests. Collision events decrease from 117
+to 97, or from 8.19 to 5.62 per kilometer driven. Figures 4
+and 5 illustrate two representative mechanisms.
+Having established CLRE’s effectiveness with VAD, we
+further evaluate its transferability to other upstream plan-
+ners, UniAD [1] and DriveTransformer [23], sharing the
+same CLRE parameters. CLRE improves DS and reduces
+collisions for both models, and improves RC for UniAD.
+These results provide preliminary evidence of transfer across
+upstream planners.
+C. Planner Ablation
+We ablate the progress term (9) and the OBB feasibility
+test in Table II.
+TABLE II
+ABLATIONS OF CLRE-VAD ON THE FIRST 36 ROUTES.
+Variant
+DS
+RC
+Compl.
+Coll.
+Coll./km
+Brake
+Jerk
+↑
+↑
+↑
+↓
+↓
+↓
+↓
+Planner ablation
+Full
+63.57
+75.22
+22
+10
+3.18
+0.042
+28.7
+w/o progress
+53.13
+57.59
+15
+2
+0.79
+–
+–
+w/o feas. test
+58.30
+74.39
+20
+17
+5.40
+–
+–
+Execution-layer ablation
+w/o exec. layer
+61.59
+75.58
+22
+16
+4.98
+0.101
+38.3
+Removing the progress term substantially reduces forward
+motion. RC falls by 17.6 points, the number of completed
+routes decreases from 22 to 15, the mean speed drops from
+2.43 to 1.64 m/s. The ablated variant also produces fewer
+collisions, including after normalization by distance driven.
+This reduction should be interpreted cautiously, since stalled
+vehicles may not reach the conflict regions of a scenario.
+Overall, the progress term is important for maintaining route
+advancement.
+Removing the OBB feasibility test leaves distance driven
+within 0.2% of the full method, but increases collisions from
+10 to 17 and the collision rate per kilometer by 70%. This
+shows that the feasibility test provides an additional check
+beyond the soft interaction term (11).
+D. Execution-Layer Ablation
+We remove the execution layer of Section III-G, and
+use the original tracking controller alone while keeping the
+refinement layer unchanged. The execution parameters are
+fixed at dmin = 2.0 m, abr = 4.0 m/s2, and Tr = 0.4 s.
+To prevent stalled or near-stationary behavior from artifi-
+cially appearing smooth, we evaluate execution smoothness
+only over moving ticks (v > 0.5 m/s), using the mean
+absolute change in brake command and the 95th percentile of
+longitudinal jerk. The jerk is computed from the speedome-
+ter signal using the same differentiation settings as the
+Bench2Drive comfort pipeline.
+As shown in Table II, the execution layer reduces mean
+brake variation from 0.101 to 0.042 and the jerk percentile
+from 38.3 to 28.7. Collisions per kilometer also decrease
+from 4.98 to 3.18, while keeping other main metrics (DS,
+RC, and the number of completed routes) stable.
+E. Objective and Sensitivity Analysis
+The nominal objective weights are (wpt, wct, wprog) =
+(0.05, 1.2, 1.0), (wout, win, wbnd, wcor) = (1.6, 25, 6, 0.5),
+and (wv, wsm) = (0.6, 0.8). Because the objective terms
+have different numerical scales and aggregation forms, the
+weight magnitudes are not directly comparable; they are cho-
+sen to balance the resulting weighted contributions according
+to the intended control priorities.
+The progress term is the largest weighted contributor in
+94.0% of moving solves, while the inner interaction term
+becomes more prominent when no candidate is feasible.
+We then scale six representative weights individually by
+α ∈{0.5, 0.75, 1, 1.25, 1.5} and recompute candidate selec-
+tion. As shown in Fig. 6, progress and commitment are the
+
+[[PAGE 7]]
+(c) Overview comparison
+Route Completed
+Ego Blocked
+VAD executed plan
+Agent blocked event
+(a) VAD
+t=6.95s, v=0.0 m/s 
+CLRE executed plan
+(b) CLRE-VAD
+Bounding box
+t=6.95s, v=6.1 m/s 
+Fig. 4.
+Effect of refinement on Route 16390. (a) Executing the nominal VAD trajectory directly, the vehicle remains at its spawn point with a zero-length
+plan and full brake applied at t = 6.95 s. (b) At the same instant, CLRE is traveling at 6.1 m/s. (c) Executed paths over the whole route: CLRE completes
+it, whereas the baseline covers no distance and stalls until timeout.
+most sensitive terms, with winner retention of 0.69 and 0.79
+when halved, while the remaining weights retain the selected
+candidate in over 0.9 of solves across the tested range. No
+weight exhibits a narrow operating range; systematic tuning
+beyond the current heuristic design remains future work.
+F. Numerical Solver Analysis
+Table III compares the deployed configuration of Sec-
+tion IV-A with 2× and 5× iteration budgets. Candidate
+change is the fraction of windows whose selected candidate
+differs from the deployed solve; feasibility agreement is the
+Predicted pedestrian OBB
+Predicted agent OBB
+Predicted ego OBB
+gap:
+−0.30 m
+Rejected
+gap:
++0.96 m
+Selected
+(a) Infeasible candidate
+(b) Selected candidate 
+k=N
+k=0
+k=N
+k=N
+k=N
+k=0
+k=0
+k=N
+k=N
+k=0
+k=0
+k=0
+Fig. 5.
+Prediction-conditioned OBB feasibility test on Route 17749, shown
+with the predicted agent, pedestrian, and ego boxes at k = 0 and at 3 s
+(k = N). (a) The lowest-cost candidate overlaps the predicted pedestrian
+box and is rejected, with gap = −0.30 m. (b) The lowest-cost feasible
+candidate is selected, with gap = +0.96 m.
+0.5
+0.75
+1.0
+1.25
+1.5
+Weight scale α
+0.7
+0.8
+0.9
+1.0
+Winner retention
+nominal setting (α=1)
+progress
+commitment
+smoothness
+nominal tracking
+inner interaction
+outer interaction
+Fig. 6.
+Winner retention under single-weight scaling over 41,858 develop-
+ment solves with at least two distinct feasible candidates. Retention is the
+fraction of solves whose selected candidate is unchanged from the nominal
+setting α = 1.
+TABLE III
+SOLVER SENSITIVITY OVER 3275 REPLANNING WINDOWS.
+Candidate Feasibility
+Dev. at
+Max dev.
+Comparison
+change
+agreement k = 2 (m)
+(m)
+2× iteration budget
+51.8%
+99.97%
+0.005
+0.11
+5× iteration budget
+58.7%
+99.91%
+0.006
+0.13
+fraction whose feasibility verdict is unchanged. The two
+deviation columns are medians over windows in which both
+solves return a feasible candidate.
+The results show that larger iteration budgets frequently
+change the selected candidate, while feasibility remains
+nearly unchanged. However, the discrepancy is concentrated
+near the horizon end: among windows in which the selected
+candidate changes, the largest deviation occurs at k = N
+in 74% and 76% of cases for the 2× and 5× budgets,
+respectively. The first executed waypoint differs by only
+14 mm in median under both budgets, while the correspond-
+ing commanded-speed differences are 0.07 and 0.08 m/s.
+The multi-restart reference search agrees with the deployed
+
+[[PAGE 8]]
+feasibility verdict in 99.54% of windows, and raising the
+clearance threshold from 0.05 to 0.30 m changes the selected
+candidate in only 7.2% of them.
+The current implementation is not real-time at 20 Hz.
+On an RTX 4090 GPU and an i9-13900KF CPU, the
+forward pass of VAD takes 132.1 ms per control step on
+average over the 220-route cohort, and CLRE planning adds
+100.2 ms on the CPU. Since Bench2Drive is evaluated in
+synchronous CARLA, computation time affects wall-clock
+simulation speed but not the simulated control timing. On
+the development windows, vectorizing the feasibility test
+reduces its offline runtime from 28.9 ms to 0.64 ms with
+identical decisions. GPU-parallel trajectory optimization has
+also been demonstrated for autonomous-vehicle MPC [24].
+Since the candidate refinements in CLRE are independent,
+a GPU-native batched implementation could exploit this
+parallelism and could further scale to higher-throughput or
+multiple GPUs. We leave such hardware-parallel real-time
+implementation to future work.
+V. CONCLUSION
+In this paper, we presented CLRE, a training-free frame-
+work for improving the closed-loop behavior of frozen
+learned trajectory planners. CLRE combines a receding-
+horizon refinement method that balances nominal-path track-
+ing, route progress, and predicted-agent interaction with
+a prediction-conditioned OBB feasibility test that screens
+refined candidates against predicted agent motion. It further
+introduces an execution layer with a forward-range speed
+bound, route-centerline backup, and saturated braking for
+closed-loop execution. Bench2Drive experiments demon-
+strated improved closed-loop performance with VAD and
+provided preliminary evidence of transfer to other upstream
+planners without retuning.
+The present study is limited to simulation, and the feasi-
+bility test depends on predicted agent motion. Future work
+will address multimodal and uncertainty-aware feasibility
+screening, broader cross-backbone evaluation, and GPU-
+parallel real-time implementation.
+DISCLOSURE OF LARGE LANGUAGE MODEL USE
+OpenAI ChatGPT [25] and Claude Code [26] were used to
+support literature search, coding, and language editing. The
+authors reviewed and validated all material incorporated into
+the manuscript and take full responsibility for the content of
+the paper.
+REFERENCES
+[1] Y. Hu et al., “Planning-oriented autonomous driving,” in Proc.
+IEEE/CVF Conf. Comput. Vis. Pattern Recognit. (CVPR), 2023, pp.
+17 853–17 862.
+[2] B. Jiang et al., “VAD: Vectorized scene representation for efficient
+autonomous driving,” in Proc. IEEE/CVF Int. Conf. Comput. Vis.
+(ICCV), 2023, pp. 8340–8350.
+[3] D. Dauner, M. Hallgarten, A. Geiger, and K. Chitta, “Parting with
+misconceptions about learning-based vehicle motion planning,” in
+Proc. Conf. Robot Learn. (CoRL), vol. 229, 2023, pp. 1268–1281.
+[4] Z. Li et al., “Is ego status all you need for open-loop end-to-end
+autonomous driving?” in Proc. IEEE/CVF Conf. Comput. Vis. Pattern
+Recognit. (CVPR), 2024, pp. 14 864–14 873.
+[5] W. Ljungbergh et al., “NeuroNCAP: Photorealistic closed-loop safety
+testing for autonomous driving,” in Proc. Eur. Conf. Comput. Vis.
+(ECCV), 2025, pp. 161–177.
+[6] X. Jia, Z. Yang, Q. Li, Z. Zhang, and J. Yan, “Bench2Drive: Towards
+multi-ability benchmarking of closed-loop end-to-end autonomous
+driving,” in Adv. Neural Inf. Process. Syst. (NeurIPS), 2024.
+[7] Z. Li, S. Wang, S. Lan, Z. Yu, Z. Wu, and J. M. Alvarez, “Hydra-
+NeXt: Robust closed-loop driving with open-loop training,” in Proc.
+IEEE/CVF Int. Conf. Comput. Vis. (ICCV), 2025, pp. 27 305–27 314.
+[8] C. Sima et al., “Centaur: Robust end-to-end autonomous driving with
+test-time training,” arXiv preprint arXiv:2503.11650, 2025.
+[9] Z. Huang, H. Liu, J. Wu, and C. Lv, “Differentiable integrated motion
+prediction and planning with learnable cost function for autonomous
+driving,” IEEE Trans. Neural Netw. Learn. Syst., vol. 35, no. 11, pp.
+15 222–15 236, 2024.
+[10] H. Zhou, H. Liu, H. Lu, J. Ma, and Y. Ji, “Enhance planning
+with physics-informed safety controller for end-to-end autonomous
+driving,” in Proc. IEEE Int. Conf. Robot. Biomimetics (ROBIO), 2024,
+pp. 1775–1782.
+[11] S. H. Nair, H. Lee, E. Joa, Y. Wang, H. E. Tseng, and F. Borrelli,
+“Predictive control for autonomous driving with uncertain, multimodal
+predictions,” IEEE Trans. Control Syst. Technol., vol. 33, no. 4, pp.
+1178–1192, 2025.
+[12] Y. Xu et al., “Test-time trajectory optimization for autonomous driv-
+ing,” arXiv preprint arXiv:2606.07170, Jun. 2026.
+[13] S. Wang, P. Typaldos, C. Li, and A. A. Malikopoulos, “VisioPath:
+Vision-language enhanced model predictive control for safe au-
+tonomous navigation in mixed traffic,” IEEE Open J. Control Syst.,
+vol. 4, pp. 562–580, 2025.
+[14] S. Wang, P. Typaldos, and A. A. Malikopoulos, “CorrA: Leveraging
+large language models for dynamic obstacle avoidance of autonomous
+vehicles,” arXiv preprint arXiv:2503.02076, 2025.
+[15] M. Vitelli et al., “SafetyNet: Safe planning for real-world self-driving
+vehicles using machine-learned policies,” in Proc. IEEE Int. Conf.
+Robot. Autom. (ICRA), 2022, pp. 897–904.
+[16] L. Hewing, K. P. Wabersich, M. Menner, and M. N. Zeilinger,
+“Learning-based model predictive control: Toward safe learning in
+control,” Annu. Rev. Control Robot. Auton. Syst., vol. 3, pp. 269–296,
+2020.
+[17] K. P. Wabersich et al., “Data-driven safety filters: Hamilton-Jacobi
+reachability, control barrier functions, and predictive methods for
+uncertain systems,” IEEE Control Syst. Mag., vol. 43, no. 5, pp. 137–
+177, 2023.
+[18] B. Chalaki and A. A. Malikopoulos, “A barrier-certified optimal
+coordination framework for connected and automated vehicles,” in
+Proc. IEEE Conf. Decis. Control (CDC), 2022, pp. 2264–2269.
+[19] A. M. I. Mahbub, V.-A. Le, and A. A. Malikopoulos, “A safety-
+prioritized receding horizon control framework for platoon formation
+in a mixed traffic environment,” Automatica, vol. 155, p. 111115, 2023.
+[20] P. Polack, F. Altch´e, B. d’Andr´ea Novel, and A. de La Fortelle, “The
+kinematic bicycle model: A consistent model for planning feasible
+trajectories for autonomous vehicles?” in Proc. IEEE Intell. Veh. Symp.
+(IV), 2017, pp. 812–818.
+[21] D. P. Kingma and J. Ba, “Adam: A method for stochastic optimiza-
+tion,” in Proc. Int. Conf. Learn. Represent. (ICLR), 2015.
+[22] C. Ericson, Real-Time Collision Detection. Morgan Kaufmann, 2005.
+[23] X. Jia, J. You, Z. Zhang, and J. Yan, “DriveTransformer: Unified
+transformer for scalable end-to-end autonomous driving,” in Proc. Int.
+Conf. Learn. Represent. (ICLR), 2025.
+[24] Y. Lee, K. H. Choi, and K. S. Kim, “Gpu-enabled parallel trajectory
+optimization framework for safe motion planning of autonomous
+vehicles,” IEEE Robotics and Automation Letters, vol. 9, no. 11, pp.
+10 407–10 414, 2024.
+[25] OpenAI,
+“ChatGPT,”
+2022,
+[Online].
+Available:
+https://openai.com/index/chatgpt/.
+[26] Anthropic,
+“Claude
+Code,”
+2025,
+[Online].
+Available:
+https://www.anthropic.com/claude-code.

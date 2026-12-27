@@ -1,0 +1,1238 @@
+[[PAGE 1]]
+PREPRINT SUBMITTED TO IEEE ROBOTICS AND AUTOMATION LETTERS
+1
+MRAS-WM: Test-Time Adaptation of
+Frozen World Models for
+Predictive Action Selection
+Taiyo Shimada and Takahiro Nozaki
+Abstract—World models (WMs) predict the effects of actions.
+In predictive action selection, as in generative predictive control
+(GPC), a WM ranks a frozen policy’s action candidates by
+predicted outcomes, and the best is executed. Predictions err
+under a physics shift (changed friction or mass distribution) and
+through model mismatch even under the training physics. Both
+differ across candidates, so the ranking flips. We propose MRAS-
+WM, a test-time adaptation correcting WM predictions from
+executed action chunks alone, without retraining, exploration, or
+calibration. As in model reference adaptive systems (MRAS), the
+real system is the reference and the frozen WM with a linear
+corrector the adjustable model. Its parameters are shared across
+candidates and its regressors depend on each candidate’s contact
+geometry, so one executed candidate corrects all candidates
+differently. In simulated pushing, it lowered the ranking regret
+of GPC in all 30 conditions (by 38%) and out-ranked the same
+corrector calibrated offline, at nearly equal coverage. On a UR3e
+with payload and friction changes, maximum coverage rose from
+0.70 to 0.81, and more trials reached high coverage within the
+same time. Project page: https://mras-wm.github.io/
+Index Terms—Model learning for control, integrated planning
+and learning, machine learning for robot control.
+I. INTRODUCTION
+W
+ORLD models (WMs) predict how the environment
+evolves under candidate actions, so a robot can eval-
+uate actions before executing them [1]–[5]. Combined with
+generative policies such as diffusion policies [6], a WM en-
+ables predictive action selection: the policy proposes candidate
+action sequences, the WM predicts their outcomes, and the
+best one is executed, which improves a pretrained policy
+without retraining it [7], [8]. Generative predictive control
+(GPC) [7] is a representative instance; its variant GPC-RANK
+ranks the candidates of a frozen diffusion policy with an
+action-conditioned WM.
+The selection is only as good as the predictions. A WM
+mispredicts through model mismatch even under the training
+physics, and more when the deployment differs in physical
+properties, such as contact friction or mass distribution, which
+This work has been submitted to the IEEE for possible publication.
+Copyright may be transferred without notice, after which this version may
+no longer be accessible.
+This work was supported by JST Moonshot R&D Program Japan Grant
+Number JPMJMS263G. (Corresponding author: Takahiro Nozaki.)
+T. Shimada is with the School of Integrated Design Engineering, Graduate
+School of Science and Technology, Keio University, Yokohama 223-8522,
+Japan (e-mail: tshimada@sum.sd.keio.ac.jp).
+T. Nozaki is with the Department of System Design Engineering, Faculty
+of Science and Technology, Keio University, Yokohama 223-8522, Japan (e-
+mail: nozaki@sd.keio.ac.jp).
+cannot be seen: the robot learns them only by interacting
+with the object. Because the error depends on how each
+candidate contacts the object, it changes the relative costs of
+the candidates and the ranking fails (Fig. 1). The question is
+how the outcomes of executed actions can improve the pre-
+dictions for actions that were not executed, without retraining
+any network. Fine-tuning the last layer of the WM online
+learned slowly in our evaluation; training under randomized
+physics [9], [10] must anticipate the variations; calibration in
+the target environment must be repeated for every condition;
+and feeding the observed residual back to the WM state [11],
+effective under visual shifts, applies the same correction to all
+candidates.
+Control engineering identifies such a deviation online from
+input–output data. In a model reference adaptive system
+(MRAS) used for identification [12], the plant is the reference
+model and an adjustable model is adapted until it reproduces
+the plant’s output, and the identified model is used for control
+as if exact [13].
+We transfer this structure to learned WMs (Fig. 2): the real
+system is the reference, the frozen WM followed by a corrector
+is the adjustable model, and the executed action chunks pro-
+vide the output error, which contains both the model mismatch
+of the WM under the nominal physics and the error added
+by a difference in physical properties, a physics shift. Only
+one candidate is executed per cycle, but the ranking needs all
+of them. We therefore make the corrector linear in a modest
+number of parameters shared by all candidates, with regressors
+computed from the contact geometry and the predicted motion
+of each candidate. The parameters identified from the executed
+candidate then correct the unexecuted ones, and the correction
+still differs across candidates. The adaptation uses only data
+from the task execution itself: no exploration or calibration
+precedes deployment. We call the resulting method MRAS-
+WM. Our contributions are as follows.
+• We propose MRAS-WM, a test-time adaptation of frozen
+WMs for predictive action selection cast as an MRAS, in
+which parameters shared by all candidates and identified
+by recursive least squares (RLS) from the executed can-
+didate correct every candidate through contact-geometric
+regressors.
+• In simulated planar pushing, MRAS-WM is shown to
+lower the ranking regret of GPC in all 30 physics
+conditions, mostly by correcting the model mismatch of
+the WM, and, without calibration, to rank better than the
+same regressor calibrated offline, more so under larger
+arXiv:2612.22378v1  [cs.RO]  14 Dec 2026
+
+[[PAGE 2]]
+PREPRINT SUBMITTED TO IEEE ROBOTICS AND AUTOMATION LETTERS
+2
+When the real world differs from training, how should a robot adapt its world model?
+Sources of prediction error
+Physics Shift 
+(outside training physics)
+μ
+Friction
+Mass distribution
+Model mismatch
+(even under training physics)
+Baseline (GPC)
+MRAS-WM (ours)
+Frozen WM + online correction (no re-training)
+World 
+Model 
+prediction
+Real-world 
+execution
+A1
+A2
+AK
+Goal
+Rank
+Prediction error of 
+the executed chunk
+correction
+success by corrected ranking
+failure due to wrong ranking
+Frozen WM + no correction
+: Predicted (original WM)
+: Corrected (ours)
+: Goal pose
+: real-world object
+: Executed (real-world)
+World Model
+Real-world
+A1
+A2
+AK
+Goal
+Rank
+1
+2
+3
+1
+2
+3
+Fig. 1. Concept of MRAS-WM. (Left) Two sources of prediction error. Under either, the ranking by the frozen WM differs from the true ranking. A correction
+identified from the executed chunk corrects all candidates without retraining. Illustration; the goal pose is drawn once per candidate.
+shifts.
+• On a UR3e robot under payload and friction changes,
+MRAS-WM is demonstrated to raise the maximum cov-
+erage of GPC from 0.70 to 0.81 and to bring more trials
+to high coverage within the same time.
+II. RELATED WORK
+World models for action selection. Beyond planning in
+latent or state spaces [1]–[5], WMs rank the samples of frozen
+generative policies [7], as value functions steer them [8]; the
+models stay frozen. FeedbackWM [11] corrects the latent
+prediction with the observed residual under visual shifts,
+equally for all candidates.
+Test-time adaptation of world models. Recent work adapts
+latent WMs during deployment from the transitions they
+observe, by gradient steps on parts of the model inside the
+planning loop [14], [15] or on small residuals around a frozen
+predictor [16], including, concurrently with our work, under
+center-of-mass (CoM) and friction shifts on a real robot [17].
+These methods learn generic corrections in the latent space by
+gradient descent. We instead identify a few parameters of an
+explicit, contact-geometric error model of a state-based WM
+in closed form by RLS, without an experimental comparison.
+Adapting learned dynamics. In conventional robot control,
+variable-impedance motion-copying systems improve adapt-
+ability to changes in environmental conditions by exploit-
+ing identified mechanical impedance [18]. MRAS-WM in-
+stead adapts the predicted outcomes of candidate actions, not
+the impedance of the motion controller. Domain randomiza-
+tion [9], [10] and adaptation modules [19], [20] prepare a
+model for physical variation at training time, which requires
+anticipating it. Residual models [21], [22] learn corrections of
+analytical models, and learning-based MPC learns a residual
+over states and actions online [23], which helps only where
+data have been collected. Closest in mechanism, linear coeffi-
+cients on learned features are adapted online by Bayesian or
+least-squares updates [24], [25], and in planar pushing a neural
+model has been combined with an analytical parameter that
+alone is updated online [26]. We share this division of labor;
+our regressors are contact-geometric features computed from
+the rollout of each candidate, so the parameters identified from
+one executed candidate change the ranking of all candidates,
+with the policy and the WM unchanged. In planar pushing,
+the motion depends on the contact friction and the pressure
+distribution, summarized by the limit surface [27], [28], and
+the CoM can be estimated by active pushing [28]. We use
+contact geometry only to build the regressors of the correction.
+Adaptive compensation and identification. Disturbance-
+observer-based motion control compensates for model un-
+certainties and disturbances, with design trade-offs between
+performance and robustness [29], [30]. While such methods
+compensate at the control-input level, MRAS-WM corrects
+model predictions at the action-selection level. MRAS [12]
+adapts an adjustable model to a reference; with the plant as the
+reference it is an online identifier. With certainty equivalence
+it yields indirect adaptive control [13], and RLS is the standard
+adaptation law for linear-in-parameter models [31]. We apply
+this structure to the predictions of a learned WM in a sampling-
+based planner.
+III. PROBLEM FORMULATION
+A. Predictive Action Selection with Frozen Models
+Let xt denote the state at time t (pusher position and object
+pose) and at the action (commanded pusher position). At
+planning cycle t, a pretrained generative policy proposes K
+candidate action sequences At = {A(i)
+t }K
+i=1 with A(i)
+t
+=
+(a(i)
+t , . . . , a(i)
+t+H−1), where H is the prediction horizon. A
+pretrained state WM fω rolls out each candidate,
+ˆx(i)
+t+τ+1 = fω
+(︁ˆx(i)
+t+τ, a(i)
+t+τ
+)︁
+,
+ˆx(i)
+t
+= xt,
+(1)
+and ˆp(i)
+t+τ = (ˆb
+(i)
+t+τ, ˆθ(i)
+t+τ) denotes the predicted planar object
+pose (position and orientation). GPC-RANK [7] executes the
+first L ≤H actions of
+i⋆
+t = arg min
+i
+J
+(︁ˆp(i)
+t+H, pg
+)︁
+,
+(2)
+
+[[PAGE 3]]
+PREPRINT SUBMITTED TO IEEE ROBOTICS AND AUTOMATION LETTERS
+3
+Adjustable model
+Frozen
+executed candidate
+candidates
+observed state
+(next cycle)
+−
++
+World model
+H-step rollout
+i = 1
+i = 2
+i = K
+⋮
+Diffusion policy
+A(1)
+A(2)
+A(K)
+Real world
+(reference model)
+Multiple action proposals
+Corrector (Sec. IV-B)
+WM prediction
+corrected prediction
+Shared    , candidate-specific correction
+Ranking
+lowest goal cost
+⋮
+WM
+corrected
+→
+⋮
+→
+→
+⋮
+A1
+A2
+AK
+A2
+AK
+A1
+1
+2
+3
+Regressor (Sec. IV-C)
+rollout features
+normal tangential
+moment
+WM-predicted displacement
+↺
+Adaptation law (Sec. IV-D)
+Update shared parameters from 
+executed candidate's error (RLS)  
+27 = 9 features × 3 error components
+ex
+ey
+eω
+Fig. 2. Architecture of MRAS-WM. The real world is the reference model; the frozen WM, regressor, and corrector form the adjustable model (dashed).
+For each of the K candidates (three shown), the regressor computes contact features from the WM rollout (no force sensing), and the corrector implements
+Eq. (6) with the shared ˆd (time indices and D−1 omitted). The adaptation law updates ˆd by RLS from the output error et of the executed candidate. Orange:
+proposed components; values are illustrative.
+where pg is the goal pose and J is the task cost, and
+then replans. Neither the policy nor fω is updated during
+deployment.
+B. Physics Mismatch and Its Effect on Ranking
+The real system evolves as xt+1 = F(xt, at; ψ), where
+ψ collects physical properties such as contact friction and
+mass distribution. These properties are not observable from
+the object’s appearance and may differ from the nominal
+properties ψ0 of the training data; we call such a difference a
+physics shift. Moreover, fω approximates F(·; ψ0) imperfectly
+even for the nominal properties. After an executed chunk, the
+observable output error is
+et = D
+(︁
+pobs
+t+L ⊖ˆp(i⋆
+t )
+t+L
+)︁
+,
+D = diag(1, 1, ρ),
+(3)
+where ⊖wraps the angular difference to (−π, π] and ρ scales
+radians to a magnitude comparable to the position error (ρ =
+60 px/rad). This error has two parts: a model mismatch that
+the learned WM shows already under ψ0, from finite data and
+function approximation, and an error that the physics shift
+adds when the properties differ from ψ0 and differs across
+candidates; MRAS-WM identifies both with one vector.
+Prediction error matters only insofar as it changes the
+ranking (2). For evaluation, let pRW,(i)
+t+H
+be the pose obtained
+by executing candidate i from the same state in the real
+environment, so that pobs
+t+L = pRW,(i⋆
+t )
+t+L
+. The ranking regret
+Rt = J
+(︁
+pRW,(i⋆
+t )
+t+H
+, pg
+)︁
+−min
+i
+J
+(︁
+pRW,(i)
+t+H
+, pg
+)︁
+(4)
+measures the cost lost by mis-ranking. Unexecuted outcomes
+serve only for evaluation.
+Objective. Reduce the ranking regret under unknown ψ by
+correcting the predictions of the frozen WM, using only the
+outcomes of executed chunks and no data or calibration from
+the deployment environment. Since a correction that is the
+same for all candidates cannot represent how a shift affects
+each candidate, the correction must depend on the candidate.
+IV. MRAS-BASED CORRECTION OF A FROZEN WORLD
+MODEL
+A. Overview
+Following MRAS for identification [12], the real system is
+the reference model and the adjustable model is the frozen
+WM followed by a parametric corrector with parameters d,
+whose adaptation law drives the output error (3) toward zero
+(Fig. 2). As in a series-parallel (equation-error) structure, every
+rollout starts from the measured state, not from the model’s
+own output. The planner ranks the candidates with the current
+estimate as if it were exact, which makes the closed loop an
+indirect adaptive scheme with certainty equivalence [13]. The
+adaptation acts on the predictor; the policy, the WM, and the
+executed actions are unchanged.
+B. Linear-in-Parameter Prediction Error Model
+We model the terminal prediction error of candidate i as
+D
+(︁
+pRW,(i)
+t+h
+⊖ˆp(i)
+t+h
+)︁
+= B(i)
+h d + ϵ(i)
+t ,
+(5)
+where B(i)
+h
+∈R3×m is a regressor computed from the nominal
+rollout of candidate i up to step h, d ∈Rm is a parameter
+vector shared by all candidates, and ϵ is the unmodeled
+residual. The corrected terminal prediction used for ranking
+is
+˜p(i)
+t+H = ˆp(i)
+t+H + D−1B(i)
+H ˆdt.
+(6)
+Only the terminal pose is corrected. Because B(i) differs
+across candidates, a single ˆd changes their relative costs. The
+parameters are identified on the L executed steps and applied
+at the horizon H; since the features are sums over the rollout
+and grow with h as the error does, a common d is a first-
+order approximation, which is checked in Sec. VI-C. The real
+environment enters only through ˆd.
+
+[[PAGE 4]]
+PREPRINT SUBMITTED TO IEEE ROBOTICS AND AUTOMATION LETTERS
+4
+(a)
+(b)
+(c)
+Fig. 3. Real-robot setup: (a) UR3e and T block; payload at (b) the nominal
+and (c) the offset position.
+C. Regressors
+The regressor summarizes how the predicted rollout of a
+candidate pushes the object. At each predicted step τ we find
+the point cτ of the object closest to the disc pusher (radius rp),
+the outward normal nτ, and the surface gap γτ, and weight the
+step by wτ = clip
+(︁
+(8 −γτ)/8, 0, 1
+)︁
+, which is one at contact
+and zero beyond 8 px. From the pusher displacement uτ we
+form its normal motion un,τ = wτ max(0, −u⊤
+τ nτ)(−nτ)
+into the surface and its tangential motion wτus,τ along it.
+Summing over the rollout gives the normal- and tangential-
+motion features ϕn, ϕs ∈R2 and their moments about the
+body origin, ϕr,n = 1
+ρ
+∑︁
+τ rτ × un,τ and ϕr,s, with the lever
+arm rτ = cτ −bτ. We add the displacement predicted by
+the WM itself, ϕm = (ˆbt+h −ˆbt, ρ wrap(ˆθt+h −ˆθt)), and
+divide each of the nine features by its root-mean-square sj over
+nominal WM rollouts. All are kinematic proxies; no force is
+measured. Friction mainly changes the effect of the tangential
+motion, the CoM that of the moments. The vector features and
+the error (3) are expressed in the world frame.
+MRAS-WM maps the nine scaled features ¯ϕ to each
+component (x, y, ρθ) of the error (3) without constraints:
+B(i)
+h
+= I3 ⊗¯ϕ
+(i)⊤
+h
+∈R3×27.
+(7)
+MRAS-WM-S imposes the mechanics of pushing: normal
+and tangential motion enter only the translation, with coeffi-
+cients shared by x and y, the moments enter only the rotation,
+and ϕm is omitted. The object rotates about its rotation center
+δ rather than the body origin: the CoM in our simulator, or
+the center of friction in quasi-static pushing [27], [28]. By
+the bilinearity of the cross product, measuring the lever arm
+from δ changes the moment feature to ϕr,n −δ⊤ϕc with
+ϕc,j =
+1
+ρ
+∑︁
+τ(R(θτ)ej) × un,τ, j ∈{x, y}. The shift thus
+enters exactly linearly and adds two columns:
+B(i)
+h
+=
+⎡
+⎣
+¯ϕn,x
+¯ϕs,x
+0
+0
+0
+0
+¯ϕn,y
+¯ϕs,y
+0
+0
+0
+0
+0
+0
+¯ϕr,n
+¯ϕr,s
+¯ϕc,x
+¯ϕc,y
+⎤
+⎦.
+(8)
+We call the first four columns the contact basis and the last
+two the rotation-center (RC) terms.
+D. Adaptation Law
+After a chunk of L actions has been executed, the output
+error et in (3) and the regressor Bt := B(i⋆
+t )
+L
+of the executed
+candidate update the estimate by RLS with forgetting factor
+λ ∈(0, 1]:
+St = BtPtB⊤
+t + λσ2I3,
+(9)
+Kt = PtB⊤
+t S−1
+t
+,
+(10)
+ˆdt+1 = ˆdt + Kt
+(︁
+et −Btˆdt
+)︁
+,
+(11)
+Pt+1 = λ−1(︁
+Pt −KtBtPt
+)︁
+,
+(12)
+where σ2 is the output-noise variance; λ < 1 discounts past
+data geometrically. The estimator starts from ˆd0 = 0 and
+P0 = αI and is never reset: (ˆd, P) is carried across cycles
+and episodes. Only the executed candidate contributes, and the
+update is skipped when the chunk is interrupted. Because (5)
+is linear in d, for a selection rule that does not depend on ˆd
+and persistently exciting regressors, the estimate with λ = 1
+converges to the least-squares fit of the error model [31], and
+forgetting trades variance for tracking [32]. In closed loop the
+selected candidate, and hence the excitation, depends on ˆd; we
+claim no guarantee here and check the excitation empirically.
+E. Reading Out the Rotation Center
+The rotation-center terms of MRAS-WM-S admit a physical
+read-out, used only as a diagnostic. Model the rotational
+response of the real system and of the WM as g(ϕr,n −δ⊤ϕc)
+and g0(ϕr,n−δ⊤
+nomϕc), with rotation centers δ, δnom and gains
+g, g0. With cj = ˆdj/sj and ˆg = g0 + crn, the coefficients crn
+of ϕr,n and cc of ϕc give
+ˆδ −δnom = −
+(︁
+cc + crnδnom
+)︁
+/ˆg,
+(13)
+whose direction depends only on the online estimate when
+ˆg > 0; g0 is regressed from the WM’s own predictions. The
+rotation center equals the CoM in our simulator, but not in
+general.
+V. EXPERIMENTAL SETUP
+A. Simulation Environment
+The Push-T task in Pymunk 6.6.2 is used, with a T-shaped
+object and a disc pusher (rp = 15 px), simulated at 100 Hz
+and controlled at 10 Hz. The simulator resets all velocities at
+every substep, so the object moves only while it is pushed. Its
+motion therefore depends on the center of mass (CoM) and
+the squared radius of gyration k2 = I/m, not on the total
+mass, and it rotates about the CoM. This first-order model has
+the same structure as quasi-static pushing with an ellipsoidal
+limit surface [28], with the CoM and k2 playing the roles
+of the center of friction and the torque-to-force ratio. The
+effective pusher–object friction µeff, the product of the two
+shape coefficients, is reported.
+
+[[PAGE 5]]
+PREPRINT SUBMITTED TO IEEE ROBOTICS AND AUTOMATION LETTERS
+5
+TABLE I
+RESULTS ON THE TEST SET
+MRAS-WM −method
+Method
+Regret↓
+Max cov.↑
+Time-avg.↑
+∆Regret
+∆Max cov.
+∆Time-avg.
+No correction
+GPC
+0.612
+0.704
+0.324
+−0.236∗[−0.250, −0.221]
++0.059∗[+0.052, +0.066]
++0.064∗
+Generic
+Constant offset
+0.612
+0.706
+0.325
+−0.235∗[−0.249, −0.221]
++0.057∗[+0.050, +0.064]
++0.064∗
+WM fine-tuning
+0.550
+0.712
+0.329
+−0.174∗[−0.184, −0.162]
++0.051∗[+0.045, +0.058]
++0.059∗
+Calibrated
+Fixed correction (4 par.)
+0.484
+0.755
+0.360
+−0.107∗[−0.121, −0.092]
++0.008∗[+0.003, +0.014]
++0.028∗
+Fixed correction (27 par.)
+0.409
+0.773
+0.386
+−0.032∗[−0.047, −0.017]
+−0.010∗[−0.016, −0.004]
++0.002
+Online,
+Displacement regr. (9 par.)
+0.612
+0.700
+0.321
+−0.235∗[−0.251, −0.220]
++0.063∗[+0.056, +0.071]
++0.067∗
+generic regr.
+Kinematic regr. (27 par.)
+0.608
+0.692
+0.314
+−0.232∗[−0.245, −0.217]
++0.071∗[+0.063, +0.078]
++0.074∗
+Online
+MRAS-WM-S (6 par.)
+0.448
+0.752
+0.365
+−0.071∗[−0.077, −0.065]
++0.011∗[+0.006, +0.016]
++0.023∗
+MRAS-WM (27 par.)
+0.377
+0.763
+0.388
+–
+–
+–
+30 conditions × 160 episodes. ∆= MRAS-WM −method: a negative ∆Regret and a positive ∆Max cov. or ∆Time-avg. favor MRAS-WM; Time-avg.:
+coverage averaged over the episode; brackets: 95% CIs over conditions; ∗: CI excludes 0. Online methods start from zero and are never reset; calibrated ones
+are fixed after nominal calibration.
+Center
+0 px
+Small
+13 px
+Medium
+21 px
+Upright
+24 px
+Large
+30 px
+Mirror
+30 px
+Payload preset (CoM offset |s|)
+−0.100
+−0.075
+−0.050
+−0.025
+0.000
+0.025
+0.050
+ΔRegret
+μeff = 0
+μeff = 0.25
+μeff = 1
+μeff = 2.25
+μeff = 4
+Fig. 4. Regret advantage of MRAS-WM over Fixed correction (27 par.) for
+each payload preset, ordered by CoM offset; one point per test condition,
+colored and joined by friction level. Negative values favor MRAS-WM.
+B. Policy, World Model, and Planner
+The diffusion policy [6] and a residual multilayer-perceptron
+state WM, which predicts the five-dimensional state (pusher
+position and object pose), were trained on 500 demonstrations
+collected without a payload and with frictionless contact in
+an earlier version of the simulator, whose CoM lies 4.3 px
+from that of the Center preset and whose k2 is 1.48 times as
+large. The Center preset with µeff = 0 is called the nominal
+physics. The model mismatch there thus includes this physics
+gap besides the approximation error of the network; the two
+are not separated. Both networks are frozen; the WM, trained
+with an 8-step loss, is rolled out autoregressively. At each
+cycle the policy samples K = 30 candidates, spread about
+their mean by a factor of 2.0, the WM predicts H = 15 steps,
+and L = 9 actions are executed, as in the evaluation code of
+GPC. The correction takes 1.5 ms per cycle on a CPU, 0.3%
+of a planning cycle. The task cost J is the summed distance
+between eight reference points of the block and of the goal,
+as in GPC [7]. The estimator uses α = 10 and σ = 10 px.
+Feature scales come from WM predictions in a development
+condition, without outcomes.
+C. Physics Conditions and Data Splits
+Six payload presets (Center, Small, Medium, Large, Mirror,
+Upright) shift the CoM by 0–30 px and change k2, and five
+friction levels µeff ∈{0, 0.25, 1, 2.25, 4} give 30 conditions.
+Each condition is evaluated on 160 episodes of at most
+300 steps from distinct initial poses. All design decisions
+and ablations used the development set. The test set uses
+the same 30 conditions with new seeds and was run once
+with the configuration fixed in advance. The forgetting factor
+λ = 0.996 was chosen on the development set. The physics-
+switch runs (Sec. VI-C) use new seeds.
+D. Compared Methods
+GPC is GPC-RANK without correction [7]. The Fixed
+correction fixes d to the value identified on 80 calibration
+episodes of GPC in the nominal physics, with the regressor of
+MRAS-WM (27 par.) or the contact basis of MRAS-WM-S (4
+par.). Two generic corrections are a constant offset (B = I3),
+which corresponds to additive residual feedback, and online
+fine-tuning of the WM’s last layer on a replay buffer of the
+executed chunks (Adam, learning rate 10−4, three steps per
+cycle). Two generic regressors use the estimator of MRAS-
+WM without contact geometry: the WM’s predicted block
+displacement (9 par.), or kinematic features of the same size
+as ours, namely the pusher displacement, its start and end
+positions in the initial and the predicted final block frame, and
+the predicted block displacement (27 par.). All online methods
+start from ˆd0 = 0 and are never reset.
+E. Metrics and Statistics
+The primary metric is the ranking regret (4), averaged
+over the cycles of an episode, with the true outcomes of all
+candidates obtained by branching the simulator for evaluation
+only. The maximum and the time-averaged coverage of the
+goal region are also reported. Methods are paired on identical
+episodes; paired differences are averaged within each con-
+dition, and 95% confidence intervals (CIs) are obtained by
+bootstrapping conditions. To relate a difference to the friction
+or the CoM with the other factor controlled, partial Spearman
+correlations over the 30 conditions are used. The true CoM
+shift is written as s = δ −δnom and the CoM offset as |s|.
+F. Real-Robot Setup
+A UR3e arm pushes a 3D-printed T-shaped block of 50 g,
+fitting in a 120 × 120 mm square, with a cylindrical pusher
+
+[[PAGE 6]]
+PREPRINT SUBMITTED TO IEEE ROBOTICS AND AUTOMATION LETTERS
+6
+0.4
+0.6
+Ranking regret ↓
+1
+2
+4
+8
+16
+32
+64
+160
+Episodes experienced
+0.65
+0.70
+0.75
+0.80
+Max Coverage ↑
+1
+2
+4
+8
+16
+32
+64
+160
+Episodes experienced
+0.00
+0.25
+0.50
+0.75
+Relative error
+0.4
+0.6
+Regret ↓
+10
+20
+30
+40
+50
+60
+Episode (CoM switch every 16; 10 runs; 4-ep. means)
+0.6
+0.7
+0.8
+Max Cov. ↑
+(a)
+(b)
+(c)
+GPC
+Fixed correction (27 par.)
+MRAS-WM-S
+MRAS-WM
+Fig. 5. Acquisition, convergence, and tracking on the test set. (a) Regret and
+maximum coverage over episodes; means over 30 conditions with 95% bands.
+(b) Relative error of the estimate to the least-squares fit on the true outcomes
+of all candidates; median and interquartile range. (c) Regret and maximum
+coverage when the CoM switches every 16 episodes at µeff = 1 (Center,
+Large, Mirror, Center); dotted lines mark the switches.
+of 15 mm diameter on a desk. A RealSense D435i camera
+tracks the block and the pusher with AprilTags at 30 Hz, and
+position commands are sent at 10 Hz with K = 30, H = 15,
+and L = 8, the action horizon of the policy. Because the
+measured pusher position lags the command by two steps, the
+WM is fed the delayed commands. As in GPC [7], the policy
+was trained on 100 expert demonstrations and the WM on
+these plus five 5-min exploration episodes, all with a 50 g
+payload at the center of the block, the nominal physics. As in
+simulation, the regressors use the tracked block pose and the
+known block geometry.
+The CoM and the friction are crossed: the nominal condi-
+tion; the payload, as heavy as the block, moved to the end of
+the bar (Fig. 3c); a pusher covered with 1.2 mm of silicone
+rubber (Shore A50) of the same 15 mm diameter, which raises
+the pusher–block friction; and both. In each condition, GPC
+and MRAS-WM run 20 episodes each from the same 20 initial
+poses, one directly after the other, with the first method per
+pose fixed in advance and balanced, so that slow changes of
+the setup affect both methods alike; MRAS-WM starts from
+ˆd0 = 0 and keeps its estimate within the condition. The
+metrics are the maximum and the time-averaged coverage, the
+overlap of the block with the goal divided by the goal area. The
+methods are paired by condition and initial pose, 80 pairs, with
+CIs from bootstrapping initial poses. The constants are those of
+the simulation in millimeters (ρ = 60 mm/rad, σ = 10 mm,
+an 8 mm contact band). Twelve runs (GPC 8, MRAS-WM
+4) were repeated because the pusher drifted upward and lost
+contact with the block or the policy stalled near the initial
+pose; with the first attempts instead, the gain in maximum
+coverage is +0.144 [+0.085, +0.205].
+VI. RESULTS
+A. Main Results on the Test Set
+Table I summarizes the test set. MRAS-WM lowered the
+ranking regret of GPC from 0.612 to 0.377 (38%), in all 30
+conditions, and raised the maximum and the time-averaged
+coverage, the latter in all 30 conditions. The Fixed correction
+with the same regressor already reached 0.409, so much of
+the ranking error of the frozen WM comes from its model
+mismatch and is captured by the regressor. Without calibration,
+MRAS-WM ranked better still, in 23 of the 30 conditions,
+including all 18 with µeff ≥1, at a slightly lower maxi-
+mum coverage (−0.010) and an equal time-averaged coverage
+(+0.002 [−0.001, +0.006]). It also out-ranked MRAS-WM-S
+everywhere.
+B. Effects of Friction and CoM Shifts
+The advantage of MRAS-WM over the calibrated correction
+grew with the friction shift and, at a given friction level, with
+the CoM offset (Fig. 4): the partial correlations were −0.86
+and −0.59, both with CIs excluding zero. The CoM effect
+required shifted friction: at µeff = 0 the CoM shift raised
+the regret of neither GPC nor Fixed correction, which left
+nothing for the online estimate to remove, whereas at µeff = 1
+the regret of Fixed correction rose with the offset more than
+that of MRAS-WM. The difference in maximum coverage was
+related to neither factor.
+C. Acquisition, Convergence, and Tracking
+Starting from zero (Fig. 5a), MRAS-WM ranked worse than
+the calibrated correction in the first episode and caught up by
+the second. The relative error of the estimate (Fig. 5b) fell
+to 0.36 after four episodes and to about 0.20 from episode
+32 on, a plateau due to forgetting. The parameters identified
+on L steps also held at the horizon: identifying at H instead
+changed the regret by only 0.005.
+When the CoM switched every 16 episodes (Fig. 5c), the
+regret of the calibrated correction rose within each segment,
+whereas that of MRAS-WM stayed at 0.36, and MRAS-WM
+
+[[PAGE 7]]
+PREPRINT SUBMITTED TO IEEE ROBOTICS AND AUTOMATION LETTERS
+7
+20 px
+10 px
+Small
+Medium
+Large
+Mirror
+Upright
+Center
+nominal CoM
+true shift
+estimated shift
+Fig. 6. Read-out of MRAS-WM-S after 160 test episodes. Left: nominal (+)
+and true CoM of each preset. Right: true shift (thick arrows) and estimated
+shifts for the five friction levels (thin), same scale; squares: Center (no shift).
+TABLE II
+ABLATIONS ON THE DEVELOPMENT SET
+Variant
+n
+∆Regret [95% CI]
+Worse
+MRAS-WM (default λ = 0.996; log replay)
+Reset every 8 episodes
+30
++0.038∗[+0.037, +0.040]
+30
+Start from ˆdcal
+30 −0.0008∗[−0.0009, −0.0006]
+1
+No forgetting (λ = 1)
+30
+−0.008∗[−0.009, −0.006]
+0
+MRAS-WM-S (default λ = 0.996; closed loop)
+Reset every 8 episodes
+6
++0.025∗[+0.018, +0.032]
+6
+No rotation-center terms 30
++0.006∗[+3×10−6, +0.011]
+19
+Start from ˆdcal
+6
+−0.004 [−0.010, +0.001]
+2
+∆= variant −default (positive: worse). Worse: conditions with larger regret;
+∗: 95% CI excludes 0. MRAS-WM rows re-rank logged GPC states; MRAS-
+WM-S rows are closed loop. n = 6: Center and Large at µeff ∈{0, 1, 4};
+ˆdcal: calibrated value.
+ranked better by 0.048 over the 16 episodes after each switch.
+The calibrated correction reached a higher maximum coverage,
+mostly in the first four episodes after a switch. Forgetting made
+no significant difference for MRAS-WM, but it let the read-out
+of MRAS-WM-S follow the new CoM.
+D. Comparison with Other Corrections
+The constant offset left the regret at the level of GPC
+although its estimate was not zero: it shifts all predictions alike
+and cannot represent the candidate-dependent error. Online
+fine-tuning of the WM lowered the regret only to 0.550,
+at 47 ms per cycle against 1.5 ms. Regressors without the
+contact geometry did not help either: with the WM’s predicted
+displacement or with kinematic features of the same size as
+ours, the regret stayed at that of GPC, and even fitted in
+hindsight to the true outcomes they explained a median of
+3% and 9% of the prediction error, against 42% for ours.
+MRAS-WM beat these four baselines in all 30 conditions on
+both metrics, so the gain comes from the contact-geometric
+regressors, not from adding parameters.
+The FeedbackWM code of its authors [11] was also run with
+a policy and a WM trained for this Push-T setup; the results are
+therefore not comparable with Table I. In five conditions it did
+not significantly raise the maximum coverage of its unguided
+policy at any of three guidance scales, the strongest lowering
+it.
+E. Ablations
+Table II summarizes the design choices on the development
+set. Never resetting the estimator mattered most for both
+regressors, and starting from the calibrated value helped only
+TABLE III
+REAL-ROBOT RESULTS
+Max cov.↑
+Time-avg. cov.↑
+Condition
+GPC MRAS-WM
+∆
+GPC MRAS-WM
+∆
+Nominal
+0.708
+0.880
++0.172∗0.497
+0.627
++0.130∗
+CoM offset 0.721
+0.820
++0.099∗0.397
+0.517
++0.120∗
+Rubber
+0.666
+0.754
++0.088
+0.456
+0.548
++0.092∗
+Both
+0.691
+0.790
++0.099∗0.409
+0.522
++0.113∗
+All
+0.696
+0.811
++0.115∗0.440
+0.554
++0.114∗
+20 poses per condition. ∆= MRAS-WM −GPC; ∗: 95% CI excl. 0.
+0
+10
+20
+30
+40
+50
+60
+70
+80
+Time [s]
+0.00
+0.25
+0.50
+0.75
+1.00
+Trials with coverage ≥c
+MRAS-WM, c = 0.6
+GPC, c = 0.6
+MRAS-WM, c = 0.8
+GPC, c = 0.8
+Fig. 7. Fraction of robot trials reaching coverage c over time (80 pairs).
+the first episode, so calibration data are not needed. Forget-
+ting slightly raised the regret of MRAS-WM under constant
+physics, and λ between 0.99 and 1 changed it by at most 0.010;
+it is kept because it lets MRAS-WM-S follow a change of the
+CoM. The rotation-center terms changed the regret of MRAS-
+WM-S only slightly and serve interpretation. Varying α, σ, or
+the feature scales changed the regret by at most 0.008.
+F. Physical Interpretation of the Structured Variant
+The rotation-center coefficients of MRAS-WM-S tracked
+the CoM (R2 of 0.85 and 0.70 along x and y, not explained by
+friction), and the read-out (13) recovered its direction (Fig. 6),
+within 30◦in 22 of the 25 shifted conditions (median 13◦).
+The parameters of MRAS-WM mix the model mismatch with
+the physics shift and have no such reading.
+G. Real-Robot Experiments
+Table III summarizes the robot experiments; the supplemen-
+tary video shows example runs. Over the 80 pairs, MRAS-
+WM raised the maximum coverage of GPC from 0.696 to
+0.811 and the episodes reaching a coverage of 0.95 from 3
+to 14. Averaged over time, the coverage rose from 0.440 to
+0.554 (+0.114 [+0.075, +0.154]), significantly in all four
+conditions, and more trials reached high coverage within the
+same time, with the gap opening after about 30 s (Fig. 7).
+The gain was positive in all four conditions and significant
+in three; with the rubber-covered pusher alone its CI included
+zero. It was largest without a shift: as in simulation, much of
+the improvement corrects the WM’s model mismatch.
+VII. DISCUSSION AND LIMITATIONS
+Where online correction pays off. Most of the improve-
+ment over GPC corrects the model mismatch of the frozen
+WM, which a correction calibrated once in the nominal physics
+also captures, at the cost of calibration runs with known
+
+[[PAGE 8]]
+PREPRINT SUBMITTED TO IEEE ROBOTICS AND AUTOMATION LETTERS
+8
+physics (80 episodes here). What a fixed value cannot capture
+is the physics shift itself; this is why the advantage of MRAS-
+WM over that correction grows with the shift, persists after
+physics switches, and is small without a shift.
+Physically structured representations. In bilateral control,
+impedance-based reformulation enables compact representa-
+tion [33] and prediction [34] of physical interaction data.
+MRAS-WM-S similarly exploits physical structure to obtain a
+compact prediction-error model with interpretable parameters,
+for action ranking rather than communication.
+Ranking and task performance. MRAS-WM ranked better
+than the calibrated correction yet reached a slightly lower
+maximum coverage. The gap persisted after adaptation. Within
+an episode, the regret explained little of the coverage for
+any method (Spearman correlation of about −0.2): the regret
+measures a candidate’s cost at the horizon, not its contribution
+to the eventual coverage. A similar gap between prediction
+error and task success was reported for residual adaptation of
+a latent WM [17], which learns one correction per physics
+setting; its correction for a CoM shift lowered the success in
+the nominal physics. MRAS-WM keeps one estimator, never
+reset: when the CoM returned to the nominal value, its regret
+was as low as before the switches (Fig. 5c).
+Guarantees and scope. The world-frame regressor of
+MRAS-WM is not equivariant to rotations, and we used one
+goal pose; expressing features and error in the object frame
+at the start of the chunk lowered the regret by 0.010 in a
+development-set replay. We give no closed-loop guarantee,
+because the selection determines the excitation, which was
+sufficient in all our conditions. The evaluation covers one
+task and one object shape, with a first-order contact model
+in simulation, and the regressors require the object pose as
+a state and the object geometry; a latent WM would need a
+decoded pose. On the robot, the gain over GPC was smallest
+under the shifts and the calibrated correction was not run, so
+the benefit due to the shift itself was shown only in simulation;
+the rubber also softens the contact.
+VIII. CONCLUSION
+Predictive action selection with a frozen WM ranks candi-
+dates wrongly when model mismatch and physics shifts bias
+its predictions, and only the executed candidate reveals its out-
+come. We proposed MRAS-WM, which casts this selection as
+a model reference adaptive system whose parameters, shared
+by all candidates, are identified online by RLS from executed
+outcomes. In simulated pushing, it lowered the ranking regret
+of GPC in all 30 conditions, mostly by correcting the model
+mismatch of the WM, and, without calibration, ranked better
+than a calibrated correction, more so under larger shifts.
+On a UR3e robot, it raised the maximum coverage of GPC
+and brought more trials to high coverage within the same
+time. Outperforming a calibrated correction on the robot, and
+regressors for other tasks and latent WMs, remain to be shown.
+REFERENCES
+[1] C. Finn and S. Levine, “Deep visual foresight for planning robot
+motion,” in Proc. IEEE Int. Conf. Robot. Autom., 2017, pp. 2786–2793.
+[2] D. Hafner, T. Lillicrap, I. Fischer, R. Villegas, D. Ha, H. Lee, and
+J. Davidson, “Learning latent dynamics for planning from pixels,” in
+Proc. 36th Int. Conf. Mach. Learn., vol. 97, 2019, pp. 2555–2565.
+[3] D. Hafner, T. Lillicrap, J. Ba, and M. Norouzi, “Dream to control:
+Learning behaviors by latent imagination,” in Proc. Int. Conf. Learn.
+Represent., 2020.
+[4] N. Hansen, H. Su, and X. Wang, “TD-MPC2: Scalable, robust world
+models for continuous control,” in Proc. Int. Conf. Learn. Represent.,
+2024.
+[5] G. Zhou, H. Pan, Y. LeCun, and L. Pinto, “DINO-WM: World models
+on pre-trained visual features enable zero-shot planning,” in Proc. 42nd
+Int. Conf. Mach. Learn., vol. 267, 2025, pp. 79115–79135.
+[6] C. Chi, Z. Xu, S. Feng, E. Cousineau, Y. Du, B. Burchfiel, R. Tedrake,
+and S. Song, “Diffusion policy: Visuomotor policy learning via action
+diffusion,” Int. J. Robot. Res., vol. 44, no. 10–11, pp. 1684–1704, 2025.
+[7] H. Qi, H. Yin, A. Zhu, Y. Du, and H. Yang, “Inference-time enhancement
+of generative robot policies via predictive world modeling,” IEEE Robot.
+Autom. Lett., vol. 11, no. 5, pp. 5534–5541, 2026.
+[8] M. Nakamoto, O. Mees, A. Kumar, and S. Levine, “Steering your
+generalists: Improving robotic foundation models via value guidance,”
+in Proc. 8th Conf. Robot Learn., vol. 270, 2025, pp. 4996–5013.
+[9] J. Tobin, R. Fong, A. Ray, J. Schneider, W. Zaremba, and P. Abbeel,
+“Domain randomization for transferring deep neural networks from
+simulation to the real world,” in Proc. IEEE/RSJ Int. Conf. Intell. Robots
+Syst., 2017, pp. 23–30.
+[10] X. B. Peng, M. Andrychowicz, W. Zaremba, and P. Abbeel, “Sim-to-
+real transfer of robotic control with dynamics randomization,” in Proc.
+IEEE Int. Conf. Robot. Autom., 2018, pp. 3803–3810.
+[11] T. An, J. Jia, G. Li, J. Li, C. Zhou, P. Liu, B. Lyu, J. Bai, X. Guo,
+G. Li, and J. Yang, “Feedback world model enables precise guidance of
+diffusion policy,” in Proc. Adv. Neural Inf. Process. Syst., 2026.
+[12] I. D. Landau, “A survey of model reference adaptive techniques—theory
+and applications,” Automatica, vol. 10, no. 4, pp. 353–379, 1974.
+[13] K. J. ˚Astr¨om, “Theory and applications of adaptive control—a survey,”
+Automatica, vol. 19, no. 5, pp. 471–486, 1983.
+[14] Y. Wang, O. Bounou, Y. LeCun, and M. Ren, “AdaJEPA: An adaptive
+latent world model,” arXiv:2606.32026, 2026.
+[15] Z. Zhang, S. Ye, N. Agarwal, H. N. Mahjoub, E. M. Pari, D. Khashabi,
+T. Shu, and V. Tadiparthi, “JEPA-TTT: Persistent test-time train-
+ing of latent world models for planning under dynamics shifts,”
+arXiv:2610.00722, 2026.
+[16] K.
+Soni,
+A.
+Sehgal,
+V.
+Dave,
+and
+E.
+Rueckert,
+“Sandwich-
+Residuals: Parameter-efficient test-time adaptation of world models,”
+arXiv:2609.21740, 2026.
+[17] J. Suliga, P. Vanjani, N. Nilavadi, W. Burgard, and R. Lioutikov,
+“Few-shot residual adaptation of pretrained latent world models,”
+arXiv:2611.13592, 2026.
+[18] T. Nozaki, T. Mizoguchi, and K. Ohnishi, “Motion-copying system with
+variable impedance based on scaled bilateral control in one-degree-of-
+freedom robot,” IEEJ J. Ind. Appl., vol. 3, no. 1, pp. 1–9, 2014.
+[19] A. Nagabandi, I. Clavera, S. Liu, R. S. Fearing, P. Abbeel, S. Levine,
+and C. Finn, “Learning to adapt in dynamic, real-world environments
+through meta-reinforcement learning,” in Proc. Int. Conf. Learn. Repre-
+sent., 2019.
+[20] A. Kumar, Z. Fu, D. Pathak, and J. Malik, “RMA: Rapid motor
+adaptation for legged robots,” in Proc. Robot.: Sci. Syst., 2021.
+[21] A. Ajay, J. Wu, N. Fazeli, M. Bauza, L. P. Kaelbling, J. B. Tenenbaum,
+and A. Rodriguez, “Augmenting physical simulators with stochastic
+neural networks: Case study of planar pushing and bouncing,” in Proc.
+IEEE/RSJ Int. Conf. Intell. Robots Syst., 2018, pp. 3066–3073.
+[22] A. Zeng, S. Song, J. Lee, A. Rodriguez, and T. Funkhouser, “TossingBot:
+Learning to throw arbitrary objects with residual physics,” in Proc.
+Robot.: Sci. Syst., 2019.
+[23] L. Hewing, J. Kabzan, and M. N. Zeilinger, “Cautious model predictive
+control using Gaussian process regression,” IEEE Trans. Control Syst.
+Technol., vol. 28, no. 6, pp. 2736–2743, 2020.
+[24] J. Harrison, A. Sharma, and M. Pavone, “Meta-learning priors for
+efficient online Bayesian regression,” in Algorithmic Found. Robot. XIII,
+2020, pp. 318–337.
+[25] M. O’Connell, G. Shi, X. Shi, K. Azizzadenesheli, A. Anandkumar,
+Y. Yue, and S.-J. Chung, “Neural-Fly enables rapid learning for agile
+flight in strong winds,” Sci. Robot., vol. 7, no. 66, p. eabm6597, 2022.
+[26] H. Gao, Y. Ouyang, and M. Tomizuka, “Online learning in planar
+pushing with combined prediction model,” arXiv:1910.08181, 2019.
+[27] S. Goyal, A. Ruina, and J. Papadopoulos, “Planar sliding with dry
+friction. Part 1. Limit surface and moment function,” Wear, vol. 143,
+no. 2, pp. 307–330, 1991.
+
+[[PAGE 9]]
+PREPRINT SUBMITTED TO IEEE ROBOTICS AND AUTOMATION LETTERS
+9
+[28] K. M. Lynch, H. Maekawa, and K. Tanie, “Manipulation and active
+sensing by pushing using tactile feedback,” in Proc. IEEE/RSJ Int. Conf.
+Intell. Robots Syst., 1992, pp. 416–421.
+[29] E. Sariyildiz and K. Ohnishi, “A guide to design disturbance observer
+based motion control systems,” in Proc. Int. Power Electron. Conf.
+(IPEC-Hiroshima ECCE Asia), 2014, pp. 2483–2488.
+[30] E. Sariyildiz and K. Ohnishi, “Performance and robustness trade-off
+in disturbance observer design,” in Proc. 39th Annu. Conf. IEEE Ind.
+Electron. Soc. (IECON), 2013, pp. 3681–3686.
+[31] L. Ljung, System Identification: Theory for the User, 2nd ed.
+Prentice
+Hall, 1999.
+[32] L. Ljung and S. Gunnarsson, “Adaptation and tracking in system
+identification—a survey,” Automatica, vol. 26, no. 1, pp. 7–21, 1990.
+[33] T. Nozaki, S. Shimizu, T. Murakami, and R. Oboe, “Impedance field
+expression of bilateral control for reducing data traffic in haptic trans-
+mission,” IEEE Trans. Ind. Electron., vol. 66, no. 2, pp. 1142–1150,
+2019.
+[34] S. Hangai and T. Nozaki, “Haptic data prediction and extrapolation
+for communication traffic reduction of four-channel bilateral control
+system,” IEEE Trans. Ind. Informat., vol. 17, no. 4, pp. 2611–2620,
+2021.

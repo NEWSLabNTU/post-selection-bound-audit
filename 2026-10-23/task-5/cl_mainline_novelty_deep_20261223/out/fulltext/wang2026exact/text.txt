@@ -1,0 +1,3863 @@
+[[PAGE 1]]
+Published as a conference paper at ICLR 2027
+EXACT, BATCH-INVARIANT AND FAST TEST-TIME
+QUERY OPTIMIZATION FOR LATE-INTERACTION
+RETRIEVAL
+Chenyu Wang1,2,∗
+Yi Liu3,∗
+Baoqing Li1
+Min Tu1,4
+1Shanghai Institute of Microsystem and Information Technology, Chinese Academy of Sciences
+2University of Chinese Academy of Sciences
+3Independent Researcher
+4Materials Genome Institute, Shanghai University
+ABSTRACT
+Test-time query optimization (TTO) refines a query embedding with a few gradi-
+ent steps against a frozen candidate pool. With late-interaction retrievers, the out-
+come depends on how each step’s scans are executed: TF32 tensor cores change
+maxima and selected vectors, and the batch shape can change the reduction order
+of FP32 matrix products, so the same request can return different rankings under
+different traffic or kernels. We present ExactTTO, an executor whose TTO runs
+are bitwise identical to a fixed-order FP32 reference and therefore independent of
+batching. Approximation only decides which products are computed: tensor cores
+filter candidates whose FP32 maxima are then recomputed exactly, certified work-
+ing sets skip rescans that cannot change the result, and a fused loop applies each
+step’s gradient and Adam update in a fixed order. Under the protocols of GQR
+and ReFIT on ViDoRe and BEIR, every query keeps its reference ranking under
+every batching we test, whereas switching FLASH-MaxSim from FP32 to TF32
+reorders the full-corpus top-100 of 81.6% of refined ReFIT queries and changes
+its membership for 23.3%. On an A100 at batch size 64, ExactTTO serves 5.93×
+as many queries per second as GQR’s FP32 scorer in the same fused loop, 4.76×
+as many as a tuned batch-invariant FP32 matrix product and 1.29× as many as
+FLASH-MaxSim’s inexact TF32 path.
+1
+INTRODUCTION
+Adapting a model to each input at inference time is now standard (Sun et al., 2020; Wang et al.,
+2021a; Snell et al., 2025). In retrieval, test-time optimization (TTO) takes a few gradient steps on
+a query embedding so that its scores over a frozen candidate pool agree with a stronger or comple-
+mentary signal (Sung et al., 2023; Reddy et al., 2023). Guided Query Refinement (GQR) applies
+this to multimodal retrieval: a text retriever guides the multi-vector query of a vision retriever, which
+then matches models with much larger representations at a fraction of their cost (Uzan et al., 2026).
+With late-interaction retrievers (Khattab & Zaharia, 2020; Santhanam et al., 2022b; Faysse et al.,
+2025), every TTO step rescans every vector of every candidate for every query token, and how these
+scans are executed changes the result (Fig. 1a). Tensor-core kernels make a scan cheaper (Pony
+et al., 2026a), but in TF32 they change maxima and sometimes the selected vector, which the gra-
+dient of MaxSim follows. Even FP32 is not one computation: library matrix products choose their
+kernel, and with it their summation order, by problem shape, and the shape includes the batch a
+request is served in. In batches of 64, GQR’s own FP32 scorer changes the final scores of 19.6% of
+our test queries. A TTO result thus depends on both its implementation and its traffic, mirroring the
+batch-invariance problem in LLM inference (He & Thinking Machines Lab, 2025).
+This matters whenever a request is replayed or audited. Under ReFIT’s objective on BEIR (Sec-
+tion 6.3), replaying a batched request alone in GQR’s autograd loop reproduces 0 of 2,045 refined
+queries and changes the top-100 for 2.1%. A per-query check against single-request outputs, set
+∗Equal contribution.
+1
+arXiv:2612.31005v1  [cs.AI]  18 Dec 2026
+
+[[PAGE 2]]
+Published as a conference paper at ICLR 2027
+(a) Batch-dependent bits
+One query, two contexts
+query
+alone
+batched
+01..1011
+01..1001
+̸=
+Batch-shaped arithmetic
+(b) Exact, certified scoring
+Approximation chooses work, not values
+Certify
+working set
+1
+Working set only
+skip full rescan
+Tensor cores
+filter candidates only
+2
+One FP32 routine
+recompute all values
+3
+pass
+fail: rescan
+few
+Scores + selections = FP32 twin (bitwise)
+(c) Fixed-order fused loop
+Fixed arithmetic for each query
+4 One kernel / step
+scores
+from (b)
+updated q
+softmax / objective
+gradient
+Adam update
+repeat
+Same bits alone or batched
+Figure 1: Exact, batch-invariant TTO (schematic). (a) Served alone or in a batch, the same request
+can end with different bits: library matrix products choose their kernel and summation order by
+problem shape, and TF32 changes maxima and selected vectors. (b) ExactTTO lets approximation
+decide only which products are computed: certificates skip rescans that cannot change the result,
+and tensor cores pick candidates that one fixed-order FP32 routine recomputes. (c) After scoring,
+one kernel per step applies each query’s gradient and Adam update in a fixed order.
+to avoid false alarms from batching, misses 9.0% of the queries altered by a different Adam ϵ and
+28.5% of those altered by a missing step, which changes every top-100. Dataset-level checks and
+reruns of the production batch catch both, whereas exact replay flags every changed query at zero
+tolerance. Batch invariance suffices to replay a request with the same kernel. A shared FP32 refer-
+ence also lets us switch kernels with the request shape and preserve every bit. Can bitwise-exact,
+batch-invariant TTO be fast on tensor cores?
+We answer yes with ExactTTO, built on one principle: approximation may decide which products
+are computed, never their values, and every operation that follows runs in a fixed order. A TTO run
+is then exact, i.e., bitwise identical at every step to a full FP32 computation with a fixed summation
+order, and batch-invariant. Three components implement it; exact tensor-core maxima give most of
+the batched speedup, and certification adds to it in most of our settings.
+• A fixed-order reference and a fused, batch-invariant loop (Section 5). One FP32 routine
+computes every value that leaves a scoring operator, and one kernel per step computes every
+query’s gradient and Adam update in a fixed order, so a query’s trajectory does not depend
+on its batch (Proposition 2).
+• Exact maxima from tensor cores (Section 4). A two-term BF16 split of the query, a
+rigorous accumulation bound and an FP32 recomputation of the surviving candidates return
+the FP32 maximum and its index bitwise (Theorem 4).
+• Certified working sets (Section 3). For each query-token–document pair we keep the
+best few vectors of its last full scan and certify, from the query’s displacement and the
+working set’s current products, that no other vector can overtake them, rigorously in FP32
+(Theorems 2 and 3).
+Results. Under GQR’s released protocol on fourteen ViDoRe splits and four BEIR datasets (Sec-
+tion 6), we recover GQR’s gains. In batches of 64, ExactTTO serves 5.93× as many queries per
+second as GQR’s FP32 scorer in the same fused loop (3.37× when every batch pays for its input
+updates), 7.69× as many as FLASH-MaxSim in FP32, 1.29× as many as its inexact TF32 path and
+4.76× as many as our tuned batch-invariant FP32 product (Table 3). Single requests, spread over
+more thread blocks, run on par with GQR’s scorer (1.04×); with the 7B query encoder and first-stage
+retrieval, TTO with ExactTTO takes 2.2% of a single ColNomic request. ReFIT’s objective (Reddy
+et al., 2023) runs on the same executor, 4.13× faster in batches than with GQR’s scorer.
+2
+TEST-TIME QUERY OPTIMIZATION OVER LATE INTERACTION
+Late interaction.
+A query is a matrix q = (qi)N
+i=1 of token embeddings qi ∈Rh, and a document
+d is a set of vectors {vdj}S
+j=1 (image patches or passage tokens). MaxSim scores the document as
+sd(q) = 1
+N
+N
+∑︂
+i=1
+max
+1≤j≤S⟨qi, vdj⟩,
+ˆȷdi(q) = min arg max
+j
+⟨qi, vdj⟩,
+(1)
+2
+
+[[PAGE 3]]
+Published as a conference paper at ICLR 2027
+where ˆȷdi indexes the selected vector of the token–document pair (d, i) (ties go to the smallest index).
+Almost everywhere, ∇qisd(q) = vdˆȷdi/N, the gradient that automatic differentiation propagates.
+Guided query refinement.
+GQR (Uzan et al., 2026) refines the query of a primary late-interaction
+retriever with the help of a complementary retriever, in our experiments a single-vector text embed-
+der with cosine scores sfb. We follow its released pool and tuning protocol. The candidate pool C is
+the union of the two retrievers’ top-10 documents over the whole corpus (10 ≤C ≤20). The target
+distribution over the pool is fixed at the start,
+p = (1 −α) softmax
+(︁
+s(q(0))/τ
+)︁
++ α softmax
+(︁
+sfb/τ
+)︁
+,
+α = 1
+2, τ = 1,
+(2)
+and Adam (Kingma & Ba, 2015) minimizes KL
+(︁
+p ∥softmax(s(q)/τ)
+)︁
+over the query tokens for T
+steps with step size η; the pool is then re-ranked by the refined primary scores s(q(T )). For every
+dataset, (η, T) is selected on a random 10% development split from six step sizes between 10−5
+and 5×10−3 and T ∈{5, 10, . . . , 100}, and nDCG@5 is reported on the remaining 90%. We call
+the selected pair the dataset’s operating point. Our guarantees need only that the optimizer is a
+deterministic function of the gradients it has seen, which covers Adam and SGD with momentum.
+Exactness.
+A scoring operator is exact if, at every call, it returns the same scores sd(q) and selected
+indices ˆȷdi(q) as a full scan; it then leaves the gradients, the optimizer state and the whole trajectory
+q(0), . . . , q(T ) unchanged (Theorem 1). In floating point, the reference is a dense twin that computes
+every product in IEEE binary32 (FP32) with one fixed routine, and our operators must reproduce its
+scores and selections bit for bit. Unlike library matrix products, whose summation order depends
+on the GPU, the library version and the problem shape, a fixed-order routine returns the same bits
+for the same inputs on any device with binary32 fused multiply–adds and round-to-nearest. A TTO
+run makes T+1 calls of CNSh multiply–adds each for a query that barely moves; Section 3 skips
+scans that cannot change the result, and Section 4 runs the rest on tensor cores.
+3
+CERTIFIED WORKING SETS
+3.1
+SKIPPING SCANS WITHOUT CHANGING THE TRAJECTORY
+We cache the best vectors of each token–document pair and rescan the pair only when a vector
+outside the cache could overtake them. For a pair (d, i), at its last full scan, performed at the
+reference query qref
+i , we store the working set Hdi: the indices of the r+1 largest products ⟨qref
+i , vdj⟩
+(ties by index), its first element j⋆, and the gap
+mdi = ⟨qref
+i , vdj⋆⟩−max
+j /∈Hdi⟨qref
+i , vdj⟩,
+(3)
+with mdi = ∞if Hdi covers the document. Let Rdj = maxj′ ∥vdj′ −vdj∥2 be the radius of the
+document around vector j, computed once per corpus, and let ∆qi = qi −qref
+i
+be the displacement
+since the last scan.
+Proposition 1 (Working-set certificate). Let sout
+di
+= maxj /∈Hdi⟨qref
+i , vdj⟩and Vd = maxj ∥vdj∥2.
+Every maximizer of j ↦→⟨qi, vdj⟩lies in Hdi if (a) mdi > Rdj⋆∥∆qi∥2, or (b) maxj∈Hdi⟨qi, vdj⟩>
+sout
+di + Vd∥∆qi∥2. Consequently maxj∈Hdi⟨qi, vdj⟩= maxj⟨qi, vdj⟩, and the smallest maximizing
+index within Hdi is ˆȷdi(q).
+Test (a) depends on the query only through ∥∆qi∥2 and costs h multiply–adds. Test (b) reuses the
+products on Hdi, which the operator computes anyway, and passes more often when a step raises
+them. Unlike the drift bounds of exact k-means (Elkan, 2003; Hamerly, 2010), it does not track the
+maximizer: while the test passes, the maximizer may change within Hdi without any refresh. The
+certified operator evaluates a pair on Hdi when the test passes; otherwise the certificate fails and the
+pair is refreshed: the operator scans the document and replaces (qref
+i , Hdi, j⋆, mdi, sout
+di ). Each pair
+keeps its own reference, so many small steps cannot silently exhaust an old gap.
+Theorem 1 (Exact trajectories). Run TTO with any optimizer whose update is a deterministic func-
+tion of the gradients seen so far. In real arithmetic, replacing the full scan by the certified operator
+leaves every score, selected vector, gradient, optimizer state and iterate q(t) unchanged, for all t.
+3
+
+[[PAGE 4]]
+Published as a conference paper at ICLR 2027
+The proof (Section A) is an induction on t: each certified call returns the full-scan values and
+selections, which determine the gradient ∇qiL = ∑︁
+d ∂L/∂sd · vdˆȷdi/N. The operator’s internal
+state depends on the history, but its outputs never do. The radius mdi/Rdj⋆is a cheap lower bound
+on the best radius that a test observing only ∥∆qi∥2 can certify for this anchor (Proposition 3), and
+along GQR trajectories it certifies nearly as many interactions as that test (Section G).
+3.2
+EXACTNESS IN FLOATING POINT
+Proposition 1 is a statement about real numbers; in FP32 the stored gap, the current products and
+the test are all rounded. Let u = 2−24, γn = nu/(1 −nu), and let Q and V bound the norms of all
+query tokens along the trajectory and of all vectors of the document.
+Theorem 2 (FP32 certificate). Assume IEEE binary32 arithmetic with round-to-nearest, no under-
+flow or overflow, and that every product ⟨qi, vdj⟩is evaluated as an h-term dot product in some
+order (possibly different at the reference and at the current call). Let ˆm be the gap computed in
+FP32 from computed products, ˆt = fl
+(︁√︂
+fl(∑︁
+k fl(qik −qref
+ik )2)
+)︁
+with correctly rounded square root,
+and ˜R ≥λhRdj⋆with λh = (1+u)/
+(︁
+(1−u)4√1 −γh
+)︁
+. If the FP32 test ˆm > fl(fl( ˜R ˆt)+ε) passes
+with ε ≥4γhQV (1 + u)/(1 −u), then (i) the conclusion of Proposition 1 holds exactly, and (ii)
+every computed tail product is strictly smaller than the computed product of j⋆. (iii) Likewise, if ˆU
+bounds every computed tail product at the reference, ˜V ≥λhVd, and the largest computed product
+on Hdi exceeds ˆU + ˜V ˆt + ε rounded upward, every computed tail product is strictly smaller than
+it. Hence a working-set evaluation that computes each product with the same arithmetic as the full
+scan returns the full scan’s FP32 maximum and selected index bitwise.
+For h = 128, λh −1 = 4.11×10−6 and ε = 3.05×10−5 QV : the certificate enlarges the stored
+radii by a few parts per million and adds a guard of about 256 units in the last place of a unit-
+norm product. Q follows from the Adam bound of Lemma 1, which Lemma 2 extends to binary32
+(Section B). Part (ii) makes bitwise identity with the dense twin a matter of construction (Section 5).
+Refreshes are paid per unit of path length.
+Refreshes follow the distance a token travels, not the
+number of steps:
+Theorem 3 (Refreshes and path length). Let a pair be refreshed at calls t1 < t2 < · · · < tK, after
+t1 only when its own test fails, and let ρ(k) = m(k)/R(k) be the certified radius set at refresh k.
+Then ∑︁tk+1−1
+t=tk
+∥q(t+1)
+i
+−q(t)
+i ∥2 ≥ρ(k), and therefore K ≤1 + Li/ρmin whenever ρmin > 0, where
+Li is the path length of token i and ρmin the smallest certified radius set along the run.
+With Adam, every coordinate moves by at most ρtη at step t (ρ1 = 1, ρ25 = 1.228; Lemma 1), so
+Li ≤η
+√
+h ∑︁
+t≤T ρt; pairs with a radius below one step, common for zero-initialized tokens, may
+be refreshed at every call (Section 6.5).
+4
+EXACT SCORING ON TENSOR CORES
+A refreshed pair, and every pair of a dense run, still needs the maximum of S products. On an A100,
+tensor cores multiply BF16 matrices 16× faster than the FP32 units, but they round the inputs and
+accumulate with truncation. We use them only to filter: a tensor-core product with a rigorous error
+bound decides which vectors could attain the FP32 maximum, and those few are recomputed with
+the dense twin’s own FP32 routine, as in filter-and-refine exact search (Weber et al., 1998) but with
+the approximation error bounded by rounding analysis.
+Two-term BF16 queries.
+All document vectors in our experiments are stored in BF16 (ColNomic
+and ColPali emit BF16, and we store ColBERTv2’s vectors in BF16), so converting them for the
+tensor cores is exact, and the dense twin reads the same values in FP32. A query token is split
+as q = qhi + qlo + r with qhi = bf16(q) and qlo = bf16(q −qhi), rounding to nearest, so that
+|rk| ≤2−16|qk| (Ootomo & Yokota, 2022). Products of two BF16 numbers are exact in FP32, and
+the approximate score ˜sj = ⟨qhi, vdj⟩+ ⟨qlo, vdj⟩costs two tensor-core products.
+Theorem 4 (Exact maxima from tensor cores). Assume no underflow or overflow, let the vectors
+of document d be BF16 numbers with ∥vdj∥2 ≤Vd, and let ˜sj be the sum of the 2h exact products
+4
+
+[[PAGE 5]]
+Published as a conference paper at ICLR 2027
+qhi
+k vdjk and qlo
+k vdjk, accumulated in binary32 with an error of at most γ′ times the sum of their
+magnitudes. Let H be the indices of the R largest ˜sj (ties by index), U = maxj /∈H ˜sj + ch∥q∥2Vd
+with
+ch = (1 + 2−7 + 2−16) γ′ + 2−16 + γh,
+(4)
+and let m and w be the largest value and the smallest maximizing index of the dense twin’s FP32
+products ˆsj over j ∈H. If m > U, then m = maxj ˆsj and w is the smallest index attaining it, i.e.,
+the dense twin’s value and selection. Moreover m −U is a lower bound on the FP32 gap between
+w and every vector outside H.
+The proof (Section C) bounds |˜sj −ˆsj| ≤ch∥q∥2Vd for every j by combining the split error,
+the accumulation error and the FP32 error of the dense twin (Higham, 2002); ties and near-ties
+can only make the test fail, never make it wrong. We take γ′ = γ′
+2h = 2hu′/(1 −2hu′) with
+u′ = 2−22 (Higham, 2002), which covers the measured behavior of NVIDIA tensor cores (Fasi
+et al., 2021); the bit-accurate A100 model of Khattak & Mikaitis (2026) gives γ′ ≤1.9×10−5,
+3.2× below our γ′
+256 = 6.1×10−5 (Section C). We use 2ch = 1.69×10−4 as the coefficient and
+round U up and m −U down; lockstep audits compare every call with the dense twin.
+Two uses.
+With R = 2, Theorem 4 yields an exact dense operator: per token, the two best tensor-
+core candidates are recomputed in FP32 and the better one is accepted when it exceeds the bound
+U built from the third, so near-ties with the runner-up rarely force an FP32 scan (Section M). With
+R = r+1, it yields an exact refresh for the certified operator: the working set, its FP32 values, the
+bound U on the rest, and a gap fl↓(m −U) no larger than the FP32 gap, so Theorem 2 continues to
+hold.
+5
+EXECUTING EXACT TTO ON A GPU
+Document-major execution.
+A skipped interaction saves time only if its memory is not read, and
+a pair-parallel kernel reads a document once per failing token (Section D). We therefore refresh by
+document. A certified call runs two kernels. Certify gives each token–document pair r+1 threads,
+which compute ∥∆qi∥2 against a reference query stored once per query and call, evaluate the work-
+ing set from the document’s BF16 copy (exact, Section 4) and apply both tests of Proposition 1;
+a failing pair marks its document. Refresh rescans each marked document once for all its tokens
+with the tensor-core filter below and renews their certificates (Section M). The FP32 operators of
+Algorithm 1 remain the reference path for GPUs without a validated tensor-core bound.
+Tensor-core kernels.
+Both tensor-core operators share a Triton filter derived from FLASH-
+MaxSim (Pony et al., 2026a) that splits the query tokens into two BF16 terms in registers and keeps,
+per token and document segment, the R+1 largest tensor-core scores with their indices. A second
+kernel recomputes the first R in FP32 and applies Theorem 4; rejected tokens, a few in ten thousand,
+are rescanned in FP32. The exact dense operator filters all documents with R = 2; the certified
+operator filters its marked ones with R = r+1 = 4.
+Bitwise identity by construction.
+Every FP32 value that leaves our operators is computed by one
+routine: a single lane accumulates ∑︁
+k qikvdjk with fused multiply–adds in the order k = 0, . . . , h−
+1, starting from zero, without fast-math. Working-set evaluation, FP32 refreshes, the verification
+of tensor-core candidates and the dense twin all use it, so a product has the same bits wherever
+it is computed. By Theorem 2(ii) and Theorem 4, every operator returns the twin’s values and
+selections, and since the deterministic backward pass needs only the selected vectors, gradients and
+iterates match bitwise.
+A fused, batch-invariant loop.
+After scoring, a step needs the document scores, the softmax and
+the gradient of the loss with respect to them, the gradient of every query token (a sum over docu-
+ments of selected vectors weighted by these document gradients), and the Adam update. Automatic
+differentiation launches many small kernels for this, and at GQR’s pool sizes they can take longer
+than the scoring itself. We compute all of it in one kernel per step. Each block of its grid owns one
+query and 128 of its coordinates: it recomputes the query’s document scores, softmax and document
+gradients with a reduction tree that depends only on the thread layout, accumulates each coordinate’s
+5
+
+[[PAGE 6]]
+Published as a conference paper at ICLR 2027
+gradient over the pool in document order with fused multiply–adds, and applies Adam in binary32
+with explicitly rounded operations (Lemma 2). The kernel takes any scorer that returns per-token
+maxima (or their sums) and the selected vectors (or their indices), so GQR’s scorer and FLASH-
+MaxSim run in it unchanged. No kernel synchronizes with the host, so an entire run is captured
+once in a CUDA graph. A batch pads short queries and small pools; padding is masked out of every
+sum and never updated.
+Proposition 2 (Batch invariance). Let every query of a batch occupy the leading positions of its
+rows, with padded tokens and documents after them. If the scorer’s outputs for a query’s real tokens
+and documents (maxima and selected vectors, or sums over its real tokens) depend only on those
+tokens and documents, then on a given GPU the fused loop returns every query’s iterates, optimizer
+state and final scores bit for bit as when the query runs alone, whatever the other queries, their
+order and the amount of padding.
+The proof (Section D) follows each operation of a query through the fused kernel: a block reads only
+its own query’s inputs, and every reduction runs in an order fixed by the thread layout or by token
+and pool order, with padded entries contributing identities. Our exact operators meet the hypothesis;
+a library matrix product does not, as its kernel and summation order follow the batch shape (He &
+Thinking Machines Lab, 2025).
+6
+EXPERIMENTS
+We ask five questions: do we reproduce GQR’s gains under its protocol (Section 6.2), what does
+exactness buy a retrieval system (Section 6.3), how fast is ExactTTO in batches, for single requests
+and end to end (Section 6.4), what do its guarantees rest on (Section 6.5), and does it carry over to
+another TTO objective (Section 6.6)?
+6.1
+PROTOCOL
+Benchmarks and retrievers.
+We use the ten ViDoRe v1 and four ViDoRe v2 splits (Faysse et al.,
+2025; Macé et al., 2025) with ColNomic-7B (Nomic Team, 2025) (747–779 vectors per page) and
+ColPali-v1.3 (Faysse et al., 2025) (1,030), and four BEIR datasets (Thakur et al., 2021) (SciFact,
+NFCorpus, FiQA, SciDocs) with ColBERTv2 (Santhanam et al., 2022b) (up to 180 vectors per
+passage), all with h = 128. The complementary retrievers are Qwen3-Embedding-4B (Zhang et al.,
+2025) and, on ViDoRe, Linq-Embed-Mistral (Choi et al., 2024) on OCR text (Section E). GQR’s
+pipeline pads ColNomic’s queries with zero vectors (23.4% of all query tokens) that TTO moves
+like real tokens (Section F); we run ColNomic both official, as released, and clean, without them.
+Loops, baselines and timing.
+Every scorer runs in two graph-captured loops with the same objec-
+tive and optimizer: GQR’s autograd loop and our fused loop (Section 5). The baselines are GQR’s
+released loop, run eagerly, GQR’s FP32 scorer (einsum and max) and FLASH-MaxSim (Pony
+et al., 2026a), differentiated for the query only, with IEEE FP32 products or its released, inexact
+TF32 path. We also test three simpler routes to batch invariance: per-query batch-invariant ma-
+trix kernels (He & Thinking Machines Lab, 2025; Thinking Machines Lab, 2025) and our batched
+batch-invariant Triton product (fixed tiles and reduction order), each in TF32 and IEEE FP32, and
+padding every batch to 64 queries before GQR’s einsum. ExactTTO runs our dense or certified ex-
+act operator (R = 2 and r+1 = 4; Section 5) in FP32 or on tensor cores, timing each dataset’s first
+two development queries alone to choose among all exact operators for single requests and between
+the two tensor-core ones for batches. We time the first twelve test queries alone and serve the first
+64 as one batch or as length-grouped batches of 16, with medians of five warm graph replays on one
+A100-SXM4-80GB (Section E).
+6.2
+QUALITY UNDER GQR’S PROTOCOL
+We recover GQR’s gains where it reports numbers (Table 1): on ViDoRe v2, ColNomic alone scores
+60.4 nDCG@5 (60.3 reported), and GQR adds +1.0 points with Qwen3 (+0.7 reported) and +4.9
+with Linq (+2.5 reported). Page text explains most of the gap: with Docling text for Linq, as in
+GQR, the gain is +3.2 (95% CI [+2.1, +4.3], Table 10). On BEIR, GQR improves ColBERTv2
+by +10.2 points but stays below Qwen3 alone (49.2). On ViDoRe v2, larger pools barely change
+6
+
+[[PAGE 7]]
+Published as a conference paper at ICLR 2027
+Table 1: GQR under its released protocol (clean ColNomic queries; test nDCG@5, %, macro-
+averaged over datasets, number in parentheses). Primary and Guide score the whole corpus alone;
+GQR runs at the operating point selected on the development split. ∆: GQR minus Primary (points)
+with a 95% stratified bootstrap interval, bold and colored when it excludes zero; ↑/↓: datasets with
+a significant paired change (p < 0.05). Table 11 adds zero-padded queries and fusion.
+Retrievers
+Alone
+Benchmark
+Primary
+Guide
+Primary
+Guide
+GQR
+∆
+95% CI
+↑/↓
+ViDoRe v1 (10)
+ColNomic
+Qwen3
+89.4
+74.1
+89.3
+0.0 [−0.2, +0.1]
+1/0
+ColNomic
+Linq
+89.4
+71.5
+89.3
+−0.1 [−0.2,
+0.0]
+0/2
+ColPali (9)
+Qwen3
+86.4
+77.7
+87.8
++1.4 [+0.8, +1.9]
+3/0
+ColPali (9)
+Linq
+86.4
+75.3
+87.3
++0.9 [+0.2, +1.6]
+0/0
+ViDoRe v2 (4)
+ColNomic
+Qwen3
+60.4
+50.3
+61.4
++1.0 [−0.5, +2.6]
+0/0
+ColNomic
+Linq
+60.4
+58.8
+65.3
++4.9 [+2.7, +7.0]
+3/0
+ColPali (3)
+Qwen3
+54.4
+48.6
+55.2
++0.8 [−0.6, +2.1]
+1/0
+ColPali (3)
+Linq
+54.4
+56.2
+59.9
++5.5 [+3.9, +7.1]
+3/0
+BEIR (4)
+ColBERTv2
+Qwen3
+36.2
+49.2
+46.4
++10.2 [+9.2, +11.2]
+4/0
+Table 2: What changes a TTO result (ReFIT on BEIR, 2,045 test queries, one A100). Number of
+queries whose refined query (bits), full-corpus top-10 or top-100 is not the same in all four batch
+compositions (Section 6.3), and that differ from the FP32 dense twin when served alone.
+changes with batching
+differs from twin at B = 1
+Executor
+loop
+query
+top-10
+top-100
+query
+top-10
+top-100
+FP32 dense twin
+fused
+0
+0
+0
+reference
+ExactTTO, exact dense (TC)
+fused
+0
+0
+0
+0
+0
+0
+ExactTTO, certified (TC)
+fused
+0
+0
+0
+0
+0
+0
+GQR scorer (FP32)
+fused
+0
+0
+0
+0
+0
+0
+FLASH-MaxSim FP32
+fused
+0
+0
+0
+2,045
+1
+40
+FLASH-MaxSim TF32
+fused
+0
+0
+0
+2,045
+140
+1,667
+GQR scorer (FP32)
+autograd
+2,045
+1
+43
+2,045
+1
+52
+nDCG@5 (−0.4 points with top-50 pools, Section E), so GQR’s requests stay small; more work
+comes from batching requests.
+6.3
+WHAT EXACTNESS BUYS
+Under ReFIT’s objective on BEIR (Section 6.6), every refined query retrieves again from the full
+corpus. For the 2,045 test queries we run every executor alone, in length-grouped batches of 16 and
+64 and in random batches of 64, and score every distinct refined query against the full corpus in
+FP64 on one GPU, so differences come only from the refined queries (Section I).
+Deployment changes.
+Table 2 counts the queries whose refined query, top-10 or top-100 changes.
+On these fixed-size ReFIT pools, every fused-loop executor is batch-invariant. GQR’s autograd loop
+is not: its refined queries change with the batch for every query and its top-100 for 43. Changing
+the kernel changes results too: switching FLASH-MaxSim from FP32 to TF32 reorders the top-
+10 of 6.8% and the top-100 of 81.6% of the queries and changes the documents in the top-100 of
+23.3%, mostly without changing quality: the top-10 set changes for 35 queries and nDCG@10 for
+8 (by at most 0.18). Even the FP32 path differs from the twin in the top-100 of 40 queries, since its
+summation order differs. All three exact operators reproduce the dense twin in every condition, so
+a deployment may switch between them, as ExactTTO does by request shape (Section 6.4), without
+changing any result.
+Replay and regression tests.
+A request served in a random batch of 64 and replayed alone returns
+the same refined query for 0 of 2,045 queries with the autograd loop and the same top-100 for 97.9%;
+with ExactTTO, all replays are bitwise identical. Batching alone moves the autograd loop’s refined
+7
+
+[[PAGE 8]]
+Published as a conference paper at ICLR 2027
+1
+16
+64
+Batch size B
+0.25
+0.5
+1
+2
+4
+8
+4.60×
+5.93×
+0.77×
+(a) Throughput relative to GQR’s FP32 scorer
+ColNomic
+clean
+ColNomic
+official
+ColPali
+ColBERTv2
+0
+50
+100
+67.3
+100
+99.6
+0
+(b) Same bits at B=64 as alone (%)
+GQR’s FP32 scorer
+ExactTTO
+FLASH-MaxSim FP32
+FLASH-MaxSim TF32 (inexact)
+Figure 2: Serving TTO in batches (first 64 test queries of 44 dataset–retriever combinations, one
+fused loop; ExactTTO: selected as in Table 16, optimized operators). (a) Throughput over GQR’s
+scorer at equal B (geometric mean). (b) Queries scored bit-identically at B = 64 and alone.
+Table 3: Simpler routes to batch invariance (same fused loop and inputs; geometric means over
+44 combinations). Batch-invariant: final scores at B = 16 and 64 equal those alone; equals twin: at
+B = 1, those of the FP32 dense twin. Per query: kernels of Thinking Machines Lab (2025); batched:
+our Triton product, one call per batch, with fixed 32×64×32 or per-shape tuned tiles (Section E).
+At B=1, ExactTTO and the filters use the single-request launch (Section K).
+ExactTTO speedup
+batch-
+equals
+Route to batch invariance
+B=1
+16
+64 invariant (%) twin (%)
+GQR scorer (einsum)
+1.04 4.54
+5.93
+80.4
+80.4
+batch-invariant kernels, per query, TF32
+1.93 9.14
+12.5
+100.0
+0.0
+batch-invariant kernels, per query, FP32
+2.62 13.8
+19.9
+100.0
+100.0
+batch-invariant batched product, TF32
+0.91 1.48
+1.89
+100.0
+0.0
+batch-invariant batched product, FP32
+1.98 6.81
+11.1
+100.0
+100.0
+tiles tuned per shape
+1.48 3.42
+4.76
+100.0
+100.0
+fixed-shape padding (B=64)
+55.7 17.6
+6.03
+100.0
+100.0
+TF32 filter + error bound + FP32 recheck
+1.15 2.90
+3.49
+100.0
+100.0
+BF16×2 filter + FP32 recheck (R=2), no certificate
+1.01 1.14
+1.19
+100.0
+100.0
+queries by up to 2.2% in relative norm, so a per-query check that must not fire on a batching change
+needs at least that tolerance. We introduce two semantic changes, Adam ϵ = 10−7 instead of 10−8
+and one step fewer, and compare the changed loop’s batched outputs with the unchanged loop’s
+single-request outputs, using per dataset the smallest tolerance without false alarms. It misses 9.0%
+of the queries changed by ϵ and 28.5% of those changed by the missing step, which alters every
+top-100; dataset-level checks and exact reruns of the production batch catch both (Section I). With
+ExactTTO, a single replay in any batch flags every changed query at zero tolerance.
+6.4
+SPEED: BATCHES, SINGLE REQUESTS AND THE FULL PIPELINE
+Batches.
+At B = 64 (Fig. 2 and Table 16), ExactTTO processes 5.93× as many queries per
+second as GQR’s FP32 scorer in the same fused loop and 7.69× as many as FLASH-MaxSim in
+FP32 (geometric means over 44 combinations). This is 1.94× the throughput of the base operators
+and 1.29× that of FLASH-MaxSim’s inexact TF32 path (ahead on 39 combinations), which is 1.50×
+faster than the base operators.
+Simpler routes to batch invariance.
+Both IEEE FP32 products match the twin on all 2,782
+queries (Table 3). At B = 64, ExactTTO serves 19.9× as many queries per second as the per-
+query kernels and 4.76× as many as the batched product with tiles tuned per shape (11.1× with
+fixed tiles; tuning keeps the bits). TF32 products never match the twin: at B = 64, the batched
+one is 1.89× slower than ExactTTO, while a fused TF32 maximum with tuned tiles is 1.12× faster
+(Section E). Padding every batch to 64 queries also reproduces the twin, at 6.03× the cost at B = 64
+and 55.7× for single requests. A TF32 filter with an error bound and FP32 recheck is exact, but its
+8
+
+[[PAGE 9]]
+Published as a conference paper at ICLR 2027
+bound is 12× wider than our two-term BF16 filter’s: 11.4% of token–document pairs fall back in-
+stead of 3.1% (both with R = 1), and ExactTTO is 3.49× faster. At B = 64, certification raises
+throughput by a factor of 1.19.
+New requests in persistent graphs.
+The timings above replay each batch unchanged. A server
+reuses one graph per shape and gathers each batch’s documents and certificates from tensors pre-
+computed per corpus (median 110 ms). Including these updates in a serial loop, ExactTTO achieves
+3.37× GQR’s throughput at B = 64 (5.93× on replay) and 3.02× at B = 16. Both exact operators
+match single-request execution in all 16,692 checks (Section J).
+Single requests.
+Capturing and fusing the loop removes most framework overhead. A ColNomic
+refinement takes 30.5 ms in the released eager loop, 0.78 ms with GQR’s scorer in the fused loop
+and 0.73 ms with ExactTTO (Table 25). With the batched launch, FP32 verification takes 39%
+of the exact dense operator’s time on just 2 thread blocks (Table 27). Spreading the same ordered
+multiply–add chains over more blocks cuts a step from 75 to 35 µs, close to GQR’s 36 µs (Section K).
+Single-request throughput reaches 1.04× GQR’s (Table 16).
+The full pipeline.
+These ratios measure refinement alone. Table 26 also includes live query en-
+coding, first-stage retrieval and final ranking on the same GPU, with a second retrieval for ReFIT. A
+single ColNomic request takes 83.9 ms with ExactTTO and 83.9 ms with GQR’s scorer. Encoding
+takes 80.7 ms and TTO 1.84 ms (2.2%). At B = 64, switching from GQR’s scorer to ExactTTO
+reduces total time per query from 8.16 to 7.20 ms.
+6.5
+WHAT THE GUARANTEES REST ON
+Batch invariance and audits.
+GQR’s scorer changes the final scores of 19.6% of the queries at
+B = 64, from 0.0% (official ColNomic) to 100.0% (ColBERTv2) per retriever (Fig. 2b), and in its
+autograd loop all but 6 of 192 queries of controlled batches of 16 change. ExactTTO returns every
+query’s bits unchanged (Proposition 2), also in random mixed-length and reversed batches and under
+extra padding (960 comparisons each, Section D), as do both FLASH-MaxSim kernels, which score
+each query–document pair in one program.
+No bit differed between any exact operator and the dense twin over 57.6 million token–document
+maxima in lockstep (and 27.7 million per optimized operator, Section M), 216 comparisons of final
+queries and scores in the fused loop (Section D), 8,346 query checks of Section 6.4 and 9.1 million
+comparisons under injected ties and near-ties (Section C). On the first 96 test queries of every dataset
+(7,688 queries), the twin’s top-5 equals that of GQR’s released loop for every query, so on them our
+exact operators, run in the autograd loop, give the rankings behind Table 1. TF32 selects a different
+vector than FP32 for 0.13% of the maxima and changes the top-5 of 0.9% of the audited queries.
+Portability.
+Batch invariance (Proposition 2) holds on each GPU, since all our operators fix their
+thread layouts and summation orders. Bitwise identity of the FP32 operators with the reference
+needs binary32 fused multiply–adds with round-to-nearest and no underflow or overflow; Theo-
+rem 2 allows any summation order in the products it compares. The tensor-core operators add one
+hardware assumption, the accumulation bound γ′ of Theorem 4, which we validate empirically: the
+largest measured error is 2.5×10−6 of the summed magnitudes on the A100 and 1.6×10−6 on an
+H20 (Hopper), 24× and 38× below our γ′, and every exact operator returns identical bits on both
+GPUs for every query we served (Sections C, L and M). Measurements cannot prove γ′, so on a new
+GPU one checks it and runs the lockstep audit before enabling tensor cores; until then, the FP32
+operators remain exact.
+What certification adds.
+A document is refreshed whenever a token’s certificate fails on it
+(Fig. 3): on controlled 100-document pools, 3.8% of the documents per call at η = 10−5 but 84.5%
+at 10−3 (Table 7). At the selected operating points, the certified operator (r+1 = 4) serves 1.28×
+as many queries as the exact dense one at B = 64 (median over 44 combinations, range 0.67–2.77,
+faster on 31; base: 0.89×, 19), and 1.92× for η ≤10−4. It is slower on all 7 combinations with
+η ≥10−3 and on 5 official ColNomic ones, whose zero tokens fail often (Section M). In a float64
+replay without test (b) of Proposition 1, the median share of documents refreshed per call rises from
+41% to 54%.
+9
+
+[[PAGE 10]]
+Published as a conference paper at ICLR 2027
+6.6
+A SECOND OBJECTIVE: DISTILLING A RERANKER
+ReFIT (Reddy et al., 2023) distills a reranker’s scores over the first-stage top-100 into the query and
+retrieves again; we apply it to ColBERTv2 on BEIR with bge-reranker-v2-m3 as the teacher (α = 1)
+and select (η, T) on development queries, T = 0 allowed (Section E). The gain is due to ReFIT’s
+objective and serves here as a check of the exact executor: full-corpus nDCG@10 rises significantly
+on all four datasets, from 37.1 to 41.5 on average (Table 28). With 100-document pools, at B = 64,
+ExactTTO (with the exact dense operator on every dataset, whose selected steps are large) runs
+4.13× faster than GQR’s scorer and 4.39× than FLASH-MaxSim in FP32 (its TF32 path is 1.22×
+faster), with final scores identical to the dense twin’s in all 568 checks of 264 queries.
+7
+RELATED WORK
+Test-time optimization for retrieval.
+Query refinement from feedback dates to Rocchio (1971)
+and was adapted to dense and multi-vector retrievers (Yu et al., 2021; Wang et al., 2021b). TOUR,
+ReFIT and ranking-aware reward maximization optimize a query embedding against a cross-encoder
+or a ranking reward (Sung et al., 2023; Reddy et al., 2023; Chen & Wu, 2026), and GQR guides a
+vision retriever with a text retriever (Uzan et al., 2026).
+Efficient late interaction.
+Compression, centroid pruning and filtering (Khattab & Zaharia, 2020;
+Santhanam et al., 2022b;a; Scheerer et al., 2025; Nardini et al., 2024) and reductions to token or
+single-vector retrieval (Lee et al., 2023; Dhulipala et al., 2024) accelerate a first-stage call, mostly
+approximately; FLASH-MaxSim fuses a call into an IO-aware tensor-core kernel (Pony et al., 2026a;
+Dao et al., 2022). Col-Bandit (Pony et al., 2026b) estimates one call’s top-K by revealing some
+MaxSim entries and pruning with confidence bounds, trading fidelity for compute, whereas an exact
+TTO step needs the exact maxima and selected vectors of the whole pool. We exploit the structure
+between the calls of an optimization loop, deterministically and exactly.
+Skipping work exactly.
+Exact inner-product search (Ram & Gray, 2012; Teflioudi et al., 2015; Li
+et al., 2017), filter-and-refine search (Weber et al., 1998), exact k-means with drifting centers (Elkan,
+2003; Hamerly, 2010; Ding et al., 2015) and safe screening (El Ghaoui et al., 2012; Fercoq et al.,
+2015; Ndiaye et al., 2017) skip provably useless work. Our certificates hold inside a nonconvex
+objective whose gradient flows through the selected vector, and in finite precision.
+Numerics and reproducibility.
+Tensor-core rounding has been modeled bit-accurately (Fasi et al.,
+2021; Khattak & Mikaitis, 2026), and multi-term splits recover single-precision accuracy (Ootomo
+& Yokota, 2022) but not bitwise reproducibility. Batch-invariant kernels remove the main source of
+irreproducible LLM inference (He & Thinking Machines Lab, 2025); their released kernels (Think-
+ing Machines Lab, 2025) fix each output’s reduction order for any batch size. On GQR’s scorer they
+are inexact in TF32 and slower than ExactTTO in FP32 (Table 3).
+8
+LIMITATIONS AND CONCLUSION
+Limitations.
+Exactness means agreement with one FP32 routine. Other FP32 implementations
+can differ (Section 6.3). The tensor-core bound measured on the A100 and an H20 (Hopper) needs
+validation on new GPUs (Section 6.5). We support h = 128 and up to 96 query tokens. Single
+requests run at best on par with GQR’s scorer. Large steps and zero tokens limit reuse, and inexact
+TF32 kernels can still be faster (Sections 6.4 and 6.6).
+Conclusion.
+ExactTTO uses approximation to select products and fixed-order FP32 to compute
+their values: tensor cores only filter candidates, certified working sets only skip rescans that cannot
+change the result, and a fused loop applies every update in a fixed order. This lets us replay a request
+bit for bit across batches and exact kernels while improving batched throughput.
+10
+
+[[PAGE 11]]
+Published as a conference paper at ICLR 2027
+REPRODUCIBILITY STATEMENT
+The proof of Proposition 2 is in Section D; all other proofs are in Section A, with the floating-point
+analysis of Theorem 2 in Section B and that of Theorem 4, including the tensor-core accumulation
+model, in Section C. Section D specifies the kernels, their state, the fused loop and the bitwise-
+identity construction. Section E describes the data, the embeddings and text extraction, our imple-
+mentation of GQR’s released protocol and its check against the released code, the selected operating
+points, the timing and serving protocols, the reranker-distillation protocol, the lockstep audit and the
+test-set audit. Every number in the paper is generated by a script from logged measurements, and
+the code, the scripts that prepare embeddings, the logs and the generators will be released.
+ETHICS STATEMENT
+This work accelerates an existing retrieval procedure while matching a fixed FP32 reference; it
+introduces no new data, models or human-subject studies. We use public benchmarks and released
+model checkpoints under their licenses.
+AI USE STATEMENT
+LLM-based assistants helped polish the writing and helped modify and implement the code of our
+kernels and experiments.
+REFERENCES
+Jianlyu Chen, Shitao Xiao, Peitian Zhang, Kun Luo, Defu Lian, and Zheng Liu. M3-Embedding:
+Multi-linguality, multi-functionality, multi-granularity text embeddings through self-knowledge
+distillation. In Findings of the Association for Computational Linguistics: ACL 2024, pp. 2318–
+2335, 2024.
+Tianyu Chen and Jiaxing Wu. Test-time optimization of query embeddings with ranking aware
+reward maximization. arXiv preprint arXiv:2608.12569, 2026.
+Chanyeol Choi, Junseong Kim, Seolhwa Lee, Jihoon Kwon, Sangmo Gu, Yejin Kim, Minkyung
+Cho, and Jy-yong Sohn. Linq-Embed-Mistral technical report. arXiv preprint arXiv:2412.03223,
+2024.
+Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, and Christopher Ré. FlashAttention: Fast and
+memory-efficient exact attention with IO-awareness. In Advances in Neural Information Process-
+ing Systems, 2022.
+Laxman Dhulipala, Majid Hadian, Rajesh Jayaram, Jason Lee, and Vahab Mirrokni. MUVERA:
+Multi-vector retrieval via fixed dimensional encodings. In Advances in Neural Information Pro-
+cessing Systems, 2024.
+Yufei Ding, Yue Zhao, Xipeng Shen, Madanlal Musuvathi, and Todd Mytkowicz.
+Yinyang K-
+means: A drop-in replacement of the classic K-means with consistent speedup. In International
+Conference on Machine Learning, pp. 579–587, 2015.
+Laurent El Ghaoui, Vivian Viallon, and Tarek Rabbani. Safe feature elimination for the Lasso and
+sparse supervised learning. Pacific Journal of Optimization, 8(4):667–698, 2012.
+Charles Elkan. Using the triangle inequality to accelerate k-means. In International Conference on
+Machine Learning, 2003.
+Massimiliano Fasi, Nicholas J. Higham, Mantas Mikaitis, and Srikara Pranesh. Numerical behavior
+of NVIDIA tensor cores. PeerJ Computer Science, 7:e330, 2021.
+Manuel Faysse, Hugues Sibille, Tony Wu, Bilel Omrani, Gautier Viaud, Céline Hudelot, and Pierre
+Colombo. ColPali: Efficient document retrieval with vision language models. In International
+Conference on Learning Representations, 2025.
+Olivier Fercoq, Alexandre Gramfort, and Joseph Salmon. Mind the duality gap: Safer rules for the
+Lasso. In International Conference on Machine Learning, 2015.
+11
+
+[[PAGE 12]]
+Published as a conference paper at ICLR 2027
+Greg Hamerly. Making k-means even faster. In Proceedings of the SIAM International Conference
+on Data Mining, pp. 130–140, 2010.
+Horace He and Thinking Machines Lab. Defeating nondeterminism in LLM inference. Think-
+ing Machines Lab: Connectionism, 2025.
+https://thinkingmachines.ai/blog/
+defeating-nondeterminism-in-llm-inference/.
+Nicholas J. Higham. Accuracy and Stability of Numerical Algorithms. SIAM, 2nd edition, 2002.
+Omar Khattab and Matei Zaharia. ColBERT: Efficient and effective passage search via contextual-
+ized late interaction over BERT. In Proceedings of the 43rd International ACM SIGIR Conference
+on Research and Development in Information Retrieval, pp. 39–48, 2020.
+Faizan A. Khattak and Mantas Mikaitis. Accurate models of NVIDIA tensor cores. ACM Transac-
+tions on Architecture and Code Optimization, 23(3):105, 2026.
+Diederik P. Kingma and Jimmy Ba. Adam: A method for stochastic optimization. In International
+Conference on Learning Representations, 2015.
+Jinhyuk Lee, Zhuyun Dai, Sai Meher Karthik Duddu, Tao Lei, Iftekhar Naim, Ming-Wei Chang,
+and Vincent Y. Zhao. Rethinking the role of token retrieval in multi-vector retrieval. In Advances
+in Neural Information Processing Systems, 2023.
+Hui Li, Tsz Nam Chan, Man Lung Yiu, and Nikos Mamoulis. FEXIPRO: Fast and exact inner
+product retrieval in recommender systems. In Proceedings of the ACM SIGMOD International
+Conference on Management of Data, 2017.
+Quentin Macé, António Loison, and Manuel Faysse. ViDoRe benchmark V2: Raising the bar for
+visual retrieval. arXiv preprint arXiv:2505.17166, 2025.
+Franco Maria Nardini, Cosimo Rulli, and Rossano Venturini. Efficient multi-vector dense retrieval
+with bit vectors. In Advances in Information Retrieval: 46th European Conference on Information
+Retrieval, pp. 3–17, 2024.
+Eugene Ndiaye, Olivier Fercoq, Alexandre Gramfort, and Joseph Salmon. Gap safe screening rules
+for sparsity enforcing penalties. Journal of Machine Learning Research, 18(128):1–33, 2017.
+Nomic Team. Nomic Embed Multimodal: Interleaved text, image, and screenshots for visual doc-
+ument retrieval. https://www.nomic.ai/news/nomic-embed-multimodal, 2025.
+Model nomic-ai/colnomic-embed-multimodal-7b.
+Hiroyuki Ootomo and Rio Yokota. Recovering single precision accuracy from tensor cores while
+surpassing the FP32 theoretical peak performance. The International Journal of High Perfor-
+mance Computing Applications, 36(4):475–491, 2022.
+Roi Pony, Adi Raz Goldfarb, Idan Friedman, Daniel Ezer, and Udi Barzelay. FLASH-MAXSIM:
+IO-aware fused kernels for late-interaction retrieval. arXiv preprint arXiv:2605.29517, 2026a.
+Roi Pony, Adi Raz Goldfarb, Oshri Naparstek, Idan Friedman, Udi Barzelay, and Eli Schwartz.
+Col-Bandit:
+Query-time top-K estimation for late-interaction retrieval.
+arXiv preprint
+arXiv:2602.02827, 2026b.
+Parikshit Ram and Alexander G. Gray. Maximum inner-product search using cone trees. In Pro-
+ceedings of the 18th ACM SIGKDD International Conference on Knowledge Discovery and Data
+Mining, pp. 931–939, 2012.
+Revanth Gangi Reddy, Pradeep Dasigi, Md Arafat Sultan, Arman Cohan, Avirup Sil, Heng Ji, and
+Hannaneh Hajishirzi. ReFIT: Relevance feedback from a reranker during inference. arXiv preprint
+arXiv:2305.11744, 2023.
+J. J. Rocchio. Relevance feedback in information retrieval. In Gerard Salton (ed.), The SMART
+Retrieval System: Experiments in Automatic Document Processing, pp. 313–323. Prentice-Hall,
+1971.
+12
+
+[[PAGE 13]]
+Published as a conference paper at ICLR 2027
+Keshav Santhanam, Omar Khattab, Christopher Potts, and Matei Zaharia. PLAID: An efficient
+engine for late interaction retrieval. In Proceedings of the 31st ACM International Conference on
+Information and Knowledge Management, pp. 1747–1756, 2022a.
+Keshav Santhanam, Omar Khattab, Jon Saad-Falcon, Christopher Potts, and Matei Zaharia. Col-
+BERTv2: Effective and efficient retrieval via lightweight late interaction. In Proceedings of the
+2022 Conference of the North American Chapter of the Association for Computational Linguis-
+tics: Human Language Technologies, pp. 3715–3734, 2022b.
+Jan Luca Scheerer, Matei Zaharia, Christopher Potts, Gustavo Alonso, and Omar Khattab. WARP:
+An efficient engine for multi-vector retrieval. In Proceedings of the 48th International ACM
+SIGIR Conference on Research and Development in Information Retrieval, pp. 2504–2512, 2025.
+Charlie Victor Snell, Jaehoon Lee, Kelvin Xu, and Aviral Kumar. Scaling LLM test-time compute
+optimally can be more effective than scaling parameters for reasoning. In International Confer-
+ence on Learning Representations, 2025.
+Yu Sun, Xiaolong Wang, Zhuang Liu, John Miller, Alexei A. Efros, and Moritz Hardt. Test-time
+training with self-supervision for generalization under distribution shifts. In International Con-
+ference on Machine Learning, 2020.
+Mujeen Sung, Jungsoo Park, Jaewoo Kang, Danqi Chen, and Jinhyuk Lee. Optimizing test-time
+query representations for dense retrieval. In Findings of the Association for Computational Lin-
+guistics: ACL 2023, pp. 5731–5746, 2023.
+Christina Teflioudi, Rainer Gemulla, and Olga Mykytiuk. LEMP: Fast retrieval of large entries in a
+matrix product. In Proceedings of the ACM SIGMOD International Conference on Management
+of Data, 2015.
+Nandan Thakur, Nils Reimers, Andreas Rücklé, Abhishek Srivastava, and Iryna Gurevych. BEIR: A
+heterogeneous benchmark for zero-shot evaluation of information retrieval models. In Proceed-
+ings of the Neural Information Processing Systems Track on Datasets and Benchmarks, 2021.
+Thinking Machines Lab.
+batch_invariant_ops: Batch-invariant kernels for PyTorch.
+https:
+//github.com/thinking-machines-lab/batch_invariant_ops, 2025. Commit
+f22b1fb.
+Omri Uzan, Asaf Yehudai, Roi Pony, Eyal Shnarch, and Ariel Gera. Guided query refinement:
+Multimodal hybrid retrieval with test-time optimization. In International Conference on Learning
+Representations, 2026. arXiv:2510.05038.
+Dequan Wang, Evan Shelhamer, Shaoteng Liu, Bruno Olshausen, and Trevor Darrell. Tent: Fully
+test-time adaptation by entropy minimization. In International Conference on Learning Repre-
+sentations, 2021a.
+Xiao Wang, Craig Macdonald, Nicola Tonellotto, and Iadh Ounis. Pseudo-relevance feedback for
+multiple representation dense retrieval. In Proceedings of the ACM SIGIR International Confer-
+ence on Theory of Information Retrieval, 2021b.
+Roger Weber, Hans-Jörg Schek, and Stephen Blott. A quantitative analysis and performance study
+for similarity-search methods in high-dimensional spaces. In International Conference on Very
+Large Data Bases, pp. 194–205, 1998.
+HongChien Yu, Chenyan Xiong, and Jamie Callan. Improving query representations for dense re-
+trieval with pseudo relevance feedback. In Proceedings of the 30th ACM International Conference
+on Information and Knowledge Management, 2021.
+Yanzhao Zhang, Mingxin Li, Dingkun Long, Xin Zhang, Huan Lin, Baosong Yang, Pengjun Xie,
+An Yang, Dayiheng Liu, Junyang Lin, Fei Huang, and Jingren Zhou. Qwen3 embedding: Advanc-
+ing text embedding and reranking through foundation models. arXiv preprint arXiv:2506.05176,
+2025.
+13
+
+[[PAGE 14]]
+Published as a conference paper at ICLR 2027
+A
+PROOFS
+Proof of Proposition 1.
+Let j /∈Hdi. By the definition of the gap and the Cauchy–Schwarz
+inequality,
+⟨qi, vdj⋆−vdj⟩= ⟨qref
+i , vdj⋆−vdj⟩+ ⟨∆qi, vdj⋆−vdj⟩
+≥mdi −∥∆qi∥2 ∥vdj⋆−vdj∥2 ≥mdi −Rdj⋆∥∆qi∥2 > 0.
+Hence every tail product is strictly below the product of j⋆∈Hdi under test (a). Under test (b),
+⟨qi, vdj⟩= ⟨qref
+i , vdj⟩+ ⟨∆qi, vdj⟩≤sout
+di + Vd∥∆qi∥2 < maxa∈Hdi⟨qi, vda⟩. In both cases all
+maximizers lie in Hdi, the maximum over Hdi equals the maximum over the document, and the
+smallest maximizing index over the document is found in Hdi.
+Proof of Theorem 1.
+Index the scoring calls of a TTO run by c = 0, 1, . . . and let q(c) and
+˜q(c) be the queries of the full-scan run and the certified run. We show by induction that ˜q(c) =
+q(c) and that the optimizer states coincide. The base case holds because both runs start from q(0)
+with the same fresh optimizer. Assume the claim for c. For each pair, the certified operator either
+scans the document, or evaluates Hdi when the test passes, in which case Proposition 1 gives the
+same maximum and the same smallest maximizing index as a full scan. Hence both runs obtain
+identical scores s(q(c)) and selected indices ˆȷdi(q(c)). The loss depends on the scores only (in
+GQR also on the target p, computed from the scores of the initial call, which coincide by the same
+argument), and its gradient with respect to qi is ∑︁
+d ∂L/∂sd · vdˆȷdi/N, which is therefore identical.
+A deterministic optimizer fed identical gradients from identical states produces identical updates, so
+˜q(c+1) = q(c+1). The certified operator’s internal state (references, working sets, gaps) never enters
+the loss.
+Proposition 3 (Optimal norm-based certificate). Let gj = ⟨qref
+i , vdj⋆−vdj⟩and δj = ∥vdj⋆−vdj∥2
+for j /∈Hdi, and ρdi = minj /∈Hdi gj/δj. Then (i) ∥∆qi∥2 < ρdi implies that vdj⋆strictly beats
+every tail vector at qi; (ii) no larger radius has this property: for every ρ > ρdi there is a ∆qi with
+∥∆qi∥2 < ρ at which some tail vector ties or beats vdj⋆; and (iii) mdi/Rdj⋆≤ρdi.
+Thus ρdi is the radius of the largest ball around qref
+i
+inside the polyhedral cone where j⋆beats the
+tail, the best that any test of the form “∥∆qi∥2 < τ” can certify for this anchor; the gap–radius test
+is its cheap lower bound, which needs one stored scalar instead of the distances from j⋆to the whole
+tail.
+Proof of Proposition 3.
+(i) For j /∈Hdi, ⟨qi, vdj⋆−vdj⟩≥gj −∥∆qi∥2δj > gj −ρdiδj ≥0
+whenever δj > 0; if δj = 0 the two vectors coincide, which the convention gj/δj = +∞for
+gj > 0 and 0 for gj = 0 handles. (ii) If the tail is empty, ρdi = +∞and there is nothing to show.
+Otherwise let k attain the minimum. If δk = 0, then vdk = vdj⋆, the two vectors tie at every query
+and ∆qi = 0 serves. Otherwise set ∆qi = −ρdi(vdj⋆−vdk)/δk; then ∥∆qi∥2 = ρdi < ρ and
+⟨qref
+i
++ ∆qi, vdj⋆−vdk⟩= gk −ρdiδk = 0, a tie. (iii) For every j /∈Hdi, gj ≥mdi by equation 3
+and δj ≤Rdj⋆by the definition of the radius, so gj/δj ≥mdi/Rdj⋆.
+Lemma 1 (Displacement of bias-corrected Adam). For Adam with β1, β2 ∈(0, 1), zero-initialized
+moments and bias correction, every coordinate moves by at most ρt η at step t for any gradient
+sequence, with ρt = 1−β1
+1−βt
+1
+√︂
+1−βt
+2
+1−β2
+(︁∑︁t−1
+k=0(β2
+1/β2)k)︁1/2; for the default (0.9, 0.999), ρ1 = 1, ρ25 =
+1.228 and ρ100 = 2.243, so Li ≤η
+√
+h ∑︁
+t≤T ρt.
+Proof of Lemma 1.
+With zero-initialized moments, mt = ∑︁t
+s=1 asgs and vt = ∑︁t
+s=1 bsg2
+s
+coordinatewise, where as = (1 −β1)βt−s
+1
+and bs = (1 −β2)βt−s
+2
+.
+By Cauchy–Schwarz,
+|mt| ≤∑︁
+s(as/√bs) √bs|gs| ≤
+(︁∑︁
+s a2
+s/bs
+)︁1/2√vt, and ∑︁
+s a2
+s/bs = (1−β1)2
+1−β2
+∑︁t−1
+k=0(β2
+1/β2)k.
+The bias-corrected step is η ˆmt/(√ˆvt + ϵ) with ˆmt = mt/(1 −βt
+1) and ˆvt = vt/(1 −βt
+2); dropping
+ϵ ≥0 gives |η ˆmt/(√ˆvt + ϵ)| ≤η
+√
+1−βt
+2
+1−βt
+1
+|mt|
+√vt ≤ηρt. If vt = 0, all gs = 0 and the step is zero.
+Proof of Theorem 3.
+The test fails at call tk+1, so m(k) ≤R(k)∥q(tk+1)
+i
+−q(tk)
+i
+∥2, i.e., ∥q(tk+1)
+i
+−
+q(tk)
+i
+∥2 ≥ρ(k), and the triangle inequality bounds this distance by the path length between the two
+14
+
+[[PAGE 15]]
+Published as a conference paper at ICLR 2027
+calls. Summing over the K −1 refreshes after the first gives (K −1)ρmin ≤Li. In binary32, the
+test fails at tk+1 only if ˆm(k) ≤fl(fl( ˜R(k)ˆt) + ε) ≤(1 + u)2 ˜R(k)ˆt + (1 + u)ε, and the computed
+displacement satisfies ˆt ≤(1 + u)3√1 + γh ∥∆qi∥2 by the argument of Section B; the same bound
+therefore holds with the certified radius ρ(k) =
+(︁
+ˆm(k)−(1+u)ε
+)︁
+/
+(︁
+(1+u)5√1 + γh ˜R(k))︁
+whenever
+˜R(k) > 0 and ρ(k) > 0. With test (b) of Proposition 1 added, a pair still fails only if test (a) fails,
+so the bound holds unchanged; a refresh forced by another token of the same document (Section 5)
+gives the pair a fresh reference and starts a new interval.
+B
+FLOATING-POINT ANALYSIS
+We prove Theorem 2. Write pj = ⟨qi, vdj⟩and pref
+j
+= ⟨qref
+i , vdj⟩for exact products and ˆpj, ˆpref
+j
+for their FP32 values. For an h-term dot product in any order, with or without fused multiply-adds,
+|ˆpj −pj| ≤γh
+∑︁
+k |qik||vdjk| ≤γh∥qi∥2∥vdj∥2 ≤γhQV =: δ (Higham, 2002, Eq. (3.5)), and
+likewise at the reference.
+Stored gap. Let a = ˆpref
+j⋆and b = maxj /∈Hdi ˆpref
+j
+≤a. Then ˆm = fl(a −b) ≤(1 + u)(a −b), and
+the exact reference gap satisfies m⋆:= pref
+j⋆−maxj /∈Hdi pref
+j
+≥(a−δ)−(b+δ) ≥ˆm/(1+u)−2δ.
+Displacement. Each difference is rounded once, fl(qik −qref
+ik ) = ∆k(1 + θk) with |θk| ≤u, so the
+squared differences are at least (1 −u)2∆2
+k. Their computed sum s of h nonnegative terms satisfies
+s ≥(1 −γh) ∑︁
+k fl(∆k)2, and the correctly rounded square root gives √s ≤ˆt/(1 −u). Hence
+∥∆qi∥2 ≤κ ˆt with κ = 1/
+(︁
+(1 −u)2√1 −γh
+)︁
+.
+Test. With two roundings, fl(fl( ˜Rˆt) + ε) ≥(1 −u)2 ˜Rˆt + (1 −u)ε; a fused multiply-add only
+increases the right-hand side. If the test passes and ˜R ≥λhRdj⋆with λh = κ(1 + u)/(1 −u)2, then
+m⋆−Rdj⋆∥∆qi∥2 ≥
+ˆm
+1 + u −2δ −Rdj⋆κˆt > (1 −u)2 ˜Rˆt + (1 −u)ε
+1 + u
+−2δ −Rdj⋆κˆt
+≥1 −u
+1 + u ε −2δ ≥2δ,
+using ε ≥4δ(1 + u)/(1 −u). (i) Since m⋆−Rdj⋆∥∆qi∥2 > 0, Proposition 1 applies at qi. (ii)
+For every j /∈Hdi, as in the proof of Proposition 1, pj⋆−pj ≥m⋆−Rdj⋆∥∆qi∥2 > 2δ, so
+ˆpj⋆−ˆpj ≥(pj⋆−δ) −(pj + δ) > 0. Thus the computed full-scan maximum is attained only inside
+Hdi; if the working-set evaluation computes each product exactly as the full scan does, it sees the
+same values on Hdi and returns the same maximum and the same smallest maximizing index.
+Value test (iii). For j /∈Hdi, pj = pref
+j
++ ⟨∆qi, vdj⟩≤ˆpref
+j
++ δ + Vd∥∆qi∥2 ≤ˆU + δ + κVdˆt,
+so ˆpj ≤pj + δ ≤ˆU + ˜V ˆt + 2δ because λh ≥κ. A right-hand side rounded upward is at least
+ˆU + ˜V ˆt + ε, and ε ≥2δ, so a passing test gives ˆpj < maxa∈Hdi ˆpa for every j /∈Hdi; the
+conclusion follows as in (ii). The test compares computed values directly, so no real-arithmetic gap
+enters. After a tensor-core refresh (Theorem 4), ˆU = fl↑(U) satisfies the hypothesis, since U bounds
+every computed product outside the candidate set.
+Implementation of the parameters.
+Radii are computed once per corpus in FP64 from the Gram
+identity ∥vj −vj′∥2
+2 = ∥vj∥2
+2 + ∥vj′∥2
+2 −2⟨vj, vj′⟩. The FP64 error of this squared distance is at
+most 4γ(64)
+h+3V 2; we add this bound to the squared radius (itself enlarged by 1 + 2−50) before taking
+the square root, multiply the result by λh(1+10−12) and round it up to FP32. V is the largest vector
+norm of the pool computed in FP64 and multiplied by 1+10−12, which dominates its rounding error.
+Q is the largest initial token norm, likewise inflated, plus 3.2 η
+√
+h T. Here ∑︁
+t≤T ρt ≤3.2 T/1.4
+for all T ≤200 (the ratio is tightest at T = 200, where ρ200 = 3.096), and the following lemma
+shows that this Q bounds every token norm of the FP32 trajectory. ε is rounded up to FP32, and the
+kernel is unchanged.
+Lemma 2 (Adam in binary32). Evaluate the update of Lemma 1 in binary32 as our loops do,
+with each multiply–add rounded once or twice: m ←β1m + (1 −β1)g, v ←β2v + (1 −β2)g2
+and q ←q −at · m/
+(︁√v/bt + ϵ
+)︁
+, where β1, β2, 1 −β1, 1 −β2, at = η/(1 −βt
+1) and bt =
+15
+
+[[PAGE 16]]
+Published as a conference paper at ICLR 2027
+√︁
+1 −βt
+2 are each rounded to binary32 once, ϵ > 0, and no operation underflows (without flushing
+subnormals to zero) or overflows. Then for 1 ≤t ≤200, at step t every coordinate moves by at
+most ρtη(1 + δt) + u′|q(t)
+ik |, with δt = (5t + 10)u, u′ = u/(1 −u) and q(t) the updated query, and
+therefore maxt≤T ∥q(t)
+i ∥2 ≤
+(︁
+∥q(0)
+i
+∥2 + η
+√
+h ∑︁
+t≤T ρt(1 + δt)
+)︁
+/(1 −Tu′) for T ≤200.
+Proof. Every term of the computed first moment is rounded at most twice when it enters and twice
+per later step (once when the multiply–add is fused), and every term of the computed second mo-
+ment at most three times when it enters and twice per later step, so the computed moments are
+∑︁
+s ˆasgs(1 + θs) and ∑︁
+s ˆbsg2
+s(1 + ϕs) with |θs| ≤γ2t and |ϕs| ≤γ2t+1, where ˆas and ˆbs are
+the weights of Lemma 1 formed with the rounded constants. The Cauchy–Schwarz argument of
+Lemma 1 bounds the first computed moment by (1+γ2t)/√1 −γ2t+1 times the bound of Lemma 1
+with these weights times the square root of the second, and replacing the exact constants by their
+binary32 values changes ρt by a factor of at most 1+(1.6t+2)u. The square root, the two divisions,
+the scaling by at and the addition of ϵ > 0 contribute at most five further roundings, so the computed
+step s satisfies |s| ≤ρtη (1 + γ2t)
+(︁
+1 + (1.6t + 2)u
+)︁
+/
+(︁√1 −γ2t+1 (1 −u)5)︁
+≤ρtη(1 + δt) for
+t ≤200. The update fl(q −s) moves the coordinate by at most |s| + u′|fl(q −s)|. Summing over
+coordinates and steps, ∥q(t)
+i ∥2 ≤∥q(0)
+i
+∥2+η
+√
+h ∑︁
+s≤t ρs(1+δs)+tu′ maxs≤t ∥q(s)
+i
+∥2, which gives
+the bound.
+For T ≤200, δt ≤6.1 × 10−5 and Tu′ ≤1.2 × 10−5, so for h = 128 our Q dominates the bound
+of Lemma 2 whenever η ≥6 × 10−9 maxi ∥q(0)
+i
+∥2; in all our experiments the initial token norms
+are at most 1.005 and η ≥10−5.
+C
+EXACT MAXIMA FROM TENSOR CORES
+Proof of Theorem 4.
+Fix j and write a = ∑︁
+k |qk||vdjk| ≤∥q∥2Vd (Cauchy–Schwarz). Rounding
+to nearest gives |qk −qhi
+k | ≤2−8|qk|; the difference qk −qhi
+k is exact in binary32, and qlo
+k rounds it
+with |rk| = |qk −qhi
+k −qlo
+k | ≤2−8|qk −qhi
+k | ≤2−16|qk|. Hence |qhi
+k | + |qlo
+k | ≤(1 + 2−8)|qk| +
+2−8(1 + 2−8)|qk| ≤(1 + 2−7 + 2−16)|qk|. Products of two BF16 numbers are exact in binary32,
+so by assumption
+⃓⃓⃓˜sj −
+∑︂
+k
+(qk −rk)vdjk
+⃓⃓⃓≤γ′ ∑︂
+k
+(︁
+|qhi
+k | + |qlo
+k |
+)︁
+|vdjk| ≤(1 + 2−7 + 2−16) γ′a,
+⃓⃓⃓
+∑︂
+k
+rkvdjk
+⃓⃓⃓≤2−16a,
+and the dense twin’s routine satisfies |ˆsj −⟨q, vdj⟩| ≤γha (Higham, 2002, Eq. (3.5)). Together,
+|˜sj −ˆsj| ≤cha ≤ch∥q∥2Vd for every j. For j /∈H, therefore, ˆsj ≤˜sj + ch∥q∥2Vd ≤U < m:
+no vector outside H attains or exceeds m, the FP32 maximum over the document is m, all its
+maximizers lie in H, and the smallest one is w. The same inequality gives m −ˆsj ≥m −U for
+every j /∈H. If a stored gap ˜m ≤m −maxj /∈H ˆsj replaces the computed gap ˆm of Theorem 2, the
+proof of that theorem (Section B) goes through unchanged, since it uses only ˆm ≤(1 + u)(a −b)
+for the computed products a of j⋆and b of the best tail vector.
+The A100 accumulation model.
+Khattak & Mikaitis (2026) model the A100’s BF16 multiply–
+accumulate with FP32 output bit-accurately: blocks of eight exact products and the running accu-
+mulator are aligned to the largest exponent among them in a 26-bit window (two integer and 24
+fractional bits, i.e., one bit beyond the output precision), truncated, summed exactly, and the result
+is truncated to binary32. If the largest of the nine terms lies in [2E, 2E+1), alignment loses less
+than 2E−24 on each of the at most eight other terms, and the final truncation less than 2−23 of the
+result, so a block errs by less than (2−21 + 2−23) times the sum of the magnitudes of its terms. In a
+chain of 2h/8 blocks, the accumulator entering a block is bounded by the magnitudes of all earlier
+products, so the total error is at most (2h/8)(2−21 + 2−23) times the sum of the magnitudes of the
+2h products, i.e., γ′ ≤1.9×10−5 for h = 128. Computing the two terms as separate chains and
+adding them in FP32, as our kernels do, halves the chain length and only lowers this bound.
+Measured accumulation error.
+We also measured the accumulation error of our filter directly:
+a kernel with the filter’s tile computation writes every approximate score ˜sj, which we compare
+16
+
+[[PAGE 17]]
+Published as a conference paper at ICLR 2027
+with the exact sum of its 2h products computed in FP64. Over 1.2 billion token–vector pairs of
+ColNomic, ColPali and ColBERTv2, and on synthetic vectors whose coordinates spread over many
+binades, the largest error was 1.7×10−6 and 2.5×10−6 times the sum of the product magnitudes,
+at least 7× below the bound of the A100 model and 24× below our γ′. The refresh path, whose
+WMMA tiles multiply both terms of the split into one FP32 accumulator, gives a largest error of
+2.5×10−6 over 1.3 billion products of the same inputs, 24× below our γ′. A measurement does not
+prove the assumption, but it shows the margin by which it holds on our data.
+Implementing the bound.
+The token norm is computed in FP32 from the sum of squares, multi-
+plied by 1+10−5 ≥1+γh and square-rooted with upward rounding; Vd is computed per document
+in FP64 and rounded up to FP32; the error term 2ch∥q∥2Vd and U are formed with upward rounding
+and the stored gap m −U with downward rounding. Triton converts FP32 to BF16 by rounding to
+nearest even, which the analysis requires, and at start-up we check that the split computed inside
+the filter kernel matches PyTorch’s bit for bit. In the exact dense operator (R = 1) the segments of
+a document are merged by taking the largest maximum (the earliest segment on ties) as the candi-
+date and the largest of all other approximate scores, including the other segments’ maxima, as the
+runner-up, so a tie across segments makes the test fail rather than select the wrong vector.
+Adversarial ties and near-ties.
+Real trajectories rarely put two candidates within the error bound,
+so we also test the decision boundary directly. We use random BF16 pools with either one query
+of 32 tokens against 10 documents of 768 or 1,030 vectors, or four queries against 32 documents.
+We copy one token’s winner in every document to a position about half a document away, before
+or after it (in another filter segment for the small pools), and keep the copy (an exact tie), change it
+at a coordinate where the token is zero (a tie in FP32 between different vectors, so the selection is
+observable), or move 1, 4, 16 or 64 of its coordinates by one BF16 ulp (near-ties). In 48 further runs
+we place twelve copies, exact or one ulp apart, across the document, more candidates than a working
+set holds (r+1 = 9). Over all 192 five-step TTO runs with η ∈{10−5, 10−3}, all five exact variants
+agree bit for bit with the dense twin in all 9.1 million comparisons, each of the 1,184 observable
+ties goes to the smaller index, and in the single-copy runs the exact dense filter (R = 1) falls back
+on 1.8–3.9% of the token–document pairs, against the 3.1% that carry an injected pair, so both the
+accepting and the falling-back branch are exercised. With twelve copies, the certified operators
+refresh 83.4–100.0% of the documents per call (39.7% with one copy), and their tensor-core refresh
+falls back to FP32 on 2.4–3.1% of the token–document pairs.
+D
+EXECUTION DETAILS
+Proof of Proposition 2.
+A block reads only its own query’s inputs. Document-level reductions
+run over the 128 threads of a block in a tree fixed by the thread layout, in which masked and out-
+of-range threads contribute the same identities (+0 to sums, −∞to maxima); sums over tokens and
+documents run sequentially in token and pool order and skip padded entries. Every operation of a
+query thus receives the same operands in the same order as alone; induction over steps concludes.
+State.
+For every token–document pair the certified operator stores the reference query (h floats),
+the r+1 working-set indices in increasing index order (int32), the gap, the inflated radius and the
+winner, i.e., 4(h + r + 4) bytes; for h = 128 and r = 8 this is 560 bytes per pair, or about 0.2 MB
+for a query with N = 37 tokens and C = 10 documents. Working-set vectors are not cached:
+the working-set phase reads them from the document by index, so the state is independent of the
+document length. The radius index holds one FP32 value per vector and is built once per corpus.
+Kernel configuration.
+The basic FP32 document-major kernels use 256 threads per block (8
+warps), N ≤64 tokens and h = 128. Working-set products are computed by ⌊32/(r+1)⌋to-
+kens per warp and round, one lane per (token, working-set slot), reading the vector’s row with
+128-bit loads. The refresh kernel holds the failing tokens (|Fd|h floats), one tile of 32 vectors with
+rows padded to h+4 floats, so that rows are 16-byte aligned and 128-bit shared-memory loads are
+free of bank conflicts, and per-token candidate lists of capacity r+2 (value and index), i.e., at most
+56.5 KB. It assigns failing tokens round-robin to warps (at most eight per warp) and one vector of
+the current tile to each lane, which reads four coordinates of its vector and of each of its tokens per
+17
+
+[[PAGE 18]]
+Published as a conference paper at ICLR 2027
+Algorithm 1 One certified call, document-major. The certify kernel performs phases 1 and 2 of
+Section 5; the three kernels run without host synchronization.
+Require: query tokens q1:N; documents vd; per-pair state (qref
+i , Hdi, j⋆, mdi, ˜Rdi); guard ε; split
+factor P
+Certify (one thread block per query–document pair d)
+1: load q1:N into shared memory; Fd ←∅
+2: for each token i in parallel over warps do
+3:
+t ←∥qi −qref
+i ∥2
+▷warp reduction
+4:
+if mdi > ˜Rdi t + ε then
+▷certificate, Theorem 2
+5:
+(sdi, ˆȷdi) ←maxj∈Hdi DOT(qi, vdj)
+▷r+1 lanes, smallest index on ties
+6:
+else append i to the compact list Fd
+7:
+end if
+8: end for
+Refresh (P thread blocks per document with Fd ̸= ∅; block p reads tiles p, p+P, . . . )
+9: for each tile T of 32 vectors of the block do
+▷each document vector read once per call
+10:
+stage vdT in shared memory; lane j computes DOT(qi, vdj) for the tokens i ∈Fd of its warp
+11:
+merge into per-token top-(r+2) lists by ballot on the current threshold
+12: end for
+Merge (one thread block per document with Fd ̸= ∅)
+13: for i ∈Fd do: merge the P lists; write ˆȷdi, sdi and the new (qref
+i , Hdi, j⋆, mdi, ˜Rdi)
+14: end for
+shared-memory access. The split factor is P = min{8, ⌈4 nSM/(BC)⌉, ⌈S/32⌉} for B queries with
+C documents each, so that 100-document pools use one refresh block per page once B ≥5, and
+10-page pools up to eight.
+One product, one routine.
+Every product is computed by a single lane as a ←0; a ←
+fma(qik, vdjk, a) for k = 0, . . . , h −1. The working-set phase and the refresh phase unroll this
+loop differently (128-bit global loads versus 128-bit loads from shared-memory tiles) but perform
+the same sequence of fused multiply-adds on the same operands, so they produce identical bits,
+however the tiles of a document are split over blocks; the code is compiled without fast-math. Ties
+are broken everywhere by the total order “larger value first, then smaller index”.
+Backward pass and capture.
+Both document-major kernels write the selected vector of every
+pair; the backward pass computes ∇qi = ∑︁
+d gd vdˆȷdi by a sequential sum over pages in a separate
+kernel shared by the certified and dense operators, which makes their gradients bitwise identical
+whenever their selections and scores are. No kernel synchronizes with the host, and the shared-
+memory attribute is set during warm-up, so the whole TTO loop can be captured in one CUDA
+graph.
+The fused loop.
+The kernel of Section 5 runs in three modes: an initial mode forms the target p
+from the initial scores and the complementary scores, a step mode performs one TTO step, and a
+final mode writes the pool scores. In step mode, a query with n tokens occupies ⌈nh/128⌉blocks
+of 128 threads. Thread d of every block sums the n maxima of document d in token order (or
+reads their sum, which FLASH-MaxSim returns), so every block holds the same document scores;
+the maximum, the sum of exponentials and ⟨σ, r⟩with rd = −pd/(σd + 10−8) are reduced by a
+fixed tree (five warp shuffles, then the four warp results in a fixed order), which gives the document
+gradients gd = σd(rd −⟨σ, r⟩)/(τn). Each thread then owns one coordinate (i, k): it accumulates
+∑︁
+d gdvdˆȷdik over the pool in document order with fused multiply–adds, reading the selected vector
+from the scorer’s output or, for scorers that return indices, from the document, and applies m ←
+fma(β1, m, (1 −β1)g), v ←fma(β2, v, ((1 −β2)g)g) and q ←q −at (m/(√v/bt + ϵ)), every
+other operation rounded once, with at and bt formed in double precision and rounded to binary32
+once. Padded tokens are neither summed nor updated, and padded documents are masked out of
+every sum. On 39 controlled configurations (the batches of Table 7 and nine GQR pools from
+ArxivQA and ESG-human with official and clean queries, η ∈{10−5, 10−4, 10−3}), the kernel’s
+target and first-step moments agree with a float64 evaluation of the same step to 1.7 × 10−7 and
+1.6 × 10−5 relative error. Final queries and scores match the dense twin bitwise in all 216 operator–
+18
+
+[[PAGE 19]]
+Published as a conference paper at ICLR 2027
+configuration comparisons. The fused loop reproduces the autograd top-5 for all 219 queries, and
+batches of 16 return every query’s bits unchanged for our operators and FLASH-MaxSim (192 of
+192 queries), against 96 for GQR’s scorer in the fused loop and 6 in the autograd loop. A stress
+test of Proposition 2 on 4 datasets (192 test queries at their operating points) draws batches of 16 at
+random without grouping by length, reverses each batch, and pads single queries to 64 tokens and
+40 documents: of 960 comparisons per method, the final query had the same bits as alone in 960 for
+our exact dense and 960 for our certified operator, 960 and 960 for FLASH-MaxSim in FP32 and
+TF32, and 550 for GQR’s scorer.
+Tensor-core kernels.
+The kernels of Section 4 and the pipelined FP32 reference support up to 96
+query tokens. Documents are kept in FP32 for the dense twin and in a BF16 copy, which is exact
+because the stored vectors are BF16 numbers (checked when the copy is made). The refresh kernel
+stages tiles of 32 BF16 document vectors in shared memory with asynchronous 16-byte copies into
+two buffers, so that the next tile loads while the current one is processed; each warp owns up to
+4, 8 or 12 failing tokens (a template parameter chosen from the number of failures), whose two
+BF16 terms are staged once per call, and computes its tokens’ approximate scores for the tile with
+16 × 16 BF16 tensor-core fragments; per-token candidate lists of r+2 entries are updated by warp
+ballots against the current threshold. The merge kernel combines the lists of the blocks that share
+a document, recomputes the r+1 head candidates with the FP32 routine, applies Theorem 4 with
+upward-rounded bounds, and sends failing tokens to the FP32 refresh of the same kernel family. The
+exact dense operator uses the Triton kernel of Section 5 with blocks of 32 tokens and 64 vectors; its
+grid has one program per document, token block and segment, with as many segments as needed to
+launch about two programs per streaming multiprocessor. The verification kernel assigns one thread
+per token–document pair, merges the segments, recomputes the winner with the FP32 routine and
+applies Theorem 4 with R = 1; the rejected pairs are refreshed in FP32 by the refresh kernel above.
+The counters of rejected pairs are reset by the filter kernel itself, so a call launches four kernels
+(filter, verification, and the refresh and merge of rejected pairs) and no memory initialization.
+Design ablation.
+Table 4 adds the design steps one at a time. With 16 queries and 100-document
+pools, tensor-core filtering is what makes the exact dense operator competitive, and a FLASH-style
+streaming kernel doubles the gain of a WMMA filter; BF16 storage with double buffering and
+tensor-core refreshes speed up the certified operator most at large steps, where refreshes dominate.
+With a single request and a GQR pool, there is too little work per call for tensor cores to pay off,
+and the FP32 document-major kernels are as fast or faster; this is why the executor is chosen per
+dataset (Section 6.1). Fusing the FP32 verification into the Triton filter kernel is also exact (64
+configurations, no difference in lockstep) but runs at only 0.51–0.70× the speed of the separate
+verification in every setting of Tables 7 and 8; we attribute this to the sequential 128-term FMA
+chain of each token, whose operands the filter program loads with strided accesses, and keep the
+verification in a separate CUDA kernel.
+Table 4: Kernel design ablation: speedup over FLASH-MaxSim with IEEE FP32 products for whole
+TTO runs (T = 25) under CUDA graphs. Every row is exact and passed the lockstep check.
+B = 16, 100 docs
+B = 1, GQR pools
+Operator, η
+10−4
+10−3
+10−4
+10−3
+Dense
+FP32 document-major
+1.30
+1.30
+2.12
+2.12
++ tensor-core filter, WMMA
+2.85
+2.84
+1.52
+1.52
++ FLASH-style Triton filter
+5.28
+5.29
+1.95
+1.96
+Certified
+FP32 document-major
+4.74
+1.48
+2.20
+1.54
++ BF16 storage, double-buffered FP32 refresh
+5.99
+2.47
+2.24
+1.60
++ tensor-core refresh
+6.90
+3.30
+2.20
+1.60
+Refresh ablation.
+Table 5 isolates the two refresh optimizations—128-bit shared-memory loads
+and the split over blocks—by comparing the kernels above with an otherwise identical variant that
+refreshes each page in a single block with scalar loads. The two variants compute every product
+with the same routine and are bitwise identical to each other and to the dense twin in all calls; the
+19
+
+[[PAGE 20]]
+Published as a conference paper at ICLR 2027
+optimized refresh is 1.53× faster for the certified kernel and 1.35× for the dense twin (geometric
+means over 36 configurations).
+Table 5: Refresh ablation under whole-loop CUDA graphs on the same batches (padded queries of
+the released pipeline; geometric means): the split refresh with 128-bit shared-memory loads used
+throughout the paper against a single-block refresh with scalar loads. Both are bitwise identical to
+each other and to the dense twin in every call (36 configurations, 10.00 million token–page calls).
+Split over single-block
+Certified vs. FLASH
+Batches
+n Refresh (%)
+Dense
+Certified Single-block
+Split
+100-page pools
+4
+54.0
+1.38
+1.25
+1.62
+2.02
+10-page pools
+4
+47.7
+1.34
+1.63
+0.87
+1.42
+Table 6 batches, η ≤10−4
+21
+58.6
+1.36
+1.65
+0.72
+1.20
+Table 6 batches, η > 10−4
+7
+97.8
+1.29
+1.30
+0.61
+0.79
+Cost model.
+Figure 3a plots the whole-loop time with the FP32 certified operator relative to that
+with its dense twin against the document refresh rate for every 100-document configuration of the
+controlled workloads of Section F, with a least-squares fit. Larger pools amortize the fixed cost of
+certification (Fig. 3b), and more, smaller steps at a fixed ηT raise the certified fraction, as Theorem 3
+suggests (Fig. 3c).
+0
+0.25
+0.5
+0.75
+1
+Document refresh rate
+0
+0.25
+0.5
+0.75
+1
+Time / dense twin
+(a) Cost model, k=100
+ColNomic
+ColNomic, padded
+ColPali
+fit, R 2=0.97
+y=x
+10
+25
+50
+100
+Pool size k
+2
+4
+6
+8
+10
+Speedup
+(b) Pool size, T=25
+vs. FLASH-MaxSim
+vs. dense twin
+25
+50
+100
+200
+Steps T
+2
+4
+6
+8
+10
+12
+14
+Speedup
+(c) Steps at fixed ηT
+k=100
+k=10
+Figure 3: Controlled workloads (primary-retriever pools, FP32 document-major kernels, whole-loop
+CUDA graphs). (a) Whole-loop time with the certified operator relative to the dense twin against the
+document refresh rate, for all 100-document configurations, with the least-squares line. (b) Speedup
+over FLASH-MaxSim in FP32 and over the dense twin as the pool grows, on four ColNomic batches
+from TAT-DQA and Biomedical-v2 (η = 10−5, T = 25; geometric mean, bars show the range). (c)
+Speedup over FLASH-MaxSim for runs with more, smaller steps (ηT fixed).
+Pair-parallel versus fused execution.
+Table 6 compares execution schemes on 28 batches of
+GQR’s padded ColNomic queries with 10-page pools, T = 25 and step sizes up to 10−3, where
+tokens fail often. Under whole-loop CUDA graphs, the pair-parallel certified kernel, which reads
+a document once for every failing token, takes 1.26× the time of FLASH-MaxSim in FP32, and
+document-major execution removes most of this penalty.
+Step size and workload.
+Table 7 separates step size, pool size and batch size on fixed batches
+outside the development-set selection, in the autograd loop with T = 25. With 16 queries and 100-
+document pools, GQR’s scorer, which materializes every product before taking the maxima, runs at
+only 0.16× the speed of FLASH-MaxSim in FP32; the exact dense operator on tensor cores runs
+5.30× faster than FLASH-MaxSim in FP32 and close to its TF32 path (6.01×), and certification
+adds the savings of skipped scans: at η = 10−5 the certified operator refreshes 3.8% of the docu-
+ments per call and runs 9.19× faster, and at 10−4 it still leads (6.90×). As the step grows, token
+20
+
+[[PAGE 21]]
+Published as a conference paper at ICLR 2027
+Table 6: Where the time goes, summed over 28 batches with 10-page pools from the released GQR
+pipeline (queries keep their padding tokens; step sizes up to 10−3; A100, milliseconds). Eager:
+PyTorch execution with CUDA events at phase boundaries (median of five runs per batch); forward,
+backward and optimizer columns include host launch gaps. Graph: the whole run (initial call and
+25 steps) captured in one CUDA graph and replayed. Ratios are relative to query-only FLASH-
+MaxSim in the same mode.
+Eager
+CUDA graph
+Scoring operator
+Fwd
+Bwd
+Adam
+Total
+Ratio
+Total
+Ratio
+GQR scorer (Uzan et al., 2026)
+158
+1053
+75
+1317
+1.85
+1208
+4.55
+FLASH-MaxSim (Pony et al., 2026a)
+343
+220
+168
+766
+1.08
+311
+1.17
+FLASH-MaxSim, query-only
+340
+167
+167
+711
+1.00
+265
+1.00
+Pair-parallel dense
+482
+61
+117
+702
+0.99
+521
+1.97
+Pair-parallel certified
+321
+117
+150
+636
+0.90
+334
+1.26
+Document-major dense twin (ours)
+220
+153
+162
+567
+0.80
+233
+0.88
+Document-major certified (ours)
+238
+157
+155
+602
+0.85
+249
+0.94
+Table 7: Speedup over FLASH-MaxSim with IEEE FP32 products for whole TTO runs (T = 25)
+under CUDA graphs, by step size and workload (geometric means over batches or queries). The
+document refresh rate is that of the certified operator. †Not exact.
+B = 16, 100-document pools
+B = 1, GQR pools, clean queries
+η
+10−5
+10−4 5×10−4
+10−3
+10−5
+10−4 5×10−4
+10−3
+Document refresh rate (%)
+3.8
+13.1
+68.4
+84.5
+3.8
+11.9
+71.7
+88.0
+GQR scorer (FP32)
+0.16
+0.16
+0.16
+0.16
+2.49
+2.49
+2.49
+2.49
+FLASH TF32†
+6.01
+6.02
+6.02
+6.02
+3.16
+3.16
+3.16
+3.16
+Dense twin (FP32)
+1.30
+1.30
+1.30
+1.30
+2.13
+2.12
+2.12
+2.12
+Certified (FP32)
+7.75
+4.74
+1.87
+1.48
+2.98
+2.20
+1.72
+1.54
+Exact dense (tensor cores)
+5.30
+5.28
+5.28
+5.29
+1.99
+1.95
+1.96
+1.96
+Certified (tensor cores)
+9.19
+6.90
+3.99
+3.30
+2.83
+2.20
+1.78
+1.60
+amplification takes over, and at η = 10−3 the exact dense operator is the better choice. Table 8
+complements Table 7 with 10-document pools and with the official, zero-padded ColNomic queries.
+Table 8: As Table 7, for 10-document pools (B = 16) and GQR pools with the official, zero-padded
+ColNomic queries (B = 1).
+B = 16, 10-document pools
+B = 1, GQR pools, official queries
+η
+10−5
+10−4 5×10−4
+10−3
+10−5
+10−4 5×10−4
+10−3
+Document refresh rate (%)
+3.8
+12.1
+61.7
+77.4
+80.4
+80.6
+97.6
+99.6
+GQR scorer (FP32)
+0.24
+0.24
+0.24
+0.24
+2.70
+2.71
+2.71
+2.71
+FLASH TF32†
+4.00
+4.01
+4.01
+4.01
+3.69
+3.69
+3.69
+3.69
+Dense twin (FP32)
+1.21
+1.21
+1.21
+1.21
+1.97
+1.97
+1.96
+1.96
+Certified (FP32)
+3.97
+2.35
+1.39
+1.19
+1.28
+1.28
+1.20
+1.12
+Exact dense (tensor cores)
+2.52
+2.51
+2.52
+2.51
+2.40
+2.37
+2.36
+2.36
+Certified (tensor cores)
+4.14
+2.77
+1.96
+1.67
+1.36
+1.36
+1.26
+1.18
+E
+EXPERIMENTAL DETAILS
+Data and embeddings.
+On ViDoRe we use the query and page embeddings of ColNomic-7B and
+ColPali-v1.3 produced by GQR’s released embedding pipeline (Table 9); ColPali embeddings exist
+for twelve of the fourteen splits. ViDoRe v2 ESG-human has graded relevance labels, the other
+v2 splits a single grade and v1 binary labels; nDCG uses linear gains, as in pytrec_eval. The
+complementary retrievers read the text of each page, which we extract with RapidOCR; GQR used
+21
+
+[[PAGE 22]]
+Published as a conference paper at ICLR 2027
+Table 9: ViDoRe splits. Vectors: patch vectors per page (padded); padding: share of ColNomic
+query tokens that are zero vectors from batch padding (Section F); batches: number of batches
+of 16 queries with equal token count, for ColNomic queries without and with padding tokens (in
+parentheses: the largest batch used where there is none of 16).
+ColNomic-7B
+ColPali-v1.3
+Padding
+Batches
+Split
+Queries
+Pages
+Vectors
+(%)
+clean
+padded
+Vectors
+Batches
+ArxivQA
+500
+500
+779
+29.0
+17
+22
+1030
+18
+DocVQA
+451
+500
+779
+24.4
+21
+22
+1030
+22
+InfoVQA
+494
+500
+779
+28.3
+20
+23
+1030
+21
+TabFQuAD
+280
+70
+771
+22.8
+5
+10
+1030
+3
+TAT-DQA
+1646
+277
+755
+24.0
+85
+95
+–
+–
+ShiftProject
+100
+1000
+747
+21.4
+0 (11)
+2
+1030
+0
+AI
+100
+968
+779
+18.9
+0 (11)
+4
+1030
+0
+Energy
+100
+977
+770
+28.3
+0 (12)
+2
+1030
+0
+Government
+100
+972
+770
+20.7
+1
+3
+1030
+2
+Healthcare
+100
+965
+779
+22.0
+0 (10)
+4
+1030
+0
+Biomedical (v2)
+640
+1016
+779
+17.6
+25
+30
+1030
+26
+Economics (v2)
+232
+452
+770
+19.4
+2
+10
+1030
+4
+ESG (v2)
+228
+1538
+767
+19.4
+0 (13)
+10
+1030
+2
+ESG-human (v2)
+52
+1538
+767
+26.3
+0 (8)
+1
+–
+–
+Docling, and page text is the one known difference between our pipeline and the released one. On
+BEIR we use the test splits of SciFact, NFCorpus, FiQA and SciDocs; ArguAna is left out because
+its queries are corpus documents that the standard evaluation must exclude from their own rankings.
+ColBERTv2 runs the released checkpoint with its query and document encoders re-implemented
+in transformers: queries carry the [Q] marker and are augmented with [MASK] tokens to
+32 positions, documents carry the [D] marker, are truncated to 180 tokens and lose punctuation
+tokens, and all vectors are 128-dimensional and L2-normalized, then stored in BF16. Documents
+shorter than the longest are padded with copies of their own vector nearest to their centroid. A
+duplicate never exceeds the maximum, and ties go to the smaller, real index, so every maximum and
+every selected vector equals that of the unpadded document (we verified this bitwise against masked
+scoring); Qwen3-Embedding-4B encodes BEIR with a maximum length of 512 tokens.
+Protocol.
+Pools are the union of the two retrievers’ full-corpus top-10, with duplicates removed in
+index order as in the released code; targets use α = 1
+2 and τ = 1, the KL divergence uses the released
+stabilizer 10−8, and Adam uses its defaults. Every configuration records nDCG@5 and nDCG@10
+of the re-ranked pool every five steps up to T = 100. The development split is the first 10% of a
+random permutation with seed 42, and (η, T) is selected in the released order (step sizes ascend-
+ing, then step counts ascending, replacing the incumbent only on strict improvement), which keeps
+(η, T) = (10−5, 5) when no configuration improves on the development split. Queries of a dataset
+are optimized in batches of up to 64 with token and pool masks, which is mathematically equivalent
+to per-query optimization because Adam acts coordinatewise and the losses are summed; on a test
+set of queries our batched implementation matches the released optimize_queries_union to
+within 2 × 10−6 in every score. Table 12 lists the selected operating points.
+Page text.
+To measure how much page text matters, we converted all four ViDoRe v2 splits with
+Docling 2.94.0, the version GQR pins, using GQR’s conversion code, encoded the text with Linq and
+reran the grid with the same ColNomic embeddings and selection rule, rebuilding each union pool
+from Linq’s new top-10 as GQR’s protocol does (Table 10); the runs on our OCR text reproduce
+Table 11 exactly. Docling text weakens Linq alone on three splits, most on ESG (58.8 to 46.6
+nDCG@5) and ESG-human (66.4 to 56.4), and strengthens it on Economics. GQR’s gain falls from
++4.9 to +3.2 on average (95% CI [+2.1, +4.3]), mostly on ESG-human (+5.6 to +0.9), and the
+interval contains the +2.5 that GQR reports. Linq alone averages 52.6 on our Docling text against
+55.3 reported, so the two conversions are close but not identical. All other tables keep OCR text.
+22
+
+[[PAGE 23]]
+Published as a conference paper at ICLR 2027
+Table 10: Page text of the complementary retriever: ColNomic-7B with Linq, nDCG@5 on the test
+queries, and GQR’s gain in points with clean and official ColNomic queries. OCR is the RapidOCR
+text of Table 11; Docling is Docling 2.94.0 run with GQR’s conversion code. ColNomic embeddings
+and the selection rule are unchanged; each union pool is rebuilt from the guide’s own top-10, as in
+GQR’s protocol. GQR reports 55.3 for Linq alone and a gain of +2.5 on ViDoRe v2; with Docling
+text our gain is +3.2 (95% CI [+2.1, +4.3]).
+Linq alone
+Gain, clean
+Gain, official
+Split
+OCR
+Docling
+OCR
+Docling
+OCR
+Docling
+Biomedical (v2)
+61.7
+56.8
++2.8
++2.2
++2.9
++2.1
+Economics (v2)
+48.1
+50.7
++3.0
++3.0
++2.9
++2.8
+ESG (v2)
+58.8
+46.6
++8.2
++6.8
++9.3
++8.0
+ESG-human (v2)
+66.4
+56.4
++5.6
++0.9
++6.4
++0.6
+ViDoRe v2 mean
+58.8
+52.6
++4.9
++3.2
++5.4
++3.4
+Table 11: GQR under its official protocol: test nDCG@5 (%), macro-averaged over datasets (num-
+ber in parentheses). ColNomic∗uses the official, zero-padded queries; Guide is the complementary
+retriever. Primary and Guide score the whole corpus alone, Fusion ranks the pool by the target of
+Eq. (2), and GQR runs at the operating point selected on the development split. ∆: GQR minus Pri-
+mary with a 95% stratified bootstrap interval, bold and colored when it excludes zero; ↑/↓: datasets
+with a significant paired change (p < 0.05, randomization test). GQR’s reported numbers use Do-
+cling text (Uzan et al., 2026).
+Retrievers
+Without TTO
+Benchmark
+Primary
+Guide
+Primary
+Guide
+Fusion
+GQR
+∆
+95% CI
+↑/↓
+ViDoRe v1 (10)
+ColNomic
+Qwen3
+89.4
+74.1
+84.9
+89.3
+0.0 [−0.2, +0.1]
+1/0
+ColNomic
+Linq
+89.4
+71.5
+86.8
+89.3
+−0.1 [−0.2,
+0.0]
+0/2
+ColNomic∗
+Qwen3
+89.4
+74.1
+81.0
+89.3
+−0.1 [−0.2,
+0.0]
+0/0
+ColNomic∗
+Linq
+89.4
+71.5
+83.5
+89.3
+−0.1 [−0.1,
+0.0]
+0/0
+ColPali (9)
+Qwen3
+86.4
+77.7
+85.6
+87.8
++1.4 [+0.8, +1.9]
+3/0
+ColPali (9)
+Linq
+86.4
+75.3
+86.0
+87.3
++0.9 [+0.2, +1.6]
+0/0
+ViDoRe v2 (4)
+ColNomic
+Qwen3
+60.4
+50.3
+58.4
+61.4
++1.0 [−0.5, +2.6]
+0/0
+ColNomic
+Linq
+60.4
+58.8
+65.1
+65.3
++4.9 [+2.7, +7.0]
+3/0
+ColNomic∗
+Qwen3
+60.4
+50.3
+57.2
+61.4
++0.9 [−0.1, +2.1]
+1/0
+ColNomic∗
+Linq
+60.4
+58.8
+64.6
+65.8
++5.4 [+3.2, +7.6]
+3/0
+ColPali (3)
+Qwen3
+54.4
+48.6
+55.1
+55.2
++0.8 [−0.6, +2.1]
+1/0
+ColPali (3)
+Linq
+54.4
+56.2
+60.0
+59.9
++5.5 [+3.9, +7.1]
+3/0
+GQR paper
+ColNomic
+Qwen3
+60.3
+61.0
++0.7
+ColNomic
+Linq
+60.3
+62.8
++2.5
+BEIR (4)
+ColBERTv2
+Qwen3
+36.2
+49.2
+45.5
+46.4
++10.2 [+9.2, +11.2]
+4/0
+Larger pools.
+GQR’s official pools hold at most twenty documents. To test whether our con-
+clusions depend on this choice, we rerun the grid with the union of the two retrievers’ top-50 for
+ColNomic (clean queries) with both complementary retrievers and for ColBERTv2 with Qwen3,
+select (η, T) again on the same development split (Table 13), and time the selected operating points
+on six test queries per dataset (Table 15). With these pools and the autograd loop, our exact operator
+runs at 1.22× the speed of GQR’s FP32 scorer with ColNomic and 0.85× with ColBERTv2, whose
+short passages and large selected steps leave little to certify, and whole-loop capture gains more
+over the released loop than with GQR’s pools. Served in batches of 64 in the fused loop (first 64
+test queries per dataset), our exact operator selected on development queries processes 4.84× (Col-
+Nomic) and 3.12× (ColBERTv2) as many queries per second as GQR’s scorer with these pools,
+against 3.88× and 2.87× with GQR’s pools; FLASH-MaxSim’s TF32 path is 1.03× and 1.21× as
+fast as ours, and GQR’s scorer changes the final bits of 0.7% of the queries (Table 17).
+Timing.
+For every dataset we time its first two development queries, which select our exact opera-
+tor, and its first twelve test queries, which are reported. The autograd loop is a functional TTO loop
+23
+
+[[PAGE 24]]
+Published as a conference paper at ICLR 2027
+Table 12: Operating points η⋆/T ⋆selected on the development split for every primary retriever (top
+row), complementary retriever and dataset (ViDoRe v1, ViDoRe v2 and BEIR, separated by rules);
+ColNomic∗uses the official, zero-padded queries.
+ColNomic
+ColNomic∗
+ColPali
+ColBERTv2
+Dataset
+Qwen3
+Linq
+Qwen3
+Linq
+Qwen3
+Linq
+Qwen3
+ArxivQA
+5×10−5/65 5×10−5/25
+10−5/70
+10−5/65
+5×10−3/5
+5×10−4/70
+–
+DocVQA
+5×10−5/45 5×10−5/30
+5×10−5/25
+10−5/75
+5×10−5/70 5×10−5/30
+–
+InfoVQA
+5×10−5/90
+10−5/5
+5×10−5/75
+10−5/5
+5×10−4/60 5×10−4/75
+–
+TabFQuAD
+5×10−4/30
+10−5/5
+10−4/60
+10−5/5
+5×10−3/10
+10−5/75
+–
+TAT-DQA
+10−4/60
+5×10−4/15 5×10−5/100 5×10−5/75
+–
+–
+–
+ShiftProject
+10−5/5
+10−5/5
+10−5/5
+10−5/5
+10−4/100
+5×10−3/10
+–
+AI
+10−5/5
+10−5/5
+10−5/5
+10−5/5
+5×10−4/25 5×10−4/25
+–
+Energy
+10−5/5
+10−5/5
+10−5/5
+10−5/5
+10−5/5
+10−5/5
+–
+Government
+10−5/5
+10−5/5
+10−5/5
+10−5/5
+10−5/5
+10−5/5
+–
+Healthcare
+10−5/5
+10−5/5
+10−5/5
+10−5/5
+10−5/5
+5×10−4/30
+–
+Biomedical
+5×10−4/45
+10−3/40
+5×10−4/40
+5×10−4/25
+10−3/10
+10−3/40
+–
+Economics
+10−5/55
+5×10−4/30
+10−5/45
+5×10−4/30 5×10−4/30
+5×10−3/5
+–
+ESG
+5×10−4/35
+5×10−3/5
+5×10−4/35
+5×10−3/5
+5×10−4/60
+10−3/35
+–
+ESG-human 5×10−4/40 5×10−3/40
+10−4/55
+5×10−4/50
+–
+–
+–
+SciFact
+–
+–
+–
+–
+–
+–
+5×10−3/10
+NFCorpus
+–
+–
+–
+–
+–
+–
+5×10−3/15
+FiQA
+–
+–
+–
+–
+–
+–
+5×10−3/15
+SciDocs
+–
+–
+–
+–
+–
+–
+5×10−3/10
+Table 13: Larger union pools. GQR’s pool is the union of the two retrievers’ top-K over the whole
+corpus; the official protocol uses K = 10. For K = 50 we select (η, T) again on the same develop-
+ment split. Pool size is the mean number of documents, pool recall the share of relevant documents
+in the pool (%), GQR the test nDCG@5 (%), macro-averaged over datasets, and ∆the paired dif-
+ference of test nDCG@5 (K = 50 minus K = 10) with a 95% stratified bootstrap interval, colored
+when it excludes zero.
+Pool size
+Pool recall
+GQR
+Benchmark Primary
+Guide
+K=10 K=50 K=10 K=50 K=10 K=50
+∆
+95% CI
+ViDoRe v1 ColNomic
+Qwen3
+15.5
+75.8
+96.0
+98.1
+89.3
+89.3
+0.0 [−0.2, +0.1]
+ViDoRe v2 ColNomic
+Qwen3
+14.8
+71.1
+74.7
+91.9
+61.4
+61.0 −0.4 [−1.6, +0.7]
+ViDoRe v1 ColNomic
+Linq
+15.7
+75.9
+95.7
+98.1
+89.3
+89.3 +0.1 [ 0.0, +0.1]
+ViDoRe v2 ColNomic
+Linq
+14.9
+70.5
+77.9
+93.4
+65.3
+65.1 −0.2 [−1.5, +1.1]
+BEIR
+ColBERTv2 Qwen3
+16.2
+82.1
+53.0
+66.4
+46.4
+44.7 −1.7 [−2.2, −1.3]
+whose Adam update uses the formulas of torch.optim.Adam, and all its methods are captured in
+the same way as the fused loop; we run it twice outside capture, capture one run, replay it twice, and
+report the median of five timed replays. The released loop runs eagerly with torch.optim.Adam
+and one optimizer per query (the release shares one optimizer across all queries, whose per-step cost
+grows with their number); we report the median wall-clock time of three runs after one warm-up.
+All methods of a query run in the same process on the same inputs. Replays include every cost of
+the captured loop, including the reset of the certified operator’s state. Building the operator, two
+warm-up runs and the capture take 161 ms for the certified tensor-core operator (median), the time
+of 32 replays. Section J serves new requests from graphs captured once per shape, with updated
+inputs and corpus-level bounds.
+Table 14 reports the same single requests with every scorer in the autograd loop (measured in an
+earlier run with the same operating points and queries).
+Serving.
+Each dataset serves its first 64 test queries (all of them for smaller test sets) at its operating
+point. Queries are sorted by token count and cut into batches of 16 or 64, so a batch of 64 holds
+24
+
+[[PAGE 25]]
+Published as a conference paper at ICLR 2027
+Table 14: Median latency (ms) of one request (B = 1) at each dataset’s selected operating point
+(guide: Qwen3; ColBERTv2 on BEIR, the others on ViDoRe) and speedups of ExactTTO (geo-
+metric means over test queries). GQR scorer: the released loop run eagerly, and its scorer in our
+whole-loop CUDA graph; FLASH-MaxSim: IEEE FP32 products or its tensor-core path (†TF32,
+not exact); ExactTTO: the exact operator selected on development queries. Last column: timed
+queries (%) whose final top-5 under TF32 differs from the exact one.
+GQR scorer
+FLASH-MaxSim
+ExactTTO: speedup over
+TF32
+Primary
+eager graph
+FP32
+TF32† ExactTTO
+eager
+graph
+FP32 top-5 ̸=
+ColNomic
+50.2
+3.70
+8.37
+2.80
+4.04
+13
+0.90
+2.27
+0.6
+ColNomic∗
+51.1
+4.06
+9.53
+2.97
+4.71
+11
+0.82
+2.04
+1.8
+ColPali
+24.7
+1.81
+5.55
+1.49
+2.25
+12
+0.85
+2.54
+0.7
+ColBERTv2
+19.2
+1.00
+1.28
+0.75
+1.15
+16
+0.88
+1.12
+0.0
+Table 15: As Table 14, with union pools of the two retrievers’ top-50 (Table 13), operating points
+re-selected on the development split and six test queries per dataset.
+GQR scorer
+FLASH-MaxSim
+ExactTTO: speedup over
+TF32
+Primary
+eager graph
+FP32
+TF32† ExactTTO
+eager
+graph
+FP32 top-5 ̸=
+ColNomic
+128.4
+7.32
+10.4
+3.49
+6.04
+24
+1.22
+1.85
+0.0
+ColBERTv2
+89.0
+2.45
+2.61
+1.61
+3.01
+30
+0.85
+0.88
+0.0
+all served queries of a dataset, whatever their length; a batch pads its pools to the largest one by
+repeating a pool’s first document and masks the padding, and pads short queries with copies of their
+first token, which the fused loop neither sums nor updates and FLASH-MaxSim masks through its
+query lengths (zero vectors would tie with every document vector and send the tensor-core filter to
+its FP32 fallback). Every method runs the same batches. These masks exclude only padding added
+for serving; the zero tokens of official ColNomic queries remain part of the optimized query. Each
+batch runs twice eagerly, which checks run-to-run determinism, and once captured (two warm-ups,
+capture, two replays, five timed replays); throughput is the number of queries divided by the sum of
+the batch medians. Invariance compares every query’s final pool scores in a batch with those of its
+single request, and the exactness check compares the final scores of all our exact operators. On the
+timed queries, GQR’s scorer reaches the same final top-5 in the fused and autograd loops for 524 of
+528 queries, and repeated autograd-loop runs returned the same bits for 528, 528 and 528 of them
+with GQR’s scorer and FLASH-MaxSim in FP32 and TF32. A second run serves 64 test queries
+drawn at random from each test set (seed 1; all of them for smaller test sets) with the same operating
+points and development queries: at B = 64, ExactTTO serves 3.04× as many queries as GQR’s
+scorer and 3.87× as many as FLASH-MaxSim in FP32 (first 64: 3.05× and 3.95×), TF32 is 1.53×
+faster still, and GQR’s scorer changes the final scores of 17.8% of the queries (none with another
+top-5), our exact operators of 0.0% and 0.0%. Per combination, the random sample’s speedup over
+GQR’s scorer is 0.72–1.30 times that of the first 64 (within 10% for 41 of 44), ExactTTO is faster
+than GQR’s scorer on all 44 combinations (at least 1.77×), and choosing the operator in hindsight
+would add 2.3%; the two samples share 41.0% of their queries. Alone, the two development queries
+of a combination would choose different operators for 4 of 44 combinations; for all four of them
+the choice from both is the faster operator at B = 64, whereas the other query alone would lose
+up to 2.03×. Summing the single-request times of every pair of the first 5–16 development queries
+of each combination (3,935 pairs), the rule picks the faster operator at B = 64 for 82.1% of the
+pairs and is 3.5% slower than the faster one on average (geometric mean; at most 2.03×). Single
+requests predict the faster batch operator for 34 of 44 combinations; the largest losses arise on
+ColPali on DocVQA, where the certified operator takes 1.03× the dense one’s time alone but serves
+2.03× as many queries at B = 64, so single-request and batch rankings disagree. Timing all 5–16
+development queries of a combination as one batch instead picks the faster operator at B = 64 for
+38 of 44 combinations and loses 1.4% on average (at most 26.6%); the same queries timed alone
+pick it for only 34 (4.2%, at most 2.03×) and the first two alone for 35 (2.5%, at most 31.1%), so
+the gain comes from timing a batch, not from timing more queries. On the random test sample the
+three rules pick it for 39, 35 and 36 combinations. Batches of 64 hold queries of all lengths, and
+25
+
+[[PAGE 26]]
+Published as a conference paper at ICLR 2027
+Table 16: Serving TTO requests in batches at the selected operating points (44 dataset–retriever
+combinations, up to 64 test queries each, queries bucketed by length; all rows timed in the same
+process). Throughput relative to GQR’s FP32 scorer in the same fused loop and batch size (geomet-
+ric means over combinations). The selected rows choose, on two development queries per dataset,
+among the tensor-core operators for B ≥16 and among all exact operators for B = 1, where the
+single-request launch configuration of the base dense operator is fastest (Section K). The base rows
+use the earlier dense and certified kernels, with their single-request launch at B = 1. Right: test
+queries (%) whose final scores in a batch of 64 have the same bits as when served alone. †Not exact.
+Throughput over GQR scorer
+B = 64 vs. alone
+Scorer in the fused loop
+B = 1
+B = 16
+B = 64
+same bits (%)
+GQR scorer (FP32)
+1.00
+1.00
+1.00
+80.4
+FLASH-MaxSim FP32
+0.17
+0.81
+0.77
+100.0
+FLASH-MaxSim TF32†
+0.93
+4.22
+4.60
+100.0
+ExactTTO: exact dense (R = 2)
+0.96
+3.97
+4.99
+100.0
+ExactTTO: certified (r+1 = 4)
+0.81
+4.35
+6.53
+100.0
+ExactTTO: selected on dev
+1.04
+4.53
+5.93
+as selected
+base: exact dense (R = 1)
+1.03
+2.21
+2.68
+100.0
+base: certified (r+1 = 9)
+0.50
+1.76
+2.39
+100.0
+base: selected on dev
+1.03
+2.52
+3.05
+as selected
+19.5% of their query tokens are padding; random instead of length-grouped batches of 16 raise the
+padded share from 5.2% to 14.7%, and ExactTTO then serves 2.34× as many queries as GQR’s
+scorer (2.51× grouped), TF32 is 1.77× faster (1.67×), and GQR’s scorer changes the final scores
+of 19.6% of the queries, our exact operators of 0.0% and 0.0%.
+Table 17: Serving at B = 64 by primary retriever and pool size (K: top-K of each retriever in
+the union). GQR’s scorer in the fused loop: queries per second (geometric mean over datasets)
+and test queries whose final scores have the same bits as when served alone; FLASH-MaxSim and
+ExactTTO: throughput relative to GQR’s scorer (selected: the tensor-core exact operator chosen on
+development queries). †Not exact.
+GQR’s scorer
+FLASH-MaxSim
+ExactTTO
+Primary
+K
+Datasets
+q/s
+same bits (%)
+FP32
+TF32†
+dense
+certified
+selected
+ColNomic
+10
+14
+1345
+67.3
+0.77
+4.73
+3.05
+3.81
+3.88
+ColNomic∗
+10
+14
+1274
+100.0
+0.76
+4.61
+2.18
+1.55
+2.18
+ColPali
+10
+12
+1198
+99.6
+0.73
+4.75
+2.85
+3.20
+3.46
+ColBERTv2
+10
+4
+8514
+0.0
+0.98
+3.66
+2.87
+0.87
+2.87
+ColNomic
+50
+14
+262
+99.1
+0.83
+4.96
+3.60
+4.39
+4.84
+ColBERTv2
+50
+4
+978
+100.0
+0.94
+3.79
+3.12
+1.08
+3.12
+Reranker distillation.
+Pools are ColBERTv2’s full-corpus top-100 under GQR’s scoring. The
+reranker bge-reranker-v2-m3 (Chen et al., 2024) scores every query–passage pair in FP16 with in-
+puts truncated to 512 tokens, and the target is the softmax of its logits (τ = 1, α = 1). (η, T) is
+selected from {1, 2, 5, 10, 20, 50, 100, 200, 500, 1000} × 10−3 × {5, 10, 15, 20, 25, 30, 40, 50} and
+T = 0 on the development split (seed 42) by nDCG@10 of retrieval from the whole corpus with the
+refined query, ties going to fewer steps; FiQA selects the largest step count; the test split runs the
+selected point. Quality runs use our exact dense operator in batches of 64, which by Proposition 2
+gives every query the result it gets alone. Timing and bitwise checks at the selected point use the
+first 64 test queries at B ∈{16, 64} and the first twelve at B = 1; the first two development queries
+at B = 1 select our exact operator, as in Section 6.1.
+Lockstep and FP64 checks.
+Along the dense twin’s trajectory, at each of the T+1 scoring calls,
+every exact operator is called on the same query with its own state; its values and selected vectors
+must equal the twin’s bitwise, and the FP64 product of each selected vector must be within 10−6 of
+26
+
+[[PAGE 27]]
+Published as a conference paper at ICLR 2027
+the FP64 maximum over the document. Queries longer than 64 tokens use the FP32 tensor-core-free
+path of our kernels as the reference.
+Test-set audit.
+At each dataset’s operating point, we run TTO on its first 96 test queries in index
+order (all of them for smaller test sets; 7,688 of 26,125 test queries overall) with the autograd loop,
+in batches of up to 64 queries of equal length, once with each scorer: the dense twin, the tensor-
+core exact dense and certified operators, GQR’s einsum scorer, and FLASH-MaxSim in FP32 and
+TF32. We compare the final pool scores with the twin’s bitwise and the rankings they induce, and
+we audit the premise of Theorem 2 by checking that the largest token norm along every trajectory
+stays below Q; at least 81% of the additive margin 3.2 η
+√
+h T remained unused. We also rerun the
+released loop of the grid (torch.optim.Adam, the grid’s mixed batches of all queries) up to the
+selected step count; on the audited queries its nDCG@5 equals the stored grid value for 100.0% of
+them, and its final top-5 equals the twin’s for every audited query. Differences in average nDCG@5
+are tested with paired permutation tests. The queries served in Section 6.4 are the first 64 of these,
+and Section 6.5 compares their nDCG@5 in the fused loop with the released loop’s.
+Certificate parameters.
+Radii, the BF16 copies and the norm bounds Vd depend only on the doc-
+ument and would be computed once per corpus; our experiments compute them for the documents of
+each pool before timing (298 µs per page and 231 µs per passage on the A100, including the guard).
+Radii are computed in FP64 by the Gram identity and inflated as described in Section B. V is the
+largest vector norm in the query’s pool and Q the largest initial token norm plus 3.2 η
+√
+h T, which
+dominates the Adam bounds of Lemmas 1 and 2 for all T ≤200 (ρ200 = 3.096); the guard ε is
+rounded up to FP32.
+Hardware and software.
+One NVIDIA A100-SXM4-80GB, PyTorch 2.8.0 with CUDA 12.6 and
+Triton 3.4.0; PyTorch’s TF32 is disabled and matmul precision is “highest”, so TF32 is used only by
+FLASH-MaxSim’s released tensor-core path and by the TF32 modes of the batch-invariant baselines
+in Table 3. Our CUDA kernels are compiled with -O3 for sm_80 and without fast-math. The batch-
+invariant products of Table 3 set their precision explicitly; on a 256×128 by 128×512 product their
+largest normwise error against FP64 is 1.8×10−7 in IEEE FP32 and 3.2×10−4 in TF32.
+Tuned baselines and TF32 recheck.
+Each ratio in Table 3 compares ExactTTO with a route timed
+in the same run, and runs are timed separately, so GQR’s row can differ from Table 16 in the last digit
+(4.54× against 4.53× at B = 16). For Table 3 we also tuned the batched FP32 product: for each
+bucket of batch, token and pool size, we time all 48 combinations of tile sizes, warps and pipeline
+stages and keep the fastest. A fused variant that keeps each token’s maximum and index inside the
+kernel instead of materializing all scores (72 configurations, including splitting a page across thread
+blocks) is slower: ExactTTO serves 19.2× as many queries at B = 64. On a 16-query batch every
+configuration returns the same bits, since none changes the order of a dot product’s multiply–adds,
+and both tuned products equal the twin on all 2,782 test queries. The TF32 recheck operator is the
+base exact dense operator (R = 1) with the filter replaced by one TF32 product of the FP32 query
+and the BF16-exact page; its bound follows Theorem 4 with a query representation error of 2−10
+instead of 2−16, 12× wider, and the FP32 recheck and fallback are unchanged. Over all test queries,
+11.4% of token–document pairs fall back, against 3.1% with the two-term BF16 filter (also R = 1;
+with R = 2, a median 0.03%, Section M). The fastest tuned TF32 kernel serves 1.12× as many
+queries as ExactTTO at B = 64 and matches the twin on no query.
+F
+PADDING TOKENS IN THE RELEASED PIPELINE
+Setting of this and the next two appendices. These analyses study the certificates themselves on
+controlled workloads: pools of the primary retriever’s top-k pages (k = 10 or 100), a fixed T =
+25 and step sizes η ∈{10−5, 10−4, 5×10−4, 10−3}, with float64 replays where stated. They are
+independent of GQR’s union pools and development-set selection, and their conclusions concern
+the certificates, not GQR’s quality.
+GQR’s released code encodes the queries of a split in batches and stores every output row of the
+retriever, including the positions that pad a batch to its longest query, and pads the stored queries
+once more to a common length for scoring. ColNomic’s encoder returns zero vectors at the padding
+27
+
+[[PAGE 28]]
+Published as a conference paper at ICLR 2027
+positions, so these positions become query tokens that are exactly zero; our embeddings follow the
+same procedure with batches of eight queries. Over the fourteen splits, 23.4% of ColNomic’s query
+tokens are such zeros, and 85.9% of the queries contain at least one (Table 9); ColPali’s stored
+queries contain none. A zero token contributes maxj⟨0, vdj⟩= 0 to every page, so initial scores
+and rankings are those of the query without it, up to the factor 1/N, which is larger without padding
+and sharpens the softmax target of GQR. Its gradient is a weighted sum of the selected patches of
+all pages, each the first one in index order since all its products tie, and Adam moves it by at most
+η
+√
+h in the first step. From then on it behaves like a free token that the optimization steers, so TTO
+on a padded query optimizes a different objective than on the query without padding. Such tokens
+resemble the query augmentation of ColBERT (Khattab & Zaharia, 2020), except that ColBERT’s
+[MASK] tokens receive contextual embeddings from the encoder, whereas these start at zero and
+are shaped only by TTO.
+The first-round nDCG@5 of every ColNomic query is the same with and without its padding tokens,
+as it must be, and the effect of TTO barely changes: under GQR’s official protocol, with each
+format’s own selected operating point, the test nDCG@5 of the clean queries differs from that of
+the official ones by +0.05 points with Qwen3 and −0.20 with Linq, paired over 4,523 test queries
+(Section 6.2).
+Table 18 splits the certificate failures of the float64 replay by token type. Padding tokens fail on most
+calls at every step size, while real tokens fail rarely at small steps; since a page is read whenever any
+of its tokens fails, the padding tokens alone set the page refresh rate of padded queries, and removing
+them lowers it to that of the real tokens. Table 19 repeats the certificate hierarchy of Table 20 on the
+padded queries.
+Table 18: Padding tokens and token amplification (float64 replay, protocol of Table 20). Padded: the
+released pipeline’s queries; failure rates of the gap–radius certificate on padding and on real tokens,
+the page refresh rate, the rate a page would be refreshed if only real tokens counted, and the oracle’s
+rate. Clean: the same queries without padding tokens, re-optimized.
+Padded queries (%)
+Clean queries (%)
+η
+Pad fail Real fail Refresh Real-only Oracle Refresh
+Oracle
+10−5
+77.1
+3.8
+77.6
+3.9
+15.1
+3.9
+3.8
+10−4
+77.0
+4.3
+80.8
+13.9
+15.0
+13.9
+3.8
+5×10−4
+76.1
+10.5
+95.6
+72.9
+15.3
+72.4
+4.1
+10−3
+73.4
+16.0
+97.2
+86.0
+16.4
+85.3
+5.2
+Table 19: Certificate hierarchy for the queries of the released GQR pipeline, which keep their
+padding tokens (same protocol and queries as Table 20; reuse and page refresh rate in %).
+η = 10−5
+10−4
+5×10−4
+10−3
+Certificate
+Reuse Refresh Reuse Refresh Reuse Refresh Reuse Refresh
+Winner only
+72.5
+95.3
+59.4
+99.4
+37.8
+99.5
+29.4
+99.5
+Gap–radius (ours)
+77.0
+77.6
+76.7
+80.8
+72.0
+95.6
+68.4
+97.2
+Optimal ball (Proposition 3)
+78.5
+71.8
+78.5
+72.5
+76.1
+90.1
+73.9
+94.0
+Best anchor in working set
+78.6
+71.5
+78.6
+72.0
+76.4
+89.5
+74.3
+93.7
+Clustered directions (32)
+79.9
+66.5
+79.9
+67.1
+77.7
+85.6
+75.9
+91.4
+Low-rank directions (16)
+78.9
+70.5
+78.9
+70.9
+76.3
+89.6
+74.0
+94.2
+Oracle
+93.3
+15.1
+93.3
+15.0
+93.2
+15.3
+93.3
+16.4
+G
+CERTIFICATE HIERARCHY: PROTOCOL AND FULL RESULTS
+Protocol.
+For each of TAT-DQA, Biomedical-v2 and Energy we draw 32 queries uniformly at
+random (fixed seed), remove their padding tokens (Section F), build top-10 pools by initial MaxSim,
+and run exact GQR in float64 (Adam, 25 steps, α = 0.5, τ = 1) at each step size. Every certificate
+is replayed along the same trajectory with its own per-pair state; a pair that fails is refreshed exactly,
+28
+
+[[PAGE 29]]
+Published as a conference paper at ICLR 2027
+Table 20: How static is TTO? Float64 replay of exact GQR trajectories (32 random queries per
+split on TAT-DQA, Biomedical-v2 and Energy, top-10 pools, 25 Adam steps). For each certificate:
+certified token–page interactions (reuse, %) and page refresh rate (refresh, %), averaged over the
+three splits. All certificates are exact and each keeps its own references along the same trajectory;
+the oracle knows the true maximizer. Queries are used without padding tokens; the last two rows
+replay the same queries with the padding tokens of the released pipeline (Table 19).
+η = 10−5
+10−4
+5×10−4
+10−3
+Certificate
+Reuse Refresh Reuse Refresh Reuse Refresh Reuse Refresh
+Winner only
+93.3
+56.7
+76.5
+94.3
+49.0
+96.1
+38.4
+96.1
+Gap–radius (ours)
+96.2
+3.9
+95.7
+13.9
+89.6
+72.4
+84.5
+85.3
+Optimal ball (Proposition 3)
+96.2
+3.8
+96.1
+5.6
+92.9
+55.3
+89.5
+74.6
+Best anchor in working set
+96.2
+3.8
+96.1
+5.2
+93.1
+53.5
+89.8
+73.6
+Clustered directions (32)
+96.2
+3.8
+96.1
+5.5
+93.1
+52.1
+89.9
+72.0
+Low-rank directions (16)
+96.2
+3.8
+96.1
+5.3
+92.7
+56.5
+89.1
+75.8
+Oracle
+96.2
+3.8
+96.2
+3.8
+96.1
+4.1
+96.1
+5.2
+Gap–radius (ours), padded queries
+77.0
+77.6
+76.7
+80.8
+72.0
+95.6
+68.4
+97.2
+Oracle, padded queries
+93.3
+15.1
+93.3
+15.0
+93.2
+15.3
+93.3
+16.4
+and every certified call is checked against the full float64 maximum, so all certificates below are
+exact by construction and differ only in how often they certify. The first call of each run is a full
+scan for every certificate. Reuse is the fraction of token–page calls that are certified; Refresh is the
+fraction of page–calls with at least one refreshed token. Table 20 averages over the three splits and
+Table 21 reports each split at η = 5×10−4.
+Certificates.
+Winner only: the working set is the maximizer alone, with the gap to the runner-
+up and the page diameter as radius. Gap–radius: Proposition 1 with r+1 = 9. Optimal ball:
+Proposition 3. Best anchor in working set: a tail patch is excluded if some working-set patch a beats
+it with margin ⟨qref
+i , vda −vdj⟩> ∥∆qi∥2∥vda −vdj∥2. Clustered directions: after a failed gap–
+radius test, each page’s patches are grouped into 32 k-means clusters with centers µc and radii rc,
+and cluster c is excluded if Gc+⟨∆qi, vdj⋆−µc⟩−∥∆qi∥2rc > 0, with Gc the smallest reference gap
+in the cluster. Low-rank directions: the tail is bounded through a 16-dimensional principal subspace
+of the page and the residual norms. Oracle: a call is certified whenever the true maximizers lie in
+the working set of the last refresh.
+Per-patch exclusion.
+Applying Proposition 3 to each tail patch separately excludes patch j when-
+ever gj > ∥∆qi∥2δj, with gj its reference gap to j⋆and δj = ∥vdj⋆−vdj∥2. A token that fails
+the gap–radius test then rescans only Hdi and the patches it cannot exclude, without moving its
+reference, or the whole page if more than half of the page remains. Counting a page read as the
+union of the rescanned rows plus the stored gaps and distance rows (2S/h rows per failing token),
+the streamed data at η = 10−4, 5×10−4 and 10−3 is 5.2%, 36.2% and 69.3% of a dense run, against
+13.9%, 72.4% and 85.3% for the gap–radius test and 3.8%, 4.1% and 5.2% for the oracle.
+Table 21: Certificate hierarchy per split at η = 5×10−4 (queries without padding tokens; float64
+replay; reuse and page refresh rate in %).
+TAT-DQA
+Biomedical-v2
+Energy
+Certificate
+Reuse Refresh Reuse Refresh Reuse Refresh
+Winner only
+53.1
+96.1
+42.2
+96.2
+51.8
+96.1
+Gap–radius (ours)
+91.1
+65.5
+87.6
+82.4
+90.3
+69.1
+Optimal ball (Proposition 3)
+93.4
+48.2
+92.4
+64.3
+92.8
+53.4
+Best anchor in working set
+93.5
+46.8
+92.7
+61.7
+93.0
+51.9
+Clustered directions (32)
+93.8
+43.4
+92.1
+65.7
+93.4
+47.2
+Low-rank directions (16)
+93.0
+52.1
+92.3
+63.5
+92.7
+54.0
+Oracle
+96.2
+3.9
+96.1
+4.3
+96.1
+4.1
+29
+
+[[PAGE 30]]
+Published as a conference paper at ICLR 2027
+H
+THE PRICE OF EXACTNESS AND THE WORKING-SET SIZE
+Non-exact reuse.
+To measure what exactness costs, we disable the certificate after the first call:
+the certified kernel then evaluates every pair on the working set of its first full scan for the rest of the
+run and never refreshes. This is the cheapest reuse our kernels can perform, but it is no longer exact.
+Table 22 compares it with the exact certified kernel and the dense twin on one batch per split (16
+clean ColNomic queries of equal length, or the largest such batch) and compares its rankings after
+TTO with the exact ones.
+Table 22: Non-exact working-set reuse: the certified kernel with the certificate disabled, so that after
+the first full scan no pair is ever refreshed (ColNomic queries without padding tokens, one batch per
+split, whole-loop CUDA graphs). Time ratios of the exact certified kernel and of the dense twin to
+this non-exact variant (geometric means over splits); splits whose final queries are bitwise identical
+to the exact run; queries whose top-5 ranking differs from the exact run; nDCG@5 after exact and
+non-exact TTO.
+Time over non-exact
+nDCG@5
+k
+η
+Certified
+Dense Identical Top-5 changed (%) Exact Non-exact
+100 10−5
+1.00
+5.51
+13/13
+0.0
+71.3
+71.3
+100 10−4
+1.59
+5.51
+13/13
+0.0
+71.1
+71.1
+100 5×10−4
+3.90
+5.51
+0/13
+0.6
+70.4
+70.4
+100 10−3
+4.91
+5.51
+0/13
+2.3
+69.4
+69.4
+10 10−5
+1.00
+3.05
+14/14
+0.0
+74.0
+74.0
+10 10−4
+1.60
+3.05
+14/14
+0.0
+73.8
+73.8
+10 5×10−4
+2.64
+3.05
+0/14
+0.0
+71.3
+71.3
+10 10−3
+3.11
+3.05
+0/14
+0.0
+69.3
+69.3
+Working-set size.
+Table 23 varies the working set from the maximizer alone (r+1 = 1) to 15
+patches. Larger working sets certify more interactions at the price of more products per certified
+pair; every size is exact and passed the lockstep check.
+Table 23: Working-set size: the exact certified kernel with r+1 patches per working set (ColNomic
+queries without padding tokens, 100-page pools, one batch per split); reuse and page refresh rate
+in %, time relative to the dense twin under whole-loop CUDA graphs (geometric mean over splits).
+Every configuration passed the lockstep check.
+η = 10−4
+η = 5×10−4
+r+1 Reuse Refresh Time Reuse Refresh Time
+1
+81.2
+90.6
+0.72
+55.7
+96.2
+0.90
+3
+93.4
+44.5
+0.40
+79.5
+89.7
+0.77
+5
+95.0
+25.3
+0.32
+85.1
+81.9
+0.72
+9
+95.8
+11.3
+0.29
+88.9
+70.6
+0.71
+15
+96.1
+5.7
+0.33
+91.0
+60.0
+0.78
+I
+DEPLOYMENT CHANGES AND REGRESSION TESTS
+Protocol.
+We use the ReFIT setting of Section 6.6 at the operating points selected there, on all
+2,045 test queries of the four BEIR datasets. Seven executors (Table 2) each run in four batch
+compositions: alone, in batches of 16 and 64 grouped by token count and index, and in batches
+of 64 formed in a random order (seed 1). ColBERTv2 queries always have 32 tokens and pools
+100 documents, so no batch is padded, and GQR’s autograd loop can run whole batches with the
+KL divergence summed over queries, which is mathematically the same as optimizing every query
+alone. For every distinct refined query, identified by the bytes of its tokens, we score the whole
+corpus with MaxSim in FP64 on one GPU and sort by score with ties broken by document index;
+top-10 and top-100 are compared as ordered lists and, where stated, as sets of documents. The three
+exact operators reproduce the dense twin’s refined queries in every batch composition.
+30
+
+[[PAGE 31]]
+Published as a conference paper at ICLR 2027
+Noise and regression tests.
+Batching moves the autograd loop’s refined queries by a median rela-
+tive norm of 1.5×10−7 to 5.1×10−7 per dataset, but by up to 2.2% for the worst query of a dataset.
+The regression test of Section 6.3 compares, per query, the batched output of a changed loop with
+the single-request output of the unchanged loop, and flags a query when their relative difference
+exceeds the largest difference that batching alone produced on that dataset, the smallest tolerance
+with no false alarm. The Adam-ϵ change alters the top-100 of 1,820 queries and the top-10 of 262;
+the missing step alters the top-100 of all and the top-10 of 1,393. A test that flags a dataset when any
+of its queries exceeds the tolerance catches both changes on all four datasets; the per-query tests of
+Section 6.3 matter when individual results are audited. A per-query test can also use zero tolerance
+with the autograd loop if its reference reruns the unchanged loop on exactly the production batch:
+the changed outputs then differ for 100.0% of the changed queries, provided the loop is determin-
+istic for a fixed batch. This requires logging and reproducing each batch’s composition, order and
+kernels; with ExactTTO, a single replay suffices.
+J
+SERVING NEW REQUESTS FROM PERSISTENT GRAPHS
+For every operator, batch size and token bucket (multiples of eight), we capture one CUDA graph
+of the whole loop on the first batch that needs it and keep it. A new batch is staged in pinned host
+memory (query tokens padded with copies of the first token, targets, pool masks, token counts and
+the pool’s document indices; missing rows are copies of the first request and are discarded), copied
+into the graph’s static buffers, and the pool’s FP32 documents, their BF16 copies, page-norm bounds
+and FP32 radii are gathered with index_select from tensors precomputed once per corpus. The
+certified operator then uses a guard computed from the largest query-token norm of the dataset and
+the largest vector norm of the corpus, which is at least as large as the per-batch guard and only makes
+certificates more conservative, so values and selections are unchanged (Theorem 2). After the replay,
+the final scores are copied back to the host. We serve the 64 test queries of every combination in
+length-grouped batches twice, the first time including captures, and report the second pass; captures
+take 85 ms per graph (median). Inputs and operating points are those of Section 6.4, and so is
+the operator choice: the batch rule for B = 16 and 64, and for B = 1 the single-request launch
+configuration chosen as in Table 16, served from its own graphs (5,564 more results, all equal to
+those of Table 16). With all input updates, single requests run at 0.96× GQR’s scorer (1.03× with
+replays only). Table 24 gives the result per retriever. The served lead is smaller than the replay-only
+lead for two reasons: token buckets and pools are padded to fixed shapes, which costs ExactTTO’s
+kernels more than GQR’s einsum (the replays alone give ExactTTO 5.84× at B = 64), and staging
+and gathering take a larger share of ExactTTO’s shorter replays (38.1% of the batch time at B = 64).
+Table 24: Serving new requests from persistent graphs: ExactTTO’s throughput over GQR’s
+scorer (geometric means over datasets), replaying one graph captured per batch (replay, Section 6.4)
+and serving every batch through a graph captured once per shape, including all input updates
+(served). At B = 1, ExactTTO uses the single-request launch configuration, chosen as in Table 16.
+B = 1
+B = 16
+B = 64
+Retriever
+replay served replay served replay served
+ColNomic, clean
+1.08
+1.02
+5.58
+3.45
+7.47
+3.81
+ColNomic, official
+1.00
+0.84
+3.56
+2.77
+4.92
+3.19
+ColPali
+1.05
+0.99
+5.45
+3.33
+6.60
+3.76
+ColBERTv2 (BEIR)
+0.92
+1.15
+2.91
+1.92
+3.69
+1.94
+all
+1.03
+0.96
+4.53
+3.02
+5.93
+3.37
+K
+SINGLE-REQUEST PROFILE
+We profile one graph replay of the fused loop per query (CUDA events for the replay time, the
+PyTorch profiler for the kernels inside three replays) for the first four test queries of every combina-
+tion, alone. Table 27 gives the shares of the replay time. GQR’s scorer spends its time in one matrix
+product and one reduction per step, the product run by 136 thread blocks (median). ExactTTO’s
+operators split a step into dependent phases, certify, refresh and merge for the certified operator and
+31
+
+[[PAGE 32]]
+Published as a conference paper at ICLR 2027
+Table 25: Latency (ms) of one whole TTO run (B = 1, pool given) at each dataset’s operating point
+(guide: Qwen3; geometric means over datasets of medians over twelve test queries; ColBERTv2
+on BEIR, the others on ViDoRe). Released: GQR’s loop, eager; Autograd: GQR’s scorer in the
+autograd loop, captured; fused loop: ours, with GQR’s scorer, FLASH-MaxSim (FP32 or †TF32,
+not exact) or ExactTTO (the exact operator selected on development queries). Right: speedups of
+ExactTTO over the same-named columns. ColNomic∗: official zero-padded queries.
+Fused loop (ours)
+ExactTTO: speedup over
+Primary
+Released
+Autograd
+GQR
+FLASH
+FP32
+FLASH
+TF32†
+ExactTTO
+Released
+Autograd
+GQR
+ColNomic
+30.5
+2.14
+0.78
+4.90
+0.89
+0.73
+42
+2.93
+1.07
+ColNomic∗
+31.7
+2.53
+0.97
+5.78
+1.03
+0.96
+33
+2.63
+1.00
+ColPali
+25.0
+1.99
+0.80
+5.53
+0.92
+0.76
+33
+2.63
+1.06
+ColBERTv2
+16.6
+0.97
+0.32
+0.81
+0.28
+0.36
+46
+2.73
+0.91
+filter, verify and fallback scan for the exact dense one. Launched as for batches, with at most one
+thread block per pool document and phase, GQR’s pools of at most 20 documents give (medians) 15
+thread blocks for the certificate test and for merging, 120 for refreshes, 174 for the tensor-core filter
+and 2 for FP32 verification, which recomputes each winner with one sequential chain of h fused
+multiply–adds, as the fixed summation order requires. Most of the A100’s 108 multiprocessors stay
+idle, and a step of the exact dense operator takes 75 µs against 36 µs for GQR’s scorer (medians over
+combinations).
+Single-request launch configuration.
+For single requests the two tensor-core operators launch
+the same computations over more thread blocks. Verification gives each (page, token) pair its own
+warp, which reads the query token and the candidate vector with coalesced loads and runs the same
+multiply–add chain; refresh splits a page into up to 32 parts instead of 8, and each part keeps its best
+candidates by warp-wide selection rather than by inserting them lane by lane; merging reduces the
+parts across a warp and splits the tokens of a page over several thread blocks. No product changes
+its order of multiply–adds, and maxima and selected vectors are fixed by the order of value, then
+index, which no partition or reduction order changes; the results are therefore bitwise identical to
+the batched configuration, which we checked for every served test query (up to 64 per combination)
+of all 44 combinations, alone and in batches of 16 and 64. Verification then runs on 60 thread blocks
+and refreshes on 384, and a step of the exact dense operator takes 35 µs; filter, verification, refresh,
+merge and the Adam update each take a few microseconds (Table 27), so fusing kernels is one
+possible next step. The certificate test of a token needs that token’s Adam update from the previous
+step, so for a given token the two cannot overlap, although tests of some tokens could overlap with
+updates of others. As an idealized bound, subtracting the certificate-test kernels’ recorded time (25%
+of the certified operator’s replay time, median) and keeping all other kernels unchanged gives 48 µs
+per certified step, against 35 µs for the exact dense operator; certification would then be faster on
+11 of 44 combinations, and choosing the faster operator per combination would raise single-request
+throughput by 1.03× (geometric mean; at most 1.59×). We therefore did not build such a kernel; at
+B = 1 the exact dense operator is the faster one on every combination.
+Connected pipeline.
+Table 26 serves the first 16 test queries of every dataset one at a time and the
+first 64 as one batch (three timed repetitions), after a pass that captures every graph shape and warms
+up the encoders. Each stage consumes the previous stage’s output: the query encoders’ live output
+(the primary retriever and Qwen3-Embedding-4B, or ColBERTv2 alone for ReFIT), the first stage
+(exhaustive MaxSim over the corpus plus the dense retriever and the pool union, or the top-100 and
+100 cross-encoder scores), TTO in a persistent graph including input updates, and the final ranking
+(for ReFIT, a second full-corpus retrieval). Each request runs twice: once timed end to end with
+a single synchronization at the end, and once synchronized at stage boundaries for the breakdown.
+The encoders run in BF16 (ColNomic, ColPali) or FP16 (ColBERTv2, Qwen3). Their live output
+can differ in rounding from the stored embeddings, which were encoded in other batch sizes and, for
+Qwen3 on ViDoRe, in FP32, so the certificate parameters include the live tokens and the rankings
+serve only for timing. ReFIT’s cross-encoder scores the 100 pool documents of each query in FP16.
+32
+
+[[PAGE 33]]
+Published as a conference paper at ICLR 2027
+Table 26: The connected pipeline on one A100 (ms; medians over datasets): query encoding, first
+stage, TTO in a persistent graph with input updates, and final ranking, each consuming the previous
+stage’s output. Total: end-to-end time per request with ExactTTO’s operator (single requests in the
+single-request launch configuration) or GQR’s scorer in the fused loop; stage times and TTO shares
+come from a second, stage-synchronized pass. The two exact operators, in both launch configura-
+tions, return identical bits on all 7,021 requests.
+one request
+batch of 64, per query
+Setting
+encode 1st stage TTO
+total
+GQR TTO %
+total
+GQR TTO %
+ColNomic
+80.7
+1.06
+1.84
+83.9
+83.9
+2.2
+7.20
+8.16
+5.7
+ColPali
+55.5
+1.14
+1.16
+58.1
+60.3
+2.0
+5.15
+5.85
+9.2
+ColBERTv2
+47.5
+2.79
+0.74
+51.6
+52.9
+1.4
+5.32
+5.40
+2.4
+ReFIT
+10.2
+266.3
+1.17 280.3 278.9
+0.4 206.5 206.2
+0.1
+Table 27: Where a single request’s time goes (share of the graph replay in %, median over 44
+combinations, B = 1, kernels recorded inside the replays). Scoring: library matrix products and
+reductions, FLASH-MaxSim, or FP32 scans of the dense twin. Medians need not add up to 100.
+Operator
+cert.
+TC filter
+verify
+refresh
+merge
+scoring
+update
+memset
+gaps
+GQR scorer
+–
+–
+–
+–
+–
+70
+28
+–
+1
+FLASH-MaxSim FP32
+–
+–
+–
+–
+–
+95
+4
+1
+–
+dense twin (FP32)
+–
+–
+–
+80
+11
+–
+8
+–
+1
+ExactTTO, exact dense
+–
+11
+39
+35
+6
+–
+8
+–
+1
+single-request launch
+–
+25
+13
+30
+11
+–
+18
+–
+1
+ExactTTO, certified
+17
+–
+–
+51
+20
+–
+6
+3
+1
+single-request launch
+25
+–
+–
+39
+16
+–
+10
+5
+–
+Table 28: Distilling bge-reranker-v2-m3 into ColBERTv2 queries over the top-100, then retrieving
+from the whole corpus. Teacher: the cross-encoder’s order of the top-100; η, T: selected step size
+and steps. ∗p < 0.05 against ColBERTv2 (paired permutation test). Right: TTO-loop throughput of
+ExactTTO at B = 64 over GQR’s scorer and FLASH-MaxSim FP32 (average: geometric mean).
+nDCG@10 (%)
+Recall@100 (%)
+B = 64 speedup
+Dataset
+ColBERTv2 +TTO
+Teacher ColBERTv2 +TTO
+η
+T
+vs GQR vs FP32
+SciFact
+64.5
+71.2∗
+71.3
+89.0
+92.2∗0.5
+10
+4.01
+4.30
+NFCorpus
+33.5
+35.4∗
+34.2
+27.9
+28.9
+0.1
+10
+4.21
+4.51
+FiQA
+34.7
+41.0∗
+41.2
+63.3
+64.7
+0.2
+50
+4.04
+4.22
+SciDocs
+15.7
+18.5∗
+17.7
+36.2
+40.5∗0.01
+5
+4.29
+4.53
+Average
+37.1
+41.5
+41.1
+54.1
+56.6
+4.13
+4.39
+33
+
+[[PAGE 34]]
+Published as a conference paper at ICLR 2027
+L
+PORTABILITY TO HOPPER
+We reran the tensor-core and exactness experiments of Sections C, D and I unchanged on one
+NVIDIA H20 (Hopper, compute capability 9.0): the same kernel sources compiled for sm_90,
+the same inputs and the same operating points.
+Accumulation and exactness.
+Over 2.6 billion products on the two tensor-core paths, the largest
+accumulation error is 1.6×10−6 of the summed magnitudes, 38× below our γ′. The lockstep audit
+compares 8.6 million token–document maxima of every exact operator with the dense twin, and the
+tie and near-tie tests make 9.1 million comparisons; no bit differs, and every exact tie selects the
+lower index.
+Across GPUs.
+On the frozen serving inputs (44 combinations, 2,782 test queries), every exact
+operator returns the same final-score bits on the H20 as on the A100 for every test query it serves, at
+B = 1, 16 and 64, and for the 8,180 refined ReFIT queries of Section I the same refined queries in
+every batch composition. FLASH-MaxSim’s TF32 path agrees across the two GPUs on 0 queries,
+and GQR’s autograd loop on 6,135 of the 8,180 refined queries. Equality across GPU models is an
+observation on these two GPUs, not a guarantee: it requires the same compiled FP32 arithmetic.
+Speed.
+In the same fused loop on the H20, ExactTTO serves 2.03× as many queries per second
+as GQR’s scorer at B = 64 (3.05× on the A100) and 1.01× at B = 16. For single requests,
+the single-request launch configuration (Section K) raises this ratio from 0.45× to 0.86× (1.03×
+on the A100), and all four exact implementations, the two operators in both launch configurations,
+return the A100’s bits on all 2,782 served test queries. These speeds are those of the base operators;
+the optimized operators of Section M serve 4.46× as many queries as GQR’s scorer on the H20 at
+B = 64, 2.01× at B = 16 and 0.92× for single requests.
+M
+OPTIMIZED OPERATORS
+Exact dense operator (R = 2).
+The Triton filter of Section 5 keeps, per token and document
+segment, the R+1 largest approximate scores in registers, replacing the smallest entry when a larger
+score arrives, and sorts them by value, then index, at the end. A verification kernel (four warps per
+block, one lane group per token–document pair) merges the segments of a document, recomputes
+the R candidates with the highest approximate scores in FP32 from the BF16 copy of the document,
+which converts to FP32 exactly, and accepts the FP32 winner when its value exceeds U, formed
+from the (R+1)-th approximate score as in Theorem 4; a tie across segments makes the test fail.
+Rejected pairs are appended to a list and rescanned in FP32; when few pairs fall back, each page
+scan is split across thread blocks and the per-segment maxima are merged by a 64-bit (value, index)
+atomic maximum, the last block recomputing the winner, so the scan spreads over the GPU rather
+than running on a single block. A token whose coordinates are all ±0 receives (+0, 0) without a
+scan, which is the twin’s result: every fused multiply–add then returns +0.
+Certified operator (r+1 = 4).
+Certify assigns four lanes to each token–document pair and stages
+the query rows in shared memory; the lanes compute ˆt as in Theorem 2 (correctly rounded square
+root), evaluate the four working-set products with the FP32 routine and apply tests (a) and (b) of
+Proposition 1 in the form of Theorem 2, rounding every operation on the right-hand sides upward.
+The constants are conservative: ˜R ≥λhRdj⋆and ˜V ≥λhVd are formed in FP64 and rounded up
+to FP32, ε is the guard of Theorem 2, and ˆU is the refresh bound U, which is itself formed with
+upward rounding. A pair that fails marks its document. Refresh runs the filter with R = 4 on the
+marked documents only, for all their tokens, and stores per pair the working set, the gap fl↓(m−U),
+the winner’s inflated radius, ˆU and the index of the call whose query is the reference; each call’s
+query is kept once, so the state is 16 + 4(r+1) bytes per pair plus 4h bytes per query token and call.
+Pairs rejected by the verification are rescanned in FP32 and certify nothing, so they are refreshed
+again at the next call. The operator returns indices, and the fused loop reads the selected vectors
+from the FP32 documents. Neither operator synchronizes with the host, so both are captured in the
+same CUDA graphs as the base ones.
+34
+
+[[PAGE 35]]
+Published as a conference paper at ICLR 2027
+Lockstep audit.
+We ran the three optimized operators (exact dense with R = 2, certified with
+r+1 ∈{4, 8}) on the first eight test queries of every combination alone and on the first 16 in one
+batch, and compared every call with the dense twin on the same input: over 13,887 calls and 27.7
+million token–document maxima per operator, every value and every index was identical. The exact
+dense operator fell back to FP32 on a median 0.03% of the pairs, and the certified operators refreshed
+a median 39% (r+1 = 4) and 18% (r+1 = 8) of the documents per call. In serving (Table 16),
+all exact operators returned the same bits for every test query and batch size, and every optimized
+operator returned each query’s bits unchanged at B = 16 and B = 64 (2,782 queries).
+Replay of the certificates.
+To separate the design choices, we replayed GQR’s trajectories for
+the first eight test queries of every combination in float64 and tracked each certificate’s state as the
+certified operator does, refreshing all tokens of a document when one fails. Verifying the best two
+tensor-core candidates instead of one lowers the share of pairs that fall back from 1.8% to 0.09%
+(medians over combinations). With working sets of four vectors, test (a) alone refreshes a median
+54% of the documents per call and tests (a) or (b) 41%, close to the 39% measured on the GPU;
+with nine vectors, 25% and 18%.
+Where certification loses.
+At B = 64, the certified operator serves 1.88× as many queries as
+the exact dense one on clean ColNomic, 1.42× on ColPali, 1.02× on official ColNomic and 0.69×
+on ColBERTv2 (geometric means). It is slower on all 7 combinations with η ≥10−3, where most
+documents are refreshed per call, and on 5 official ColNomic combinations: there the zero tokens
+make it refresh 68–98% of the documents per call, whereas the same queries without zero tokens,
+at the same operating points, refresh none and run faster with certification. On 1 further official
+ColNomic combination the certified operator is within a few percent (0.96×) at a larger step size,
+where the same clean queries refresh a similar share, so the small gap reflects the step size, not the
+zero tokens.
+Working-set size and selection.
+Larger working sets refresh fewer documents but evaluate more
+products in every call: with r+1 = 8, the certified operator serves 0.73× as many queries as with
+r+1 = 4 at B = 64 (geometric mean), and adding it to the operators the paper’s rule selects from
+changes ExactTTO’s throughput only from 5.93× to 5.99× that of GQR’s scorer, so ExactTTO
+keeps two operators. The rule picks the certified operator for batches on 10 of 44 combinations and
+the faster of the two at B = 64 on 23; choosing in hindsight would give 7.06×. The batch rule of
+Section E instead times one batch of 16 development queries; it picks the certified operator on 25
+and the faster one on 38 combinations, and gives 6.88× at B = 64 and 4.67× at B = 16; all other
+numbers use the paper’s rule. For single requests, the candidates also include the base exact dense
+operator with its single-request launch, which uses more thread blocks (Section K).
+Speed against TF32.
+With the paper’s rule, ExactTTO serves 4.53× as many queries per second as
+GQR’s scorer at B = 16 and 5.93× at B = 64, and 1.07× and 1.29× as many as FLASH-MaxSim’s
+inexact TF32 path (Table 16). At B = 64, two inexact TF32 kernels have higher throughput (geo-
+metric means): a fused TF32 maximum with tuned tiles, 1.12× (Section E), and FLASH-MaxSim’s
+TF32 path on the 100-document ColBERTv2 pools of ReFIT, 1.22× (Section 6.6).
+Hopper.
+We reran the lockstep audit and the serving runs of the optimized operators unchanged
+on the H20 of Section L. Over 27.7 million token–document maxima per operator, every value and
+every index equaled the dense twin’s on the H20, and both optimized operators, as well as the base
+exact dense operator in the single-request launch configuration of Section K, returned the A100’s
+final scores for all 2,782 served test queries at B = 1, 16 and 64. The optimized filter uses the same
+two-term BF16 formulation as the measured one (one matrix product per term, added in FP32); we
+did not measure its accumulation error separately, so its exactness rests, as before, on the bound γ′
+of Theorem 4, which the audits on both GPUs did not contradict. On the H20, ExactTTO serves
+4.46× as many queries per second as GQR’s scorer at B = 64, 2.01× at B = 16 and 0.92× for
+single requests.
+Scope.
+Figure 2, Table 16, the batched comparisons of Section 6.4 and the ReFIT throughput
+of Section 6.6 use the optimized operators. The other appendix analyses (the random sample and
+selection rules of Section E, step sizes, ablations, single-request profiles and the measurements of
+35
+
+[[PAGE 36]]
+Published as a conference paper at ICLR 2027
+Section L) were run with the base operators; all rankings, including the ReFIT distillation gains, are
+unchanged because every exact operator returns the same bits. On ColBERTv2, the retriever of the
+ReFIT experiments, the optimized operators serve GQR’s batches of 64 at 1.29× the speed of the
+base ones.
+36

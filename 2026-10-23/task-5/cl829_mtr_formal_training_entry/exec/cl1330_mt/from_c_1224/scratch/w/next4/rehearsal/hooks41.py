@@ -1,0 +1,199 @@
+"""Faults for rehearsals of the first read. A release can name this module only in made-up mode; common41.reader() calls files(doc, step)
+in every step. args = {"faults": {"<step>": [fault, ...]}, "generated": null or the arguments of generated41.Generated}.
+Every fault strikes a fixed number of times and is then gone, as a full disk or a passing I/O error would be.
+  write:<record>:<n>   the first n writes of that record (any suffix) raise
+  <x>_stream           x = paths, bias, ends, cert: the collection of projection, 12b, endpoints, 12b on C raises at the tenth window, once
+  stage                the statistics raise after the whole of F was streamed, once
+  labels               the label source breaks off after ten windows
+  marks                the annotations raise, once
+  numbers              the annotations name objects by number, always
+  types                the stage list says TYPE_VEHICLE where it says VEHICLE
+  lasting              the endpoint table raises at every window, always
+  absent               the label source is not there when it is asked before the access record, once in the whole run
+  die                  the process is gone when the acceptance would start
+  root_records         below the root no record but F and C can be made, and the log there takes only their lines
+  C_shard, F_later     a byte of one C shard differs in the seed step; a byte of one F shard differs from its third opening on, twice
+  refuse:<n>           the first n acceptances end with 1
+  receipt:<n>          the first n writes of HANDED raise
+It also keeps a list of the label files opened, in args["note"].
+args["measure"], a file: how far the two separately written fits of a seed are apart, in mm, and the largest feature difference; nothing is
+changed. The comparison itself stays the one of fit29/independent.py."""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def times(n, act, right):
+    left = [n]
+
+    def inner(*a, **k):
+        if left[0]:
+            left[0] -= 1
+            return act(*a, **k)
+        return right(*a, **k)
+    return inner
+
+
+def raises(kind):
+    def act(*a, **k):
+        raise kind('made-up')
+    return act
+
+
+class Watched:
+    """Another reader of the same signature in front of the real one."""
+
+    def __init__(self, inner, doc, faults):
+        self.inner, self.doc, self.faults, self.seen = inner, doc, faults, {}
+        self.note = Path(doc['rehearsal']['args']['note'])
+        self.labels = {e['path'] for s in doc['labels']['seeds'].values() for e in s.values()}
+
+    files = property(lambda self: self.inner.files)
+    bytes = property(lambda self: self.inner.bytes)
+
+    def damaged(self, path):
+        p = Path(path)
+        if p.parent.name != 'w' or p.parent.parent.name not in ('F', 'C'):
+            return False
+        arm = p.parent.parent.name
+        k = self.seen[arm, p.name] = self.seen.get((arm, p.name), 0) + 1
+        first = min(x for a, x in self.seen if a == arm) == p.name
+        return first and ('C_shard' in self.faults and arm == 'C' or 'F_later' in self.faults and arm == 'F' and k in (3, 4))
+
+    def get(self, path, pin):
+        if str(path) in self.labels:
+            with self.note.open('a') as f:
+                f.write(str(path) + '\n')
+        if self.damaged(path):
+            from store41 import need
+            need(False, 'digest')
+        data = self.inner.get(path, pin)
+        return data.replace(b'"VEHICLE"', b'"TYPE_VEHICLE"') if 'types' in self.faults and str(path) == self.doc['inputs']['stage']['path'] else data
+
+
+def measure(path, step):
+    import numpy as np
+    from fit29 import independent
+    right, rebuild, seen = independent.compare_fold, independent.rebuild, []
+    add = lambda **k: open(path, 'a').write(json.dumps(dict(k, step=step), sort_keys=True) + '\n')
+
+    def compare_fold(observed, reference, eps):
+        u, tau = observed.totals, []
+        for arm, key in (('N6', 'N6|F0'), ('S', 'S|F0')):
+            for a in range(5):
+                x, y = observed.per_fold[key][a]['chosen']['tau'], reference['parameters'][arm, a][3]
+                tau.append(0. if x == y else abs(x - y))
+        far = {k: float(np.abs(v - reference[k]).max()) for k, v in (
+            ('C', observed.baseline), ('W4', u['N6|F0'] - observed.baseline), ('W1', u['S|F0'] - observed.baseline), ('W2', u['S|F0'] - u['N6|F0']))}
+        add(apart_mm=far, thresholds_mm=max(tau), tolerance_mm=eps, chosen=[[list(map(float, reference['parameters'][arm, a][:3])) for a in range(5)] for arm in ('N6', 'S')])
+        return right(observed, reference, eps)
+    independent.compare_fold = compare_fold
+
+
+def files(doc, step):
+    import ledger41
+    args = doc['rehearsal']['args']
+    faults = args['faults'].get(step, [])
+    if args['generated'] != 'none':
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('generated41', Path(__file__).with_name('generated41.py'))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        inner = m.Generated(**args['generated'])
+    else:
+        inner = ledger41.Files()
+    main = sys.modules['__main__']
+    if args.get('measure') and step.startswith('seed'):
+        measure(args['measure'], step)
+    if faults:
+        import endpoint40, labels41, profile39, projection39, staged_r10, store41
+        streams = dict(paths=(projection39, 'window'), bias=(profile39, 'window'), ends=(endpoint40, 'window'), cert=(profile39, 'again'))
+        begin = store41.Sink.begin_exclusive
+        counts = {f.split(':')[1]: int(f.split(':')[2]) for f in faults if f.startswith('write:')}
+
+        def begin_exclusive(self, seed, arm):
+            h = begin(self, seed, arm)
+            base = '_'.join(arm.split('_')[:2])
+            if counts.get(base, 0):
+                counts[base] -= 1
+                h.write = raises(OSError)
+            return h
+        store41.Sink.begin_exclusive = begin_exclusive
+        for f in faults:
+            name = f.split(':')[0]
+            n = int(f.split(':')[-1]) if ':' in f else 1
+            if name.endswith('_stream'):
+                m, k = streams[name[:-7]]
+                right, calls = getattr(m, k), []
+
+                def tenth(*a, right=right, calls=calls):
+                    calls.append(1)
+                    if len(calls) == 10:
+                        raise ValueError('made-up')
+                    return right(*a)
+                setattr(m, k, tenth)
+            elif name == 'stage':
+                right = staged_r10.three.one
+
+                def late(core, model, seed, ids, origin, cuts, table, draws, stream, *rest):
+                    for _ in stream:
+                        pass
+                    raise MemoryError('made-up')
+                staged_r10.three.one = times(1, late, right)
+            elif name == 'labels':
+                scan = labels41.MadeUp.scan
+
+                def broken(self, rows):
+                    for i, x in enumerate(scan(self, rows)):
+                        if i == 10:
+                            raise OSError('made-up')
+                        yield x
+                labels41.MadeUp.scan = broken
+            elif name == 'numbers':
+                kind, named = labels41.MadeUp, labels41.MadeUp.annotations
+                kind.annotations = lambda self, ids, named=named: {k: dict(v, selected={hash(x) for x in v['selected']}) for k, v in named(self, ids).items()}
+            elif name == 'lasting':
+                endpoint40.window = raises(ValueError)
+            elif name == 'marks':
+                labels41.MadeUp.annotations = times(1, raises(OSError), labels41.MadeUp.annotations)
+            elif name == 'absent':
+                flag, ready = Path(args['note']).with_name('was_absent'), labels41.MadeUp.ready
+
+                def missing(self, flag=flag, ready=ready):
+                    if not flag.exists():
+                        flag.touch()
+                        store41.need(False, 'label_source_absent')
+                    return ready(self)
+                labels41.MadeUp.ready = missing
+            elif name == 'die':
+                subprocess.run = lambda *a, **k: os._exit(9)
+            elif name == 'root_records':
+                import common41
+                root, line, inner_begin = Path(doc['root']), common41.line, store41.Sink.begin_exclusive
+
+                def full(self, seed, arm, root=root, inner_begin=inner_begin):
+                    if self.folder.is_relative_to(root) and arm not in ('F', 'C'):
+                        raise OSError(28, 'made-up')
+                    return inner_begin(self, seed, arm)
+
+                def lines(path, root=root, line=line):
+                    right = line(path)
+                    return right if not Path(path).is_relative_to(root) else (
+                        lambda event: right(event) if event.get('arm') in ('F', 'C') else raises(OSError)())
+                store41.Sink.begin_exclusive, common41.line = full, lines
+            elif name == 'refuse':
+                run = subprocess.run
+                fake = lambda *a, **k: subprocess.CompletedProcess(a[0], 1, b'made-up refusal\n', b'')
+                subprocess.run = times(n, fake, run)
+            elif name == 'receipt':
+                put, left = main.put, [n]
+
+                def held(path, data, put=put, left=left):
+                    if Path(path).name.startswith('HANDED') and left[0]:
+                        left[0] -= 1
+                        raise OSError('made-up')
+                    return put(path, data)
+                main.put = held
+    return Watched(inner, doc, faults)

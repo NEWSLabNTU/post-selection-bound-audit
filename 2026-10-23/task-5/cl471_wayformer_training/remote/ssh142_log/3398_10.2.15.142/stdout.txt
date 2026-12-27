@@ -1,0 +1,116 @@
+        rec['checkpoint_before'] = file_sha(checkpoint)
+        need(rec['checkpoint_before'] == ck, 'checkpoint before')
+        parameter = adapter.model.agents_positional_embedding
+        original = parameter.detach().clone()
+        try:
+            windows = {}
+            real = measure(adapter)
+            for r in selected:
+                w = load_window(cache,r)
+                windows[w.identity] = w
+                t = repeat_check(real.forward(batch_for(w)), real.forward(batch_for(w)))
+                rec['repeat'].append(dict(wid=w.identity, **t))
+                check_repeat(t)
+            duplicate = WayformerAdapter(copy.deepcopy(adapter.model), adapter.identity, adapter.device)
+            position = duplicate.model.agents_positional_embedding
+            rec['independent_storage'] = parameter.data_ptr() != position.data_ptr()
+            need(rec['independent_storage'] and tuple(parameter.shape[:3]) == (1,1,SLOTS+1), 'B10 copy')
+            synced = measure(duplicate)
+            for wid,q,orders in jobs:
+                w = windows[wid]
+                action = w.actions[q]
+                need(action.kind == ('S0' if q == 0 else 'D') and (q == 0 or action.slot == q), 'action key')
+                fields, ids = build_action(w,action)
+                k = sum(x is not None for x in ids)-1
+                need(k >= 2 and sorted_permutations(k) == orders, 'occupancy')
+                with forwarded_history(adapter) as h:
+                    native = real.forward(batch_for(w,fields))
+                base, = h
+                for order in orders:
+                    row = dict(wid=wid, q=q, order=order, informative=order != list(range(1,k+1)))
+                    rec['details'].append(row)
+                    if not row['informative']:
+                        continue
+                    slots,axis = order_axes(order,k)
+                    moved = batch_for(w,{key:arr[slots] for key,arr in fields.items()})
+                    expected = dict(base, agents_in=np.take(base['agents_in'],slots,axis=2))
+                    with forwarded_history(adapter) as h:
+                        alone = real.forward(moved)
+                    seen, = h
+                    row['input_only_m'],row['input_only_top1_same'] = gap(alone,native)
+                    row['detectable'] = any(not bitwise(a,b) for a,b in zip(native,alone))
+                    row['witness_inputs'] = [array_sha(a) for a in (base,seen,expected)]
+                    need(row['detectable'], 'no detectable change')
+                    with torch.inference_mode():
+                        position.copy_(original.index_select(2,torch.tensor(axis,device=parameter.device)))
+                    compare_witness(base, seen, expected, expected, original, position, axis)
+                    row['position_verified'] = True
+                    with forwarded_history(duplicate) as h:
+                        answer = synced.forward(moved)
+                    actual, = h
+                    row['input_sha256s'] = compare_witness(base,seen,actual,expected,original,position,axis)
+                    row['sync_m'],row['sync_top1_same'] = gap(answer,native)
+                    need(row['sync_m'] <= 1e-3 and row['sync_top1_same'], 'synchronised B10')
+        finally:
+            rec['original_unchanged'] = bitwise(original.cpu().numpy(),parameter.detach().cpu().numpy())
+            rec['checkpoint_after'] = file_sha(checkpoint)
+        check_evidence(rec, selected, jobs, ck)
+        rec['status'] = 'pass'
+    except Exception as exc:
+        rec['failure'] = str(exc)
+        json_new(destination,rec)
+        raise
+    json_new(destination,rec)
+
+
+def read04(controls, cache_sha, model, selected):
+    proof = controls['input_preflight']
+    pre,jobs = bound_orders(proof,cache_sha,selected)
+    raw = Path(controls['path']).read_bytes()
+    need(digest(raw) == controls['sha256'], 'control digest')
+    report = json.loads(raw)
+    need('fixed_permutation_hold' not in report and report['protocol'] == '04r5-r1' and report['status'] == 'pass' and report['model'] == model
+         and report['cache_sha256'] == cache_sha and report['input_preflight_sha256'] == proof['sha256']
+         and report['speed_sha256'] == pre['speed_sha256'] and report['orders_sha256'] == pre['orders_sha256'],
+         'control or order binding')
+    check_evidence(report, selected, jobs, model['checkpoint_sha256'])
+    return raw.decode('utf-8'),report
+
+def require04(header):
+    # A historical boolean is never an alternative or a default.
+    need(header.get('control_protocol') == '04r5-r1' and
+         'fixed_permutation_hold' not in header, 'missing or ambiguous protocol')
+
+
+def recheck04(directory, index_sha, role, cache, cache_sha, spec, *, expected_model=None, tool=None):
+    """Re-open metadata and control evidence only. Do not reload prediction shards."""
+    from wfledger.ledger import Ledger, code_sha256
+    ledger = Ledger(directory, index_sha)
+    h = ledger.header
+    require04(h)
+    need(h['packing'] == role and h['cache_sha256'] == cache_sha and
+89:def batch_for(window, fields=None):
+90-    return {**{k: a[None] for k, a in (window.s0 if fields is None else fields).items()},
+91-            **{k: np.asarray(a)[None] for k, a in window.maps.items()}}
+92-
+93-
+94-def sorted_permutations(occupancy):
+95-    occ = list(range(1, occupancy + 1))
+96-    rng = np.random.Generator(np.random.PCG64(PERM_SEED))
+97-    return [occ[::-1], *[list(map(int, rng.permutation(occ))) for _ in range(3)]]
+98-
+99-
+100-def repeat_check(a, b):
+101-    xy = a[0][:, :, :, :2].astype(np.float64) - b[0][:, :, :, :2].astype(np.float64)
+102-    return dict(max_xy_m=float(np.hypot(xy[..., 0], xy[..., 1]).max()),
+103-                max_probability=float(np.max(np.abs(a[1].astype(np.float64) - b[1].astype(np.float64)))),
+104-                same_top1=bool(np.array_equal(a[2], b[2])))
+105-
+106-
+107-def forward_controls(cache, cache_sha, adapter, input_preflight_path, input_preflight_sha, destination):
+108-    inputs = json_verified(input_preflight_path, input_preflight_sha)
+109-    if inputs['checks'] != 'pass' or inputs['cache_sha256'] != cache_sha:
+110-        raise ValueError('label-free input check is absent')
+111-    speed = json_verified(Path(input_preflight_path).with_name('SPEED_WINDOWS.json'), inputs['speed_sha256'])
+jobs 3200 orders 12800
+cpu cores used 211%

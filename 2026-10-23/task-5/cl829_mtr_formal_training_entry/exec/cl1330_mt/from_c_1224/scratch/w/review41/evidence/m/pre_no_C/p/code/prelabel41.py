@@ -1,0 +1,82 @@
+"""Everything one seed will need, opened and checked through the functions of the read, before any label of any seed.
+F with O and C with O_CERT are read from end to end; counts, identities and digests must agree; the separately written context
+must give what the main features give; the correction table, the tolerances, the draws, the registered files and every module of
+the later steps are loaded once. It writes PRELABEL_<seed>.json: counts and digests, no forecast value. No label source is touched.
+Usage (by parent41.py): prelabel41.py <release> <sha256> <seed>"""
+import importlib
+import sys
+import time
+
+import numpy as np
+
+import common41 as c
+import ledger41
+import projection39
+from fit29 import independent, main, native
+from store41 import need, put, wire
+
+SCENES = 5867                                            # the lexical ranks are those of the whole stage list
+
+
+def annotation_probe(rule):
+    """A window without an annotation: either an empty set stands for it, or the reader must take None."""
+    if rule == 'no_label_rows':
+        import inspect
+        need('m.selected_ids is not None' not in inspect.getsource(main.summarize_one), 'reader_needs_a_set_per_window')
+
+
+def run(rel, seed):
+    t0, r, doc = time.time(), c.Run(rel), rel.doc
+    tol = [float(x) for x in doc['science']['tolerance']]
+    annotation_probe(doc['science']['annotation_absent'])
+    for name in ('seed41', 'joint41', 'check_records40', 'check_extra40', 'labels41'):
+        importlib.import_module(name)
+    projection39.ready()
+    src = c.reader(rel, 'prelabel_%d' % seed)
+    src.roster()
+    n = len(src.ids)
+    need(n == doc['counts'][0] and (rel.mode == 'made-up' or src.scenes == SCENES), 'roster')
+    cuts, values = ledger41.table(src.files, doc['tables'][str(seed)], seed)
+    need(cuts.shape == (9,) and values.shape == (10, 30, 2) and np.all(np.diff(cuts) >= 0) and np.isfinite(values).all(), 'correction_table')
+    draws = c.registered(n)
+    independent.compare_indices(draws, n)
+    src.histories()
+    src.open(seed)
+    pair, worst, unequal, speeds = c.paired(src, doc, seed), 0., 0, 0
+
+    def seen(stream):
+        nonlocal worst, unequal
+        for m, raw, *_ in stream:
+            L = len(m.outs)
+            common, ctx = main.features.history_columns(m.history, sum(s is not None for s in m.slots) - 1 + L, L)
+            other, speed = ledger41.context(m)
+            worst = max(worst, float(np.abs(other - (np.zeros(18) if ctx is None else ctx)).max()))
+            unequal += speed != common[4]
+            yield m, raw
+
+    def beside():
+        orders = pair.orders()
+        for m, raw in c.certificate(src, seed, pair):
+            sid, around, xy = next(orders)
+            need(sid == m.sid and len(around) == len(xy), 'order_rows')
+            yield m, raw
+        need(next(orders, None) is None, 'order_rows')
+    f = main.prelabel('MTR', seen(c.formal(src, seed, pair)), src.ids)
+    need(worst <= tol[1] and unequal == 0, 'second_context')
+    need(f['S0_replaceable_outside'] == 0, 'N4_definition')
+    k = f
+    need(f['actions'] == k['actions'] == doc['counts'][1], 'counts')
+    out = dict(seed=seed, release=rel.sha, index=src.index, cuts=[float(x) for x in src.cuts], F=f, C=k, windows=n,
+               context_difference_within_tolerance=True, cv_absent=sum(x is None for x in src.cv), cv_rules_differ=src.cv_rules_differ,
+               files=src.files.files, bytes=src.files.bytes, seconds=round(time.time() - t0), peak_mb=c.peak_mb())
+    put(r.path('PRELABEL', seed), wire(out))
+    c.say(step='prelabel', seed=seed, state='accepted', seconds=out['seconds'], peak_mb=out['peak_mb'])
+
+
+if __name__ == '__main__':
+    seed = int(sys.argv[3])
+    try:
+        run(c.release(sys.argv[1], sys.argv[2]), seed)
+    except Exception as e:
+        c.say(step='prelabel', seed=seed, state='refused', **c.fault(e))
+        sys.exit(10)

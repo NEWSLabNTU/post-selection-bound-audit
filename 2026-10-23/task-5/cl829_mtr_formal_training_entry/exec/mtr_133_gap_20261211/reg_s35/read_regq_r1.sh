@@ -1,0 +1,5 @@
+# Read-only: the three queues of this host, the zero checks, the certificate receipt, space.
+P=/mnt/wd/thsxw; H=139; [ -d $P/thsxw_mtr_womd_reg_pkg_20261212 ] || { P=/var/tmp; H=133; }
+echo "NOW $(date -Iseconds) $H"; tail -n 3 $P/thsxw_mtr_womd0608_noise_pkg_20261212/queue.log | cut -c1-300; tail -n 14 $P/thsxw_mtr_womd_reg_pkg_20261212/queue.log | cut -c1-640; tail -n 1 $P/thsxw_mtr_womd_curves_pkg_20261212/queue.log
+for s in 06 08 07; do D=$P/thsxw_mtr_womd${s}_${H}_curves_20261212; [ -e $D/zero_reg_01.log ] && grep -hE '^ZERO_(N2_COMPLETE|REG_CODE|N2_REFUSED)|Error' $D/zero_reg_01.log | cut -c1-700; for x in $D/reg_*/seg_*/SEG_VERIFIED.json; do [ -e $x ] && echo "VERIFIED $s $(echo $x | sed 's#.*/\(reg_[^/]*/seg_[^/]*\)/.*#\1#')"; done; for x in $D/reg_*/seg_*/NAS_COPY_VERIFIED.json; do [ -e $x ] && echo "NAS $s $(echo $x | sed 's#.*/\(reg_[^/]*/seg_[^/]*\)/.*#\1#')"; done; done
+[ $H = 133 ] && tail -n 4 $P/thsxw_mtr_womd_reg_pkg_20261212/regpull.log; C=/var/tmp/thsxw_mtr_womd08_139_20261212/production/certificate/READBACK.json; [ $H = 139 ] && ls -la $C 2>&1 | tail -n 1; df -B1 --output=avail,target $P | tail -n 1; echo READ_REGQ_END

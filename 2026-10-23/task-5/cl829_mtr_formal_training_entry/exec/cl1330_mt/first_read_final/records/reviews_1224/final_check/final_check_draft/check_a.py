@@ -1,0 +1,197 @@
+"""Reads only. The real release41.check() is run on the second draft with its six open fields filled by well-formed dummies, on a stand-in of the
+server: paths are PurePosixPath, what lies on this PC (code, the two signed pages) is read here byte for byte, everything else 'is there' and its
+digest is taken as said, and is listed as NOT EVALUATED. Then the same with the draft as it is and with single changes, which must be refused."""
+import copy
+import json
+import os
+import sys
+from hashlib import sha256
+from pathlib import Path, PurePosixPath
+
+R = Path('D:/Codex/2026-10-23/task-5/cl829_mtr_formal_training_entry/exec/cl1330_mt/first_read_final')
+T5 = R.parents[3]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(R / 'code'))
+import release41 as r
+import store41
+
+DRAFT = R / 'RELEASE_DRAFT_MTR_WOMD_20261224.json'
+raw = DRAFT.read_bytes()
+draft = json.loads(raw)
+print('draft sha256', sha256(raw).hexdigest(), 'bytes', len(raw))
+print('canonical wire form:', store41.wire(draft) == raw)
+manifest = r.manifest(R / 'code')                        # with the true Path, before it is replaced
+print('code files here', len(manifest), 'in the draft', len(draft['code']), 'equal byte for byte:', manifest == draft['code'])
+PAGE = T5 / 'cl1335_mtr_womd_s7_registration/REGISTRATION_SUPPLEMENT_MTR_WOMD_S7_20261222.md'
+SIGN = T5 / 'cl1340_signatures_womd_pages/SIGNATURE_RECORD_MTR_NDPNET_WOMD_20261223.md'
+CODE = draft['code_root']
+LOCAL = {draft['registration']['page']['path']: PAGE, draft['registration']['signature']['path']: SIGN}
+for k in manifest:
+    LOCAL[CODE + '/' + k] = R / 'code' / k
+RUN = '/home/thsxw/mtr_womd_first_read_run1'
+SPARE = '/mnt/evo/thsxw/mtr_womd_first_read_run1_spare'
+
+asked = dict(evaluated=[], assumed_there=[], assumed_digest=[], assumed_private=[])
+
+
+class P(PurePosixPath):
+    def resolve(self, strict=False):
+        asked['assumed_there'].append(str(self))
+        return self
+
+    def is_file(self):
+        return True
+
+    def is_dir(self):
+        return True
+
+    def read_bytes(self):
+        return LOCAL[str(self)].read_bytes()
+
+
+pins = {}
+
+
+def hashed(p):
+    s = str(p)
+    if s in LOCAL:
+        asked['evaluated'].append(s)
+        return sha256(LOCAL[s].read_bytes()).hexdigest()
+    asked['assumed_digest'].append(s)
+    return pins[s]
+
+
+def tree(base):
+    assert str(base) == CODE
+    return set(manifest)
+
+
+def read_json(path, expected):
+    b = path.data
+    store41.need(store41.sha(b) == expected, 'digest')
+    x = json.loads(b)
+    store41.need(store41.wire(x) == b, 'canonical')
+    return x
+
+
+class Doc(P):
+    pass
+
+
+r.Path, r.POSIX, r.hashed, r.tree, r.read_json = P, True, hashed, tree, read_json
+r.private = lambda p: asked['assumed_private'].append(str(p)) or p
+r.versions = lambda: ('3.10.22', '2.2.6')                # what the label-free pass ran with; it was accepted there
+EXE = '/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python'
+NOW = 1798100000 * 10 ** 9
+
+
+def fill(d):
+    d = copy.deepcopy(d)
+    d.update(valid_from_ns=NOW - 10 ** 12, expires_ns=NOW + 2 * 86400 * 10 ** 9)
+    d['science_lock'] = dict(path=RUN + '/signed/SCIENCE_LOCK_LIFTED.md', sha256=sha256(b'lock').hexdigest())
+    d['owner_ruling'] = dict(path=RUN + '/signed/OWNER_RULING.txt', sha256=sha256(b'ruling').hexdigest())
+    return d
+
+
+def pairs(x, base=None):
+    if isinstance(x, dict):
+        if set(x) == {'path', 'sha256'}:
+            pins[x['path']] = x['sha256']
+        if 'root' in x and 'pins' in x:
+            for k, v in x['pins'].items():
+                pins[x['root'] + '/' + k] = v
+        for v in x.values():
+            pairs(v)
+
+
+def run(d, **at):
+    for v in asked.values():
+        v.clear()
+    pins.clear()
+    pairs(d)
+    pins[EXE] = d['interpreter']['sha256']
+    b = store41.wire(d)
+    f = Doc(RUN + '/RELEASE.json')
+    f.data = b
+    kw = dict(now_ns=NOW, code_root=P(CODE), host='newslab-server-241', uid=1000090, interpreter=P(EXE))
+    kw.update(at)
+    try:
+        # check() makes Path(path) anew: hand over an object whose class keeps the bytes
+        r.Path = lambda *a: f if len(a) == 1 and a[0] is f else P(*a)
+        x = r.check(f, store41.sha(b), **kw)
+        return 'ACCEPTED mode %s free %s' % (x.mode, x.free)
+    except store41.Refused as e:
+        return 'refused: ' + str(e)
+
+
+full = fill(draft)
+print('\nfilled with dummies ->', run(full))
+print('evaluated with the bytes on this PC:', len(asked['evaluated']), '(80 code files + page + signature = 82)')
+nc = sorted(set(asked['assumed_digest']))
+print('digest NOT EVALUATED here, only assumed: %d' % len(nc))
+for x in nc:
+    print('   ', x)
+print('mode 0700, owner, no link, asked for (assumed):', asked['assumed_private'])
+print('existence asked for (assumed):')
+for x in sorted(set(asked['assumed_there'])):
+    if not x.startswith(CODE + '/'):
+        print('   ', x)
+
+print('\nthe draft as it is ->', run(draft))
+
+
+def change(name, word, f, **at):
+    d = copy.deepcopy(full)
+    f(d)
+    got = run(d, **at)
+    print('%-6s %-62s %s (expected %s)' % ('ok' if got == word else 'LOOK', name, got, word))
+
+
+change('one of the six open again', 'refused: open_field', lambda d: d['science_lock'].update(path='TO_BE_FILLED'))
+change('valid_from as text', 'refused: period', lambda d: d.update(valid_from_ns='2026-12-25'))
+change('expired', 'refused: not_valid_now', lambda d: None, now_ns=NOW + 3 * 86400 * 10 ** 9)
+change('another code folder', 'refused: code_root', lambda d: d.update(code_root='/home/thsxw/mtr_womd_first_read_1/code'))
+change('a windows path for the code', 'refused: path_form', lambda d: d.update(code_root='C:/x/home/thsxw/mtr_womd_first_read_4/code'))
+change('cv_rule of Wayformer', 'refused: science', lambda d: d['science'].update(cv_rule='last_two_valid'))
+change('one word of the order paragraph', 'refused: order_control', lambda d: d.update(order_control=d['order_control'] + ' '))
+change('07 C with a READBACK pin', 'refused: readback', lambda d: d['ledgers']['20261007']['C']['pins'].update({'READBACK.json': 'ab' * 32}))
+change('label digest changed', 'refused: labels', lambda d: d['labels']['annotations'].update(sha256='ab' * 32))
+change('one code digest changed', 'refused: code_digest', lambda d: d['code'].update({'seed41.py': 'ab' * 32}))
+change('page digest changed', 'refused: file_digest', lambda d: d['registration']['page'].update(sha256='ab' * 32))
+change('counts', 'refused: counts', lambda d: d.update(counts=[5858, 3150786, 148467]))
+change('another host', 'refused: host', lambda d: None, host='newslab-server139')
+
+print('\nthe template and the draft: keys', sorted(draft) == sorted(r.TEMPLATE()), '| fixed values as in the template:',
+      {k: draft[k] == r.TEMPLATE()[k] for k in ('kind', 'version', 'mode', 'status', 'attempt', 'host', 'uid', 'seeds', 'counts', 'order_control', 'conditions', 'disclosures')})
+
+
+def shape(x):
+    return {k: shape(v) for k, v in x.items()} if isinstance(x, dict) else 0
+
+
+a, b = shape(draft), shape(r.TEMPLATE())
+print('same keys at every depth outside code and labels:', {k: v for k, v in a.items() if k not in ('code', 'labels')} == {k: v for k, v in b.items() if k not in ('code', 'labels')})
+open_, places = [], []
+
+
+def walk(x, at):
+    if isinstance(x, dict):
+        for k, v in x.items():
+            walk(v, at + [k])
+    elif isinstance(x, list):
+        for i, v in enumerate(x):
+            walk(v, at + [str(i)])
+    else:
+        if x == 'TO_BE_FILLED':
+            open_.append('/'.join(at))
+        if isinstance(x, str) and ('/' in x or '\\' in x):
+            places.append(('/'.join(at), x))
+
+
+walk(draft, [])
+listed = (R / 'RELEASE_DRAFT_OPEN_FIELDS_20261224.txt').read_text('utf-8').split()
+print('open fields', open_, '| the list says the same:', sorted(open_) == sorted(listed), len(listed))
+odd = [(k, v) for k, v in places if k not in ('access_log/path', 'access_log/instruction') and not k.startswith('conditions') and not (v.startswith(('/home/thsxw/', '/mnt/evo/thsxw/')) and '\\' not in v and ':' not in v and '//' not in v and '..' not in v and v == v.strip() and not v.endswith('/'))]
+print('texts with a slash', len(places), '; not a plain Linux path below /home/thsxw or /mnt/evo/thsxw:', odd)
+print('old run name anywhere in the draft:', b'mtr_womd_first_read_1' in raw, '| run1 count', raw.count(b'mtr_womd_first_read_run1'))
+print('digests: 64 hex, all', all(store41.digest(v) for v in draft['code'].values()))

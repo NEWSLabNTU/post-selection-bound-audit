@@ -1,0 +1,5 @@
+from doc23 import *
+build("ISSUE_CL1323","118 原端 07 收货后自主签发 08",("执行交接。原端 118 仅启动一次独立 tmux，按实退收货并按条件放行 08。本机 02:44 只核状态，任何本机任务均不得签发或接管。保持 CL1322 合并许可与旧失败号、残件、两份日志和原装载约束。{F RQ EX HD PC}\n"
+"原端核受审包、命令、独审记录与实装目录，使用原 n0_118 入口沿 deploy、run23 和 relay23 一次部署接续。部署后限一次 ack23 行政核对，报告等待方及状态。启动回执不能代替退出。{AUD DIS KIT DEP RUN CTRL ACK OLD}\n"
+"07 按原末端核收，须原壳实退、双路及一次独立收货均成功、完整合并证据、同颗 B2 一致、无异常，才可转 08。由服务器端核原卡、容量与优先条件，未预记时可等候资源。只能使用同一 08 原号及唯一分支锁。选定后任一异常保全停号，禁止改走另一入口。{CTRL END RQ AUD}\n"
+"按同一容量判断，能放下即用本地整颗或整窗分盘。否则才允许既定私人目录分批，标准或小批均不扩大原每批上限。留存完整 60 帧、118 独占密钥、回验与逐件释放规则不变。接续包括 08 真实退出与收货。禁止用本次交接启动 B3、打开私表、切源或评分。{RQ CTRL SEL DIFF KIT AUD EX}\n"),{'RQ':p22/'REQUEST_CL1322_r3.md','EX':p22/'OWNER_EXECUTE.txt','HD':p22/'HANDOFF_CL1322.md','PC':B/'read_only.toml','OLD':rec/'cl1322_ack07','AUD':B/'rv23.txt',**{k:dd/'cl1323_dense'/v for k,v in {'DIS':'REVIEW_INPUTS.json','KIT':'kit/KIT.json','DEP':'deploy.sh','RUN':'run23.sh','CTRL':'relay23.py','ACK':'ack23.sh','END':'kit/terminal07.sh','SEL':'choose23.py','DIFF':'changes.diff'}.items()}})

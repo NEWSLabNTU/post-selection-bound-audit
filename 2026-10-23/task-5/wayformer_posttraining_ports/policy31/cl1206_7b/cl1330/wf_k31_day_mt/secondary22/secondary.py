@@ -1,0 +1,250 @@
+"""Private PC adapter. Call only after primary commitment, with the already
+aligned same-pass arrays. No opener, scorer, re-selection, side effect or grant.
+Use one allocate call across this batch and the other supplementary series.
+"""
+from collections import Counter, defaultdict
+from math import fsum, isfinite, sqrt
+import numpy as np
+from scipy.stats import t
+from ..r2 import day_bands as day, postlabel_analysis as pa, stat_inference as stat
+
+SEEDS = day.SYSTEMS
+LABEL = '补充分析，非登记终点'
+
+
+def need(ok):
+    if not ok:
+        raise day.IntegrityError('supplement input mismatch')
+
+
+def allocate(series):
+    return day.allocate(series, stat)
+
+
+def check_bundle(days, bindings):
+    sig = day.signature(days)
+    entry = bindings[sig]
+    need(entry.signature == sig)
+    sizes = Counter(c for c, _ in sig)
+    bundle = entry.bundle
+    need(bundle.seed == day.SEED and bundle.replicates == day.REPLICATES)
+    need(bundle.cities == tuple(sorted(sizes, key=str.encode)) and set(bundle.indices) == set(sizes))
+    for c, n in sizes.items():
+        a = bundle.indices[c]
+        need(a.shape == (day.REPLICATES, n) and a.dtype == np.int32)
+    return bundle
+
+
+def unavailable(reason):
+    return dict(usable=False, reasons=[reason])
+
+
+def absent(reason):
+    return dict(label=LABEL, point=None, day=unavailable(reason), cluster=unavailable(reason))
+
+
+def cluster(days, B, D, point):
+    if point is None:
+        return unavailable('undefined point')
+    veh = [r.vehicle for r in days]
+    dates = [r.date for r in days]
+    if not all(veh + dates):
+        return unavailable('missing vehicle or date')
+    df = min(len(set(veh)), len(set(dates))) - 1
+    if df < 1:
+        return unavailable('fewer than two vehicles or dates')
+    residual = (D - point*B) / B.mean()
+    parts = [pa.cluster_component(residual, g) for g in (veh, dates, day.signature(days))]
+    if any(v is None or not isfinite(v) or v < 0 for v in parts):
+        return unavailable('invalid corrected component')
+    var = parts[0]+parts[1]-parts[2]
+    out = dict(df=df, components=parts, fallback=var <= 0)
+    if var <= 0:
+        var = max(parts)
+    if var <= 0:
+        return dict(**out, **unavailable('maximum corrected component nonpositive'))
+    width = float(t.ppf(.99375, df))*sqrt(var)
+    return dict(**out, usable=True, reasons=[], low=point-width, high=point+width, se=sqrt(var))
+
+
+def effect(days, bindings, base=None):
+    """days is a Day sequence for D, base for B (None means 1)."""
+    if not days:
+        return absent('no evaluable days')
+    days = day.validated(days)
+    if base is not None:
+        base = day.validated(base)
+        need(day.signature(days) == day.signature(base))
+        need(all((d.vehicle,d.date) == (b.vehicle,b.date) for d,b in zip(days,base)))
+    bundle = check_bundle(days, bindings)
+    B = np.ones(len(days)) if base is None else np.array([r.value for r in base], float)
+    D = np.array([r.value for r in days], float)
+    data = [dict(city=r.city, vehicle_day=r.identity, B=float(b), D=r.value) for r,b in zip(days,B)]
+    raw = stat.analyze_effect(data, expected_cities=day.CITIES, replicates=day.REPLICATES,
+                              seed=day.SEED, bundle=bundle)
+    point = float(raw['theta_hat']) if isfinite(raw['theta_hat']) else None
+    band = {k:raw[k] for k in ('usable','reasons','n_days','invalid_bootstrap_replicates')}
+    band['index_sha256'] = bundle.sha256
+    if raw['usable']:
+        band.update(low=raw['ci_low'], high=raw['ci_high'], se=raw['se'])
+    return dict(label=LABEL, point=point, day=band, cluster=cluster(days,B,D,point))
+
+
+def failure(e):
+    tb = e.__traceback__
+    while tb.tb_next:
+        tb = tb.tb_next
+    return dict(status='未得（出错跳过）', error=type(e).__name__,
+                at=[tb.tb_frame.f_code.co_name,tb.tb_lineno])
+
+
+def flags(x,n):
+    a = np.asarray(x)
+    need(a.shape == (n,) and a.dtype.kind == 'b')
+    return a
+
+
+class Population:
+    def __init__(self, meta, valid):
+        self.n = len(meta)
+        self.valid = flags(valid,self.n)
+        need(len(set(r['key'] for r in meta)) == self.n)
+        self.byday = defaultdict(list)
+        ids, recs = {}, {}
+        self.empty = np.array([r['excess']==0 for r in meta],bool)
+        for i,r in enumerate(meta):
+            k = (r['city'],r['day'],r['vehicle'],r['date'])
+            need(k[0] in day.CITIES and k[1] and r['recording'])
+            need(ids.setdefault(k[1],(k,r['recording'])) == (k,r['recording']))
+            need(recs.setdefault(r['recording'],k)==k)
+            if self.valid[i]:
+                self.byday[k].append(i)
+        self.counts = dict(all_windows=self.n, valid=int(self.valid.sum()),
+                           valid_days=len(self.byday), no_valid_days=len(ids)-len(self.byday))
+
+    def vector(self,x,mask,zero=False):
+        a = np.asarray(x,dtype=np.float64)
+        need(a.shape == (self.n,) and np.isfinite(a[mask]).all() and (a[mask]>=0).all())
+        if zero:
+            need((a[mask & self.empty]==0).all())
+        return a
+
+    def daily(self,x,mask):
+        rows = []
+        for key,ix in self.byday.items():
+            vals = [float(x[i]) for i in ix if mask[i]]
+            if vals:
+                rows.append(day.Day(*key,fsum(vals)/len(vals)))
+        return day.validated(rows)
+
+
+def daily_mean(rows):
+    return fsum(d.value for d in rows)/len(rows) if rows else None
+
+
+def donor(pop, src):
+    """B uses every valid window. Only D omits empty pools, never an entire day."""
+    need(set(src)==set(SEEDS))
+    result = {}
+    for kind in ('H','H_nat'):
+        sets = {}
+        for s in SEEDS:
+            r = src[s]
+            pool = flags(r['pool'],pop.n) & pop.valid
+            x,y = r[kind]
+            b = pop.vector(x,pop.valid,kind=='H')
+            d = pop.vector(y,pool,kind=='H')
+            need(np.isnan(d[pop.valid & ~pool]).all())
+            B,D = pop.daily(b,pop.valid),pop.daily(d,pool)
+            counts = dict(with_pool=int(pool.sum()),without_pool=int((pop.valid & ~pool).sum()),
+                          days_without_pool=len(B)-len(D))
+            sets[str(s)] = (B,D,counts)
+        members = list(sets.values())
+        B = day.shared_mean([entry[0] for entry in members])
+        D = (day.shared_mean([v[1] for v in members])
+             if all(len(v[1])==len(B) for v in members) else None)
+        sets['daily_mean'] = (B,D,None)
+        result[kind] = sets
+    return result
+
+
+def secondary(pop, src):
+    need(set(src)==set(SEEDS))
+    result = {}
+    for metric in ('pw','min6','fde'):
+        daily = defaultdict(dict)
+        for s in SEEDS:
+            r = src[s][metric]
+            c,n,u,h = [pop.vector(r[k],pop.valid,k=='H') for k in ('C-med','N6','S','H')]
+            for name,x in [('N6-C-med',c-n),('S-N6',n-u),('H',h)]:
+                daily[name][str(s)] = pop.daily(x,pop.valid)
+        for group in daily.values():
+            group['daily_mean'] = day.shared_mean(list(group.values()))
+        result[metric] = dict(daily)
+    return result
+
+
+class Batch:
+    def __init__(self,pop,a,b):
+        self.spent = False
+        self.series = []
+        self.plans = {}
+        self.result = dict(label=LABEL, counts=pop.counts)
+        for name,fn,src in [('a',donor,a),('b',secondary,b)]:
+            if src is None:
+                self.result[name] = dict(status='upstream unavailable')
+                continue
+            try:
+                plan = fn(pop,src)
+                if name=='a':
+                    seq = [B for sets in plan.values() for B,D,_ in sets.values()
+                           if B and D and day.signature(B)==day.signature(D)]
+                else:
+                    seq = [rows for m in plan.values() for group in m.values()
+                           for rows in group.values() if rows]
+                self.series.extend(seq)
+                self.plans[name] = plan
+            except Exception as exc:
+                self.result[name] = failure(exc)
+
+    def finish(self,bindings):
+        need(not self.spent)
+        self.spent = True
+        for name,plan in self.plans.items():
+            try:
+                if name=='a':
+                    self.result[name] = finish_donor(plan,bindings)
+                else:
+                    self.result[name] = {metric:{label:{k:effect(v,bindings) for k,v in group.items()}
+                        for label,group in cells.items()} for metric,cells in plan.items()}
+            except Exception as exc:
+                self.result[name] = failure(exc)
+        return self.result
+
+
+def finish_donor(plan,bindings):
+    result = {}
+    for kind,sets in plan.items():
+        cells = {}
+        for key,(B,D,counts) in sets.items():
+            if not B or not D or len(B)!=len(D):
+                why = 'day without donor' if B else 'no evaluable days'
+                ratio,delta = absent(why),absent(why)
+                hp = None
+            else:
+                need(day.signature(B)==day.signature(D))
+                ratio = effect(D,bindings,B)
+                diff = [day.Day(b.city,b.identity,b.vehicle,b.date,b.value-d.value) for b,d in zip(B,D)]
+                delta = effect(diff,bindings)
+                hp = daily_mean(D)
+            cells[key] = dict(counts=counts,H_mm=daily_mean(B),H_prime_mm=hp,
+                              ratio=ratio,H_minus_H_prime_mm=delta)
+        pts = [cells[str(s)]['ratio']['point'] for s in SEEDS]
+        cells['mean_of_ratios'] = dict(label=LABEL,point=None if None in pts else fsum(pts)/3,
+                                        reason='undefined seed ratio' if None in pts else None)
+        result[kind] = cells
+    return result
+
+
+def prepare(meta,valid,a,b):
+    return Batch(Population(meta,valid),a,b)

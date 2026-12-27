@@ -1,0 +1,108 @@
+PC_START 2026-12-25T18:38:49.377580+08:00
+SCRIPT D:\Codex\2026-10-23\task-5\cl1332_mtr_nuplan_118\exec\score_gates\remote\peek_mapkey.sh
+SCRIPT_SHA256 010a6b722b598d99327b82155af5ef9dcd5fc01beab94a05675254873f692837
+--- remote output ---
+0, 18987 MiB
+1, 12593 MiB
+        all_polylines = map_infos['polyline_transformed']
+        max_points_per_lane = self.config.get('max_points_per_lane', 20)
+        line_type = self.config.get('line_type', [])
+        map_range = self.config.get('map_range', None)
+        center_offset = self.config.get('center_offset_of_map', (30.0, 0))
+        num_agents = all_polylines.shape[0]
+        polyline_list = []
+        polyline_mask_list = []
+
+        for k, v in map_infos.items():
+            if k == 'all_polylines' or k not in line_type:
+                continue
+            if len(v) == 0:
+                continue
+            for polyline_dict in v:
+                polyline_index = polyline_dict.get('polyline_index', None)
+                polyline_segment = all_polylines[:, polyline_index[0]:polyline_index[1]]
+                polyline_segment_x = polyline_segment[:, :, 0] - center_offset[0]
+                polyline_segment_y = polyline_segment[:, :, 1] - center_offset[1]
+                in_range_mask = (abs(polyline_segment_x) < map_range) * (abs(polyline_segment_y) < map_range)
+
+                segment_index_list = []
+                for i in range(polyline_segment.shape[0]):
+                    segment_index_list.append(find_true_segments(in_range_mask[i]))
+                max_segments = max([len(x) for x in segment_index_list])
+
+                segment_list = np.zeros([num_agents, max_segments, max_points_per_lane, 7], dtype=np.float32)
+                segment_mask_list = np.zeros([num_agents, max_segments, max_points_per_lane], dtype=np.int32)
+
+                for i in range(polyline_segment.shape[0]):
+                    if in_range_mask[i].sum() == 0:
+                        continue
+                    segment_i = polyline_segment[i]
+                    segment_index = segment_index_list[i]
+                    for num, seg_index in enumerate(segment_index):
+                        segment = segment_i[seg_index]
+                        if segment.shape[0] > max_points_per_lane:
+                            segment_list[i, num] = segment[
+                                np.linspace(0, segment.shape[0] - 1, max_points_per_lane, dtype=int)]
+                            segment_mask_list[i, num] = 1
+                        else:
+                            segment_list[i, num, :segment.shape[0]] = segment
+                            segment_mask_list[i, num, :segment.shape[0]] = 1
+
+                polyline_list.append(segment_list)
+                polyline_mask_list.append(segment_mask_list)
+        if len(polyline_list) == 0: return np.zeros((num_agents, 0, max_points_per_lane, 7)), np.zeros(
+            (num_agents, 0, max_points_per_lane))
+        batch_polylines = np.concatenate(polyline_list, axis=1)
+        batch_polylines_mask = np.concatenate(polyline_mask_list, axis=1)
+
+        polyline_xy_offsetted = batch_polylines[:, :, :, 0:2] - np.reshape(center_offset, (1, 1, 1, 2))
+        polyline_center_dist = np.linalg.norm(polyline_xy_offsetted, axis=-1).sum(-1) / np.clip(
+            batch_polylines_mask.sum(axis=-1).astype(float), a_min=1.0, a_max=None)
+        polyline_center_dist[batch_polylines_mask.sum(-1) == 0] = 1e10
+        topk_idxs = np.argsort(polyline_center_dist, axis=-1)[:, :num_of_src_polylines]
+
+        # Ensure topk_idxs has the correct shape for indexing
+        topk_idxs = np.expand_dims(topk_idxs, axis=-1)
+        topk_idxs = np.expand_dims(topk_idxs, axis=-1)
+        map_polylines = np.take_along_axis(batch_polylines, topk_idxs, axis=1)
+        map_polylines_mask = np.take_along_axis(batch_polylines_mask, topk_idxs[..., 0], axis=1)
+
+        # pad map_polylines and map_polylines_mask to num_of_src_polylines
+        map_polylines = np.pad(map_polylines,
+                               ((0, 0), (0, num_of_src_polylines - map_polylines.shape[1]), (0, 0), (0, 0)))
+        map_polylines_mask = np.pad(map_polylines_mask,
+                                    ((0, 0), (0, num_of_src_polylines - map_polylines_mask.shape[1]), (0, 0)))
+
+        temp_sum = (map_polylines[:, :, :, 0:3] * map_polylines_mask[:, :, :, None].astype(float)).sum(
+            axis=-2)  # (num_center_objects, num_polylines, 3)
+        map_polylines_center = temp_sum / np.clip(map_polylines_mask.sum(axis=-1).astype(float)[:, :, None], a_min=1.0,
+                                                  a_max=None)  # (num_center_objects, num_polylines, 3)
+
+        xy_pos_pre = map_polylines[:, :, :, 0:3]
+        xy_pos_pre = np.roll(xy_pos_pre, shift=1, axis=-2)
+        xy_pos_pre[:, :, 0, :] = xy_pos_pre[:, :, 1, :]
+
+        map_types = map_polylines[:, :, :, -1]
+        map_polylines = map_polylines[:, :, :, :-1]
+        # one-hot encoding for map types, 14 types in total, use 20 for reserved types
+        map_types = np.eye(20)[map_types.astype(int)]
+
+        map_polylines = np.concatenate((map_polylines, xy_pos_pre, map_types), axis=-1)
+        map_polylines[map_polylines_mask == 0] = 0
+
+        return map_polylines, map_polylines_mask, map_polylines_center
+
+    def get_manually_split_map_data(self, center_objects, map_infos):
+        """
+/home/thsxw/cl820/cl823/src/unitraj/configs/config.yaml:22:center_offset_of_map: [ 30.0, 0.0 ] # center offset of the map
+/home/thsxw/cl820/cl823/src/unitraj/configs/config.yaml:22:center_offset_of_map: [ 30.0, 0.0 ] # center offset of the map
+298784bf points 1 20 not full 114 {"30 all/valid": [117, 569.971509], "30 valid/valid": [46, 0.176382], "30 centre": [1, 4e-06], "0 all/valid": [366, 59.9091], "0 valid/valid": [366, 59.9091], "0 centre": [365, 59.909111]}
+c11d60a9 points 1 20 not full 200 {"30 all/valid": [210, 569.990564], "30 valid/valid": [69, 1.006469], "30 centre": [0, -0.000122], "0 all/valid": [394, 59.901517], "0 valid/valid": [394, 59.901517], "0 centre": [392, 59.980072]}
+50625d8e points 1 20 not full 86 {"30 all/valid": [110, 569.978833], "30 valid/valid": [52, 0.310975], "30 centre": [0, -0.0], "0 all/valid": [356, 59.948415], "0 valid/valid": [356, 59.948415], "0 centre": [357, 59.949196]}
+31d39418 points 1 20 not full 144 {"30 all/valid": [149, 569.997968], "30 valid/valid": [58, 0.128908], "30 centre": [0, -0.0], "0 all/valid": [355, 59.942532], "0 valid/valid": [355, 59.942532], "0 centre": [354, 59.957253]}
+c7a83ec4 points 1 20 not full 127 {"30 all/valid": [150, 569.99781], "30 valid/valid": [68, 0.293019], "30 centre": [0, -0.0], "0 all/valid": [362, 59.885803], "0 valid/valid": [362, 59.885803], "0 centre": [362, 59.894844]}
+MAPKEY_END
+
+--- end ---
+SSH_EXIT 0
+PC_END 2026-12-25T18:38:51.546240+08:00

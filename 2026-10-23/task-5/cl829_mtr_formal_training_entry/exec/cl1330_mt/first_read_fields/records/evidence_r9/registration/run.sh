@@ -1,0 +1,5 @@
+T=D:/Codex/2026-10-23/task-5
+export PYTHONPATH="$T/cl1329_keyan11/da29/r2/collect_01;$T/cl1329_keyan11/da29/r2;$T/cl1321_keyan10/candidate/t1;$T/cl1320_keyan10/supplement;$T/cl1323_keyan10;$T/cl1324_keyan10;$T/cl1324_keyan10/dense;$T/cl829_mtr_formal_training_entry/exec/cl1330_mt/first_read_fields"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+PY=C:/Users/12254/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe
+time "$PY" -B -X utf8 "$@"

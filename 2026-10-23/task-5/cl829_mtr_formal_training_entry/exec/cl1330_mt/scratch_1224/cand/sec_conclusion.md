@@ -1,0 +1,6 @@
+- **合并那一处改好了。** 补充表哪一项算不出，主表照写，字节与不出错时相同；验收点名缺的那一项。
+- **两份新记录都留下了**，没有动 `fit29`：`F_gain`（每个合法替换相对 C-eval 的增量）和 `F_pick`（第 12a 项供体那一格的赢家编号）。有它们没它们，其余记录逐字节相同 {{E first_read_two_kept/records/final36_tk3/with_without50.txt | checks=46 failed=0}}。
+- **新程序清单摘要**：`be6d322982d0102dd9a42475054065c70a47e1be5ec8f4cb96197ab7a3658d15` {{E first_read_two_kept/records/PROGRAMS_OLD_NEW_20261225_r2.txt | new 81 files, list digest be6d322982d0102dd9a42475054065c70a47e1be5ec8f4cb96197ab7a3658d15}}，81 个文件 {{S first_read_two_kept/PROGRAMS_MTR_WOMD_20261225_r2.json}}。
+- **要裁一句**：我多放宽了一处，`F_decision` 重算后不同也不再停（第四节）。留还是退，请在写更正件以前定，因为退了清单摘要会变。
+- **首读最早**：更正件签字以后约四个半小时起 06（第七节）。
+- **还有一件没出结果**：新程序在 241 上的全规模造数走查，约 17:35。其余测试都过了。

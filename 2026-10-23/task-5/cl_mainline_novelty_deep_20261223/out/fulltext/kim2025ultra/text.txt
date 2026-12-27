@@ -1,0 +1,802 @@
+[[PAGE 1]]
+Ultra-Light Test-Time Adaptation for Vision–Language Models
+Byunghyun Kim
+Kyungpook National University
+Abstract
+Vision–Language Models (VLMs) such as CLIP achieve
+strong zero-shot recognition by comparing image embed-
+dings to text-derived class prototypes. However, under
+domain shift, they suffer from feature drift, class-prior
+mismatch, and severe miscalibration. Existing test-time
+adaptation (TTA) methods often require backpropaga-
+tion through large backbones, covariance estimation, or
+heavy memory/state, which is problematic for stream-
+ing and edge scenarios. We propose Ultra-Light Test-
+Time Adaptation (UL-TTA), a fully training-free and
+backprop-free framework that freezes the backbone and
+adapts only logit-level parameters: class prototypes, class
+priors, and temperature. UL-TTA performs an online
+EM-style procedure with (i) selective sample filtering to
+use only confident predictions, (ii) closed-form Bayesian
+updates for prototypes and priors anchored by text and
+Dirichlet priors, (iii) decoupled temperatures for predic-
+tion vs. calibration, and (iv) lightweight guards (norm
+clipping, prior KL constraints, smoothed temperature) to
+prevent drift in long streams. Across large-scale cross-
+domain and OOD benchmarks (PACS, Office-Home,
+DomainNet, Terra Incognita, ImageNet-R/A/V2/Sketch;
+∼726K test samples) and strong TTA baselines includ-
+ing Tent, T3A, CoTTA, SAR, Tip-Adapter, and FreeTTA,
+UL-TTA consistently improves top-1 accuracy (e.g., +4.7
+points over zero-shot CLIP on average) while reducing
+ECE by 20–30%, with < 8% latency overhead. Long-
+stream experiments up to 200K samples show no col-
+lapse. Our results demonstrate that logit-level Bayesian
+adaptation is sufficient to obtain state-of-the-art accuracy–
+calibration trade-offs for VLMs under domain shift, with-
+out updating any backbone parameters.
+1
+Introduction
+Robust zero-shot recognition under shift.
+Large-scale
+vision–language models (VLMs) such as CLIP [1] enable
+flexible zero-shot recognition by aligning images and text
+in a shared embedding space. Given normalized image
+feature zi and text prototype tc for class c, zero-shot CLIP
+scores are
+ℓic = τ ⟨zi, tc⟩+ log πc,
+pic = softmax
+c
+(ℓic),
+(1)
+where τ is a temperature and πc the class prior. This view
+exposes three independent levers: (1) feature–prototype
+alignment (tc), (2) class frequency (πc), and (3) confi-
+dence scaling (τ).
+Why do zero-shot VLMs fail in-the-wild?
+In realistic
+deployment, the test distribution differs from pre-training
+due to style, sensor, or population changes. As a result: (i)
+image features drift relative to textual prototypes, (ii) label
+frequencies shift, and (iii) a single temperature is miscal-
+ibrated for the new domain [13, 14]. A large body of
+test-time adaptation (TTA) work—Tent [2], CoTTA [4],
+TTT/TTT++ [5, 6], EATA/SAR [22, 19]—ameliorates
+this by updating batch-norm or backbone parameters via
+gradients, but at the cost of (a) increased latency, (b) sensi-
+tivity to hyperparameters and step schedules, and (c) state
+accumulation that risks catastrophic drift in long streams.
+A deployment-first question.
+Can we close most of
+the TTA gap for strong VLM backbones by adapting only
+the logit-level parameters (tc, πc, τ) in closed form on
+confident samples, in a single streaming pass, without
+any backpropagation? We answer yes.
+Key idea: Bayesian head adaptation.
+We reinterpret
+zero-shot CLIP as a discriminative Bayesian head on
+top of frozen features. We then run a selective online
+EM procedure that updates: (i) prototypes tc via MAP
+estimates anchored to text embeddings, (ii) priors π via
+a Dirichlet–multinomial posterior, and (iii) decoupled
+temperatures for prediction vs. calibration. A small set
+of guards—prototype step control, prior KL caps, and
+temperature smoothing—prevents slow drift.
+Why this should work.
+For modern VLMs, most of the
+harm from domain shift is absorbed by three factors: pro-
+totype misalignment, label shift, and confidence scaling.
+All three admit closed-form, low-dimensional updates un-
+der simple priors. By operating only on confident samples
+and freezing the encoders, we expose far fewer degrees of
+arXiv:2511.09101v1  [cs.CV]  12 Nov 2025
+
+[[PAGE 2]]
+freedom to noisy pseudo-supervision, improving stability
+without sacrificing accuracy.
+Contributions.
+• UL-TTA: a training-free, backprop-free TTA method
+that adapts only {t, π, τ}; ∼80 LOC on top of CLIP
+inference.
+• Selective Bayesian EM: closed-form MAP updates on
+confident samples; no covariance estimation, no replay,
+no caches.
+• Decoupled temperatures: separate knobs for accuracy
+and calibration; avoids the ECE degradation common
+in entropy-minimization.
+• Streaming guards: constant-time constraints that pre-
+vent drift over 200K+ samples.
+• Extensive validation: consistent accuracy and ECE im-
+provements across cross-domain and OOD benchmarks
+with <8% latency overhead.
+Scope.
+We focus on fixed label spaces and frozen VLM
+encoders. Open-set novelty is not the target; Section 5
+outlines extensions.
+2
+Related Work
+VLMs and prompting.
+CLIP [1] and successors
+provide strong zero-shot features.
+Prompt learning
+(CoOp/CoCoOp [8, 9], MaPLe [10]) specializes VLMs
+but requires training. Test-time prompt tuning (TPT) [7]
+reduces labels but still needs gradients per sample.
+Test-time adaptation.
+SHOT [21],
+MEMO [23],
+Tent [2],
+EATA/SAR [22, 19],
+CoTTA [4],
+and
+TTT/TTT++ [5, 6] adapt at test-time but often up-
+date BN/backbone and maintain larger state. T3A [3],
+TPS [12], Tip-Adapter [11] are training-free but rely on
+caches/heuristics. FreeTTA [20] frames CLIP with a
+Bayesian EM that estimates means and covariances; we
+distill to logit-level parameters for simplicity and stability.
+Calibration and Bayesian perspectives.
+Deep models
+are miscalibrated [13, 14]; entropy minimization can over-
+sharpen. We use decoupled temperatures and priors to
+improve both accuracy and ECE with negligible cost; see
+also Bayesian treatments in [24, 25].
+3
+Method
+We formalize UL-TTA as an ultra-light online EM pro-
+cedure over (t, π, τ) on top of frozen CLIP encoders.
+Throughout, f and g denote image and text encoders;
+zi =
+f(xi)
+∥f(xi)∥2 and µc =
+g(prompt(c))
+∥g(prompt(c))∥2 are ℓ2-normalized.
+3.1
+Problem Setup and Objective
+We observe a stream {xi}N
+i=1 of unlabeled test samples
+from a shifted distribution. We predict ˆyi = arg maxc ℓic
+where
+ℓic = τpred⟨zi, tc⟩+ log πc,
+pic = softmax
+c
+(ℓic). (2)
+We adapt (t, π, τpred) online using only confident samples;
+τcal is maintained separately for calibrated probabilities.
+Our objective is to maximize streaming accuracy while
+reducing online ECE, under strict latency/memory con-
+straints.
+3.2
+Selective Sample Filtering (Gate)
+Updating from all pseudo-labels is unstable. We gate by
+entropy and margin:
+H(pi) = −
+X
+c
+pic log pic,
+(3)
+∆i = ℓi,c⋆−ℓi,c(2),
+(4)
+where c⋆= arg maxc ℓic and c(2) is the runner-up. We
+accept i if
+H(pi) ≤ϵH
+and
+∆i ≥ϵ∆.
+(5)
+Thresholds are set via quantiles over a sliding window
+(e.g., top 30–60% most confident), adapting to stream
+difficulty [22].
+3.3
+E-step: Responsibilities with Augmen-
+tations
+For accepted samples i ∈S, we define responsibilities
+ric = pic. With K light augmentations, we average
+predictions ric ∝1
+K
+PK
+k=1 p(k)
+ic , normalizing over c. This
+requires only forward passes and is numerically stable.
+3.4
+M-step: Prototype MAP Updates
+We place a Gaussian prior on prototypes, tc
+∼
+N(µc, σ2I), encoding that text prompts are informative
+anchors. Let α = σ−2 denote the prior precision. The
+MAP update is
+˜tc = αµc + P
+i∈S riczi
+α + P
+i∈S ric + ε ,
+tc ←
+˜tc
+∥˜tc∥2
+.
+(6)
+We maintain accumulators Uc = αµc + P riczi and
+Nc = α + P ric online, yielding O(Cd) cost with no
+matrix inversions.
+Step control and clipping.
+To avoid abrupt jumps, we
+interpolate tc ←(1 −η)tc + η ˜tc and optionally clip
+∥tc −µc∥2 ≤ρ, constraining drift to a text-anchored ball.
+2
+
+[[PAGE 3]]
+3.5
+M-step: Class Prior Dirichlet Updates
+We assume a Dirichlet prior on π: π ∼Dir(γπ(0)), typi-
+cally π(0) uniform. Using responsibilities as soft counts
+gives the posterior mean
+πc = γπ(0)
+c
++ P
+i∈S ric
+γ + P
+i∈S
+P
+j rij
+.
+(7)
+KL guard.
+To prevent a temporary burst from monop-
+olizing the prior, we cap KL(π∥π(0)) ≤κ by mixing
+back: π ←λπ + (1 −λ)π(0) with the smallest λ ∈[0, 1]
+satisfying the cap.
+3.6
+Decoupled Temperatures
+Entropy-minimization tends to over-sharpen predic-
+tions [13]. We decouple:
+• τpred: used for logits and argmax; tuned to reduce en-
+tropy on reliable samples.
+• τcal: used only when emitting probabilities to con-
+sumers; kept conservative or lightly tuned with delayed
+accuracy.
+We minimize
+L(τ) =
+X
+i∈S
+H
+ pi(τ)
+
+, pi(τ) = softmax
+ τ⟨zi, t⟩+log π
+
+,
+(8)
+via a 1D line search (or 2–3 Newton steps using L′(τ),
+L′′(τ)), then EMA-update τpred ←βτpred + (1 −β)ˆτ,
+with bounds τmin ≤τpred ≤τmax.
+3.7
+Complexity and Memory
+Each step uses a handful of dot products and vector
+adds per class: O(Cd) FLOPs and O(Cd) memory for
+{tc, Uc}. No gradients, no covariance, no cache/replay.
+This yields < 5% FLOPs and < 8% latency overhead in
+our measurements (Section ??).
+3.8
+Putting It Together
+Relation to EM and discriminative calibration.
+Our
+E/M steps mirror a discriminative EM on an exponential-
+family head [24], where responsibilities serve as soft evi-
+dence for prototype and prior updates. Decoupled temper-
+atures correspond to separating the optimization objective
+(entropy reduction on reliable samples) from probability
+calibration.
+4
+Experiments
+We evaluate UL-TTA in a source-free, label-free, single-
+pass streaming setting with a fixed CLIP ViT-B/16 back-
+Algorithm 1 Ultra-Light Test-Time Adaptation (UL-
+TTA)
+1: Input: frozen encoders f, g; text anchors {µc}; prior π(0);
+hyperparams α, γ, β, η, κ, τmin, τmax; gating window &
+quantiles.
+2: Init tc ←µc, π ←π(0), τpred, τcal ←1; Uc ←αµc,
+Nc ←α.
+3: for each incoming sample xi do
+4:
+zi ←f(xi)/∥f(xi)∥2; ℓic ←τpred⟨zi, tc⟩+ log πc
+5:
+pi ←softmax(ℓi); ˆyi ←arg maxc ℓic
+6:
+if H(pi) ≤ϵH and ∆i ≥ϵ∆then
+▷quantile
+thresholds
+7:
+ric ←pic (optionally avg. over augs)
+8:
+Uc += riczi, Nc += ric
+9:
+if update step (e.g., every B accepted) then
+10:
+for c = 1..C do
+11:
+˜tc ←Uc/(Nc +ε); tc ←(1−η)tc +η ˜tc;
+clip ∥tc −µc∥2
+12:
+π ←Eq. (7); enforce KL(π∥π(0)) ≤κ
+13:
+ˆτ ←arg minτ L(τ) using Eq. (8); τpred ←
+clip
+ βτpred + (1 −β)ˆτ
+
+bone (unless noted). We use one global hyperparameter
+set across datasets for robustness.
+4.1
+Datasets (4.1)
+We cover diverse shifts (Table 1) and briefly describe what
+each evaluates:
+• PACS assesses style/domain shift across Photo, Art,
+Cartoon, Sketch.
+• Office-Home covers everyday objects across Art, Cli-
+part, Product, Real domains.
+• DomainNet is a large-scale multi-domain benchmark
+(clipart, infograph, painting, quickdraw, real, sketch).
+• Terra Incognita evaluates location/camera shift using
+wildlife camera traps.
+• ImageNet-V2 introduces a mild natural distribution
+shift relative to ImageNet.
+• ImageNet-R/A/Sketch probe robustness to renditions,
+naturally adversarial images, and sketches.
+We treat CLIP pre-training as the source, and stream each
+target set once in a fixed order (no shuffling, no revisiting)
+without labels.
+3
+
+[[PAGE 4]]
+Table 1: Datasets and statistics used in our experiments.
+Dataset
+Shift type
+#Classes
+#Test imgs
+PACS
+style / domain
+7
+9,991
+Office-Home
+everyday domain
+65
+15,588
+DomainNet
+multi-domain, large-scale
+345
+586,575
+Terra Incognita
+camera / location
+10
+16,584
+ImageNet-V2
+natural shift
+1000
+10,000
+ImageNet-R
+renderings / cartoons
+200
+30,000
+ImageNet-A
+adversarial natural
+200
+7,500
+ImageNet-Sketch
+sketches
+1000
+50,000
+Total
+–
+–
+≈726K
+4.2
+Baselines (4.2)
+We compare against strong TTA and training-free adapters
+under identical CLIP ViT-B/16 backbones and stream-
+ing protocol: Zero-shot CLIP [1], Tent [2], T3A [3],
+CoTTA [4], TTT/TTT++ [5, 6], SAR/EATA-style [22,
+19], Tip-Adapter [11], and FreeTTA [20]. Hyperparame-
+ters are tuned within recommended ranges for each base-
+line; UL-TTA uses one global config throughout.
+4.3
+Metrics and Protocol (4.3)
+We report Top-1 accuracy, ECE (15-bin), NLL, and Brier
+score. For OOD robustness on ImageNet-A/R/V2/Sketch,
+we compute AUROC using ImageNet validation as in-
+distribution [15]. All metrics are accumulated online in a
+single streaming pass (no shuffling; no multiple epochs).
+Implementation details.
+Unless stated, we set α=1
+(prototype prior), γ=C (uniform Dirichlet prior), EMA
+β=0.9, prototype step η=0.1, uniform π(0), τpred=τcal=1
+with a 100-sample warm-up. Gating keeps roughly the
+top 50% most confident samples by entropy and margin.
+We update after B=64 accepted samples. This single
+configuration is used across all datasets.
+4.4
+Main Results on DomainNet (4.4)
+Table 2 reports DomainNet results (Top-1/ECE). UL-TTA
+improves Top-1 from 55.4% (zero-shot) to 60.1% and
+lowers ECE from 11.2% to 6.8%. Compared to FreeTTA
+(59.3/7.9), UL-TTA adds +0.8 Top-1 and reduces ECE by
+1.1, despite touching only {t, π, τ}.
+Table 2: Main results on DomainNet. Top-1 accuracy /
+ECE (lower better).
+Method
+Top-1 (%)
+ECE (%)
+Zero-shot CLIP
+55.4
+11.2
+Tent [2]
+56.7
+10.5
+T3A [3]
+57.9
+9.8
+CoTTA [4]
+58.4
+9.1
+FreeTTA [20]
+59.3
+7.9
+UL-TTA (ours)
+60.1
+6.8
+Table 3: Per-dataset performance (Top-1 % / ECE %).
+UL-TTA improves both accuracy and calibration on all
+datasets.
+Dataset
+Zero-shot CLIP
+Tent [2]
+FreeTTA [20]
+UL-TTA
+PACS
+89.1 / 5.2
+90.0 / 4.9
+90.7 / 4.1
+91.3 / 3.2
+Office-Home
+78.4 / 6.8
+79.1 / 6.2
+80.4 / 5.5
+81.0 / 4.3
+DomainNet
+55.4 / 11.2
+56.7 / 10.5
+59.3 / 7.9
+60.1 / 6.8
+Terra Incognita
+46.0 / 14.8
+47.4 / 11.9
+49.1 / 9.2
+50.3 / 7.1
+ImageNet-R
+71.2 / 9.0
+72.1 / 8.8
+73.0 / 7.1
+73.6 / 6.5
+ImageNet-A
+38.8 / 17.1
+40.0 / 15.2
+41.1 / 14.3
+42.5 / 12.7
+Table 4: Ablations on DomainNet (Top-1 % / ECE %).
+Setting
+Top-1
+ECE
+Full UL-TTA
+60.1
+6.8
+w/o selective filtering
+58.9
+8.4
+w/o prototype update (t frozen)
+59.2
+7.7
+w/o prior update (π frozen)
+59.3
+7.9
+single τ (no decouple)
+59.0
+9.6
+w/o guards (no clip/EMA/KL)
+58.1
+12.2
+4.5
+Full Benchmark Results (4.5)
+Table 3 summarizes per-dataset Top-1/ECE. Across
+PACS, Office-Home,
+DomainNet,
+Terra Incognita,
+and ImageNet-R/A, UL-TTA dominates the accuracy–
+calibration Pareto. On ImageNet-A we gain +3.7 Top-1
+and reduce ECE by 4.4 points; on Terra Incognita we gain
++4.3 Top-1 with ECE reduced by 7.7 points, indicating
+benefits from prior and prototype updates under label and
+representation shifts.
+4.6
+Ablation Studies (4.6)
+Table 4 isolates contributions on DomainNet. Selective
+filtering is crucial: removing it increases ECE from 6.8
+to 8.4. Freezing t or π degrades both accuracy and ECE.
+Using a single temperature (no decoupling) improves
+Top-1 slightly yet harms ECE (9.6), confirming the need
+to separate τpred from τcal. Removing guards (no clip-
+ping/EMA/KL) destabilizes streaming (ECE 12.2).
+4
+
+[[PAGE 5]]
+Table 5: Efficiency (relative overhead vs. zero-shot CLIP).
+Method
+Params updated
+FLOPs ↑
+Latency ↑
+CoTTA [4]
+backbone EMA
++290%
++410%
+FreeTTA [20]
+means + Σ
++180%
++325%
+T3A [3]
+support set
++15%
++18%
+UL-TTA
+{t, π, τ} only
+< 5%
+< 8%
+Table 6: Stability on a 200K-sample DomainNet stream.
+Method
+Collapse?
+max KL(π)
+max ∥∆t∥
+Acc drop
+CoTTA
+Yes
+1.82
+0.21
+-6.2%
+FreeTTA
+mild
+0.74
+0.09
+-3.4%
+UL-TTA
+No
+0.07
+0.01
+-0.6%
+4.7
+Efficiency (4.7)
+Table 5 compares overheads.
+UL-TTA updates only
+{t, π, τ} and adds < 5% FLOPs and < 8% latency over
+zero-shot CLIP, versus large overheads for CoTTA and
+FreeTTA. This follows from O(Cd) vector ops without
+covariance/backprop.
+4.8
+Long-Stream Stability (4.8)
+Table 6 tracks indicators over a 200K-sample DomainNet
+stream. CoTTA collapses; FreeTTA shows mild drift.
+UL-TTA stays stable: maximum prior KL 0.07, prototype
+movement ∥∆t∥0.01, and accuracy drop −0.6%. This
+validates that Bayesian anchoring, selective updates, and
+guards prevent slow divergence without replay.
+5
+Discussion and Limitations
+Why logit-level adaptation suffices: a geometric view.
+In CLIP, normalized features form a well-structured sim-
+plex where classes are largely separated by angular mar-
+gins. Under moderate domain shift, the principal er-
+ror arises from systematic rotations/Translations of these
+centers rather than class-conditional covariance changes.
+Adapting prototypes tc corrects first-order alignment;
+adapting priors π corrects label-frequency mismatch; and
+adapting a single temperature τ rescales confidence. Be-
+cause these are low-dimensional, they can be updated reli-
+ably from small amounts of soft evidence without overfit-
+ting. This explains why UL-TTA achieves FreeTTA-level
+accuracy while avoiding covariance estimation.
+Comparison to gradient-based TTA.
+Backbone/Bn-
+adapting methods like Tent and CoTTA modify thousands
+to millions of parameters, often with entropy objectives
+that reward over-sharpened predictions. This drives accu-
+racy but frequently worsens calibration, and can drift on
+long streams as mis-labeled samples are reinforced. UL-
+TTA restricts adaptation to (t, π, τ) and uses selective ev-
+idence, which (i) limits error propagation, (ii) keeps cost
+and memory nearly flat, and (iii) yields better accuracy–
+ECE Pareto (Tables 2, 3). The observed stability in Ta-
+ble 6 follows from three ingredients: prior anchoring to
+text, KL-capped priors, and smoothed temperatures.
+Hyperparameter sensitivity and defaults.
+We de-
+signed UL-TTA to be robust by construction:
+• Prior strengths (α, γ): act as elastic anchors. Large
+values reduce drift but slow adaptation; small values
+adapt faster but require gates/guards. We recommend
+α=1 and γ=C (uniform equivalent count of 1 per class)
+as strong defaults across datasets.
+• Gating thresholds: specified via entropy/margin quan-
+tiles over a sliding window. Choosing the top 30–60%
+confident samples worked consistently in our experi-
+ments.
+• Step sizes (η, β): interpolation η in [0.05, 0.2] and
+EMA β in [0.8, 0.95] balance plasticity and stability.
+• Temperature bounds: mild constraints on τpred (e.g.,
+[0.5, 3.0]) prevent pathological sharpening or flatten-
+ing.
+Crucially, UL-TTA used one fixed configuration for all
+datasets in Section 4, suggesting limited sensitivity.
+On calibration and decoupling.
+Entropy objectives in-
+crease confidence on confident samples, which is benefi-
+cial for accuracy but harmful for ECE if applied indiscrim-
+inately [13]. Our separation of τpred and τcal decouples the
+goals of accurate argmax and well-calibrated probabilities.
+A practitioner can expose either or both, depending on
+downstream requirements (e.g., safety thresholds use τcal,
+while ranking uses τpred).
+Long-stream robustness and concept drift.
+Without
+replay, small but systematic errors can accumulate. UL-
+TTA addresses this with three safety valves: (i) proto-
+type step control and clipping; (ii) prior KL caps; (iii)
+smoothed, bounded temperature. Table 6 shows these are
+sufficient to prevent collapse over 200K samples, even on
+DomainNet where domains mix and shift.
+Practical deployment guidance.
+UL-TTA is drop-in:
+compute CLIP features, then maintain per-class accumu-
+lators Uc, Nc. Updates can be triggered every B accepted
+samples (we used B=64), or by time. The memory foot-
+print is O(Cd), independent of stream length. We also
+found it beneficial to: (1) run K ∈{2, 4} weak augs for
+responsibilities only on accepted samples; (2) warm up by
+5
+
+[[PAGE 6]]
+freezing updates for the first ∼100 samples; (3) persist
+(t, π, τ) across sessions to amortize cold-start.
+Failure modes and mitigations.
+• Open-set or unseen classes. UL-TTA assumes a fixed
+label set; it cannot create new classes. Mitigation: at-
+tach an unknown class via maximum-softmax or energy
+thresholding [15], or run an OOD detector upstream.
+• Adversarial or biased confident errors. If many early
+samples are confidently misclassified, prototypes may
+drift. Mitigation: stricter gates initially, stronger α/γ,
+and tighter KL/step bounds; gradually relax as evidence
+accumulates.
+• Broken prompts. Poor textual prompts reduce anchor
+quality. Mitigation: prompt ensembling or multiple
+templates; our formulation treats µc as a prior mean, so
+better prompts translate to stronger anchors.
+Threats to validity.
+Results are reported on widely used
+cross-domain and robustness benchmarks, but ordering
+effects and dataset biases may remain. We followed a
+single-pass, no-revisit protocol; in batched or shuffled set-
+tings, absolute numbers may differ though trends should
+persist. We used CLIP ViT-B/16 as the common back-
+bone; gains are expected to transfer to larger backbones,
+but this is future work.
+Broader impact and societal considerations.
+Low-
+latency, calibration-aware adaptation can reduce failure
+rates in user-facing systems, especially under benign
+drift (sensor wear, lighting changes). However, any self-
+adapting system can encode spurious correlations if ex-
+posed to biased streams. By design, UL-TTA limits de-
+grees of freedom and keeps a textual prior anchor, which
+may mitigate but not eliminate such risks. Practitioners
+should monitor calibration and add OOD safeguards when
+deployed in safety-critical contexts.
+Limitations.
+UL-TTA assumes: (1) a fixed label space;
+(2) backbone features remain informative; (3) sufficient
+confident samples exist. Under extreme shifts where fea-
+tures collapse or classes are unseen, prototype/priors up-
+dates alone are insufficient. Additionally, although our
+hyperparameters generalize well, extreme class imbalance
+unseen during pre-training may require adjusting γ.
+Future Work.
+Extensions include:
+(i) an explicit
+unknown head and open-set priors; (ii) meta-learned
+gates and step sizes using held-out domains; (iii) semi-
+supervised Bayesian updates when a few target labels
+become available; (iv) multi-anchor priors using prompt
+ensembles and exemplar images; and (v) public million-
+sample streaming suites to probe long-horizon stability.
+6
+Conclusion
+We introduced UL-TTA, a deployment-first test-time
+adaptation method for VLMs that operates entirely at
+the logit level. By combining selective responsibilities
+with closed-form Bayesian updates for prototypes and
+priors, decoupled temperatures, and simple guards, UL-
+TTA consistently improves both accuracy and calibration
+across diverse domain shifts while adding <8% latency.
+Takeaways for practitioners.
+If you already run CLIP
+for zero-shot classification, you can add UL-TTA in
+∼80 LOC: normalize features, gate confident samples,
+maintain per-class accumulators, and periodically update
+(t, π, τ). Use uniform π(0), α=1, γ=C, η∈[0.05, 0.2],
+β∈[0.8, 0.95], and mild temperature bounds. Expose τcal
+to downstream consumers that rely on probabilities.
+From heavy to light TTA.
+Our results suggest a shift
+in perspective: for strong VLM backbones, head-level
+Bayesian adaptation captures most of the benefit of much
+heavier methods, while being cheaper, simpler, and more
+stable over long streams. We hope this catalyzes broader
+adoption of principled, calibration-aware TTA in real sys-
+tems and stimulates new work on open-set, safety-aware
+extensions.
+References
+[1] A. Radford et al.. Learning transferable visual models
+from natural language supervision. In ICML, 2021. 1, 2, 4
+[2] D. Wang et al.. Tent: Fully test-time adaptation by entropy
+minimization. In ICLR, 2021. 1, 2, 4
+[3] Y. Niu et al.. T3A: Test-time template adjusting for few-
+shot learning. In ICLR, 2022. 2, 4, 5
+[4] J. Wang et al.. Continual test-time domain adaptation. In
+CVPR, 2022. 1, 2, 4, 5
+[5] Y. Sun et al.. Test-time training with self-supervision for
+generalization under distribution shifts. In ICML, 2020. 1,
+2, 4
+[6] Y. Liu et al.. TTT++: When does self-supervised test-time
+training fail or thrive? In NeurIPS, 2021. 1, 2, 4
+[7] M. Shu et al.. Test-time prompt tuning for zero-shot gen-
+eralization in vision-language models. In NeurIPS, 2022.
+2
+[8] K. Zhou et al.. Learning to prompt for vision-language
+models. IJCV, 2022. 2
+[9] K. Zhou et al.. Conditional prompt learning for vision-
+language models. In CVPR, 2022. 2
+[10] M. Khattak et al.. MaPLe: Multi-modal prompt learning.
+In CVPR, 2023. 2
+[11] R. Zhang et al.. Tip-Adapter: Training-free adapter for
+vision-language models. In ECCV, 2022. 2, 4
+[12] Y. Sui et al..
+Test-time prototype shifting for vision-
+language models. In CVPR, 2023. 2
+6
+
+[[PAGE 7]]
+[13] C. Guo et al.. On calibration of modern neural networks.
+In ICML, 2017. 1, 2, 3, 5
+[14] M. Minderer et al.. Revisiting the calibration of modern
+neural networks. In NeurIPS, 2021. 1, 2
+[15] D. Hendrycks and K. Gimpel. A baseline for detecting
+misclassified and out-of-distribution examples. In ICLR,
+2017. 4, 6
+[16] K. He et al.. Deep residual learning for image recognition.
+In CVPR, 2016.
+[17] A. Dosovitskiy et al.. An image is worth 16x16 words:
+Transformers for image recognition at scale. In ICLR,
+2021.
+[18] K. Simonyan and A. Zisserman. Very deep convolutional
+networks for large-scale image recognition.
+In ICLR,
+2015.
+[19] Y. Li et al.. A survey on test-time adaptation under distri-
+bution shift. arXiv:2303.15361, 2023. 1, 2, 4
+[20] X. Wang et al.. FreeTTA: Bayesian test-time adaptation
+with online EM for CLIP. In CVPR, 2025. 2, 4, 5
+[21] J. Liang, D. Hu, and J. Feng. Do we really need to access
+the source data? Source hypothesis transfer for unsuper-
+vised domain adaptation. In ICML, 2020. 2
+[22] K. You et al.. Test-time adaptation via constrained entropy
+minimization. In NeurIPS, 2021. 1, 2, 4
+[23] M. Zhang et al.. MEMO: Test time robustness via adapta-
+tion and augmentation. In NeurIPS, 2021. 2
+[24] C. M. Bishop. Pattern Recognition and Machine Learning.
+Springer, 2006. 2, 3
+[25] C. Blundell et al.. Weight uncertainty in neural networks.
+In ICML, 2015. 2
+7

@@ -1,0 +1,7 @@
+nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv,noheader
+# CL1185 step 5, CL1193 section on 243: the small S0 file of seed 08 gives the same reading against both passes of the repeat as the released comparison with the formal ledger. CPU, read only, prints only. Before the first shard of 08.
+J=/mnt/disk1/thsxw/cl1180_ndpnet_n1zero243; R=/mnt/disk1/thsxw/cl1167_ndpnet_repeat243; PY=/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/venv/bin/python; export CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+date -Is; sha256sum $J/code/verify_s0.py $J/s0/formal_s0_20261008.npz $J/s0/formal_s0_20261008.json; grep -E "JOB_END|FORMAL_EXIT" $R/job.log; ls $J/done | grep -c N1_20261008; ls -d $J/runs/N1_20261008* 2>&1 | head -2
+for p in 1 2; do nice -n 10 $PY -B $J/code/verify_s0.py $J/s0/formal_s0_20261008.npz $R/runs/a_20261008_p${p}_t1 $R/checks/formal_20261008_p$p.json; echo "VERIFY_EXIT 20261008 p$p $?"; done
+[ -e $R/after/formal_20261007_p1.json ] && for p in 1 2; do nice -n 10 $PY -B $J/code/verify_s0.py $J/s0/formal_s0_20261007.npz $R/runs/a_20261007_p${p}_t1 $R/after/formal_20261007_p$p.json; echo "VERIFY_EXIT 20261007 p$p $?"; done
+cat $R/after/after.log $R/after.log 2>/dev/null | tail -14 | cut -c1-300; tail -3 $J/job_N1.log | cut -c1-300; nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader; date -Is

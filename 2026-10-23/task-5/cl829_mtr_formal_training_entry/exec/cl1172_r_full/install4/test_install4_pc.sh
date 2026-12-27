@@ -1,0 +1,22 @@
+# PC test of install_r3.sh and resume_241_r3.sh in a copy of the two folders of 241; tmux, pgrep, nvidia-smi and sleep are stand-ins. usage: bash test_install_pc.sh NEW_FOLDER
+set -u; T=$(cygpath -u "$1"); H=$(cd "$(dirname "$0")" && pwd); B=$H/../../cl1138_gpu1; [ -e "$T" ] && exit 3; X=$T/x; n=0; ok=0
+case_() { n=$((n+1)); if [ "$1" = 0 ]; then ok=$((ok+1)); echo "CASE PASS $2"; else echo "CASE FAIL $2"; fi; }
+mkdir -p $X/s08 $X/fix_cert32_r2 $X/run_s06/claims $X/run_s06_gpu1b $X/run_s06_gpu0 $X/out/s06_zero/zero/writing_241g0 $T/bin; cp -r $B/build_03/pkg_241 $X/pkg; cp -r $B/s08_build_01/pkg_241_s08 $X/s08/pkg
+F=$B/fix_cert32_01; mv $X/pkg/cert_check.py $X/pkg/cert_check_v1_099ad915.py; cp $F/cert_check.py $X/pkg/; cp $F/PACKAGE_SHA256_R2.txt $X/fix_cert32_r2/
+printf '#!/bin/sh\n[ -e %s/ALIVE ] && grep -q -- "$4" %s/ALIVE\n' $T $T > $T/bin/pgrep; printf '#!/bin/sh\necho "tmux $*" >> %s/tmux.txt; [ "$1" = new-session ] && exit 0; exit 1\n' $T > $T/bin/tmux; printf '#!/bin/sh\necho 20000\n' > $T/bin/nvidia-smi; printf '#!/bin/sh\nexit 0\n' > $T/bin/sleep; chmod +x $T/bin/*; export PATH=$T/bin:$PATH
+for f in install_r4.sh resume_241_r4.sh; do sed "s#^X=/home/thsxw/mtr_formal_241/cl1138_gpu1#X=$X#; s#; C=\$X/run_s06#; C=\$X/run_s06#" $H/$f > $T/$f; done
+echo "241g1 2026-12-14T13:55:46+0800 zero 06 750 1500: __ZERO_CHECK_FAILED __R_: __above_1e-3_: false" > $X/run_s06/STOP_ALL
+grep " ZQ_STOP zero 06 750 1500: " "$H/../../cl1186_run/records/LOOK_STOP_01.txt" | tail -n 1 > $X/run_s06_gpu1b/queue.log; echo "2026 ZQ_STEP 06_order_certificate" > $X/run_s06/queue.log
+echo "241g0-1 241g0 x" > $X/run_s06/claims/zero__06__0__750; echo "241g1-1 241g1 x" > $X/run_s06/claims/zero__06__750__1500
+sed "s#^X=/home/thsxw/mtr_formal_241/cl1138_gpu1#X=$X#" $H/../install/install_r3.sh > $T/i3.sh; for p in 241_06 241_08; do bash -s $p < $T/i3.sh > $T/i3_$p 2>&1; [ $? = 0 ]; case_ $? "r3 of $p first, as on 241"; done
+bash -s resume < $T/resume_241_r4.sh > $T/o0 2>&1; [ $? != 0 ] && [ -e $X/run_s06/STOP_ALL ] && [ ! -e $T/tmux.txt ]; case_ $? "resume before the install: refused, nothing renamed, nothing started"
+bash -s 241_06 < $T/install_r4.sh > $T/o1 2>&1; r=$?; grep -q '^INSTALL_OK 241_06' $T/o1 && [ $r = 0 ] && cmp $X/pkg/zero_share.py $H/../v3/zero_share.py && cmp $X/pkg/verify_zero_seg.py $H/../v3/verify_zero_seg.py && cmp $X/pkg/zero_share_v2_cf486210.py $H/../v2/zero_share.py && cmp $X/pkg/verify_zero_seg_v2_ab892f4d.py $H/../v2/verify_zero_seg.py; case_ $? "install 241_06: both new files in place, both old ones kept, list R3 holds"; tail -n 8 $T/o1
+bash -s 241_06 < $T/install_r4.sh > $T/o2 2>&1; [ $? != 0 ] && cmp -s $X/pkg/zero_share.py $H/../v3/zero_share.py; case_ $? "a second install is refused and changes nothing"
+bash -s 241_08 < $T/install_r4.sh > $T/o3 2>&1; [ $? = 0 ] && cmp $X/s08/pkg/PACKAGE_SHA256_R4.txt $H/S08_PACKAGE_SHA256_R4.txt; case_ $? "install 241_08: its list is the one arm_241_s08_r4.sh asks for"
+echo "zero_queue.py 241g1 " > $T/ALIVE; sed 's/^/x /' $T/ALIVE > /dev/null; bash -s resume < $T/resume_241_r4.sh > $T/o4 2>&1; [ $? = 3 ] && grep -q 'REFUSED 241g1 runs' $T/o4 && [ -e $X/run_s06/STOP_ALL ]; case_ $? "241g1 alive: refused"
+echo "zero_queue.py 241 " > $T/ALIVE; bash -s resume < $T/resume_241_r4.sh > $T/o5 2>&1; [ $? = 0 ] && [ ! -e $X/run_s06/STOP_ALL ] && grep -q 241g1 $X/run_s06/STOP_ALL_20261214_TOP1_LAST_BATCH_lifted && grep -q 'mtr06_gpu1b_run.*run_241_r4.sh gpu1b' $T/tmux.txt && ! grep -q 'mtr06_gpu1_run' $T/tmux.txt; case_ $? "resume with the main queue alive: STOP_ALL renamed, 241g1 started, the main queue left alone"
+bash -n $X/r4_top1_last/run_241_r4.sh; case_ $? "the start script on 241 is whole"
+echo "zero_queue.py 241g0 " > $T/ALIVE; bash -s release_g0 < $T/resume_241_r4.sh > $T/o6 2>&1; [ $? = 3 ] && [ -e $X/run_s06/claims/zero__06__0__750 ]; case_ $? "release while 241g0 is alive: refused"
+mv $T/ALIVE $T/GONE; mkdir $X/out/s06_zero/zero/writing_241g0/seg_0000_0750; bash -s release_g0 < $T/resume_241_r4.sh > $T/o7 2>&1; [ $? != 0 ] && [ -e $X/run_s06/claims/zero__06__0__750 ]; case_ $? "release when the row has a folder: refused"
+mv $X/out/s06_zero/zero/writing_241g0/seg_0000_0750 $X/out/aside; bash -s release_g0 < $T/resume_241_r4.sh > $T/o8 2>&1; [ $? = 0 ] && [ ! -e $X/run_s06/claims/zero__06__0__750 ] && [ -e $X/run_s06/claims_given_back/zero__06__0__750 ]; case_ $? "release: the claim is put aside, not deleted"
+echo "TEST_INSTALL_PC $ok of $n"; [ $ok = $n ]

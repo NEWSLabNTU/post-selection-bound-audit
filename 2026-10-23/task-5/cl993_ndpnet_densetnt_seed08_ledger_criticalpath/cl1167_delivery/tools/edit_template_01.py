@@ -1,0 +1,22 @@
+"""Own draft, before any gate: the template brought up to package version 03 and the disk readings. Refuses when a text is not found exactly once."""
+from pathlib import Path
+H = Path(__file__).resolve().parents[1]
+def sub(f, pairs):
+    p = H / f; t = p.read_text(encoding='utf-8')
+    for a, b in pairs: assert t.count(a) == 1, (f, t.count(a), a[:70]); t = t.replace(a, b)
+    p.write_bytes(t.encode())
+sub('template.md', [
+ ('每卡两个进程，约 10.4 小时 [C20]。起跑包在第 3 节，**请按摘要批准**。', '每卡两个进程，约 10.4 小时 [C20]。起跑包在第 3 节，**请按摘要批准**。118 的盘现在够两颗，第三颗要看别人腾不腾 [C23]。'),
+ ('| 盘 | 每颗约 10.9 到 11.6 GB，三颗最多约 34.8 GB；`/` 现在可用 79.2 GB，写完约剩 44 GB | [C23] |\n| 停线 | 每片开始前 `/` 可用不到 34 GB 就停 | [N01] |',
+  '| 盘，要写 | 每颗约 10.9 到 11.6 GB，三颗最多约 34.8 GB | [C23] |\n| 盘，现有 | `/` 可用 55.5 GB；11:29 还是 79.2 GB，22 分钟里少了 23.6 GB | [C23] |\n| 盘，底线 | 每片开始前 `/` 可用要有 30 GB；不够就原地等，每分钟再看，最多等 12 小时 | [C22] |\n\n盘是 118 上别的用户在用，不是我写的 [N01]。30 GB 这条线是这样来的：见过的 23.6 GB 涨落，加上正在写的四片 3.9 GB，往上取整 [C23]。照现在的读数，线以上还有 25.5 GB，够 06、07 两颗；08 要等空间回来。\n\n要是你想让三颗一定放得下，有一个办法：118 上零幅 N1 的 36 片占 29.75 GB，每一行都与 118 的 S0 逐位相同 [C12][C13][C14][C18]，先搬到 NAS、核过摘要再删本地。删要负责人写明主机和路径的原话，我没有动。'),
+ ('| 作业的起跑、等待、让卡、续跑、停线，电脑替身 | 30 种情形都过 | [C22] |', '| **整套挂起脚本在 118 上演练**：只改目录和会话名，处理器上跑，C-train 的日志用真的 | 41 个摘要都对；真权重两窗 139 行写出并核对；两张卡都在等；放 YIELD 后正常退出 | [C19] |\n| 作业的起跑、等待、让卡、续跑、盘不够，电脑替身 | 31 种情形都过 | [C22] |'),
+ ('**没测到的。** 真权重的 DenseTNT 前向没有在这个包里跑过，所以作业开头自带两步：等卡时在处理器上先跑两窗，轮到卡时每卡先跑两窗，过了才开全量 [N01]。', '**没测到的。** 这个包还没有上过卡。作业轮到卡时每卡先跑两窗，S0 与已收下的逐位相同才开全量 [N01]。同卡两个进程的速度是 12-14 量的，那次跑的是零幅 N1，不是主臂 [C20]。'),
+ ('arm118_main_01.sh', 'arm118_main_03.sh'), ('again118_main_01.sh', 'again118_main_03.sh'), ('yield118_main_01.sh', 'yield118_main_03.sh'), ('progress118_main_01.sh', 'progress118_main_03.sh'),
+ ('243 上别人占着一张卡的 10 GB 和一半处理器，一遍约 38 分钟，六遍估计 15:20 前后完 [C46][N02]。', '243 的卡上别人占着约 10 GB [C40]。照开头这一段的速度，一遍约 35 到 38 分钟，六遍估计 15:05 到 15:25 完 [C46][N02]。'),
+ ('- 为定第 3 节的包，我在 118 上看了自己以前的三个目录，不在 CL1167 的访问块里：`dense_n1zero118_20261213`、`dense_s0pre118_20261213` 的文件清单，`dense_x118_20261211/run` 的元数据。只读，没有看坐标 [C49]。',
+  '- 为定第 3 节的包，我在 118 上读了自己以前的三个目录，不在 CL1167 的访问块里：`dense_n1zero118_20261213`（清单；演练时读了入口、来源和分片名单）、`dense_s0pre118_20261213`（清单；演练时由程序读了两窗的 S0 行）、`dense_x118_20261211/run`（元数据）。都是只读 [C49][C19]。\n- 演练的产物在 118 `/home/thsxw/cl1148_ctrain/tmp_diag` 下，不到 2 MB，留着 [N01]。'),
+ ('- 做错又改的小处：替身测试第一轮有一项不过，是我测试文件夹的名字撞了匹配式，改名后全过 [C22]。', '- 第 3 节的包在交出前自己改过两次：结束标记改了名字；盘不够从“停”改成“等”。替身测试第一轮有两项不过，一项是我测试文件夹的名字撞了匹配式，一项是结束标记在电脑上与文件夹同名；改后整套重测 [C22]。')])
+sub('tools/numbers.py', [("free = int(re.search(r'^(\\d+) +3936290357248 /$', txt(R / 'cl1167_space118_01'), re.M).group(1))", "first = int(re.search(r'^(\\d+) +3936290357248 /$', txt(R / 'cl1167_space118_01'), re.M).group(1)); free = int(re.search(r'; free / (\\d+); done 0$', txt(R / 'cl1167_rehearse_main_02'), re.M).group(1))"),
+ ("free_now_GB {free / 1e9:.2f} free_after_GB {(free - 3 * seed * hi) / 1e9:.2f} line_GB 34')", "free_1129_GB {first / 1e9:.2f} free_1151_GB {free / 1e9:.2f} swing_GB {(first - free) / 1e9:.2f} four_shards_GB {seed * hi / 3 / 1e9:.2f} above_line_30_GB {free / 1e9 - 30:.2f} seeds_that_fit {(free / 1e9 - 30) / (seed * hi / 1e9):.2f}')\nL = CP.parent / 'cl131_post_seed2_tools/phase_b/ssh_log'; import datetime as dt\nT = lambda x: dt.datetime.fromisoformat(x); start = T('2026-12-14T11:31:15+08:00'); pts = []\nfor n in (7721, 7726):\n    x = txt(L / f'{n}_10.4.42.243/stdout.txt'); pts.append((T(re.search(r'^(2026-12-14T11:\\S+)$', x, re.M).group(1)), int(re.search(r'a_20261006_p1_t1/? (\\d+)$', x, re.M).group(1))))\nslow, fast = pts[0][1] / (pts[0][0] - start).total_seconds(), (pts[1][1] - pts[0][1]) / (pts[1][0] - pts[0][0]).total_seconds(); lag = dt.timedelta(seconds=203)\nassert f'{start:%H:%M:%S}' in txt(L / '7726_10.4.42.243/stdout.txt')\nout.append(f'PASS243 windows {pts[0][1]} at {pts[0][0]:%H:%M:%S} and {pts[1][1]} at {pts[1][0]:%H:%M:%S} minutes_per_pass {5858 / fast / 60:.0f} to {5858 / slow / 60:.0f} six_passes_end_PC_time {start + lag + dt.timedelta(seconds=6 * 5858 / fast):%H:%M} to {start + lag + dt.timedelta(seconds=6 * 5858 / slow):%H:%M}')"),
+ ('tables', 'tables') if False else ("test_main_job_01.txt", "test_main_job_04.txt"),
+ ('largest_limit_um {max(', "seconds_118 {(T(re.findall(r'^(2026-12-14T11:2\\S+)$', txt(R / 'cl1148_dry_02'), re.M)[1]) - T(re.findall(r'^(2026-12-14T11:2\\S+)$', txt(R / 'cl1148_dry_02'), re.M)[0])).total_seconds():.0f} largest_limit_um {max(")])

@@ -1,0 +1,1 @@
+date -Is; timeout 7 nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader,nounits; timeout 7 nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits|cut -c34-; cd /mnt/disk1/thsxw/cl1180_ndpnet_n1zero243 && { ls done |cut -c1-11|sort|uniq -c; };date -Is

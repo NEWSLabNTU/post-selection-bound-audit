@@ -1,0 +1,183 @@
+**只读过摘要（59 项）**
+
+- Active Feature Acquisition by Distilling an Oracle Teacher；2611.26598
+- Anomaly-Informed Confidence Calibration for Vision-Based Safety Prediction；arXiv:2605.21109
+- Application of calibration transfer techniques between different mid-infrared spectrometers/modules (Gamagedara 2025)；10.1002/saj2.70147
+- Approaching Test Time Augmentation in the Context of Uncertainty Calibration for Deep Neural Networks；arXiv:2304.05104
+- AWLS: Advantage-Weighted Latent Steering for One-Step Generative Robotic Manipulation Policies；2610.27736
+- Bridging the Gap: Improving Domain Generalization in Trajectory Prediction；10.1109/TIV.2023.3299600
+- Calibration transfer between handheld and benchtop mid-infrared diffuse reflectance spectrometers for the prediction of soil organic carbon content (Ramanandraibe 2026)；10.2139/ssrn.6308430
+- Calibration transfer of intact olive NIR spectra between a pre-dispersive instrument and a portable spectrometer (Salguero-Chaparro)；hal-00864930
+- Correction of the Temperature Effect on near Infrared Calibration (Chauchard 2004)；10.1255/jnirs.427
+- DCGNet；10.1109/AIAC72260.2026.11815430
+- Demand planning for the digital supply chain: integrating human judgment and predictive analytics (Brau 2023)；10.1002/joom.1257
+- Diagnose, Then Correct: Training-Free Post-Processing for Cross-View Geo-Localization；2611.40191
+- Dixon et al. 2026 abstract and the related Xu et al. 2026 paper；EMS2026-55 / JAMC-D-25-0128.1
+- Do statistical forecasting models for SKU-level data benefit from including past expert knowledge? (Franses and Legerstee 2013)；10.1016/j.ijforecast.2012.05.008
+- Duck TVB-N NIR model transfer (Qiao 2020)；10.1080/00387010.2019.1690523
+- EgoOddball；arXiv:2611.38981
+- Ensemble and probabilistic forecasting of (u, v) wind for the energy application (Pinson, EMS 2011)；EMS2011-37
+- Evaluation of Active Feature Acquisition Policies with Tabular Foundation Models；2610.07406
+- FORUM: Frozen Outputs Reconciled Using Model Agreement for Visual Grounding；arXiv:2609.37488
+- Fuel calibration transfer (Abdelkader 2012)；10.1016/j.chemolab.2011.09.014
+- Grenier 2019, The issue of properly ordering climate indices calculation and bias correction before identifying spatial analogs for agricultural applications；10.1016/j.cliser.2019.100122
+- Heart disease models preprint (Kaleem 2026)；10.21203/rs.3.rs-11594920/v1
+- HIAC (key zhang2026hiac)；2612.16952
+- Homeostatic test-time adaptation for motion forecasting (title as noted from the list)；10.1007/978-3-031-72751-1_25
+- Imagine-RL: Residual-Confidence-Guided Cross-Attention for World-Model-Augmented VLA Reinforcement Learning；2609.24033
+- IMGTP；10.1109/TIV.2024.3364714
+- IMPRESS；10.1109/TIP.2026.3662597
+- Improving the transfer of near infrared prediction models by orthogonal methods (Igne, Roger et al. 2009)；10.1016/j.chemolab.2009.07.007 / hal-00455551
+- Improving Vehicle Trajectory Prediction with Online Learning；10.1109/IV55152.2023.10186557
+- InterTraj: A Short-Term Trajectory Prediction Method Based on Multi-Vessel Interaction and Intention Awareness；10.1109/OJITS.2026.3706795
+- Iteratively Learning Muscle Memory for Legged Robots to Master Adaptive and High Precision Locomotion；2507.13662
+- Keyword-Guided Adaptation of Automatic Speech Recognition；2406.02649
+- Kulcitki 2026, off-line to in-line NIR calibration transfer；10.1016/j.xphs.2026.104577
+- Label Collapse in Diffusion LM in-context learning (Ziye Guo; wording of title approximate)；2610.16839
+- LoRN: Low-Rank Noise Steering for Generative Robot Policies；2611.23628
+- Matcha: Mitigating Graph Structure Shifts with Test-Time Adaptation；2410.06976
+- Networking of near Infrared Spectroscopy Instruments for Rapeseed Analysis: A Comparison of Different Procedures (Tillmann 2000)；10.1255/jnirs.269
+- OIPAR；10.1109/ISPA67752.2025.00075
+- On an effective design approach of cartesian space neural network control for robot manipulators (Jung and Hsia, Robotica 1997)；10.1017/S0263574797000349
+- Paraphrase Consensus Is Not Self-Consistency: Instruction Reliance and Robustness in VLA Policies；arXiv:2610.19438
+- PDS followed by S/B correction (Lianjie Li 2022)；10.1016/j.postharvbio.2021.111720
+- Portable mid-infrared cocaine calibration transfer (Eliaerts 2020)；10.1016/j.talanta.2019.120481
+- Process analytical technology case study, part III: Calibration monitoring and transfer (Cogdill 2005)；10.1208/pt060239 / PMC2750542
+- Raman calibration transfer for liquid detergents；Brouckaert 2017/2018
+- REFORM: Read-Only Error-Weighted Fusion of Regional Maps for Medical Vision-Language Segmentation；arXiv:2612.19192
+- Residual kriging versus ensemble Kalman filter for PM10 (Denby et al. 2008)；Denby 2008
+- RLMM-Flow: A Flow-based Mobile Manipulation Framework with Latent-Space Reinforcement Learning；2607.26460
+- RoboAda: Adapting Frozen Robot Policies at Test Time to Physics They Cannot See；arXiv:2611.30209
+- Si et al. 2013, Research of Rainfall Error Correction Based on System Response Curve；10.4028/www.scientific.net/AMM.368-370.335
+- The limitations of bias correcting regional climate model inputs (White and Toumi 2013)；10.1002/grl.50612
+- TrajDiffRefine；10.1007/s10489-025-06805-7
+- TRMPI；10.1109/ICMA57826.2023.10215975
+- Two further updating items；Fava 2020; EGU2009-12542 / hal-00457591 (Berthet)
+- Understudy: Training-Free IP Protection for Text-to-Image Generation by Reference-Based Early Audit and Escalating Repair；2612.27258
+- Virtual standard slope and bias calibration transfer (Cooper 2011)；10.1255/jnirs.922
+- Watari 2004；10.1366/0003702042336082
+- What should I do, if possible, to top ESP sub-seasonal streamflow predictions in Swiss alpine catchments? (Monhart 2018)；EGU2018-7953
+- When Does Perturbation Consistency Add Information Beyond Softmax Confidence?；arXiv:2610.36640
+- Xiong and O'Connor 2002, Comparison of four updating models for real-time river flow forecasting；10.1080/02626660209492964
+
+**有存档，正文未读或不可读（19 项）**
+
+- A non-model based robot manipulator control using neural networks (Jung 1996)；CFKO199611919679201
+- A Unified Uncertainty-Aware Back-End for Speaker Verification；2609.01221
+- Bach 2026, Analysis increments for model bias diagnosis and correction: Theoretical foundations；arXiv:2611.11162
+- Borowski et al. 2026, Assessing Future Wind Speed Variations；wes-2026-129
+- Causality-aware counterfactual confounding adjustment for feature representations learned by deep models；arXiv:2004.09466
+- Confound-leakage: Confound Removal in Machine Learning Leads to Leakage；arXiv:2210.09232
+- Decoupled Neural Network Reference Compensation Technique for a PD Controlled Two DOF Inverted Pendulum；JAKO200411922430906
+- Effectiveness of Multivariate Bias Correction in Hydrology and Agriculture: A Systematic Review；egusphere-2026-529
+- Error Correction for Wave Modelling (thesis)；TU Delft uuid:e712c0c1-3c85-4cff-8455-443a84ff7537
+- Experimental Studies of Real-Time Decentralized Neural Network Control for an X-Y Table Robot；JAKO200800557080475
+- Hacking Predictors Means Hacking Cars: Using Sensitivity Analysis to Identify Trajectory Prediction Vulnerabilities for Autonomous Driving Security；arXiv:2401.10313
+- Implementation and Experiment of Neural Network Controllers for Intelligent Control System Education (Lee, Noh, Jung 2007)；JAKO200706717285248
+- Logistics and Benefits of Using Mathematical Models of Hydrologic and Water Resource Systems；IIASA 3120
+- Prediction Intervals with Missing Covariates through Multiple Imputation；2612.05868
+- Prediction Models That Learn to Avoid Missing Values；2505.03393
+- Reprogrammability survey (key ye2025reprogrammability)；2506.04650
+- Speaker-adaptation for hybrid HMM-ANN continuous speech recognition system (Neto et al., Eurospeech 1995)；10.21437/Eurospeech.1995-411
+- Sturtevant et al. 2026, Benchmarking analog and ensemble-based seasonal forecasting strategies in the Upper Rio Grande basin；10.1111/1752-1688.70159 (EarthArXiv 11474)
+- The PDM rainfall-runoff model (Moore, 2007)；10.5194/hess-11-483-2007
+
+**未能访问（97 项）**
+
+- 2025 evaluation of wind-speed bias corrections for wind-power capacity factors (search hit)；Reading CentAUR 122272
+- A Metric Learning Reality Check (Musgrave 2020)；arXiv:2003.08505
+- Abdelkader 2013 dissertation, Old Dominion University；10.25777/sjy0-xz25
+- Active Feature Acquisition for Cost-Efficient Temporal Prediction with Reduced Participant Burden；2610.07452
+- Adaptation of context-dependent deep neural networks for automatic speech recognition (Yao et al.)；SLT 2012 (slt2012.pdf at ICSI)
+- Adaptive Causal Alignment for High-Confidence Adversarial Training；2606.03925
+- Assessment of Interlaboratory Variation in the Clinical Performance of Prediction Models (Schoenmakers 2026)；10.1093/jalm/jfag199
+- Bandler group reports on space-mapped neuromodeling (macsphere.mcmaster.ca)；SOS-98-37-R, SOS-99-01-R, SOS-99-11-R
+- Beyond pixels: Exploiting camera metadata for photo classification (Luo, Boutell, 2005)；10.1016/j.patcog.2004.11.013
+- Bias Leaves a Gradient Trail: Label-Free Bias Identification via Gradient Probes on Concept Decompositions；2605.28780
+- Borrowing Treasures from Neighbors；2403.09428
+- Bourennane et al. 2000, kriging with external drift versus simple linear regression；10.1016/s0016-7061(00)00042-2
+- Brunel et al., multi-fidelity survey；2408.17075
+- Calibration Transfer Across Instrument Vendors for Bioprocess Raman Monitoring (Myers 2025)；10.1208/s12248-025-01156-0
+- Calibration update strategies for chemical sensor arrays (Rudnitskaya 2017)；10.1016/j.snb.2016.06.075
+- Causal Intervention for Human Trajectory Prediction with Cross Attention Mechanism (Ge, AAAI 2023)；10.1609/aaai.v37i1.25142
+- CCLM 2025 paper；cclm2025_0564
+- CCTR (title as in the citation list)；10.1609/aaai.v38i19.30085
+- Comparison of dynamic updating strategies for clinical prediction models (Schnellinger 2021)；10.1186/s41512-021-00110-w
+- Comparison of kriging with external drift and regression-kriging；Hengl, Heuvelink, Stein 2003 (ITC technical note)
+- Condensed List Relevance Models (Fernando Diaz, ICTIR 2015)；10.1145/2808194.2809491
+- Contextual Biasing for LLM-Based ASR with Hotword Retrieval and Reinforcement Learning；2512.21828
+- Contextualizing Object Detection and Classification (Song et al., 2011)；song2011contextualizing
+- Correct or combine? Mechanically integrating judgmental forecasts with statistical methods (Goodwin, 2000)；10.1016/s0169-2070(00)00038-8 (DOI not checked); IJF 16(2):261-275
+- Correction of wind forcing for wave modelling；Durrant et al. 2013, Ocean Modelling
+- Covariates Are the Key to Accurate Probabilistic Building Energy Forecasting with Time Series Foundation Models (Kreusel, 2026)；10.1145/3765611.3815507
+- Cumani et al., adaptive normalisation paper (iris.polito.it copy)；cumani2022adaptive
+- Detecting is Easy, Adapting is Hard；2604.27411
+- Dhanoa 2023, Journal of Chemometrics；digital.csic.es 10261/336006
+- Dual-ended adaptation (ADMIT 2026)；10.1109/ADMIT71905.2026.11833170
+- Dynamic Translation Memory；Bicici & Dymetman 2008
+- Error Correction via a Post-Processor for Continuous Speech Recognition；Ringger & Allen, ICASSP 1996
+- Evaluation Before Generation (ProMMA)；2604.05558
+- Fearn, NIR news；10.1255/nirn.668
+- Fildes 2016 working paper on misuse of information；eprints.lancs.ac.uk/82309
+- Fusion of pixels and patient metadata for skin lesion classification (Nunnari et al., 2020)；nunnari2020fusion
+- Gemello et al., linear hidden network adaptation of hybrid ANN/HMM models；iris.polito.it 11583/1646684
+- Hodgins and Freeman, serial/parallel ILC for MIMO systems；eprints.soton.ac.uk/503141
+- Implicit and explicit treatments of model error in numerical simulation；2511.15934
+- Improving the Accuracy of Industrial Robots via Iterative Reference Trajectory Modification；biagiotti2020ref
+- Improving the prediction performance of soluble solids content in kiwifruit using slope/bias correction and calibration updating (Tian 2023)；10.1016/j.foodres.2023.112988
+- Incorrect Inferences When Using Residuals as Dependent Variables (Chen, Hribar, Melessa 2018)；10.1111/1475-679X.12195
+- Intra and inter-brand calibration transfer for near infrared spectrometers (Igne thesis)；10.31274/etd-180810-2961
+- Judgmental selection of forecasting models (Petropoulos 2018)；petropoulos2018selection
+- Jung and Hsia, ICNN 1996；10.1109/ICNN.1996.549168
+- Knotters et al. 1995, kriging, co-kriging and kriging combined with regression；10.1016/0016-7061(95)00011-c
+- Laref 2017, gas sensor OSC；laref2017osc
+- Li 2018 and Li 2020, Hindawi soil papers；10.1155/2018/8513215; 10.1155/2020/8137142
+- Li 2026, Gan River pre- and post-processing；10.1016/j.jhydrol.2025.134773
+- Li Wei 2019, Journal of Hydrometeorology；JHM-D-19-0042.1
+- LLMs as Better Recommenders with Natural Language Collaborative Signals: A Self-Assessing Retrieval Approach；2505.19464
+- Longhini thesis on harmonisation and recalibration of a biomarker model；thesis.unipd.it Longhini
+- Neuromodeling of microwave circuits exploiting space mapping technology；bandler1999neuromodeling
+- NIR thesis, University of Padova；11577/3511163
+- On the misuse of residuals in ecology；Freckleton 2002, J. Animal Ecology
+- PD Control Compensation Based on a Cascade Neural Network Applied to a Robot Manipulator (Soriano 2020)；10.3389/fnbot.2020.577749
+- Poreschack 2026 (OR Spectrum)；10.1007/s00291-026-00855-0
+- Pre-Solve Horizon Sampling of Frozen Acceleration Residuals；2611.04499
+- Preprocessing and Postprocessing for Robust Bone Tumor Detection: A Siamese-Guided Weighted Augmentation Pipeline；10.1109/AIIoT65859.2025.11105226
+- Queensland wheat yield forecasts with GCM predictors；Hansen et al. 2004
+- Radboud thesis (Schoot 2022)；https://repository.ubn.ru.nl/bitstream/handle/2066/250089/250089.pdf
+- Radboud thesis describing Bouveresse's diagnostic for when a slope/bias adjustment is allowed；https://repository.ubn.ru.nl/bitstream/handle/2066/18858/18858.pdf
+- Rao et al. 2017, predictive modelling using neuroimaging data in the presence of confounds；10.1016/j.neuroimage.2017.01.066 (DOI not checked)
+- ResMimic；2510.05070
+- Revisiting the performance evaluation of knowledge-aware recommender systems: are we making progress?；Ananyeva 2022, KaRS workshop, CEUR 3294
+- Robinson, Eldred, Willcox, Haimes: multifidelity optimisation with variable parameterisation (title not verified)；AIAA-2006-1819
+- RSC Analytical Methods 2022 paper listed by a calibration transfer search；10.1039/d2ay00116k
+- Sales 1999；10.1039/a902585e
+- SALT: Adapting VLA Models to Unknown Visual Disruptions；2610.07946
+- SciTePress 2012 paper on the space mapping correction (title not verified)；scitepress 2012/41640
+- Serban and Askew, Hydrological forecasting and updating procedures；IAHS Publ. 201 (1991)
+- Shen 2022, tobacco NIR transfer；shen2022tobacco
+- Shift-Aware Test Time Adaptation and Benchmarking for Time-Series Forecasting (DynaTTA, Grover and Etemad 2025)；icml.cc/virtual/2025/52786
+- Siska thesis, Iowa State University；10.31274/rtd-180813-13314
+- Snoek et al. 2019, controlling for confounds in decoding analyses；10.1016/j.neuroimage.2018.09.074 (DOI not checked)
+- SODA: Robust Training of Test-Time Data Adaptors；2310.11093
+- Soil mid-infrared calibration transfer (Mississippi State)；10.1016/j.still.2025.106555
+- Spurious Features Everywhere -- Large-Scale Detection of Harmful Spurious Features in ImageNet；2212.04871
+- Stability-Aligned Residual Adaptation；2603.07775
+- STAR: A Simple Training-free Approach for Recommendations using LLMs；2410.16458
+- System-response-curve updating papers (Si, Bao, Li, Liu and co-authors)；10.1002/2015WR017234; 10.1029/2019WR025520; 10.1061/(ASCE)HE.1943-5584.0000848; 10.2166/nh.2020.048; 10.18307/2018.0224; 10.1007/s00477-020-01957-z; 10.1007/s11069-015-1643-8
+- Temperature correction for apple soluble solids by NIR (2023)；10.1093/fqsafe/fyad002
+- Test-Time Adaptation for Combating Missing Modalities in Egocentric Videos (saved under key roth2404, a misnomer; first author Ramazanova)；2404.15161
+- Thesis on diesel and jet fuel calibration transfer；Larkin 2009, Old Dominion University
+- Thesis on updating procedures in flood forecasting (Hajjam)；salford-repository.worktribe.com/OutputFile/1492429
+- title not shown in the search result (a frozen-model medical segmentation refinement paper)；2607.15231
+- To Correct or Not to Correct Wind Speed Biases?；SSRN 4874652
+- Trapero et al. 2013, judgmental adjustment of forecasts；10.1016/j.ijforecast.2012.10.002
+- Two Saarland University gas sensor papers；atmos2023caltransfer; voc2026sensors
+- Two University of Barcelona e-nose papers；ibec2022global; fonollosa2016ds
+- Unified Latent Steering and Residual Refinement for Online Improvement of Diffusion Policy Models (USR, ICML 2026)；https://icml.cc/virtual/2026/83671
+- Universidade Catolica Portuguesa and INRAE documents；ucp56fb; hal-02968769
+- Use and misuse of information in supply chain forecasting of promotion effects (Fildes, Goodwin, Onkal 2019)；10.1016/j.ijforecast.2017.12.006
+- Using judgment to select and adjust forecasts from statistical models (De Baets and Harvey 2020)；10.1016/j.ejor.2020.01.028
+- Vehicle Trajectory Prediction Using Generative Adversarial Network With Temporal Logic Syntax Tree Features (Li, RA-L 2021)；10.1109/LRA.2021.3062807
+- Yang and Michel 2000, flood forecasting updating paper；10.1080/02626660009492355
+- Zijl et al. 2015, steady-state Kalman filter for storm surge forecasting；10.1007/s10236-015-0898-7

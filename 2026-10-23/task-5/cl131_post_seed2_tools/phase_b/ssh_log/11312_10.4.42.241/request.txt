@@ -1,0 +1,80 @@
+nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader
+set -eu
+umask 077
+D=/home/thsxw/cl1341_transfer_code/try_r3; mkdir $D; cd $D
+base64 -d > govern241_r3.py <<'END'
+IiIiS2VlcHMgbXkgb3duIHJlYWRpbmcgb2YgdGhlIGRpc2sgb3V0IG9mIHRoZSB3YXkgb2YgUzUu
+IEV2ZXJ5IDUgcyBpdCBsb29rcyBmb3IgaG93IG11Y2ggb2YgdGhlIHRpbWUgdGhlIFM1IHByb2Nl
+c3NlcyByYW4gb3Igc3Rvb2QgcmVhZHkgdG8gcnVuCigvcHJvYy88cGlkPi9zdGF0IGZvciB0aGUg
+c3RhcnQgdGltZSwgL3Byb2MvPHBpZD4vc2NoZWRzdGF0OyBub3RoaW5nIGVsc2Ugb2YgdGhlaXJz
+KS4gV2hhdCBpcyBtaXNzaW5nIHRvIDEwMCAlIHRoZXkgd2FpdGVkLCBmb3IgdGhlIGRpc2sgb3Ig
+dGhlIGNhcmQuIEl0IHdyaXRlcyBvbmUgbnVtYmVyIG9mCk1CL3MgaW50byBhIGZpbGUgdGhhdCBv
+bmx5IG15IHByb2dyYW1zIGxvb2sgYXQ6IHRoZSBmbG9vciBhdCBvbmNlIHdoZW4gdGhlIHNsb3dl
+c3Qgb2YgdGhlbSBoYXMgbGVzcyB0aGFuIDgwICUsIGhhbGYgYXMgbXVjaCBhZ2FpbiBhbmQgMyBt
+b3JlIHdoZW4gYWxsIGhhdmUgODggJSBvciBtb3JlLgpTdXBlcnNlZGVzIGdvdmVybjI0MV9yMi5w
+eSAoa2VwdCksIHdoaWNoIHRvb2sgdGhlIHByb2Nlc3NvciBzaGFyZSBhbG9uZTogYnVpbGRzIG9m
+IGFub3RoZXIgdXNlciB0YWtlIHRoZSBjb3JlcyBmcm9tIFM1IHRvbywgYW5kIG5vIHJlYWRpbmcg
+b2YgbWluZSBjaGFuZ2VzIHRoYXQuClVzYWdlOiBnb3Zlcm4yNDFfcjMucHkgPGZpbGU+IDxzaGFy
+ZTogTUIvcyBpbiBhbGwgZGl2aWRlZCBieSB0aGlzPiA8Zmxvb3I+IDxjZWlsaW5nPiA8aG91cnM+
+IDxwaWQ+Li4uIiIiCmltcG9ydCBvcwppbXBvcnQgc3lzCmltcG9ydCB0aW1lCmZyb20gcGF0aGxp
+YiBpbXBvcnQgUGF0aAoKb3V0LCBzaGFyZSwgZmxvb3IsIHRvcCwgaG91cnMsIHBpZHMgPSBQYXRo
+KHN5cy5hcmd2WzFdKSwgZmxvYXQoc3lzLmFyZ3ZbMl0pLCBmbG9hdChzeXMuYXJndlszXSksIGZs
+b2F0KHN5cy5hcmd2WzRdKSwgZmxvYXQoc3lzLmFyZ3ZbNV0pLCBzeXMuYXJndls2Ol0KSEVSRSA9
+IFBhdGgoX19maWxlX18pLnJlc29sdmUoKS5wYXJlbnQKUFJPQyA9IFBhdGgob3MuZW52aXJvbi5n
+ZXQoJ0dPVkVSTl9QUk9DJywgJy9wcm9jJykpICAgICAgIyBhbm90aGVyIGZvbGRlciBpbiB0aGUg
+dHJ5IG9uIHRoZSBQQwpTVEVQID0gZmxvYXQob3MuZW52aXJvbi5nZXQoJ0dPVkVSTl9TVEVQJywg
+JzUnKSkKCgpkZWYgdGlja3MoKToKICAgICIiInBpZCAtPiAoc3RhcnQgdGltZSBvZiB0aGUgcHJv
+Y2Vzcywgc2Vjb25kcyBpdCByYW4sIHNlY29uZHMgaXQgcmFuIG9yIHdhcyByZWFkeSk6IGEgbnVt
+YmVyIHRoYXQgaXMgZ2l2ZW4gdG8gYW5vdGhlciBwcm9jZXNzIGRvZXMgbm90IGNvdW50IGFzIFM1
+IiIiCiAgICBnb3QgPSB7fQogICAgZm9yIHAgaW4gcGlkczoKICAgICAgICB0cnk6CiAgICAgICAg
+ICAgIHggPSAoUFJPQyAvIHAgLyAnc3RhdCcpLnJlYWRfdGV4dCgpLnJzcGxpdCgnKScsIDEpWzFd
+LnNwbGl0KCkKICAgICAgICAgICAgcmFuLCByZWFkeSA9IG1hcChpbnQsIChQUk9DIC8gcCAvICdz
+Y2hlZHN0YXQnKS5yZWFkX3RleHQoKS5zcGxpdCgpWzoyXSkKICAgICAgICAgICAgZ290W3BdID0g
+KHhbMTldLCByYW4gLyAxZTksIChyYW4gKyByZWFkeSkgLyAxZTkpCiAgICAgICAgZXhjZXB0IChP
+U0Vycm9yLCBJbmRleEVycm9yLCBWYWx1ZUVycm9yKToKICAgICAgICAgICAgcGFzcwogICAgcmV0
+dXJuIGdvdAoKCmRlZiBwdXQocmF0ZSk6CiAgICBuZXcgPSBvdXQud2l0aF9uYW1lKG91dC5uYW1l
+ICsgJy5uZXcnKQogICAgbmV3LndyaXRlX3RleHQoJyUuMmZcbicgJSAocmF0ZSAvIHNoYXJlKSkK
+ICAgIG9zLnJlcGxhY2UobmV3LCBvdXQpCgoKcmF0ZSwgZmlyc3QsIGEsIGVuZCwgc2FpZCA9IGZs
+b29yLCB7cDogeFswXSBmb3IgcCwgeCBpbiB0aWNrcygpLml0ZW1zKCl9LCB0aWNrcygpLCB0aW1l
+LnRpbWUoKSArIDM2MDAgKiBob3VycywgTm9uZQplbXB0eSwgc2VlbiA9IDAsIFtdCnB1dChyYXRl
+KQpwcmludCh0aW1lLnN0cmZ0aW1lKCclRiAlVCcpLCAnd2F0Y2hpbmcnLCBzb3J0ZWQoZmlyc3Qp
+LCAnc3RhcnQgYXQnLCByYXRlLCAnTUIvcyBpbiBhbGwnLCBmbHVzaD1UcnVlKQp3aGlsZSB0aW1l
+LnRpbWUoKSA8IGVuZCBhbmQgbm90IChIRVJFIC8gJ1NUT1BfR09WRVJOJykuZXhpc3RzKCk6CiAg
+ICB0ID0gdGltZS50aW1lKCkKICAgIHRpbWUuc2xlZXAoU1RFUCkKICAgIGIsIGR0ID0gdGlja3Mo
+KSwgdGltZS50aW1lKCkgLSB0CiAgICBnb3QsIHJhbiA9IFtbMTAwLiAqIChiW3BdW2tdIC0gYVtw
+XVtrXSkgLyBkdCBmb3IgcCBpbiBiIGlmIHAgaW4gYSBhbmQgYltwXVswXSA9PSBmaXJzdC5nZXQo
+cCldIGZvciBrIGluICgyLCAxKV0KICAgIGEgPSBiCiAgICBlbXB0eSA9IDAgaWYgZ290IGVsc2Ug
+ZW1wdHkgKyAxCiAgICBpZiBub3QgZ290OgogICAgICAgIG5ldyA9IHRvcCBpZiBlbXB0eSA+PSAz
+IGVsc2UgcmF0ZSAgICAgICAgICAgICAgIyB0aHJlZSBsb29rcyBpbiBhIHJvdwogICAgZWxpZiBt
+aW4oZ290KSA8IDgwOgogICAgICAgIG5ldyA9IGZsb29yCiAgICBlbGlmIG1pbihnb3QpID49IDg4
+OgogICAgICAgIG5ldyA9IG1pbih0b3AsIDEuNSAqIHJhdGUgKyAzKQogICAgZWxzZToKICAgICAg
+ICBuZXcgPSByYXRlCiAgICBzZWVuLmFwcGVuZCgoc3VtKGdvdCkgLyBtYXgoMSwgbGVuKGdvdCkp
+LCBzdW0ocmFuKSAvIG1heCgxLCBsZW4ocmFuKSkpKQogICAgaWYgbmV3ICE9IHJhdGUgYW5kIChu
+ZXcgaW4gKGZsb29yLCB0b3ApIG9yIHJhdGUgaW4gKGZsb29yLCB0b3ApKSBvciBzYWlkIGlzIE5v
+bmUgb3IgdGltZS50aW1lKCkgLSBzYWlkID4gNjAwOgogICAgICAgIHByaW50KHRpbWUuc3RyZnRp
+bWUoJyVGICVUJyksICdTNSByYW4gb3IgcmVhZHkgJScsICcgJy5qb2luKCclLjBmJyAlIHggZm9y
+IHggaW4gZ290KSBvciAnbm9uZSBpcyB0aGVyZScsICctPiAlLjFmIE1CL3MgaW4gYWxsIHwgUzUg
+c2luY2UgdGhlIGxhc3QgbGluZTogcmFuIG9yIHJlYWR5ICUuMGYsIHJhbiAlLjBmJyAlIChuZXcs
+ICooc3VtKHgpIC8gbGVuKHgpIGZvciB4IGluIHppcCgqc2VlbikpKSwgZmx1c2g9VHJ1ZSkKICAg
+ICAgICBzZWVuID0gW10KICAgICAgICBzYWlkID0gdGltZS50aW1lKCkKICAgIHJhdGUgPSBuZXcK
+ICAgIHB1dChyYXRlKQpwcmludCh0aW1lLnN0cmZ0aW1lKCclRiAlVCcpLCAnRVhJVCAwJywgZmx1
+c2g9VHJ1ZSkK
+END
+test "$(sha256sum < govern241_r3.py | cut -c1-64)" = b387dd060ba3fbfeaa2e1dc57a7691fabeda96dc0187f12fce29d999710f240e
+PY=/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python
+cat > busy.py <<'END'
+import sys, time
+work, end = float(sys.argv[1]), time.time() + float(sys.argv[2])
+while time.time() < end:                                 # works so much of every tenth of a second, sleeps the rest
+    t = time.perf_counter()
+    while time.perf_counter() - t < .1 * work:
+        pass
+    if work < 1:
+        time.sleep(.1 * (1 - work))
+END
+one() { # name, processes on one core, their work, what the last number must be
+  mkdir $1; cp govern241_r3.py $1/; cd $1; c=$5
+  for i in $(seq $2); do taskset -c $c $PY -B ../busy.py $3 16 & p=$!; done
+  sleep 1; GOVERN_STEP=2 timeout 13 $PY -B govern241_r3.py $D/$1/LIMIT 1 3 80 1 $p > log || true
+  echo "$1: LIMIT $(cat LIMIT), expected $4 | $(tail -n 1 log)"; cd ..; }
+( one alone 1 1 "above 30" 17 ) & ( one two_on_a_core 2 1 "above 30" 18 ) & ( one sleeps_half 1 .5 "3" 19 ) & wait

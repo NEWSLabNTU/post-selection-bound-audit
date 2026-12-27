@@ -1,0 +1,2056 @@
+[[PAGE 1]]
+Noise Space Learning for VLA Adaptation
+Junjie Lu1,*,‡, Chuheng Zhang2,*, Yucen Wang3, Yuhua Jiang4, Xinyao Qin4, Min Xu1,†, Li Zhao2,§
+1University of Technology Sydney
+2Microsoft Research
+3Nanjing University
+4Tsinghua University
+Pretrained vision-language-action (VLA) models encode broad manipulation priors, yet adapt-
+ing them to specific tasks requires balancing limited robot interaction, computational resources,
+and safety constraints. Noise space learning (NSL) adapts flow-matching-based VLAs by learn-
+ing a context-conditioned distribution over noise while keeping the pretrained VLA fixed.
+Building on prior noise-steering methods, we formulate NSL as an interface for VLA adaptation
+that accommodates different learning algorithms and instantiate it with PPO, SAC, and AWR.
+Theoretically, we provide an information-theoretic analysis of how NSL enables efficient adapta-
+tion. Empirically, we study these NSL algorithms on LIBERO, RoboTwin, and four real-robot
+manipulation tasks under interaction, computation, and execution constraints. Across these
+settings, we develop a suite of effective NSL variants and derive practical recommendations for
+choosing among them under different resource and deployment regimes.
+1
+Introduction
+Vision-language-action (VLA) models increasingly combine pretrained visual-language representations
+with continuous action generation. Early VLAs such as RT-2 [3] predict discretized actions as tokens.
+Octo [20] subsequently combines a generalist robot transformer with a diffusion action head to model
+continuous, multimodal behavior. More recent VLAs, including π0 [2] and π0.5 [23], use flow matching
+to transform standard Gaussian noise into action chunks, with the flow generator conditioned on
+visual observations and language. This progression has made flow matching an increasingly prominent
+approach to continuous action generation. The broad manipulation priors of flow-matching-based
+VLAs provide a starting point for deployment, but precise alignment, contact handling, and dynamic
+manipulation still require adaptation to the target task.
+The central challenge in VLA adaptation is to acquire task-specific behavior efficiently while preserving
+useful pretrained priors. Full-parameter updates to a large VLA are costly and can disturb these priors
+when training is limited to narrow task experience. For example, low-data supervised fine-tuning
+(SFT) can leave a policy fixated on training objects or spatial targets, even when a new instruction
+specifies a different target [12]. A parameter-efficient alternative is low-rank adaptation (LoRA), which
+keeps the VLA backbone fixed and trains low-rank adapters. This approach can better preserve VLM-
+derived visual-semantic recognition than full-parameter fine-tuning [35], and retain earlier skills with
+substantially less forgetting in continual VLA adaptation [11]. These observations motivate efficient
+adaptation that freezes the VLA backbone and learns a small task-specific module.
+Keeping the VLA backbone fixed can help preserve pretrained priors and improve adaptation efficiency,
+but does not by itself ensure effectiveness. Different ways of adapting a fixed backbone face different
+limitations. Adapting only the action head can underfit task execution despite better preservation of
+visual-semantic knowledge [35]. Inference-time candidate selection can improve task success, but seeking
+better actions through a broader search requires generating and scoring more candidates, increasing
+inference cost [34]. Residual adaptation learns action corrections, but keeping these corrections close to
+the base policy for stable learning can limit the behavioral changes it can achieve [1]. These trade-offs
+motivate a central question:
+How can we adapt a VLA effectively and efficiently while preserving its priors?
+To address this question, we study noise space learning (NSL) for flow-matching-based VLAs. NSL trains a
+lightweight noise actor to produce a context-conditioned distribution over the noise that initializes action
+generation while keeping the VLA backbone fixed. This formulation builds on learning a conditional
+noise actor in DSRL [33] and noise supervision obtained by inverting corrective actions in UniSteer [18]
+and FlowDAgger [19]. NSL targets effective adaptation by favoring useful behaviors already represented
+by the generator, supports efficient learning through lightweight actor updates, and preserves the
+*Equal contribution.
+†Corresponding author: min.xu@uts.edu.au.
+§Project lead.
+‡Work conducted at MSRA.
+1
+arXiv:2610.13943v1  [cs.RO]  9 Oct 2026
+
+[[PAGE 2]]
+Noise Space Learning for VLA Adaptation
+pretrained noise-to-action mapping. The practical challenge is how to optimize the noise actor to realize
+these benefits. We develop NSL variants based on three reinforcement learning paradigms: on-policy
+policy optimization with PPO [27], off-policy actor–critic learning with SAC [9], and advantage-weighted
+regression (AWR) [22] that uses supervised learning as subroutines. We study how these variants are
+impacted by different implementation techniques such as noise limit, task balancing, and success/failure
+balancing. Based on these results, we conclude which algorithms are effective and which implementation
+choices yield strong performance, aiming to establish best practices for NSL under different resource and
+deployment constraints.
+We evaluate NSL on two simulation benchmarks, LIBERO [17] and RoboTwin [5], and four real-robot
+manipulation tasks, cup stacking, toy fishing, sequential insertion, and bead placement, under the
+following constraints: The interaction constraint refers to the sample budget for adaptation, which
+differs between simulation and real-robot experiments and influences algorithm choice. The computation
+constraint refers to the computational effort allowed in adaptation and may limit the performance. The
+execution constraint concerns the safety of learned behavior on physical robots. We observe that noise
+distributions far from standard Gaussian can be tolerated in simulation but are associated with unsafe
+motions and safety interventions, such as emergency stops, on real robots.
+Our contributions are threefold. First, we formulate NSL as a VLA adaptation interface that maximizes
+success rate through a context-conditioned noise actor that steers action generation while keeping the
+VLA backbone fixed. Second, we analyze NSL’s adaptation efficiency through an information-theoretic
+comparison with generator adaptation and residual adaptation. Third, we develop NSL variants based
+on PPO, SAC, and AWR through implementation refinements, and evaluate them on simulation and
+real robots. Our experiments show that NSL-SAC performs well in simulation with ample interaction
+budgets and requires more computation. However, its noise distribution can deviate from standard
+Gaussian, with associated unsafe motions and emergency-stop interventions on real robots. In contrast,
+NSL-AWR is better suited to interaction-limited real-robot adaptation, combining lower computational
+cost with safer execution. NSL-PPO also achieves competitive performance in simulation, benefiting
+from more rollouts while showing limited average gains from additional updates.
+2
+Related Work
+Adapting pretrained VLAs.
+Supervised and parameter-efficient methods update the effective ac-
+tion generator through either full-model fine-tuning or parameter-efficient updates to a limited set
+of weights [10, 13–15]. Reinforcement-learning methods instead optimize generative policies using
+denoising or flow-transition likelihoods, critic-derived targets, or policy gradients [4, 24, 28, 36]. These
+approaches can expand or reshape the behaviors produced by the VLA, with retention and computa-
+tional cost depending on the update recipe. In continual VLA adaptation, full-parameter RL can cause
+substantial forgetting of earlier skills, while LoRA-based updates can improve retention [11]. Residual
+methods such as ResFiT [1] leave the base policy intact and correct its output, whereas hybrid methods
+such as EXPO-FT [7] combine generator fitting with action editing and selection. Inference-time methods
+instead alter integration or select among generated candidates [8, 26, 34]. While prior designs aim to
+balance effectiveness, prior preservation, adaptation and inference efficiency, we argue that NSL provides
+a better option for this balance.
+Learning through noise.
+DSRL [33] uses a conditional noise actor for frozen diffusion policies and
+adopts an actor-critic variant. UniSteer [18], FlowDAgger [19], and Flow Reversal Steering [31] use
+approximate inversion to convert action-level corrections into noise supervision. These methods share
+a noise-space interface and differ in feedback requirements and critic construction. Golden Ticket [21]
+improves generative robot policies by searching for a single, context-independent noise vector. LP-
+DS [30] learns constrained noise perturbations for continuous control and robotic manipulation. LeaP [6]
+jointly learns a noise prior and generator for robotic imitation learning. Together, these studies establish
+noise-distribution design as a promising direction for improving generative robot policies. We build
+NSL upon these precedents and formulate it into a unified interface for adapting flow-matching-based
+VLAs.
+2
+
+[[PAGE 3]]
+Noise Space Learning for VLA Adaptation
+Figure 1: Different VLA adaptation approaches for a deterministic generator. NSL learns a context-conditioned noise
+distribution, generator adaptation updates the noise-to-action map, and residual adaptation modifies generated
+actions before execution. Orange modules are trainable; blue modules are fixed.
+3
+Methods
+In this section, we first define noise space learning (NSL) as a VLA adaptation approach that shapes
+the initial noise distribution while fixing the action generator. Then, we analyze different approaches
+for VLA adaptation from an information-theoretic perspective to demonstrate the effectiveness of NSL.
+Finally, we present different NSL variants that optimize the noise actor using PPO, SAC, and AWR,
+respectively.
+3.1
+Noise Space Learning
+Let s denote the context, typically including image observation, proprioception state and task instruction.
+Under deterministic inference, a pretrained VLA maps initial noise z ∈Z to an action chunk a =
+Gϕ(s, z) ∈A through a fixed action generating process G parameterized by ϕ.
+The standard noise prior ρ, typically N (0, I), induces a base action policy µa
+ϕ. NSL replaces ρ with a
+learned context-conditioned noise distribution πz
+θ(· | s). Denoting Gϕ,s = Gϕ(s, ·), we have
+µa
+ϕ(· | s) = (Gϕ,s)#ρ,
+πa
+θ,ϕ(· | s) = (Gϕ,s)#πz
+θ(· | s),
+(1)
+where # is the pushforward operator. NSL trains the noise actor while keeping the action generating
+process fixed. Appendix A extends the formulation to stochastic decoding.
+At chunk decision n, let Rn denote the accumulated reward within the chunk and γ the discount factor
+between chunks. (See Appendix B.1 for the detailed definition for chunks.) By sampling zn ∼πz
+θ(· |
+sn) and executing an = Gϕ(sn, zn), we obtain a reward sequence. NSL optimizes the noise actor to
+maximize
+J(θ) := E
+"
+∑
+n≥0
+γnRn
+#
+(2)
+3.2
+Information-Theoretic View of Different Adaptation Approaches
+From an information-theoretic perspective, given a fixed context, we view the noise prior as the source
+distribution, and the pretrained generator as a channel that maps noise to actions. Under this perspective,
+different approaches adapt different components, illustrated in Figure 1. NSL learns a noise actor to
+adjust the source distribution, generator adaptation changes the channel, and residual adaptation further
+modifies the output. Then, we use KL divergence to characterize the required information costs of
+3
+
+[[PAGE 4]]
+Noise Space Learning for VLA Adaptation
+different adaptation approaches to achieve a target action distribution. We establish conditions under
+which NSL achieves efficient adaptation in an information-theoretic sense, realizing a target action
+distribution at the minimum information cost.
+Different adaptation approaches
+For a fixed context s, let Agen denote the generator output and A the
+action chunk after correction. Write Kϕ(· | s, z) = δGϕ(s,z) for the generator kernel and L0(· | s, agen) =
+δagen for identity correction. The reference and adapted joint distributions on (Z, Agen, A) are
+P0 = ρKϕL0,
+PNSL = πzKϕL0,
+Pgen = ρKψL0,
+Pcorr = ρKϕLω.
+(3)
+The three adaptations modify noise sampling, generation, and correction, respectively.
+A common bound for behavioral change.
+Fix a context distribution d shared across adaptation
+approaches and independent of the adapted policy. Let qa
+M denote the marginal distribution of A under
+PM, where M ∈{NSL, gen, corr}. The corresponding marginal under P0 is µa
+ϕ. The data-processing
+inequality [32] gives a behavioral lower bound on the intervention information cost:
+CM := Es∼dDKL(PM(· | s)∥P0(· | s))
+≥BM := Es∼dDKL(qa
+M(· | s)∥µa
+ϕ(· | s)).
+(4)
+For NSL, CNSL = Es∼dDKL(πz(· | s)∥ρ); for other approaches, this term becomes more complex (see
+Appendix A.3 for details).
+Proposition 1 (NSL achieves minimum information cost). Fix a context s and a measurable deterministic
+generator Gϕ,s : Z →A on standard Borel spaces. Let µa
+ϕ = (Gϕ,s)#ρ, and let the target action distribution
+q ≪µa
+ϕ
+1 have finite DKL(q∥µa
+ϕ). Over all noise distributions on Z,
+min
+πz:(Gϕ,s)#πz=q DKL(πz∥ρ) = DKL(q∥µa
+ϕ).
+(5)
+The minimum is attained by a noise distribution πz,∗satisfying
+dπz,∗
+dρ (z) = dq
+dµa
+ϕ
+ Gϕ,s(z)
+
+.
+See Appendix A.4 for the proof.
+Implications for downstream adaptation.
+For a bounded measurable utility u(s, a), write Ed,qu :=
+Es∼d, a∼q(·|s)[u(s, a)]. Using the same d, u, threshold τ, and reference law P0, define the infimal behavioral
+and intervention information costs under the average utility requirement:
+Rbeh(τ) =
+inf
+q:Ed,qu≥τ Es∼dDKL(q(· | s)∥µa
+ϕ(· | s)),
+RM(τ) =
+inf
+ξM:Ed,qa
+M u≥τ CM(ξM),
+M ∈{NSL, gen, corr}.
+(6)
+Here ξM ranges over the admissible adapted factors, with ξNSL = πz, ξgen = Kψ, and ξcorr = Lω.
+Proposition 2 (Information costs for different adaptation approaches). Let Gϕ : S × Z →A be a
+measurable deterministic generator on standard Borel spaces. Under the common d, u, τ, P0 defined above, suppose
+that NSL admits all measurable conditional noise distributions and that Rbeh(τ) < ∞. Then
+RNSL(τ) = Rbeh(τ) ≤RM(τ), M ∈{gen, corr}.
+(7)
+NSL therefore matches the behavioral information lower bound while retaining the pretrained generator.
+See Appendix A.5 for the full definitions and proof.
+1q ≪µa
+ϕ means that q is absolutely continuous with respect to µa
+ϕ: any event with zero probability under µa
+ϕ also has zero
+probability under q.
+4
+
+[[PAGE 5]]
+Noise Space Learning for VLA Adaptation
+3.3
+Optimization Methods for Noise Space Learning
+We use conditional diagonal Gaussian noise actors with positive variance and prior-matched initialization.
+PPO, SAC, and AWR update the noise actor and auxiliary value models without backpropagating through
+the frozen VLA. Write D for replay; Appendix B.1 gives the transition and target definitions.
+NSL-PPO.
+Using recent rollouts and estimated advantages bAn, PPO [27] maximizes
+E
+h
+min
+
+rn(θ) bAn, clip(rn(θ), 1 −ϵ, 1 + ϵ) bAn
+i
+,
+rn(θ) = πz
+θ(zn | sn)
+πz
+old(zn | sn).
+(8)
+Here ϵ ∈(0, 1) sets the clipping range; the likelihood ratio is evaluated directly under the noise
+actor.
+NSL-SAC.
+SAC [9] learns twin noise-space critics Qz
+χi from replay and minimizes
+Es∼D, z∼πz
+θ
+
+α log πz
+θ(z | s) −min
+i=1,2 Qz
+χi(s, z)
+
+.
+(9)
+Here α ≥0 is the entropy temperature. Actor gradients pass through the noise-space critic.
+NSL-AWR.
+Our success-filtered AWR [22] variant fits the noise actor to replay noises with estimated
+advantage weights:
+max
+θ
+E(s,z, bA,Y)∼D [w log πz
+θ(z | s)] ,
+w = Y min{exp( bA/β), wmax}.
+(10)
+Here Y is the trajectory success indicator, β > 0 is the temperature, and wmax > 0 caps the weights.
+Appendix A.6 derives the weighted-likelihood projection from KL-regularized improvement [16, 22]
+and describes the effects of filtering and clipping.
+4
+Experiments
+4.1
+Experimental Setup
+Benchmark and models.
+We evaluate SmolVLA [29] and π0.5 on LIBERO-10 [17], also known as
+LIBERO-Long. For each backbone, we use 10,000-step SFT checkpoints trained on either one demonstra-
+tion per task (One, 10 total) or all 379 filtered demonstrations (Full), yielding four base policies. Each
+NSL run trains one shared, task-conditioned noise actor across all ten tasks. Compared methods start
+from the same checkpoint within each backbone–data setting. We present LIBERO results in the main
+text and RoboTwin results in Appendix C.
+Methods and baselines.
+We compare NSL-PPO, NSL-SAC, and NSL-AWR. All three freeze the VLA
+and condition the noise actor on pooled VLA hidden features and robot proprioception. Baselines include
+the base VLA policy, Action-AWR for generator adaptation, and RLT for residual adaptation.
+Experimental settings.
+On LIBERO-10, each training epoch covers 50 benchmark reset states per task,
+with eight stochastic rollouts per task–state pair, yielding 4,000 trajectories. Mixed-task batches contain
+up to 64 such pairs. Eight workers collect experience for a centralized learner, and task-aware replay
+balances tasks and samples successful and failed experience. AWR restricts actor regression to successful
+samples while training its value model on both outcomes. SAC and AWR retain replay across collection
+batches; PPO clears its buffer after each collection–update cycle. The policies predict 50 actions and
+execute the first ten before replanning, with a maximum episode length of 520 environment steps.
+Evaluation metrics.
+After each epoch, we evaluate all 500 task–reset pairs in LIBERO-10 once and
+report the mean success rate across all ten tasks. We report the main learning curves over 60 epochs and
+the budget and component ablations over the first 30 epochs.
+5
+
+[[PAGE 6]]
+Noise Space Learning for VLA Adaptation
+0
+10
+20
+30
+40
+50
+60
+20
+30
+40
+50
+60
+70
+80
+90
+100
+NSL-AWR: 94.2 NSL-SAC: 95.8
+NSL-PPO: 95.8
+Best SR (%)
+SmolVLA-Full
+0
+10
+20
+30
+40
+50
+60
+20
+30
+40
+50
+60
+70
+80
+NSL-AWR: 69.8 NSL-SAC: 77.0
+NSL-PPO: 72.0
+Best SR (%)
+SmolVLA-One
+0
+10
+20
+30
+40
+50
+60
+55
+60
+65
+70
+75
+80
+85
+90
+95
+100
+NSL-AWR: 99.0 NSL-SAC: 99.8
+NSL-PPO: 98.8
+Best SR (%)
+π0.5-Full
+0
+10
+20
+30
+40
+50
+60
+35
+40
+45
+50
+55
+60
+65
+70
+75
+NSL-AWR: 64.0 NSL-SAC: 71.2
+NSL-PPO: 67.4
+Best SR (%)
+π0.5-One
+Success rate (%)
+Training epoch
+NSL-AWR
+NSL-SAC
+NSL-PPO
+Base policy
+Figure 2: Noise space learning on LIBERO-10 with SmolVLA and π0.5 under Full and One demonstration settings.
+Curves show success rates over 500 evaluation episodes at each epoch; dashed lines denote the corresponding
+base-policy references. Values below each panel report the best observed success rate within 60 epochs.
+Real-robot tasks.
+We study cup stacking, toy fishing, sequential insertion, and bead placement using
+task-specific π0.5 policies initialized by supervised fine-tuning. Within each task, methods start from the
+same base policy. We compare NSL-AWR with Action-AWR and RLT under autonomous adaptation,
+and NSL-AWR with human guidance against DAgger [25] and UniSteer. Each method is evaluated over
+40 trials per task; we report success rates and cumulative training time averaged over tasks. Results
+appear in Section 4.7, with task definitions and collection details in Appendix B.2.
+4.2
+Results of Noise Space Learning
+Figure 2 presents the learning curves of the three NSL methods across four base policies. All three
+improve over their base-policy references. NSL-SAC achieves the highest peak scores, tying with NSL-
+PPO on SmolVLA-Full. In the Full setting, peak success rates reach 95.8% for SmolVLA and 99.8% for
+π0.5; in the One setting, they rise from 24.4% and 40.4% to 77.0% and 71.2%, respectively. NSL-PPO
+approaches NSL-SAC in both Full settings and exceeds NSL-AWR’s peak scores in both One settings.
+With the VLA frozen throughout, these gains show that learning only a conditional noise distribution
+can effectively improve the pretrained generator’s task performance. This is consistent with the noise-
+reweighting mechanism characterized by Proposition 1: redistributing noise probabilities changes the
+generated behavior distribution while preserving the generator map. The high Full scores and substantial
+One gains demonstrate the practical effectiveness of this mechanism across demonstration budgets.
+Appendix B.3 examines NSL-AWR’s noise evolution on fixed observations.
+These results use AWR 1×, PPO 2×, and SAC 4× update budgets. The methods share the collection
+schedule but differ in optimization compute. We examine this dependence through update-budget
+ablations, varying the number of updates while holding the collection protocol fixed.
+4.3
+Comparison with Generator and Residual Adaptation
+Table 1 compares NSL with Action-AWR for generator adaptation and RLT for residual adaptation.
+Action-AWR freezes the VLM and updates the action expert through advantage-weighted flow matching
+6
+
+[[PAGE 7]]
+Noise Space Learning for VLA Adaptation
+Table 1: Performance and update time on two model settings. Adapted-policy SR is the best observed within 60
+epochs, with 500 evaluation episodes per epoch. Avg. is the equal-weight mean of the two model settings; Base
+policy gives the unadapted reference. Time is the gradient-update time per collection batch averaged over both
+models, excluding collection and evaluation.
+Model / metric
+Base policy
+Action-AWR
+RLT
+NSL-AWR
+NSL-PPO
+NSL-SAC
+SmolVLA-Full SR (%)
+50.6
+93.0
+94.2
+94.2
+95.8
+95.8
+π0.5-One SR (%)
+40.4
+65.8
+67.8
+64.0
+67.4
+71.2
+Avg. SR (%)
+45.5
+79.4
+81.0
+79.1
+81.6
+83.5
+Update time (s/batch)
+—
+210.20
+111.60
+1.09
+2.34
+9.93
+on successful samples. Under the same collection schedule, NSL-SAC and NSL-PPO achieve average
+SRs of 83.5% and 81.6%, respectively, compared with RLT’s 81.0% and Action-AWR’s 79.4%. NSL-AWR
+achieves a competitive average SR of 79.1%, close to Action-AWR. Across the individual model settings,
+NSL-AWR matches RLT on SmolVLA-Full and falls below both baselines on π0.5-One.
+NSL combines this performance with substantially lower update time. Averaged over the two models,
+NSL-SAC takes 9.93 seconds per collection batch, approximately 1/21.2 of Action-AWR’s update time
+and 1/11.2 of RLT’s. NSL-AWR delivers its competitive performance with the lowest update time of
+1.09 seconds per batch. NSL-PPO also achieves an average success rate comparable to RLT’s at a lower
+update cost. From an information-cost perspective, Proposition 2 establishes that NSL can attain the
+common behavioral information lower bound while retaining the pretrained generator. The experiments
+further demonstrate the practical value of this adaptation interface: by optimizing a lightweight noise
+actor without backpropagating through the VLA, NSL achieves competitive task performance at a low
+update cost.
+4.4
+Analysis of Update Budget
+We compare update budgets on SmolVLA-Full and π0.5-One while keeping the rollout protocol fixed. For
+each algorithm, we scale gradient updates per collection batch to 1×, 2×, and 4× its baseline schedule.
+Figure 3 reports the mean success rate over the two models.
+The effect of additional updates depends on the algorithm. NSL-AWR achieves its best performance at
+1×, with further updates reducing success rates. NSL-SAC benefits substantially from more updates:
+the largest improvement occurs from 1× to 2×, and increasing to 4× yields a smaller further gain.
+NSL-PPO’s mean learning curves remain similar across 1×, 2×, and 4× update budgets, with limited
+average performance gains from additional updates.
+With a limited update budget, AWR quickly improves success rates early in training, consistent with
+learning directly from successful experience through weighted regression. Relatively few gradient
+updates yield meaningful gains, allowing AWR to achieve competitive performance with a low update
+cost. With a larger update budget, SAC continues to benefit from additional value and policy updates
+and reaches higher final success rates.
+4.5
+Analysis of Rollout Count
+We compare one, four, and eight rollouts per task–reset pair on SmolVLA-Full and π0.5-One, keeping the
+update ratios per collected transition unchanged at AWR 1×, PPO 2×, and SAC 4×. Figure 4 reports the
+mean success rate over the two models. More rollouts improve all three methods, with SAC benefiting
+most, although the additional gains from four to eight rollouts are smaller.
+With limited collection, AWR quickly exploits observed successful experience, achieving strong early
+performance with relatively smooth learning curves. As collection increases, SAC overtakes AWR earlier
+and reaches the highest final success rate, consistent with richer state–noise samples supporting critic-
+guided optimization. PPO also shows more sustained improvement with more rollouts and surpasses
+AWR later in training with eight rollouts.
+Together with the update-budget results, these findings show different resource requirements across the
+three methods. AWR quickly achieves competitive performance with limited collection and relatively
+few updates, making it suitable for online adaptation with constrained collection and update budgets.
+7
+
+[[PAGE 8]]
+Noise Space Learning for VLA Adaptation
+30
+40
+50
+60
+70
+80
+NSL-AWR
+NSL-PPO
+NSL-SAC
+0
+5
+10
+15
+20
+25
+30
+30
+40
+50
+60
+70
+80
+1× updates
+0
+5
+10
+15
+20
+25
+30
+2× updates
+0
+5
+10
+15
+20
+25
+30
+4× updates
+Mean success rate (%)
+Training epoch
+1× updates
+2× updates
+4× updates
+Base policy (45.5%)
+NSL-AWR
+NSL-PPO
+NSL-SAC
+Base policy (45.5%)
+Figure 3: Effect of update budget, averaged equally over SmolVLA-Full and π0.5-One. Top: 1×, 2×, and 4× update
+budgets within each algorithm. Bottom: algorithms compared at each update budget. The rollout protocol is fixed.
+Dashed lines show the mean base-policy success rate (45.5%).
+Table 2: Component ablations. Values are the best success rates (%) within the first 30 epochs, with changes from the
+corresponding baseline in parentheses (pp). PPO and AWR already use unbounded noise, so their no-limit entries
+reuse the baseline.
+Model
+Method
+Baseline
+(%)
+w/o Noise
+Limit
+w/o Task
+Balancing
+w/o Success/Failure
+Balancing
+All
+Removed
+SmolVLA
+Full
+SAC
+93.4
+32.0 (−61.4)
+80.6 (−12.8)
+85.2 (−8.2)
+0.0 (−93.4)
+PPO
+92.2
+92.2 (0.0)
+87.2 (−5.0)
+91.8 (−0.4)
+84.0 (−8.2)
+AWR
+87.2
+87.2 (−0.0)
+87.2 (−0.0)
+87.0 (−0.2)
+90.2 (+3.0)
+π0.5-One
+SAC
+66.6
+56.6 (−10.0)
+60.4 (−6.2)
+61.8 (−4.8)
+39.8 (−26.8)
+PPO
+58.2
+58.2 (0.0)
+50.4 (−7.8)
+58.0 (−0.2)
+52.4 (−5.8)
+AWR
+59.0
+59.0 (−0.0)
+61.6 (+2.6)
+58.4 (−0.6)
+60.2 (+1.2)
+SAC achieves higher final performance when both collection and update budgets are larger. PPO also
+benefits from more rollouts; under a larger rollout budget, a lower update multiplier already yields mean
+performance close to that of higher multipliers.
+4.6
+Analysis of Training Components
+We ablate noise limits on generator inputs, task balancing across rollout batches and replay storage and
+sampling, and success/failure balancing in update batches on SmolVLA-Full and π0.5-One. Removing
+all components uses unbounded noise and uniform sampling from a global replay buffer. Table 2
+summarizes the results.
+The component effects vary across optimizers. NSL-SAC benefits from task and success/failure balancing
+on both models and is particularly sensitive to noise limits. NSL-PPO benefits primarily from task
+balancing: removing it or all components lowers success rates on both models, whereas removing
+success/failure balancing leads to only small decreases. NSL-AWR maintains comparable performance
+with all components removed, indicating lower sensitivity to these components.
+8
+
+[[PAGE 9]]
+Noise Space Learning for VLA Adaptation
+30
+40
+50
+60
+70
+80
+NSL-AWR (1×)
+NSL-PPO (2×)
+NSL-SAC (4×)
+0
+5
+10
+15
+20
+25
+30
+30
+40
+50
+60
+70
+80
+1 rollout
+0
+5
+10
+15
+20
+25
+30
+4 rollouts
+0
+5
+10
+15
+20
+25
+30
+8 rollouts
+Mean success rate (%)
+Training epoch
+1 rollout
+4 rollouts
+8 rollouts
+Base policy (45.5%)
+NSL-AWR
+NSL-PPO
+NSL-SAC
+Base policy (45.5%)
+Figure 4: Effect of rollout count, averaged equally over SmolVLA-Full and π0.5-One. Top: one, four, and eight
+rollouts per task–reset pair within each algorithm. Bottom: algorithms compared at each rollout count. Update
+ratios remain AWR 1×, PPO 2×, and SAC 4×. Dashed lines show the mean base-policy success rate (45.5%).
+1
+2
+4
+3
+2
+1
+Goal
+(a) Cup stacking
+(b) Toy fishing
+(c) Sequential insertion
+(d) Bead placement
+Figure 5: Real-robot tasks. Arrows indicate operations, and numbers denote their order. The inset shows a completed
+bead-placement goal from a successful demonstration.
+Figure 9 in Appendix B.4 examines NSL-SAC diagnostic runs on SmolVLA-Full. Without a noise limit,
+the actor’s Gaussian means drift farther from initialization on fixed contexts, while the upper tail of critic
+targets remains above the return bound. Both quantities are lower with bounded noise. This pattern is
+consistent with value-driven outward drift in noise space. NSL-AWR instead fits observed successful
+noises through weighted regression, consistent with its lower sensitivity to these components.
+4.7
+Real-Robot Experiments
+NSL-AWR learns from observed successful noises through weighted regression. Sections 4.4–4.6 show
+that it learns quickly with fewer rollouts and low update budgets and is less sensitive to training
+components, making it suitable for costly robot interaction with small collection batches. An earlier
+real-robot bead-placement experiment with NSL-SAC produced unintended table contact. Appendix B.5
+reports noise approaching the amplitude limit and actor proposals with higher predicted Q values and
+greater critic disagreement than replay noise. Together, these factors motivate our choice of NSL-AWR
+for the real-robot comparison and our study of its use with human corrections.
+Figure 5 illustrates cup stacking, toy fishing, sequential insertion, and bead placement. Table 3 shows that
+9
+
+[[PAGE 10]]
+Noise Space Learning for VLA Adaptation
+Table 3: Real-robot success rates over 40 trials per task and training time. Avg. SR and cumulative model-update
+time are averaged over the four tasks.
+Task (SR, %)
+Initial
+policy
+Autonomous
+Human-guided
+Action-AWR
+RLT
+NSL-AWR
+DAgger
+UniSteer
+NSL-AWR
++ human
+Cup stacking
+75.0
+100.0
+100.0
+100.0
+100.0
+100.0
+100.0
+Toy fishing
+55.0
+70.0
+75.0
+80.0
+70.0
+90.0
+90.0
+Sequential insertion
+15.0
+50.0
+75.0
+70.0
+70.0
+85.0
+90.0
+Bead placement
+5.0
+15.0
+30.0
+35.0
+25.0
+20.0
+55.0
+Avg.
+37.5
+58.8
+70.0
+71.3
+66.3
+73.8
+83.8
+Training time (min)
+—
+52.4
+23.2
+1.53
+61.6
+49.8
+2.04
+autonomous NSL-AWR improves mean success from the initial policy’s 37.5% to 71.3%, exceeding Action-
+AWR’s 58.8% and performing comparably to RLT’s 70.0%. Performance varies across individual tasks,
+with RLT performing better on sequential insertion. Overall, learning a conditional noise distribution
+improves real-robot behavior with the VLA frozen and achieves performance comparable to generator
+and residual adaptation.
+With human guidance, NSL-AWR’s mean success further increases to 83.8%, exceeding 66.3% for DAgger
+and 73.8% for UniSteer. The largest gains occur on sequential insertion and bead placement, where success
+rises from 70% and 35% to 90% and 55%, respectively. These improvements illustrate how human corrections
+complement autonomous exploration by supplying useful behaviors that are difficult to obtain through
+autonomous collection alone, enabling noise space learning to further improve complex manipulation.
+NSL-AWR also has a lower training cost. Mean cumulative training time per task is 1.53 minutes
+for autonomous NSL-AWR, compared with 52.4 minutes for Action-AWR and 23.2 minutes for RLT.
+With human guidance, NSL-AWR takes 2.04 minutes. Figure 6 in Appendix B.2 further shows that
+NSL-AWR with human guidance uses fewer human trajectories per round than UniSteer on every task
+while achieving higher mean success. These results demonstrate NSL-AWR’s practical value on real
+robots: improving policies at low update cost and further enhancing task performance through human
+corrections.
+5
+Discussion and Conclusion
+We study Noise Space Learning, which improves task performance by learning a conditional noise
+distribution while keeping the VLA frozen. Our theoretical analysis characterizes the relationship
+between noise reweighting and changes in behavior distributions, and establishes conditions under which
+NSL attains the common behavioral information lower bound. Simulation and real-robot experiments
+further show that this adaptation interface effectively uses pretrained action generators, achieving
+performance competitive with generator and residual adaptation at a low gradient-update cost.
+Different optimizers suit different resource conditions. NSL-AWR quickly uses observed successful
+experience, performs well with limited collection and update budgets, and is less sensitive to training
+components. NSL-SAC benefits more from additional data and updates, achieving higher success rates
+in simulation when larger budgets are available. NSL-PPO also achieves competitive performance,
+benefiting from more rollouts while showing limited average gains from additional updates. These
+findings suggest choosing the optimizer according to the available interaction and computation bud-
+gets. Real-robot experiments demonstrate the practicality of NSL-AWR for online learning with small
+collection batches, while human corrections further improve performance on complex manipulation
+tasks.
+The adaptation capacity of NSL remains constrained by the fixed generator and the expressiveness of the
+noise actor. Richer noise parameterizations and combinations of noise learning with selective generator
+updates are promising directions for further study. Future work should also examine generalization
+to new tasks and robot embodiments, retention of existing skills, and execution reliability in complex
+contact interactions.
+10
+
+[[PAGE 11]]
+Noise Space Learning for VLA Adaptation
+References
+[1] Lars Ankile, Zhenyu Jiang, Rocky Duan, Guanya Shi, Pieter Abbeel, and Anusha Nagabandi.
+Residual Off-Policy RL for Finetuning Behavior Cloning Policies, 2025. URL https://arxiv.org/
+abs/2509.19301.
+[2] Kevin Black, Noah Brown, Danny Driess, Adnan Esmail, Michael Equi, Chelsea Finn, Niccolo Fusai,
+Lachy Groom, Karol Hausman, Brian Ichter, Szymon Jakubczak, Tim Jones, Liyiming Ke, Sergey
+Levine, Adrian Li-Bell, Mohith Mothukuri, Suraj Nair, Karl Pertsch, Lucy Xiaoyang Shi, James
+Tanner, Quan Vuong, Anna Walling, Haohuan Wang, and Ury Zhilinsky. π0: A Vision-Language-
+Action Flow Model for General Robot Control, 2024. URL https://arxiv.org/abs/2410.24164.
+[3] Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen Chebotar, Xi Chen, et al. RT-2: Vision-
+Language-Action Models Transfer Web Knowledge to Robotic Control, 2023. URL https://arxiv.
+org/abs/2307.15818.
+[4] Kang Chen, Zhihao Liu, Tonghe Zhang, Zhen Guo, Si Xu, Hao Lin, Hongzhi Zang, Xiang Li, Quanlu
+Zhang, Zhaofei Yu, Guoliang Fan, Tiejun Huang, Yu Wang, and Chao Yu. πRL: Online RL Fine-tuning
+for Flow-based Vision-Language-Action Models, 2025. URL https://arxiv.org/abs/2510.25889.
+[5] Tianxing Chen, Zanxin Chen, Baijun Chen, Zijian Cai, Yibin Liu, Zixuan Li, Qiwei Liang, Xianliang
+Lin, Yiheng Ge, Zhenyu Gu, Weiliang Deng, Yubin Guo, Tian Nian, Xuanbing Xie, Qiangyu Chen,
+Kailun Su, Tianling Xu, Guodong Liu, Mengkang Hu, Huan-ang Gao, Kaixuan Wang, Zhixuan
+Liang, Yusen Qin, Xiaokang Yang, Ping Luo, and Yao Mu. RoboTwin 2.0: A Scalable Data Generator
+and Benchmark with Strong Domain Randomization for Robust Bimanual Robotic Manipulation,
+2025. URL https://arxiv.org/abs/2506.18088.
+[6] Meipo Dai, Qiyuan Zhuang, He-Yang Xu, Ying-Jie Shuai, Yijun Wang, Qi Dou, and Xiu-Shen Wei.
+Where Should Action Generation Begin? A Learnable Source Prior for Generative Robot Policies,
+2026. URL https://arxiv.org/abs/2606.17408.
+[7] Perry Dong, Kuo-Han Hung, Tian Gao, Dorsa Sadigh, and Chelsea Finn. EXPO-FT: Sample-
+Efficient Reinforcement Learning Finetuning for Vision-Language-Action Models, 2026. URL
+https://arxiv.org/abs/2605.25477.
+[8] Varun Giridhar, Anant Khandelwal, Jeremy A. Collins, Ignat Georgiev, and Animesh Garg. Beyond
+Imitation: Self-Improving Robot Policies via Off-Policy Q-Planning, 2026. URL https://arxiv.
+org/abs/2608.21204.
+[9] Tuomas Haarnoja, Aurick Zhou, Pieter Abbeel, and Sergey Levine. Soft Actor-Critic: Off-Policy
+Maximum Entropy Deep Reinforcement Learning with a Stochastic Actor, 2018. URL https:
+//arxiv.org/abs/1801.01290.
+[10] Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang,
+and Weizhu Chen. LoRA: Low-Rank Adaptation of Large Language Models, 2021. URL https:
+//arxiv.org/abs/2106.09685.
+[11] Jiaheng Hu, Jay Shim, Chen Tang, Yoonchang Sung, Bo Liu, Peter Stone, and Roberto Martin-
+Martin. Simple Recipe Works: Vision-Language-Action Models are Natural Continual Learners
+with Reinforcement Learning, 2026. URL https://arxiv.org/abs/2603.11653.
+[12] Suning Huang, Jiaqi Shao, Ke Wang, Qianzhong Chen, Jiankai Sun, Yanjiang Guo, Mac Schwager,
+and Jeannette Bohg. Breaking Lock-In: Preserving Steerability under Low-Data VLA Post-Training,
+2026. URL https://arxiv.org/abs/2604.23121.
+[13] Yuhua Jiang, Junjie Lu, Xinyao Qin, Xiaoyu Chen, Kaixin Wang, Feifei Gao, and Li Zhao. VLA-GSE:
+Boosting Parameter-Efficient Fine-Tuning in VLA with Generalized and Specialized Experts, 2026.
+URL https://arxiv.org/abs/2605.06175.
+[14] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao, Ashwin Balakrishna, Suraj Nair,
+Rafael Rafailov, Ethan Foster, Grace Lam, Pannag Sanketi, Quan Vuong, Thomas Kollar, Benjamin
+Burchfiel, Russ Tedrake, Dorsa Sadigh, Sergey Levine, Percy Liang, and Chelsea Finn. OpenVLA: An
+Open-Source Vision-Language-Action Model, 2024. URL https://arxiv.org/abs/2406.09246.
+11
+
+[[PAGE 12]]
+Noise Space Learning for VLA Adaptation
+[15] Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-Tuning Vision-Language-Action Models: Opti-
+mizing Speed and Success, 2025. URL https://arxiv.org/abs/2502.19645.
+[16] Sergey Levine. Reinforcement Learning and Control as Probabilistic Inference: Tutorial and Review,
+2018. URL https://arxiv.org/abs/1805.00909.
+[17] Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu, Yuke Zhu, and Peter Stone. LIBERO:
+Benchmarking Knowledge Transfer for Lifelong Robot Learning, 2023. URL https://arxiv.org/
+abs/2306.03310.
+[18] Junjie Lu, Xinyao Qin, Yuhua Jiang, Kaixin Wang, Chuheng Zhang, Bin Liang, Jun Yang, Min Xu,
+and Li Zhao. UniSteer: Unified Noise Steering for Efficient Human-Guided VLA Adaptation, 2026.
+URL https://arxiv.org/abs/2605.10821.
+[19] Michael Murray, Daphne Chen, Simran Bagaria, Dean Fortier, Tess Hellebrekers, Galen Mullins,
+Harshavardhan Gajarla, Oier Mees, Maya Cakmak, and Andrey Kolobov. FlowDAgger: Human-in-
+the-Loop Adaptation of Generative Robot Policies in Latent Space, 2026. URL https://arxiv.org/
+abs/2607.08877.
+[20] Octo Model Team, Dibya Ghosh, Homer Walke, Karl Pertsch, Kevin Black, Oier Mees, Sudeep
+Dasari, Joey Hejna, Tobias Kreiman, Charles Xu, Jianlan Luo, You Liang Tan, Lawrence Yunliang
+Chen, Pannag Sanketi, Quan Vuong, Ted Xiao, Dorsa Sadigh, Chelsea Finn, and Sergey Levine.
+Octo: An Open-Source Generalist Robot Policy, 2024. URL https://arxiv.org/abs/2405.12213.
+[21] Omkar Patil, Ondrej Biza, Thomas Weng, Karl Schmeckpeper, Wil Thomason, Xiaohan Zhang,
+Kausik Sivakumar, Robin Walters, Nakul Gopalan, Sebastian Castro, Stephen Hart, and Eric Rosen.
+You’ve Got a Golden Ticket: Improving Generative Robot Policies With A Single Noise Vector, 2026.
+URL https://arxiv.org/abs/2603.15757.
+[22] Xue Bin Peng, Aviral Kumar, Grace Zhang, and Sergey Levine. Advantage-Weighted Regression:
+Simple and Scalable Off-Policy Reinforcement Learning, 2019. URL https://arxiv.org/abs/1910.
+00177.
+[23] Physical Intelligence, Kevin Black, Noah Brown, James Darpinian, Karan Dhabalia, Danny Driess,
+Adnan Esmail, Michael Equi, Chelsea Finn, Niccolo Fusai, Manuel Y. Galliker, Dibya Ghosh,
+Lachy Groom, Karol Hausman, Brian Ichter, Szymon Jakubczak, Tim Jones, Liyiming Ke, Devin
+LeBlanc, Sergey Levine, Adrian Li-Bell, Mohith Mothukuri, Suraj Nair, Karl Pertsch, Allen Z. Ren,
+Lucy Xiaoyang Shi, Laura Smith, Jost Tobias Springenberg, Kyle Stachowicz, James Tanner, Quan
+Vuong, Homer Walke, Anna Walling, Haohuan Wang, Lili Yu, and Ury Zhilinsky. π0.5: a Vision-
+Language-Action Model with Open-World Generalization, 2025. URL https://arxiv.org/abs/
+2504.16054.
+[24] Allen Z. Ren, Justin Lidard, Lars L. Ankile, Anthony Simeonov, Pulkit Agrawal, Anirudha Majum-
+dar, Benjamin Burchfiel, Hongkai Dai, and Max Simchowitz. Diffusion Policy Policy Optimization,
+2024. URL https://arxiv.org/abs/2409.00588.
+[25] Stéphane Ross, Geoffrey J. Gordon, and J. Andrew Bagnell. A Reduction of Imitation Learning and
+Structured Prediction to No-Regret Online Learning. In Proceedings of the Fourteenth International
+Conference on Artificial Intelligence and Statistics, volume 15 of Proceedings of Machine Learning Research,
+pages 627–635, 2011. URL https://proceedings.mlr.press/v15/ross11a.html.
+[26] Yifan Ruan, Chenyang Cao, Andreas Burger, Ali Pesaranghader, Kaveh Kamali, Jaehong Kim,
+Nandita Vijaykumar, Alan Aspuru-Guzik, Igor Gilitschenski, and Nicholas Rhinehart. QPILOTS:
+Efficient Test-Time Q-Steering for Flow Policies, 2026. URL https://arxiv.org/abs/2606.14801.
+[27] John Schulman, Filip Wolski, Prafulla Dhariwal, Alec Radford, and Oleg Klimov. Proximal Policy
+Optimization Algorithms, 2017. URL https://arxiv.org/abs/1707.06347.
+[28] Kexin Shi, Junyao Shi, Poorvi Hebbar, Zhuolun Zhao, Tarun Amarnath, Yifan Su, Shikhar Bahl, and
+Deepak Pathak. FlowDPG: Deterministic Policy Gradient on Flow Matching Policies for Real-World
+Manipulation, 2026. URL https://arxiv.org/abs/2606.22303.
+12
+
+[[PAGE 13]]
+Noise Space Learning for VLA Adaptation
+[29] Mustafa Shukor, Dana Aubakirova, Francesco Capuano, Pepijn Kooijmans, Steven Palma, Adil
+Zouitine, Michel Aractingi, Caroline Pascal, Martino Russi, Andres Marafioti, Simon Alibert,
+Matthieu Cord, Thomas Wolf, and Remi Cadene. SmolVLA: A Vision-Language-Action Model for
+Affordable and Efficient Robotics, 2025. URL https://arxiv.org/abs/2506.01844.
+[30] Hikmet Simsir and Ozgur S. Oguz. Lagrangian Perturbation Diffusion Steering: Latent Reinforce-
+ment Learning for Generative Policies, 2026. URL https://arxiv.org/abs/2606.01151.
+[31] Andy Tang, William Chen, Andrew Wagenmaker, Chelsea Finn, and Sergey Levine. Improving
+Robotic Generalist Policies via Flow Reversal Steering, 2026. URL https://arxiv.org/abs/2606.
+13675.
+[32] Tim van Erven and Peter Harremoës. Rényi Divergence and Kullback-Leibler Divergence, 2012.
+URL https://arxiv.org/abs/1206.2459.
+[33] Andrew Wagenmaker, Mitsuhiko Nakamoto, Yunchu Zhang, Seohong Park, Waleed Yagoub,
+Anusha Nagabandi, Abhishek Gupta, and Sergey Levine. Steering Your Diffusion Policy with
+Latent Space Reinforcement Learning, 2025. URL https://arxiv.org/abs/2506.15799.
+[34] Siyuan Yang, Yang Zhang, Haoran He, Ling Pan, Xiu Li, Chenjia Bai, and Xuelong Li. Steering
+Vision-Language-Action Models as Anti-Exploration: A Test-Time Scaling Approach, 2025. URL
+https://arxiv.org/abs/2512.02834.
+[35] Chuheng Zhang, Rushuai Yang, Xiaoyu Chen, Kaixin Wang, Li Zhao, Yi Chen, and Jiang Bian. How
+Do VLAs Effectively Inherit from VLMs?, 2025. URL https://arxiv.org/abs/2511.06619.
+[36] Tonghe Zhang, Chao Yu, Sichang Su, and Yu Wang. ReinFlow: Fine-tuning Flow Matching Policy
+with Online Reinforcement Learning, 2025. URL https://arxiv.org/abs/2505.22094.
+13
+
+[[PAGE 14]]
+Noise Space Learning for VLA Adaptation
+A
+Information-Cost Analysis
+A.1
+Definitions and Scope
+All logarithms are natural, so KL is measured in nats. For probability measures P, Q, define DKL(P∥Q) =
+R
+log(dP/dQ) dP if P ≪Q, and +∞otherwise. Standard Borel spaces ensure regular conditional
+distributions exist. We condition on a fixed context s unless an expectation over the externally fixed
+d is displayed. Assume the divergences used in equalities are finite, avoiding subtraction of infinite
+terms.
+For stochastic inference, replace the deterministic map in Eq. (1) with a fixed conditional kernel Kϕ(da |
+s, z). The base and adapted action policies are
+µa
+ϕ(da | s) =
+Z
+Kϕ(da | s, z)ρ(dz),
+πa
+θ,ϕ(da | s) =
+Z
+Kϕ(da | s, z)πz
+θ(dz | s).
+(11)
+For NSL, A = Agen because the correction kernel is the identity. Marginalizing Eq. (3) over Agen gives
+the following laws on (Z, A), with P0 also denoting the reference marginal and Pπ denoting the marginal
+of PNSL:
+P0(dz, da | s) = ρ(dz)Kϕ(da | s, z),
+Pπ(dz, da | s) = πz(dz | s)Kϕ(da | s, z).
+(12)
+Their action marginals are µa
+ϕ and πa = qa
+NSL. This analysis concerns the law supplied to the fixed
+kernel. If a stochastic decoder uses additional independent randomness, that randomness remains
+part of the kernel. Allowing an actor to control all decoder randomness defines a different adaptation
+interface.
+A.2
+Noise and Behavioral Information
+Apply the KL chain rule in two orders to Eq. (12). Conditioning first on Z, the equal kernels cancel:
+DKL(Pπ∥P0) = DKL(πz∥ρ) + EZ∼πzDKL(Kϕ(· | s, Z)∥Kϕ(· | s, Z))
+(13)
+= DKL(πz∥ρ).
+(14)
+Conditioning first on A gives
+DKL(πz∥ρ) = DKL(πa∥µa
+ϕ) + EA∼πaDKL(Pπ(Z | s, A)∥P0(Z | s, A)).
+(15)
+Integrating with respect to d gives
+CNSL = BNSL + Es∼d, a∼πaDKL
+ Pπ(Z | s, a)∥P0(Z | s, a)
+
+.
+(16)
+Nonnegativity gives the data-processing inequality, with equality exactly when the adapted and reference
+noise posteriors agree for d(ds)πa(da | s)-almost every (s, a). No differentiability or invertibility of the
+generator is needed for this decomposition.
+A.3
+Comparing Intervention Locations
+Let S ∼d, with d the fixed context distribution used in Section 3. For the joint laws on (Z, Agen, A) in
+Eq. (3), absolutely continuous factors and finite costs give
+CNSL = EdDKL(πz(· | S)∥ρ),
+(17)
+Cgen = ES∼d,Z∼ρDKL(Kψ(· | S, Z)∥Kϕ(· | S, Z)),
+(18)
+Ccorr = ES∼d,Agen∼µa
+ϕDKL(Lω(· | S, Agen)∥L0(· | S, Agen)).
+(19)
+When CM < ∞, the KL chain rule [32] with U = (Z, Agen) gives, for M ∈{NSL, gen, corr},
+CM = BM + MM ≥BM,
+MM = Es∼d, a∼qa
+MDKL
+ PM(U | s, a)∥P0(U | s, a)
+
+.
+(20)
+The conditional mechanism divergence MM measures redistribution of the internal variables given the
+executed action. This identifies a common behavioral lower bound, not a strict ordering of intervention
+costs. Hybrid interventions require the full chain rule with expectations under their adapted upstream
+factors. In particular, EXPO-FT’s generator fitting, action edits, and candidate selection cannot be
+substituted for the single-factor correction law without redefining the internal variables.
+14
+
+[[PAGE 15]]
+Noise Space Learning for VLA Adaptation
+Deterministic-kernel singularity.
+Distinct point masses have infinite KL. If deterministic Gψ and
+Gϕ differ on a set of positive probability under d(ds)ρ(dz), then Cgen = +∞. With L0 = δagen, a
+correction assigning positive joint probability to A ̸= Agen likewise gives Ccorr = +∞. For finite-cost
+comparisons, a common Gaussian relaxation with σ > 0, such as Kσ
+ϕ = N (Gϕ, σ2I) and Kσ
+ψ = N (Gψ, σ2I),
+gives conditional KL ∥Gψ −Gϕ∥2/(2σ2). The expected cost is finite when the squared displacement
+is integrable. An analogous shared scale applies to deterministic correction kernels. All marginals
+and decomposition terms are computed for the relaxed system, and the resulting costs depend on the
+chosen scale. Proposition 1 applies directly to the original NSL system because its deterministic map is
+unchanged.
+A.4
+Proof of the Minimum-Information Lift
+Proof of Proposition 1. Write G = Gϕ,s, µa
+ϕ = G#ρ, and f = dq/dµa
+ϕ. Define π∗by dπ∗/dρ(z) = f (G(z)).
+It is a probability measure since
+Z
+f (G(z))ρ(dz) =
+Z
+f (a)µa
+ϕ(da) = 1.
+(21)
+For every measurable set E ⊆A,
+π∗(G−1(E)) =
+Z
+E f (a)µa
+ϕ(da) = q(E),
+(22)
+so G#π∗= q. Its information cost is
+DKL(π∗∥ρ) =
+Z
+f (G(z)) log f (G(z))ρ(dz) =
+Z
+f (a) log f (a)µa
+ϕ(da) = DKL(q∥µa
+ϕ),
+(23)
+using 0 log 0 = 0. Every other noise distribution with pushforward q has cost at least DKL(q∥µa
+ϕ) by
+Eq. (15); singular candidates have infinite cost and cannot improve the finite minimum. Thus π∗attains
+the infimum. Its weighting is constant on each fiber G−1(a), preserving the reference noise posterior
+conditioned on a.
+Why deterministic generation matters.
+The data-processing inequality holds for stochastic kernels,
+but the constructive equality need not. For example, let K(A = 0 | z) = 1/4 for every z. Every noise
+distribution induces the same action marginal (1/4, 3/4). The target (1/2, 1/2) is absolutely continuous
+with respect to this marginal but is unreachable by noise reweighting. For a deterministic generator,
+absolute continuity with respect to G#ρ suffices for the unrestricted construction; this statement is not
+transferable to an arbitrary stochastic channel.
+Fixed noise and coverage.
+A constant-noise policy, as considered by Golden Ticket [21], is a useful
+special case of the control interface but is singular relative to a continuous Gaussian prior. Its KL
+divergence from that prior is infinite; it lies outside the finite-information proposition. Moreover, a
+Gaussian prior can have full mathematical support while allocating negligible probability to useful
+regions. Reachability, high-probability coverage, and learnability under a finite budget are different
+properties.
+A.5
+Utility-Based Information Costs
+For a bounded measurable fixed-context utility u(s, a) and threshold τ, define
+Rbeh(τ) =
+inf
+q:Ed,qu≥τ EdDKL(q(· | S)∥µa
+ϕ(· | S)).
+(24)
+For each interface, use the same d, u, τ, and reference law P0. Let ξNSL = πz, ξgen = Kψ, and ξcorr = Lω
+range over their admissible adapted factors. Define
+RM(τ) =
+inf
+ξM:Ed,qa
+M u≥τ CM(ξM),
+M ∈{NSL, gen, corr},
+(25)
+with value +∞for an empty feasible set.
+15
+
+[[PAGE 16]]
+Noise Space Learning for VLA Adaptation
+Proof of Proposition 2. Every feasible intervention induces a feasible action policy. Data processing gives
+CM(ξM) ≥EdDKL(qa
+M∥µa
+ϕ) ≥Rbeh(τ).
+(26)
+Taking infima over the admissible factors proves RM(τ) ≥Rbeh(τ) for all three interfaces, including
+empty feasible sets and infinite intervention costs.
+To prove the reverse inequality for NSL, fix ε > 0. Since Rbeh(τ) < ∞, there is a feasible measurable
+action kernel qε with
+EdDKL(qε(· | S)∥µa
+ϕ(· | S)) ≤Rbeh(τ) + ε.
+(27)
+Write Qε(ds, da) = d(ds)qε(da | s) and Q0(ds, da) = d(ds)µa
+ϕ(da | s). Finite integrated KL implies
+Qε ≪Q0. Choose a nonnegative jointly measurable Radon–Nikodym derivative fε = dQε/dQ0. The
+function hε(s) = R
+fε(s, a)µa
+ϕ(da | s) is measurable and equals 1 for d-almost every s, since both joint
+laws have context marginal d. Define
+πz
+ε(dz | s) =
+(
+fε(s, Gϕ(s, z))ρ(dz),
+hε(s) = 1,
+ρ(dz),
+hε(s) ̸= 1.
+(28)
+Measurability of Gϕ makes this a measurable probability kernel, normalized at every context. Its action
+pushforward, integrated against d, equals Qε. Uniqueness of conditional distributions on standard Borel
+spaces therefore gives (Gϕ,s)#πz
+ε(· | s) = qε(· | s) for d-almost every s. This conditional noise distribution
+is admissible by the unrestricted-family assumption and has the same utility as qε.
+The density construction is the minimum-information lift of Proposition 1 at almost every context, so
+CNSL(πz
+ε) = EdDKL(qε(· | S)∥µa
+ϕ(· | S)) ≤Rbeh(τ) + ε.
+(29)
+Taking the infimum over noise distributions and then letting ε ↓0 yields RNSL(τ) ≤Rbeh(τ). Together
+with the shared lower bound, this proves Eq. (7). The argument does not require an attained utility
+optimizer.
+The comparison establishes that NSL with unrestricted noise distributions matches the common behav-
+ioral requirement in the deterministic system. Strict separation from another interface would require
+a positive gap in its own infimum. For the stochastic relaxations in Appendix A.3, the shared lower
+bound uses the relaxed reference marginal and induced policies throughout; equality for the unchanged
+deterministic generator is a separate result.
+A.6
+Regularized Noise Actor Improvement and AWR
+Fix s, a reference noise distribution η, a measurable value score Q(z), and β > 0. Assume 0 < Λ =
+R
+eQ(z)/βη(dz) < ∞and the required expectations exist. Define q∗(dz) = eQ(z)/βη(dz)/Λ. For any
+admissible q ≪η,
+EqQ −βDKL(q∥η) = β log Λ −βDKL(q∥q∗).
+(30)
+Nonnegativity proves optimality of q∗for the regularized objective. Subtracting a context-only base-
+line from Q leaves the normalized conditional target unchanged. This is the standard regularized-
+improvement argument underlying weighted regression [16, 22], not a new NSL-specific theorem.
+For replay law PD(ds, dz) = dD(ds)ηD(dz | s), take any nonnegative weight w with 0 < Λ = EPDw < ∞.
+Set
+Λ(s) = EηDw(s, Z),
+q∗(dz | s) = w(s, z)ηD(dz | s)
+Λ(s)
+,
+ed(ds) = Λ(s)dD(ds)
+Λ
+.
+(31)
+The conditional target is needed only where Λ(s) > 0. On the weighted context distribution,
+E edDKL(q∗(· | S)∥πz
+θ(· | S)) = const −1
+ΛEPD[w(S, Z) log πz
+θ(Z | S)].
+(32)
+Thus weighted likelihood is an exact forward-KL projection of the population target under the reweighted
+context marginal, not generally under the original dD. The identity assumes finite cross-entropies. For a
+discrete empirical replay measure fitted by a continuous density, their measure-level KL is infinite; the
+finite empirical weighted-log-density objective is instead a Monte Carlo approximation to this population
+projection, not a literal finite empirical KL.
+16
+
+[[PAGE 17]]
+Noise Space Learning for VLA Adaptation
+Filtering and clipping.
+With random success Y and advantage estimate bA, the effective population
+weight is
+w(s, z) = E
+h
+Y min{e bA/β, wmax} | s, z
+i
+.
+(33)
+Replacing w by w gives the filtered target. Filtering and clipping generally change the unclipped Gibbs
+optimum. A statewise advantage baseline cancels in an unclipped conditional target, but can change
+context weights in a shared-parameter empirical fit; clipping can also change conditional relative weights.
+With no successful replay, the weighted objective supplies no actor-learning signal. These qualifications
+prevent conflating success-only BC, standard AWR, and the authors’ filtered variant.
+A.7
+Why Behavior Anchoring Is Not a Safety Bound
+For πz = N (m, diag(σ2)) and ρ = N (0, I) in dimension dz,
+DKL(πz∥ρ) = 1
+2
+dz
+∑
+j=1
+(m2
+j + σ2
+j −1 −log σ2
+j ),
+H(πz) = 1
+2
+dz
+∑
+j=1
+log(2πeσ2
+j ).
+(34)
+Entropy contains no mean penalty and therefore does not control mean drift relative to the pretrained
+prior. Conversely, weighted maximum likelihood can fit a replay distribution whose mean is already
+large; a Gaussian fit can also assign mass to regions absent from finite replay. A moving policy ref-
+erence does not provide a fixed-prior bound either: for πk = N (kv, I), DKL(πk+1∥πk) = ∥v∥2/2 but
+DKL(πK∥ρ) = K2∥v∥2/2. This is an illustration about local versus global constraints, not a literal
+guarantee supplied by PPO clipping.
+No inequality above translates noise moments into collision, force, or joint-limit guarantees. Such a
+guarantee would require additional assumptions on the generator, environment, controller, and safe set.
+Physical safety remains an experimental and engineering requirement.
+B
+Experimental Details and Additional Results
+B.1
+Implementation Details
+Network architecture and noise transformations.
+For LIBERO, all three noise actors take pooled
+VLA hidden features concatenated with proprioception as input. Each actor has four hidden layers of
+width 512, with LayerNorm and ReLU after each linear layer, and separate 32-dimensional mean and
+log-standard-deviation heads. The heads are initialized to zero, and log standard deviations are clamped
+to [−20, 2]. The sampled noise vector is repeated across the 50-step prediction horizon. In the main SAC
+setting, the noise is bounded to (−1, 1) after the initial Gaussian exploration batch.
+PPO and AWR each use a separate value MLP with four 512-unit ReLU hidden layers and a 16-bin
+categorical output over [0, 1], trained with cross-entropy loss. SAC uses two independent scalar-output
+critics, each with four 512-unit hidden layers, LayerNorm, and ReLU; their inputs concatenate the context
+features and the noise vector.
+Hyperparameters.
+Table 4 lists the LIBERO settings. Actors and value/critic networks use AdamW
+with (β1, β2) = (0.9, 0.95), ϵAdam = 10−8, weight decay 0.01, and gradient-norm clipping at 1.0. AWR
+and SAC use log probabilities averaged over noise dimensions. For the PPO ratio in Eq. (8), joint log
+probabilities are obtained by summing over noise dimensions. PPO entropy and reference-KL terms use
+per-dimension averages.
+Definition of the update multiplier.
+Let N be the number of new chunk transitions in a collection
+batch, B = 2,048 the optimization minibatch size, and u ∈{1, 2, 4} the update multiplier. AWR and PPO
+schedule 10uN/B joint actor–value updates and 10uN/B additional value-only updates, rounded to
+the nearest integer. SAC schedules 20uN/B twin-critic updates, with one actor update every two critic
+updates; fractional critic-update budgets are carried forward. Thus, 1× corresponds to approximately
+10N/B actor updates and 20N/B value/critic updates. For N = 20,480, this gives 100 actor updates and
+200 value/critic updates. Table 5 gives the corresponding counts for the main configurations.
+17
+
+[[PAGE 18]]
+Noise Space Learning for VLA Adaptation
+Table 4: Hyperparameters for the main LIBERO experiments. SAC learns its entropy temperature, initialized at
+0.006, with Adam at learning rate 3 × 10−4. Its target entropy is specified per noise dimension.
+Parameter
+NSL-AWR
+NSL-PPO
+NSL-SAC
+Actor learning rate
+10−5
+10−5
+10−5
+Value/critic learning rate
+2 × 10−5
+2 × 10−5
+2 × 10−5
+Training minibatch size
+2,048
+2,048
+2,048
+Discount per chunk
+0.99
+0.99
+0.99
+Replay success sampling fraction
+0.5
+0.5
+0.5
+Random seed
+42
+42
+42
+AWR temperature β
+0.5
+—
+—
+AWR maximum weight wmax
+20
+—
+—
+GAE λ
+—
+0.95
+—
+PPO clipping range ϵ
+—
+0.2
+—
+Actor entropy coefficient
+0
+0.01
+Learned
+Reference-KL coefficient
+—
+0.005
+—
+SAC target entropy
+—
+—
+0.5
+SAC target-update coefficient τ
+—
+—
+0.005
+SAC Monte Carlo auxiliary weight
+—
+—
+0.5
+Table 5: Scheduled updates for a collection batch containing 20,480 new chunk transitions. Counts scale with the
+actual number of collected transitions. Each SAC critic update jointly optimizes both Q networks.
+Method
+Main update multiplier
+Actor updates
+Value/critic updates
+NSL-AWR
+1×
+100
+200
+NSL-PPO
+2×
+200
+400
+NSL-SAC
+4×
+400
+800
+Chunk-level rewards and discounts.
+Index policy decisions by n = 0, 1, . . ., and let cn be the number
+of low-level controls actually executed before the next decision. Decision n starts at environment step
+tn = ∑j<n cj, with t0 = 0. With per-control rewards rt, the LIBERO experiments sum rewards within
+each chunk and apply a fixed discount between chunks:
+Rn =
+cn−1
+∑
+j=0
+rtn+j,
+γ = 0.99.
+(35)
+Targets distinguish environment termination from time-limit truncation. Each recorded transition
+contains the noise that generated the chunk, context, reward, successor context, executed duration, and
+termination and truncation indicators.
+Optimizer specification.
+Section 3 gives the actor objectives. PPO advantages use the chunk rewards
+Rn and the discount factor γ between chunks. For a nonterminal chunk, a SAC soft backup is
+Rn + γEz′∼πz
+θ(·|s′)
+
+min
+i=1,2 Qz
+¯χi(s′, z′) −α log πz
+θ(z′ | s′)
+
+,
+(36)
+where Qz
+¯χi are target critics. In the LIBERO configuration, the critic target omits the entropy term; the
+critic loss also includes Monte Carlo return regression with the weight in Table 4.
+If replay contains no successful samples, the success-filtered actor update is skipped.
+Evaluation modes.
+In the LIBERO-10 comparison, NSL methods use deterministic actor-mean evalua-
+tion, while the base-policy reference uses native Gaussian noise sampling. Stochastic training-rollout
+success is recorded separately. Learning curves are indexed by training epoch.
+B.2
+Real-Robot Protocol
+Policy and execution.
+Each task uses a separately fine-tuned π0.5 base policy, shared by the compared
+methods. Observations comprise primary-view and wrist-camera images, the task instruction, and a
+18
+
+[[PAGE 19]]
+Noise Space Learning for VLA Adaptation
+seven-dimensional proprioceptive vector containing end-effector position, Euler-angle orientation, and
+gripper state. Primary-view crops have resolution 224 × 224. The action representation likewise contains
+six pose coordinates and a gripper command. Policies predict 50-step chunks and execute the first ten
+steps before replanning.
+Table 6 summarizes the demonstration counts and SFT steps used to initialize each task’s base pol-
+icy.
+Table 6: Task-specific π0.5 SFT data and training steps. Bead placement uses 20 complete demonstration trajectories.
+Task
+Demonstrations
+SFT steps
+Cup stacking
+25
+30,000
+Toy fishing
+35
+30,000
+Sequential insertion
+35
+50,000
+Bead placement
+20
+140,000
+Task objectives.
+Cup stacking requires placing the medium cup inside the largest cup and then the
+smallest cup inside the medium cup. Toy fishing requires catching a red toy fish with a fishing rod among
+differently colored fish. Sequential insertion requires inserting four pieces into their matching slots in the
+right-to-left order numbered in Figure 5. Bead placement requires arranging 16 colored beads into the four
+colored blocks of the Microsoft logo.
+Online collection.
+Adaptation alternates between trajectory collection and model updates. Action-
+AWR, RLT, and autonomous NSL-AWR use robot-collected experience without human corrective demon-
+strations during online adaptation. DAgger uses human trajectories, while UniSteer and NSL-AWR
+with human guidance combine model and human data. Figure 6 gives mean trajectory counts per
+round. Human counts are included in the corresponding totals; model counts equal total minus human
+counts.
+19
+
+[[PAGE 20]]
+Noise Space Learning for VLA Adaptation
+Autonomous
+DAgger
+UniSteer
+NSL-AWR
++ human
+0
+16
+32
+48
+16
+16
+24
+16
+Cup stacking
+3.5
+2
+Autonomous
+DAgger
+UniSteer
+NSL-AWR
++ human
+24
+16
+24
+24
+Toy fishing
+5
+3.5
+Autonomous
+DAgger
+UniSteer
+NSL-AWR
++ human
+0
+16
+32
+48
+32
+24
+32
+32
+Sequential insertion
+5.5
+4
+Autonomous
+DAgger
+UniSteer
+NSL-AWR
++ human
+40
+32
+48
+48
+Bead placement
+9
+5.5
+Mean trajectories per round
+Model trajectories
+Human trajectories
+Figure 6: Mean trajectories collected per adaptation round. Bars separate model and human trajectories; labels above
+bars give totals, and side labels give human counts. Autonomous denotes the shared schedule for Action-AWR, RLT,
+and NSL-AWR.
+Human-guided noise updates.
+For NSL-AWR with human guidance, we use the fixed-point inversion
+procedure of UniSteer [18] to recover noise corresponding to human action chunks under the frozen
+VLA. The recovered context–noise pairs are combined with robot-collected samples and used to update
+the noise actor with the AWR objective in Eq. (10).
+Evaluation and timing.
+Each method is evaluated on 40 attempts per task. Task success rate is the
+fraction of successful attempts, and the reported average weights all four tasks equally. Training time is
+the measured cumulative time spent on model updates for each task, averaged over the four tasks.
+20
+
+[[PAGE 21]]
+Noise Space Learning for VLA Adaptation
+B.3
+NSL-AWR Noise Evolution on Fixed Observations
+Figures 7 and 8 track the four main LIBERO NSL-AWR 1× runs from epoch 0 to 60. Each run uses the
+same 500 fixed observations throughout the analysis, with 50 observations per task. The actors start with
+zero means and unit standard deviations.
+−1.5
+0.0
+1.5
+PC1 (16.6%)
+−1.5
+0.0
+1.5
+PC2 (12.0%)
+Epoch 0
+SmolVLA Full
+−1.5
+0.0
+1.5
+PC1 (16.6%)
+Epoch 1
+−1.5
+0.0
+1.5
+PC1 (16.6%)
+Epoch 5
+−1.5
+0.0
+1.5
+PC1 (16.6%)
+Epoch 60
+−1.5
+0.0
+1.5
+PC1 (17.6%)
+−1.5
+0.0
+1.5
+PC2 (11.1%)
+SmolVLA One
+−1.5
+0.0
+1.5
+PC1 (17.6%)
+−1.5
+0.0
+1.5
+PC1 (17.6%)
+−1.5
+0.0
+1.5
+PC1 (17.6%)
+−0.5
+0.0
+0.5
+PC1 (29.1%)
+−0.5
+0.0
+0.5
+PC2 (21.6%)
+π0.5 Full
+−0.5
+0.0
+0.5
+PC1 (29.1%)
+−0.5
+0.0
+0.5
+PC1 (29.1%)
+−0.5
+0.0
+0.5
+PC1 (29.1%)
+−0.8
+0.0
+PC1 (21.5%)
+0.0
+0.8
+PC2 (18.5%)
+π0.5 One
+−0.8
+0.0
+PC1 (21.5%)
+−0.8
+0.0
+PC1 (21.5%)
+−0.8
+0.0
+PC1 (21.5%)
+Task 0
+Task 1
+Task 2
+Task 3
+Task 4
+Task 5
+Task 6
+Task 7
+Task 8
+Task 9
+Figure 7: NSL-AWR actor-mean evolution on 500 fixed LIBERO observations. Rows show the four backbone–data
+settings; colors denote tasks. Each point is a projected 32-dimensional conditional actor mean. Each model uses one
+PCA basis fitted to all 30,500 means from 61 checkpoints, with fixed axis limits across its panels. Axis percentages
+give the explained variance over those checkpoints. The 500 initial means overlap and are shown as one black point.
+Task-related mean structure appears after the first epoch, alongside differences between observations
+within each task. At epoch 60, variation between task centroids accounts for 52.8–79.9% of the total
+actor-mean variation in the original 32-dimensional space.
+21
+
+[[PAGE 22]]
+Noise Space Learning for VLA Adaptation
+SmolVLA exhibits larger mean shifts than π0.5 and a larger reduction in average conditional standard
+deviation, ending near 0.80 compared with 0.95 for π0.5. For either backbone, One has a larger final mean
+displacement than Full, while their average standard deviations are similar.
+0
+20
+40
+60
+Epoch
+0.0
+0.5
+1.0
+1.5
+2.0
+Mean shift (L2)
+0
+20
+40
+60
+Epoch
+0.80
+0.85
+0.90
+0.95
+1.00
+Mean actor std.
+0
+20
+40
+60
+Epoch
+0
+20
+40
+60
+80
+100
+Between-task variance (%)
+0
+20
+40
+60
+Epoch
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+Epoch-to-epoch drift (L2)
+SmolVLA Full
+SmolVLA One
+π0.5 Full
+π0.5 One
+Figure 8: NSL-AWR output statistics on the same fixed observations. Mean shift and epoch-to-epoch drift average
+per-observation L2 distances of actor means relative to initialization and the preceding checkpoint, respectively.
+Actor standard deviation is averaged over observations and noise coordinates. Between-task variance is the fraction
+of total actor-mean squared variation explained by task centroids, computed in the original 32-dimensional space.
+Curves use all 61 checkpoints without smoothing; the initial drift and between-task fraction are undefined and
+omitted.
+The outputs continue to change in later epochs. For π0.5-One, the mean adjacent-epoch displacement
+over epochs 51–60 is 0.205, compared with 0.171 over epochs 1–5. Task-related structure thus coexists
+with continued refinement of observation-dependent outputs. These results illustrate how a shared noise
+actor develops contextual noise preferences while the action generator remains frozen.
+22
+
+[[PAGE 23]]
+Noise Space Learning for VLA Adaptation
+B.4
+Noise-Space SAC Diagnostics in Simulation
+Figure 9 provides diagnostics for the noise-limit ablation on SmolVLA-Full discussed in Sec-
+tion 4.6.
+0
+5
+10
+15
+20
+25
+30
+Training epoch
+0
+2
+4
+6
+8
+Mean ‖μe(s) −μ0(s)‖2
+0
+5
+10
+15
+20
+25
+30
+Training epoch
+1.0
+1.2
+1.4
+1.6
+1.8
+2.0
+Mean minibatch-max target
+No noise limit
+Noise limit = 1
+Figure 9: Effect of the noise limit on NSL-SAC with SmolVLA-Full. Left: mean L2 displacement of the underlying
+Gaussian mean from initialization over 500 fixed contexts per run, measured before any tanh transformation. Right:
+mean minibatch-maximum Bellman target, weighted by the number of critic updates. The dotted line marks the
+return upper bound of 1 under terminal binary rewards without entropy backup.
+B.5
+Noise-Space SAC Diagnostics on the Real Robot
+We analyze an online real-robot bead-placement SAC experiment that collected 32 robot trajectories,
+yielding 2,789 replay transitions. The policy used 32-dimensional noise transformed by 5 tanh(·) and
+executed ten action steps before replanning. Unintended table contact occurred during this experiment.
+Figure 10 shows 1,870 gradient updates from the recorded training segment; the horizontal axis indexes
+updates within online training.
+1
+600
+1200
+1800
+Training update
+0
+1
+2
+3
+4
+5
+Deterministic |noise|
+(a)
+Maximum
+Mean
+Limit
+1
+600
+1200
+1800
+Training update
+10−2
+10−1
+100
+101
+Mean |Q1 −Q2|
+(b)
+Actor
+Replay
+1
+600
+1200
+1800
+Training update
+−10
+−5
+0
+5
+10
+Logged Q difference
+(c)
+Actor − replay
+Figure 10: SAC training diagnostics for real-robot bead placement. (a) Mean and maximum absolute deterministic
+noise output 5 tanh(µ) over minibatch contexts and coordinates; the dotted line marks the amplitude limit. (b) Mean
+absolute twin-critic disagreement for actor-proposed and replay noise. (c) Logged actor-proposal minus replay Q
+value, using the arithmetic mean of the two critics for both. Thin lines show minibatch statistics; thick lines show
+trailing 50-update means. The Q difference compares the separately logged actor and replay evaluations.
+Some deterministic noise coordinates approach the amplitude limit during training. The final minibatch
+maximum absolute output is 4.96, while the mean absolute output increases from 0.60 to 1.04. This
+23
+
+[[PAGE 24]]
+Noise Space Learning for VLA Adaptation
+pattern reflects boundary proximity in a subset of outputs. Critic disagreement is also larger on actor
+proposals than on replay noise: over the last 200 updates, mean absolute twin-Q disagreement is 0.916
+versus 0.151, a ratio of approximately 6.1. Over the same interval, the logged mean Q value for actor
+proposals exceeds that for replay by 4.43.
+The actor proposes noises with higher predicted Q values and larger critic disagreement than replay
+noise, with some outputs approaching the amplitude boundary. The unintended table contact shows
+that limiting the noise amplitude alone does not ensure reliable decoded actions. These results motivate
+grounding actor updates in observed successful noise samples when robot data are limited.
+C
+RoboTwin Experiments
+C.1
+Experimental Setup
+We evaluate NSL-AWR, NSL-PPO, and NSL-SAC on eight RoboTwin [5] tasks under Easy and Hard
+settings. For each task and difficulty, fixed manifests specify 50 training scenarios and 50 held-out
+evaluation scenarios with disjoint reset seeds, including the instruction and episode horizon for each
+scenario. The same requested manifests are used across methods.
+Unlike our shared-policy LIBERO experiments, we train an independent noise actor for each task, without
+sharing RL parameters or replay across tasks. We reuse the NSL objectives and frozen-feature interface:
+the VLA remains frozen, and the noise actor conditions on pooled VLA features and proprioception.
+Replay balances successful and failed experience; AWR restricts actor regression to successful samples
+while fitting its value model to both outcomes. Noise actors start with zero Gaussian mean and log
+standard deviation −0.4; SAC uses a tanh noise limit of 1.0.
+The main experiments run for 30 training epochs with eight rollouts and update multipliers of 4×, 2×,
+and 4× for AWR, PPO, and SAC, respectively. Additional Easy experiments vary the update multiplier
+over 1×, 2×, 4×, and 8×, and the rollout count over one, four, and eight. These ablations are compared
+at epoch 20. We denote the update multiplier by U and the rollout count by R.
+All methods start from the same publicly released RoboTwin SmolVLA SFT checkpoint, obtained by
+fine-tuning SmolVLA on 27,500 RoboTwin demonstration trajectories. The mean success rate of the SFT
+reference is 31.50% on Easy and 32.75% on Hard.
+C.2
+Main Results
+Table 7 compares the three methods against SFT. All three improve both settings, with NSL-SAC achieving
+the highest mean success rate. At epoch 30, it reaches 84.25% on Easy and 77.25% on Hard, improving
+over SFT by 52.75 and 44.50 percentage points. NSL-AWR and NSL-PPO also provide substantial gains,
+with their relative ranking depending on the setting.
+Table 7: RoboTwin main results with R = 8. SR (%) is the equal-weight mean over all eight tasks at the same epoch.
+∆is epoch-30 SR minus SFT, in percentage points. Best is the highest mean SR within epochs 1–30; parentheses give
+its first occurrence.
+Setting
+Method
+SFT
+Epoch 30
+∆
+Best (epoch)
+Easy
+NSL-AWR 4×
+31.50
+73.50
++42.00
+73.50 (30)
+NSL-PPO 2×
+31.50
+70.50
++39.00
+73.50 (29)
+NSL-SAC 4×
+31.50
+84.25
++52.75
+84.25 (30)
+Hard
+NSL-AWR 4×
+32.75
+65.00
++32.25
+67.00 (29)
+NSL-PPO 2×
+32.75
+69.25
++36.50
+72.25 (27)
+NSL-SAC 4×
+32.75
+77.25
++44.50
+78.50 (26)
+24
+
+[[PAGE 25]]
+Noise Space Learning for VLA Adaptation
+C.3
+Per-Task Results
+Table 8 reports individual task results. At epoch 30, every method exceeds SFT on all eight tasks in both
+settings. Improvements extend to tasks with low initial success: NSL-SAC raises Easy move_can_pot
+from 4% to 86% and Hard place_phone_stand from 2% to 62%. The best method varies by task: NSL-
+AWR leads on Easy dual-bottle picking and microphone handover, while NSL-PPO leads on Hard
+dual-bottle picking. The task place_a2b_left remains the weakest across all six main runs.
+Table 8: Per-task SR (%) on RoboTwin Easy and Hard at epoch 30. All runs use R = 8, with update multipliers of 4×
+for NSL-AWR, 2× for NSL-PPO, and 4× for NSL-SAC. AWR, PPO, and SAC columns denote the NSL methods.
+Bold marks the best entry within each difficulty block for each row, including ties.
+Easy
+Hard
+Task
+SFT
+AWR
+PPO
+SAC
+SFT
+AWR
+PPO
+SAC
+handover_block
+10.0
+62.0
+62.0
+96.0
+10.0
+40.0
+56.0
+86.0
+move_can_pot
+4.0
+66.0
+60.0
+86.0
+8.0
+60.0
+58.0
+78.0
+place_a2b_left
+20.0
+38.0
+34.0
+40.0
+20.0
+34.0
+34.0
+26.0
+place_phone_stand
+12.0
+64.0
+62.0
+76.0
+2.0
+50.0
+62.0
+62.0
+pick_dual_bottles
+58.0
+96.0
+88.0
+90.0
+60.0
+88.0
+94.0
+86.0
+handover_mic
+66.0
+100.0
+96.0
+98.0
+58.0
+94.0
+90.0
+98.0
+place_empty_cup
+56.0
+94.0
+96.0
+100.0
+46.0
+80.0
+78.0
+92.0
+beat_block_hammer
+26.0
+68.0
+66.0
+88.0
+58.0
+74.0
+82.0
+90.0
+Mean
+31.50
+73.50
+70.50
+84.25
+32.75
+65.00
+69.25
+77.25
+C.4
+Analysis of Update Budget
+Table 9 shows that the preferred update budget depends on the optimizer. NSL-SAC improves by 17.00
+percentage points when increasing U from one to four, but a further increase to eight reduces its epoch-20
+SR. NSL-PPO performs best at 2× and deteriorates with larger budgets; its 8× run declines from 60.75%
+at epoch 4 to 50.50% at epoch 20. NSL-AWR shows comparatively stable performance across the tested
+update budgets, achieving its best result at 2× and maintaining similar SR at 4× and 8×. A modest
+update budget is therefore sufficient for strong NSL-AWR performance.
+Table 9: Update-budget ablation on RoboTwin Easy. Entries are eight-task mean SR (%) at epoch 20 with R = 8. Bold
+indicates the best multiplier for each method.
+Method
+U = 1×
+U = 2×
+U = 4×
+U = 8×
+NSL-AWR
+63.75
+70.75
+68.75
+68.25
+NSL-PPO
+69.25
+72.25
+65.50
+50.50
+NSL-SAC
+63.75
+71.50
+80.75
+77.00
+25
+
+[[PAGE 26]]
+Noise Space Learning for VLA Adaptation
+C.5
+Analysis of Rollout Count
+Increasing the rollout count improves all three methods (Table 10). From one to eight rollouts, epoch-20
+SR increases by 7.75 percentage points for NSL-AWR, 16.75 for NSL-PPO, and 20.50 for NSL-SAC. With
+one rollout per scenario, AWR and SAC finish at similar performance and both exceed PPO. Thus,
+SAC’s advantage is strongly reduced under limited collection, while SAC benefits more from additional
+collection, gaining 9.75 percentage points from four to eight rollouts. This pattern is consistent with
+value-guided optimization benefiting from richer experience.
+Table 10: Rollout-count ablation on RoboTwin Easy at epoch 20. Entries are eight-task mean SR (%). Update
+multipliers remain at 4×, 2×, and 4× for AWR, PPO, and SAC, respectively. ∆is the increase from R = 1 to R = 8,
+in percentage points.
+Method
+R = 1
+R = 4
+R = 8
+∆
+NSL-AWR
+61.00
+67.50
+68.75
++7.75
+NSL-PPO
+55.50
+68.00
+72.25
++16.75
+NSL-SAC
+60.25
+71.00
+80.75
++20.50
+26

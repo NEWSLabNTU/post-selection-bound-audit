@@ -1,0 +1,63 @@
+set -eu
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=''
+nice -n 15 /mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python -I -B - <<'PY'
+pins={'/home/thsxw/cl436_womd_reader/formal_dev35_evo20/run-root/seed/20261006/ARM_GAINS.csv': 'c1cec40956932331e8f1251f7fe4ccede42c19d4e2308a2ade182c94fd6d78a4', '/home/thsxw/cl436_womd_reader/formal_dev35_evo20/run-root/seed/20261007/ARM_GAINS.csv': 'ce72acb0393e20a72b27e7bf8bdab9601f24d7ae5517f9bad884292b1bb46a3d', '/home/thsxw/cl436_womd_reader/formal_dev35_evo20/run-root/seed/20261008/ARM_GAINS.csv': 'c103548e1a7c4cfa0563b8b84478eb00b612d34b50134e5037ab16340824a9e8', '/home/thsxw/cl436_womd_reader/formal_dev35_evo20/run-root/seed/20261006/FINAL_IDS.json': '03d70d3327ec114f37d569726b1149825e8fc3b452c478425326faf0d8210728', '/mnt/evo/thsxw/cl436_a_dev35_02/inputs/census/stage0/windows.jsonl': '968ef87069c6d46ab80eb243a2455bc9d039feb2e36bc44fff555be407f15bac', '/home/thsxw/cl131/formal_s20261007/cache_v2/WINDOWS.jsonl': '0cf183635e72775fd0af649e20944f0ecfd4889335539ca3cc54add5ae5abc57'}
+
+import sys,json,hashlib,io,csv,math
+from pathlib import Path
+import numpy as np
+def read(p):
+    b=Path(p).read_bytes()
+    assert hashlib.sha256(b).hexdigest()==pins[p]
+    return b
+def womd(radii):
+    ids=json.loads(read(next(p for p in pins if p.endswith('FINAL_IDS.json'))))['ids']
+    n=len(ids)
+    assert len(set(ids))==n==5858
+    census={}
+    for l in read(next(p for p in pins if p.endswith('windows.jsonl'))).splitlines():
+        z=json.loads(l)
+        obs=z['context']+z['outside']
+        keys={str(a['track_id']) for a in obs}
+        assert len(keys)==len(obs)==z['N'] and str(z['sdc_id']) not in keys
+        ds=[a['current_distance'] for a in obs if a['object_type']=='VEHICLE' and a['current_valid']]
+        assert all(math.isfinite(x) and x>=0 for x in ds)
+        w=z['scenario_id']
+        assert w not in census
+        census[w]=([sum(x<=r for x in ds) for r in radii],z['L'])
+    assert len(census)==5867
+    K=np.array([census[w][0] for w in ids])
+    L=np.array([census[w][1] for w in ids])
+    A=[]
+    for p in sorted(x for x in pins if x.endswith('ARM_GAINS.csv')):
+        vals=[]
+        for i,z in enumerate(csv.DictReader(io.StringIO(read(p).decode('utf-8-sig')))):
+            assert z['scenario_id']==ids[i] and int(z['compact_ordinal'])==i and int(z['replaceable'])==int(L[i]>0)
+            vals.append(float(z['N6_F0_total_mm'])-float(z['S_F0_total_mm']))
+        assert len(vals)==n
+        A.append(vals)
+    X=np.array(A).T
+    assert X.shape==(n,3) and np.isfinite(X).all() and (X[L==0]==0).all()
+    return K,X
+
+K,X=womd([30])
+g=np.digitize(K[:,0],[5,10])
+n=len(g)
+Y=np.c_[X,X.mean(1)]
+mu=[Y[g==j].mean(0).tolist() for j in range(3)]+[Y.mean(0).tolist()]
+I=np.eye(3)[g]
+Z=np.c_[I,I*Y[:,3,None]]
+rng=np.random.Generator(np.random.PCG64(20261115))
+h=hashlib.sha256()
+out=[]
+for _ in range(100):
+    idx=rng.integers(n,size=(200,n),dtype=np.int64)
+    h.update(idx.astype('<i8',copy=False).tobytes())
+    m=np.bincount((idx+n*np.arange(200)[:,None]).ravel(),minlength=200*n).reshape(200,n)@Z
+    assert m[:,:3].min()>0
+    out.extend(m[:,3:]/m[:,:3])
+a=np.array(out)
+band=np.quantile(np.c_[a,a[:,2]-a[:,0]],[.025,.975],axis=0).T
+print(json.dumps([mu,band.tolist(),h.hexdigest(),np.bincount(g).tolist(),np.__version__]))
+
+PY

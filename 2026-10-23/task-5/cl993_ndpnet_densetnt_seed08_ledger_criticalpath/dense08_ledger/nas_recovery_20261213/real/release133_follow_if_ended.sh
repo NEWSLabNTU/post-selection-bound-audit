@@ -1,0 +1,34 @@
+nvidia-smi --query-gpu=index,uuid,memory.used --format=csv,noheader
+set -eu
+umask 077
+mkdir -p "/var/tmp/thsxw_dense08_root_20261211/follow_tmux_20261213"
+cd "/var/tmp/thsxw_dense08_root_20261211/follow_tmux_20261213"
+echo "START $(date -Is)"
+if test -e 'follow133_recover.json'; then echo 'REFUSED: follow133_recover.json exists'; exit 1; fi
+base64 -d > '.follow133_recover.json.new' <<'B64'
+ewogICJzZWVkIjogMjAyNjEwMDgsCiAgInJ1bnRpbWVfZGlyIjogIi92YXIvdG1wL3Roc3h3X2RlbnNlMDhfcm9vdF8yMDI2MTIx
+MS9ydW50aW1lL2Z1bGxfZGVuc2V0bnRfMjAyNjEwMDgiLAogICJjaGFpbl9sb2ciOiAiL3Zhci90bXAvdGhzeHdfZGVuc2UwOF9y
+b290XzIwMjYxMjExL3NlcnZlcl93YWl0ZXIvY2hhaW4xMzNfcmVjb3Zlci5sb2ciLAogICJvdXRfZGlyIjogIi92YXIvdG1wL3Ro
+c3h3X2RlbnNlMDhfcm9vdF8yMDI2MTIxMS9mb2xsb3dfdG11eF8yMDI2MTIxMy9yZWFkaW5nc19yMiIsCiAgImxvZyI6ICIvdmFy
+L3RtcC90aHN4d19kZW5zZTA4X3Jvb3RfMjAyNjEyMTEvZm9sbG93X3RtdXhfMjAyNjEyMTMvZm9sbG93MTMzX3JlY292ZXIubG9n
+IiwKICAicmVhZCI6IHsKICAgICJwYXRoIjogIi92YXIvdG1wL3Roc3h3X2RlbnNlMDhfcm9vdF8yMDI2MTIxMS9zZXJ2ZXJfd2Fp
+dGVyL3JlYWQwOF9yb290LnNoIiwKICAgICJzaGEyNTYiOiAiYjgzZGU3MzUxOTBhZWVmODNhNjdmYjA1N2QyMDY3ZjczMDdmYWU4
+ZmE5ZjdmNGI0MjUwY2ZlMTMwZmViNTM1OCIKICB9LAogICJyZWFkYmFjayI6IHsKICAgICJwYXRoIjogIi92YXIvdG1wL3Roc3h3
+X2RlbnNlMDhfcm9vdF8yMDI2MTIxMS9mb2xsb3dfdG11eF8yMDI2MTIxMy9yZWFkYmFjazA4X3Jvb3Quc2giLAogICAgInNoYTI1
+NiI6ICI0ODExZDk1ODg3YmNiZmE5MmI2NzczYWU4NjYwNDQ4NmRhYmE5NGI3M2EwNDZkODNlYjY3ZTc0ZmZjODgxOGUyIgogIH0s
+CiAgInJlYWRfYXJncyI6IFsKICAgICJzb2xvIiwKICAgICI2MDAiCiAgXSwKICAiZmluYWxfcmVhZF9hcmdzIjogWwogICAgInNv
+bG8iLAogICAgIjYwIgogIF0sCiAgIndpbmRvd3MiOiA1ODU4LAogICJyb3dzIjogMzI5OTI1NCwKICAiY2hlY2tfcyI6IDYwLAog
+ICJ3YWl0X2xvZ19zIjogMTgwMCwKICAiZmlyc3RfcmVhZGJhY2tfYWZ0ZXJfcyI6IDkwMCwKICAiZmlyc3RfcmVhZF9hZnRlcl9z
+IjogNTQwMCwKICAicmVhZF9ldmVyeV9zIjogMzYwMCwKICAic2NyaXB0X3RpbWVvdXRfcyI6IDEyMDAsCiAgImNhcF9sYXVuY2gi
+OiAiMjAyNi0xMi0xNFQxMzowMDowMCswODowMCIKfQo=
+B64
+echo '4292163add4f0016bac8fccc818a185dfb8f7bdc38edf4daac9141a11595741c  .follow133_recover.json.new' | sha256sum -c --quiet
+mv -n '.follow133_recover.json.new' 'follow133_recover.json'
+sha256sum follow133_recover.json
+if tmux has-session -t dense08_follow133_r2 2>/dev/null; then echo "REFUSED: session exists"; exit 1; fi
+if test -e /var/tmp/thsxw_dense08_root_20261211/follow_tmux_20261213/follow133_recover.log; then echo "REFUSED: log exists"; exit 1; fi
+tmux new-session -d -s dense08_follow133_r2 "python3 -B /var/tmp/thsxw_dense08_root_20261211/follow_tmux_20261213/follow133_08.py /var/tmp/thsxw_dense08_root_20261211/follow_tmux_20261213/follow133_recover.json"
+sleep 6
+tmux ls | grep -F dense08_follow133_r2 || echo "session ended already"
+cut -c1-600 /var/tmp/thsxw_dense08_root_20261211/follow_tmux_20261213/follow133_recover.log | head -12
+echo "END $(date -Is)"

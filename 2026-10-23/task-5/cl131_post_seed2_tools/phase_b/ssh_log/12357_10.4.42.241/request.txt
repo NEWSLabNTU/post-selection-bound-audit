@@ -1,0 +1,3 @@
+nvidia-smi --query-gpu=index,memory.used --format=csv,noheader >/dev/null
+W=$HOME/cl829_mtr_scoring/site_20261225
+echo "$(date +%T) full06 $(grep -c '^PASS' $W/full_s06.log) pass $(grep -c '^FAIL' $W/full_s06.log) fail $(grep -c '^REHEARSAL\|FULL_END\|Traceback' $W/full_s06.log) end | full07 $(grep -c '^PASS' $W/full_s07.log) pass $(grep -c '^FAIL' $W/full_s07.log) fail $(grep -c '^REHEARSAL\|FULL_END\|Traceback' $W/full_s07.log) end | disp $(grep -h '^DISPOSITIONS' $W/disp_r2/disp_s0?.log | tr '\n' ' ') | chain $(tail -n 1 $W/chain/chain.log | cut -c1-90) | mem $(free -g | awk '/^Mem/{print $7}') disk $(df -BG --output=avail /home | tail -1)"

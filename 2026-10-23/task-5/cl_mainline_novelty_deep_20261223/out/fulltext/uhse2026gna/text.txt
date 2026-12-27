@@ -1,0 +1,4229 @@
+[[PAGE 1]]
+Preprint. Under review.
+GNA:
+GRANULAR
+NEIGHBOR
+ASSEMBLY
+FOR
+RETRIEVAL-AUGMENTED
+MULTIVARIATE
+TIME-
+SERIES FORECASTING
+Vincent Uhse
+CERN
+vincent.uhse@cern.ch
+ABSTRACT
+Deep forecasters predict from a fixed-length lookback window, and lengthening it
+gives diminishing returns at a growing cost. Retrieval augmentation instead shows
+the model how similar past situations continued. Retrieving a whole past window
+gives every variate the continuation of the same past moment. In multivariate
+series, however, the best past match differs from variate to variate. We present
+GNA (Granular Neighbor Assembly), a retrieval layer for forecasting backbones
+that assembles neighbors at two granularities: whole past windows, which keep
+the variates coherent, and per-variate neighbors, in which each variate takes its
+future from its own best-matching past. A learned gate decides, per forecast step
+and variate, how much to trust these futures against a persistence forecast, next
+to the backbone’s own forecast. Candidates come from an embedding trained to
+predict each window’s future, and retrieval is strictly causal: a past window is used
+only once its future has been observed. With the same lookback for every model
+and the same retrieval constants for all datasets, GNA improves two Transformer
+backbones in 85 of 96 dataset–horizon settings, gives the lowest MSE on 8 of 12
+standard benchmarks and beats its backbone in every seed on 10 of them. Both
+granularities are needed, and neighbors of mismatched queries are worse than
+none. Retrieval helps most where the lookback says least: the gate shifts trust to
+retrieved futures further ahead. Where it fails, on hourly non-stationary series at
+long horizons, the loss is consistent with a drifting level of the retrieved futures.
+1
+INTRODUCTION
+Multivariate time-series forecasting predicts future values of a set of variates from their recent history.
+It supports decisions wherever acting early pays off: weather forecasts are valued at $31.5B per year
+for US households against $5.1B in costs (Lazo et al., 2009), and forecast errors are a standard signal
+for anomaly detection, for example in spacecraft telemetry (Hundman et al., 2018). Forecasting is
+hard because observations are noisy, variates interact, and the underlying system drifts, switches
+between operating regimes or enters situations that its recent past does not describe.
+Deep forecasters (Nie et al., 2023; Liu et al., 2024b; Zeng et al., 2023) predict from a lookback window
+of fixed length L. Anything that happened before the window is invisible to them. Lengthening
+the window has diminishing returns: for PatchTST, increasing the lookback from 336 to 720 steps
+changes the Traffic MSE from 0.367 to 0.365 and makes ETTh1 slightly worse at horizon 96 (Nie
+et al., 2023, Table 9), while the cost of attention grows with L. No practical window reaches a
+situation last seen weeks earlier. In some applications a short lookback is also a requirement rather
+than a choice: after a restart or a change of operating conditions, only a short stretch of relevant past
+exists, and online monitoring limits latency and memory. Retrieval is a non-parametric alternative:
+find past windows that resemble the present one and show the model how they continued. This idea
+goes back to analog forecasting in meteorology (Lorenz, 1969) and underlies retrieval-augmented
+language models (Lewis et al., 2020).
+Retrieval-augmented forecasters retrieve past windows whose histories resemble the query and pass
+their futures to the model; GTR (Cao et al., 2026a) instead learns a global periodic memory. RAFT
+1
+arXiv:2609.36281v1  [cs.LG]  28 Sep 2026
+
+[[PAGE 2]]
+Preprint. Under review.
+query window
+Xt
+Future-aware
+embedder ϕ
+Causal retrieval
+hybrid rank fusion
+Neighbor
+assembly
+Retrieval-
+augmented
+forecaster
+ϕ(Xt)
+candidates
+K slots
+ˆYt
+time
+t
+bank of past windows (history
+, future
+);
+eligible only if the future is fully observed by t
+query
+trained to predict
+the future; sees history
+only at test time
+global slots
+per-variate slots
+learned gate + backbone
++ cross-attention
+Figure 1: GNA at forecast origin t. The future-aware embedder ϕ (Sec. 3.2) embeds the query
+window Xt (lines: variates). Causal retrieval (Sec. 3.2) ranks the bank of past windows (bottom;
+grey: history, green: future); a window is eligible only if its future is fully observed by t (Eq. 1),
+and the query’s own future (dashed) is unknown. Neighbor assembly (Sec. 3.3) fills K slots with
+whole past windows (global, grey) or with a separate choice per variate (purple). The forecaster
+(Sec. 3.4) combines the query window (top arrow) and the slots through a learned gate, the backbone
+and cross-attention into ˆYt.
+and RATD use a retrieved multivariate window as one unit (Han et al., 2025; Liu et al., 2024a): all
+variates receive the continuation of the same past moment. In a network of hundreds of sensors,
+however, the past moment that best matches one sensor rarely matches all others, and the variates
+that fit the neighbor poorly receive a misleading future. Retrieving for each variate on its own, as
+foundation-model methods do (Ning et al., 2025; Tire et al., 2026), allows a closer match per variate
+but no longer keeps one past situation coherent across variates. Retrieved futures can also be useful
+for some forecast steps and misleading for others, so the model must learn when to use them.
+We propose GNA (Granular Neighbor Assembly, Fig. 1), built on two ideas. First, neighbors are
+assembled at two granularities: global slots keep one past situation coherent across variates, and
+per-variate slots let each variate take its own best-matching past, so a slot can combine pieces of
+different past windows. Second, a learned gate weighs the slot futures against a persistence forecast
+per forecast step and variate, next to the backbone’s own forecast, so the model can rely on the
+lookback for the next steps and on retrieved futures further out. Candidates come from a retrieval
+embedding that uses the futures of training windows as privileged information (Vapnik & Vashist,
+2009): it is trained to predict each window’s future, while at test time it sees only the past. The bank
+is strictly causal and grows during deployment without retraining. GNA needs only a backbone that
+produces a forecast and per-variate tokens; we use GridTST (Cheng et al., 2024) and iTransformer
+(Liu et al., 2024b).
+Our contributions are:
+• Granular neighbors with learned trust. A retrieval layer that assembles neighbors at two
+granularities, whole past windows and single variates, and weighs them per forecast step and variate
+against persistence and the backbone (Sec. 3). To our knowledge, no previous retrieval-augmented
+forecaster combines whole-window and per-variate neighbors in one multivariate model (App. H).
+• Evidence under a strict protocol. Every model, including all baselines, uses the same lookback
+L = 96; retrieval is strictly causal; the retrieval constants are shared by all datasets. GNA improves
+GridTST in 43 and iTransformer in 42 of 48 dataset–horizon settings, gives the lowest MSE on 8 of
+12 benchmarks, and beats its backbone in all three seeds on 10 of 12. Both granularities are needed,
+and replacing the retrieved windows by those of mismatched queries is worse than no retrieval, so
+the gain comes from relevant neighbors, not from added capacity (Secs. 5–6).
+• When retrieval helps. Retrieval helps most where the lookback says least: the gate moves trust
+from persistence to retrieved futures along the horizon. Where GNA loses (hourly ETT data), the
+loss is a far-horizon effect consistent with level drift of the retrieved futures (Sec. 7).
+2
+RELATED WORK
+2
+
+[[PAGE 3]]
+Preprint. Under review.
+Deep forecasters and the context window.
+Transformer forecasters differ in how they tokenize
+the lookback window: by time step (Zhou et al., 2021; Wu et al., 2021), by patch (Nie et al., 2023),
+by variate (Liu et al., 2024b), across both dimensions (Zhang & Yan, 2023; Cheng et al., 2024), or
+with exogenous variables (Wang et al., 2024b). Linear and MLP models (Zeng et al., 2023; Wang
+et al., 2024a; Han et al., 2024; Lin et al., 2024; 2025), convolutional (Wu et al., 2023; Lai et al., 2018)
+and state-space models (Wang et al., 2025b) are strong alternatives, and instance normalization (Kim
+et al., 2022) is standard. All of them condition only on the lookback window; GNA adds information
+from outside it and uses two of them as backbones.
+Retrieval-augmented forecasting.
+Nearest-neighbor and analog methods predict with the continu-
+ation of similar past states (Lorenz, 1969; Yakowitz, 1987). Recent deep variants retrieve (history,
+future) windows by the Pearson correlation of raw histories and aggregate the top matches (RAFT;
+Han et al., 2025), use pre-trained encoder embeddings to condition a diffusion model (RATD; Liu
+et al., 2024a), or augment time-series foundation models with retrieved univariate segments (TS-RAG,
+RAF, TimeRAF; Ning et al., 2025; Tire et al., 2026; Zhang et al., 2024). GTR (Cao et al., 2026a)
+retrieves from a learned global-cycle embedding rather than from past windows. The multivariate
+methods treat each retrieved window as one unit, and the foundation-model methods retrieve for each
+univariate series on its own. GNA combines both granularities in one multivariate model, trains its
+retrieval embedding to predict the future, and keeps the bank strictly causal while it grows at test time
+(App. H compares the mechanisms).
+Learning the retriever.
+Retrieval-augmented language models (Lewis et al., 2020) can train the
+retriever from a downstream signal, for example by distilling the reader’s attention into the retriever
+(Izacard & Grave, 2021). TimeRAF (Zhang et al., 2024) carries this over to forecasting and trains
+its retriever to rank higher the candidates that lower the forecaster’s error. Our embedding uses the
+forecasting target more directly: it is trained to predict the future of each window, independently
+of the forecaster. Since futures are available only during training, this is learning with privileged
+information (Vapnik & Vashist, 2009).
+3
+METHOD
+GNA turns retrieved past windows into slots: candidate futures, one per variate, which a learned
+gate combines with a persistence forecast and the backbone’s own forecast. Its core is how the slots
+are built, at two granularities (Sec. 3.3), and how much each is trusted, per forecast step and variate
+(Sec. 3.4). A retrieval stage supplies the candidates (Sec. 3.2). Figure 1 shows the stages for one
+query. The backbone sees exactly the lookback window it would see without retrieval, so GNA works
+with any backbone that produces a forecast and per-variate tokens.
+3.1
+PROBLEM SETUP AND CAUSAL ELIGIBILITY
+We observe a multivariate series xt ∈RD with D variates. At forecast origin t, the query window is
+Xt = xt−L+1:t ∈RL×D and the target is Yt = xt+1:t+H ∈RH×D, with lookback L and horizon
+H; h ∈{1, . . . , H} denotes the forecast step. The bank contains every window (Xs, Ys) of the
+series, indexed by its origin s. A bank window may serve query t only if
+s ≤t −max(L, H).
+(1)
+Then its future ends at s + H ≤t, so it has been fully observed at the forecast origin, and its past
+ends at s ≤t −L, so it does not overlap the query’s past. The rule holds for training, validation and
+test queries alike: a training query retrieves only earlier training windows, and at test time the bank
+grows as new futures are observed, without retraining (App. A, Fig. 7). We audited all banks for this
+rule. Table 2 (App. A) lists all symbols.
+3.2
+RETRIEVING CANDIDATES
+Retrieval should return windows whose futures resemble the query’s unknown future, so we train
+the retrieval embedding with the futures of training windows as targets. A teacher ϕT , an MLP on
+the flattened window, maps window i to zi = ϕT (Xi) ∈Rdz, and a head ψ, used only in training,
+3
+
+[[PAGE 4]]
+Preprint. Under review.
+a
+b
+c
+d
+e
+f
+· · ·
+rank
+candidate pool: hybrid rank fusion
+(ϕ, regime, seasonal, calendar);
+causally eligible, episode-diverse shortlist
+var. 1
+var. 2
+var. 3
+...
+global slots
+per-variate slots
+a
+a
+a
+a
+b
+b
+b
+b
+c
+c
+c
+c
+d
+d
+d
+d
+e
+e
+e
+e
+c
+f
+a
+g
+d
+b
+g
+e
+a
+f
+f
+c
+g
+b
+e
+a
+e
+d
+g
+c
+top-ranked windows
+taken for all variates
+per variate: re-ranked by past-shape fit to the query
+(second pool, candidates ≥96 steps apart); top 5 taken
+each cell: that variate’s future over the H forecast steps
+(letters: source window)
+Figure 2: Neighbor assembly for one query. Left: fused candidates in rank order; letters name source
+windows, and each box shows one row per variate (grey: history, green: future). Middle: the global
+slots use the five top-ranked windows for all variates. Right: for the per-variate slots, each variate
+re-ranks a second, spaced candidate pool by how well its own past matches the query’s past and takes
+its top five, so one column combines different source windows (variate 1: c, f, a, g, d). Each cell
+holds that variate’s H-step future; the K = 10 columns are the slot futures c1, . . . , cK (Eq. 4).
+predicts the window’s future from it:
+LT = MSE
+ ψ(zi), Yi
+
+.
+(2)
+The embedding thus keeps what the past window says about its future. Futures appear only in the
+loss, so the embedder needs only the past at test time; this is learning with privileged information
+(Vapnik & Vashist, 2009). Retrieval uses a small Transformer ϕ distilled from the teacher (App. A,
+Fig. 6). For query t we search all eligible windows (Eq. 1) exactly, by cosine similarity of their ϕ
+embeddings. A learned embedding can miss coarse context such as the operating level or the time of
+day, so we combine its ranking with three simple context signals j: the similarity of low-dimensional
+regime features, lags at which the training series is periodic, and calendar match. With ¯r(s) ∈[0, 1]
+the normalized rank of candidate s under each signal, candidates are ordered by
+ρ(s) = ¯rϕ(s) + P
+j wj ¯rj(s),
+(3)
+lowest first, with fixed weights shared by all datasets (App. A); PEMS and Solar have no time stamps,
+so the calendar signal is not used there. The search keeps C = 200 candidates, spread over different
+episodes so that one episode cannot fill the list.
+3.3
+GRANULAR NEIGHBOR ASSEMBLY
+Multivariate retrieval forecasters such as RAFT and RATD treat a retrieved window as one unit: every
+variate receives the future of the same past window. In a network of hundreds of sensors, however, the
+past moment that best matches one sensor rarely best matches all others. GNA therefore fills K slots,
+in which each variate can have its own source. Slot k assigns to every variate d an eligible source
+window sk,d and provides that variate’s past and future, scaled with the mean µt,d and standard
+deviation σt,d of variate d in the query window:
+ck[:, d] =
+ Ysk,d[:, d] −µt,d
+
+/σt,d ∈RH.
+(4)
+We use two kinds of slots (Fig. 2). The five global slots take the five top-ranked candidates for all
+variates (sk,d = sk). They keep one past situation coherent across variates, such as a network-wide
+rush hour. The five per-variate slots choose sk,d separately for each variate. A second fused list, built
+as above but with candidates at least L steps apart, provides a pool of M = 50 candidates. Variate d
+ranks the candidates by how well its own past matches the query’s past, and takes its top five. The
+match is a fixed multi-scale distance between the two univariate pasts (App. A). A per-variate slot is
+thus a composite that never occurred as one multivariate window. Global slots preserve cross-variate
+structure, while per-variate slots find a closer match when variates decouple. The spacing keeps
+per-variate slots from being near-copies of one episode.
+4
+
+[[PAGE 5]]
+Preprint. Under review.
+query
+window Xt
+K slots:
+futures
+(+ pasts for gate fit)
+retrieval
++ assembly
+gate gk per step & variate
+from past fit, slot type, calendar
+PK
+k=0 gk ck
+c0: persistence,
+c1..K: futures
+backbone f (GridTST
+or iTransformer)
+α f(Xt)
+neighbor-future tokens
+with slot-type embedding
+cross-attention
+one query per variate
+β R(·)
++
+denorm.
+ˆYt
+keys,
+values
+variate tokens
+α, β learned
+Figure 3: The retrieval-augmented forecaster (Eq. 5). Top: the gate compares each slot’s past with the
+query’s past per variate and, with slot type and calendar match, weights persistence c0 and the slot
+futures c1..K per forecast step and variate. Middle: the backbone f forecasts from Xt alone, scaled
+by α. Bottom: each variate token of the backbone attends to its K slot-future tokens, and the result is
+projected to H steps and scaled by β. The sum is denormalized to ˆYt.
+3.4
+FORECASTING WITH LEARNED TRUST
+Let c1, . . . , cK ∈RH×D be the slot futures of Eq. 4 and c0 the persistence forecast, i.e. the query’s
+last value repeated H times, all in the query’s normalized space. The forecast is
+ˆYt = denorm
+ K
+X
+k=0
+gk ⊙ck + α f(Xt) + β R
+ Xt, c1:K
+
+,
+(5)
+where f is the backbone, α and β are learned scalars initialized at 0.1, and denorm inverts the query’s
+instance normalization (Kim et al., 2022) (Fig. 3). The first term is a learned trust over the candidates.
+The gate weights gk ∈RH×D sum to one over k = 0, . . . , K at every forecast step and variate. They
+are computed by a small MLP from how well slot k’s past fits the query’s past, for that variate and
+averaged over all variates, and from the slot type and calendar match (App. A). Persistence has its
+own learned logit per forecast step, so where no slot fits, the gate can fall back to it. The weights
+differ per forecast step, so the gate can trust persistence for the next few steps and retrieved futures
+further out. The second term keeps the backbone’s own forecast. The third term, R, lets the backbone
+condition on the neighbors: each variate token of f attends to the K slot-future tokens of that variate
+(with a slot-type embedding), and the result is projected to H steps.
+3.5
+TRAINING AND COST
+Training runs in four stages (Fig. 7): teacher embedder, distilled student, bank construction (embed
+all windows, rank the eligible candidates of every query, assemble the slots), and forecaster. The
+forecaster is trained end to end with MSE, with the embedder and bank fixed, using the backbone’s
+training recipe for 10 epochs with batch size 32 (8 for Traffic): AdamW with weight decay 0.01 and
+a one-cycle schedule for GridTST, and Adam with the learning rate halved after every epoch for
+iTransformer. Exact search costs O(N(dz + dr)) per query for a bank of N windows, so searching
+for all queries takes O(N 2(dz + dr)) time, the per-variate re-ranking adds O(NMLD), and the
+searched embeddings need O(N(dz + dr)) memory. On the four datasets timed on an otherwise idle
+GPU (7 to 321 variates), the bank is built in 3–7 minutes, the index takes 0.15–0.40 GB, training is
+14–51% slower per epoch than the backbone alone, and online retrieval takes 19–25 ms per query on
+a CPU (App. G).
+4
+EXPERIMENTAL SETUP
+Our experiments answer three questions: does retrieval improve forecasts under a strict same-lookback
+protocol (Sec. 5), which components carry the gain (Sec. 6), and when does retrieval help or fail
+(Sec. 7)?
+Datasets.
+We use twelve standard benchmarks (App. C): the traffic sensor networks
+PEMS03/04/07/08 (as processed by Liu et al., 2022) with horizons H ∈{12, 24, 48, 96}; ETTh1/h2
+5
+
+[[PAGE 6]]
+Preprint. Under review.
+GNA (this work)
+Backbones
+Retrieval-based
+Dataset
+w/ GridTST
+w/ iTransformer
+GridTST
+iTransformer
+GTR
+RAFT‡
+arXiv 2024, our run
+ICLR 2024b
+ICLR 2026a
+ICML 2025
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+PEMS03
+0.082
+0.182
+0.084
+0.183
+0.153
+0.260
+0.113
+0.221
+0.087
+0.189
+0.144
+0.230
+PEMS04
+0.080
+0.182
+0.083
+0.184
+0.174
+0.283
+0.111
+0.221
+0.087
+0.189
+0.104
+0.210
+PEMS07
+0.065
+0.155
+0.067
+0.156
+0.134
+0.241
+0.101
+0.204
+0.076
+0.169
+0.094
+0.193
+PEMS08
+0.076
+0.176
+0.076
+0.176
+0.184
+0.275
+0.150
+0.226
+0.142
+0.222
+0.151
+0.234
+ETTh1
+0.463
+0.459
+0.473
+0.464
+0.456
+0.448
+0.454
+0.447
+0.439
+0.434
+0.428
+0.433
+ETTh2
+0.420
+0.437
+0.427
+0.441
+0.395
+0.412
+0.383
+0.407
+0.372
+0.400
+0.382
+0.410
+ETTm1
+0.359
+0.386
+0.365
+0.389
+0.386
+0.402
+0.407
+0.410
+0.367
+0.389
+0.381
+0.400
+ETTm2
+0.272
+0.329
+0.278
+0.331
+0.287
+0.332
+0.288
+0.332
+0.268
+0.315
+0.281
+0.330
+ECL
+0.153
+0.252
+0.154
+0.255
+0.174
+0.266
+0.178
+0.270
+0.166
+0.260
+0.175
+0.272
+Solar
+0.198
+0.245
+0.201
+0.243
+0.228
+0.278
+0.233
+0.262
+0.194
+0.245
+0.301
+0.303
+Traffic
+0.397
+0.269
+0.409
+0.263
+0.412
+0.271
+0.428
+0.282
+0.470
+0.280
+0.414
+0.284
+Weather
+0.235
+0.270
+0.239
+0.273
+0.245
+0.272
+0.258
+0.278
+0.239
+0.268
+0.270
+0.309
+1st count
+8
+6
+1
+3
+0
+0
+0
+0
+1
+1
+1
+0
+Other forecasters
+Dataset
+TQNet
+Amplifier
+CycleNet
+SOFTS
+TimeXer
+TimeMixer
+PatchTST‡
+ICML 2025
+AAAI 2025
+NeurIPS 2024
+NeurIPS 2024
+NeurIPS 2024b
+ICLR 2024a
+ICLR 2023
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+PEMS03
+0.097
+0.203
+0.131‡
+0.239‡
+0.118‡
+0.226‡
+0.104
+0.210
+0.112‡
+0.214‡
+0.167‡
+0.267‡
+0.180
+0.291
+PEMS04
+0.091
+0.197
+0.135‡
+0.249‡
+0.119‡
+0.232‡
+0.102
+0.208
+0.105‡
+0.209‡
+0.185‡
+0.287‡
+0.195
+0.307
+PEMS07
+0.075
+0.171
+0.122‡
+0.226‡
+0.113‡
+0.214‡
+0.087
+0.184
+0.085‡
+0.182‡
+0.181‡
+0.271‡
+0.211
+0.303
+PEMS08
+0.142
+0.229
+0.183‡
+0.271‡
+0.150‡
+0.246‡
+0.138
+0.219
+0.175‡
+0.250‡
+0.226‡
+0.299‡
+0.280
+0.321
+ETTh1
+0.441
+0.434
+0.430
+0.428
+0.457
+0.441
+0.449
+0.442
+0.437
+0.437
+0.447
+0.440
+0.469
+0.454
+ETTh2
+0.378
+0.402
+0.359
+0.391
+0.388
+0.409
+0.373
+0.400
+0.367
+0.396
+0.364
+0.395
+0.387
+0.407
+ETTm1
+0.377
+0.393
+0.381
+0.394
+0.379
+0.396
+0.393
+0.403
+0.382
+0.397
+0.381
+0.395
+0.387
+0.400
+ETTm2
+0.277
+0.323
+0.276
+0.323
+0.266
+0.314
+0.287
+0.330
+0.274
+0.322
+0.275
+0.323
+0.281
+0.326
+ECL
+0.164
+0.259
+0.171
+0.265
+0.168
+0.259
+0.174
+0.264
+0.171
+0.270
+0.182
+0.272
+0.205
+0.290
+Solar
+0.198
+0.256
+0.241‡
+0.270‡
+0.210
+0.261
+0.229
+0.256
+0.237‡
+0.302‡
+0.216
+0.280
+0.270
+0.307
+Traffic
+0.445
+0.276
+0.482
+0.315
+0.472
+0.301
+0.409
+0.267
+0.466
+0.287
+0.484
+0.297
+0.481
+0.304
+Weather
+0.242
+0.269
+0.243
+0.271
+0.243
+0.271
+0.255
+0.278
+0.241
+0.271
+0.240
+0.271
+0.259
+0.281
+1st count
+0
+0
+1
+2
+1
+1
+0
+0
+0
+0
+0
+0
+0
+0
+Table 1:
+Results with lookback 96, averaged over horizons (PEMS: 12/24/48/96; others:
+96/192/336/720). Baselines from the respective publications, except GridTST (our run; no published
+lookback-96 results). ‡Lookback-96 result reported by a third party (sources in App. D). Best in red
+bold, second underlined.
+and ETTm1/m2 (Zhou et al., 2021); and ECL, Traffic, Weather (Wu et al., 2021) and Solar (Lai et al.,
+2018), all with H ∈{96, 192, 336, 720} and the standard chronological splits.
+Baselines and protocol.
+Every model uses lookback L = 96. Baselines are the two backbones
+without retrieval, the retrieval-based GTR (Cao et al., 2026a) and RAFT (Han et al., 2025), and
+14 further recent forecasters in App. D. We take published numbers at L = 96; where a method’s
+own paper uses another lookback, we use L = 96 numbers reported by a third party (marked ‡).
+GridTST has no published L = 96 results, so we run it ourselves, with the same code, training
+recipe and checkpoint selection as GNA: without retrieval, Eq. 5 reduces to denorm(c0 + αf(Xt)),
+i.e. persistence plus the scaled backbone forecast. We ran no hyperparameter search: GridTST
+architectures follow the official configurations, the retrieval constants (fusion and re-rank weights, K,
+spacing) are untuned defaults shared by all datasets, and the few per-dataset settings listed in App. B
+were set by hand. Tables report seed 2023; App. E repeats all datasets with three seeds.
+Metrics.
+We report MSE and MAE on standardized data, averaged over the four horizons (per
+horizon in App. D), on the full test set (no dropped last batch). Every run keeps the checkpoint with
+the lowest validation MSE over its 10 epochs.
+5
+RESULTS
+6
+
+[[PAGE 7]]
+Preprint. Under review.
+Table 1 compares GNA with its backbones and with retrieval-based forecasters. With GridTST, GNA
+has the lowest MSE on 8 of the 12 datasets, also among all 18 baselines in App. D. The gains are
+largest on the PEMS sensor networks, where GNA roughly halves the MSE of the plain GridTST and
+is 5–44% below the best baseline (here and below: the best of all 18 baselines). With a lookback of
+96 five-minute steps (8 hours), these models see a third of the daily cycle, and retrieved windows
+supply how comparable past situations continued. The gain is more than a recovered daily cycle:
+GTR, CycleNet and TQNet model periodic structure explicitly, and GNA is 5–49% below each of
+them on every PEMS dataset. Likewise, ETTm windows cover a full day and ECL windows four
+days, yet GNA lowers the MSE of GridTST by 7% on ETTm1 and 12% on ECL. On ECL, Traffic,
+ETTm1 and Weather, GNA is 0.5–4.9% below the best baseline. Among retrieval-based forecasters,
+it is better than GTR on 8 of 12 datasets and better than RAFT on 10 of 12. It is not the best on
+ETTm2 and Solar (2.9% and 2.1% above the best), and on ETTh1 and ETTh2 it is worse than its own
+backbone; Sec. 7 analyzes why.
+Retrieval vs. no retrieval.
+The cleanest comparison holds the backbone architecture, data and
+lookback fixed and adds retrieval (App. D, Table 8). Retrieval improves GridTST in 43 and iTrans-
+former in 42 of 48 dataset–horizon settings. Over three seeds, GNA beats the plain GridTST in
+every seed on 10 of 12 datasets (not on ETTh1/h2), and its seed-to-seed variation is small (median
+0.3% of the MSE, vs. 4% for the plain backbone; App. E). Outside PEMS and ETTh, the seed-mean
+gains over GridTST are 4–21%, far above this variation. The gain is not explained by capacity: with
+iTransformer, GNA uses a smaller iTransformer than the plain baseline and, including the retrieval
+embedder ϕ, has fewer parameters in all 48 settings (App. B), and with mismatched neighbors, the
+same architecture performs worse than without retrieval (Sec. 6).
+6
+ABLATIONS AND SENSITIVITY
+We ablate on five datasets (PEMS04, PEMS08, ETTm1, ETTm2, Weather) with the GridTST
+backbone (Fig. 4; table in App. F). Is the gain due to retrieval? Feeding each query the neighbors
+of a different query (mismatched), with the same architecture trained and tested this way, raises the
+MSE by 6–247% (median 21%), more than removing retrieval (4–142%, median 8%), on all five
+datasets. Retrieved futures therefore help only when they are relevant, and the model cannot fully
+ignore irrelevant ones (Sec. 8). Are both granularities needed? Using only global slots raises the
+MSE by 1.9–8.3% (mean 4.8%), using only per-variate slots by 0.3–15.8% (mean 7.0%), so the
+mixture beats either slot type alone. Measured on the retrieved futures themselves, the best per-variate
+slot is 17–45% closer to the true future than the best global slot on all five datasets (App. F). How
+much does the retrieval stage add? Its parts add smaller, dataset-dependent gains. Ranking with
+standardized raw windows instead of the learned embedding raises the MSE by 0.9–7.4% (mean
+3.7%). Ranking by the embedding alone, without the context signals, raises it where calendar and
+regime structure is informative (ETTm1, ETTm2, Weather: +4.1, +12.0, +4.5%), but not on the
+PEMS sensors (PEMS08: +0.4%, PEMS04: −1.1%). How many slots? At H = 96, halving the
+number of slots to K = 5 raises the MSE by 4.5% on PEMS08 and 2.1% on ETTm1, while doubling
+it to K = 20 lowers it by only 0.9% and 0.6%: the default K = 10 is close to saturation, and even
+K = 5 keeps most of the gain (PEMS08: 71% below the plain backbone; Table 14).
+7
+WHEN DOES RETRIEVAL HELP?
+The results follow one pattern: retrieval helps most where the lookback says least.
+Further ahead, the gate trusts neighbors more.
+Figure 5 shows that the gate puts substantial
+weight on persistence in the first forecast steps and moves it to retrieved futures further out: averaged
+over test windows, the persistence weight falls from steps 1–12 to steps 49–96 from 0.29 to 0.03 on
+PEMS04 and from 0.42 to 0.08 on Solar. Across all datasets, horizons and both backbones, the more
+weight the gate puts on neighbors, the larger the gain over the backbone (Spearman ρ = 0.71 for
+GridTST, 0.53 for iTransformer; App. I).
+Longer lookbacks.
+On ETTm1 (H = 96), GNA lowers the MSE of GridTST by 33% at L = 48
+and 8% at L = 96; the gain falls to 1% at L = 192, and at L = 336 GNA is 5% worse (Table 14).
+7
+
+[[PAGE 8]]
+Preprint. Under review.
+0
+10
+100
+w/o relevance (mismatched)
+w/o retrieval
+w/o per-variate slots
+w/o global slots
+w/o future-aware embedding
+w/o rank fusion
+PEMS04
+0
+10
+100
+PEMS08
+0
+10
+100
+ETTm1
+0
+10
+100
+ETTm2
+0
+10
+100
+Weather
+MSE increase vs. full model (%)
+Figure 4: Ablations (GridTST backbone): change in horizon-averaged test MSE relative to the
+full GNA; positive = worse without the component. Filled: larger than twice the full model’s seed
+standard deviation on that dataset (three seeds); hollow: within this noise. Symmetric-log x axis
+(linear within ±5%); ablation runs use one seed.
+20
+40
+60
+80
+Forecast step h
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Gate weight
+(a) One PEMS04 window
+20
+40
+60
+80
+Forecast step h
+0.0
+0.2
+0.4
+0.6
+0.8
+Weight on persistence
+PEMS04
+PEMS08
+Solar
+ECL
+ETTm1
+(b) Mean over test windows
+Persistence
+Global slots
+Per-variate slots
+Figure 5: The gate moves weight from persistence to retrieved futures along the horizon (H = 96,
+GridTST). (a) Gate weight per forecast step for one PEMS04 test window (median gain over the
+backbone; the variate with the largest target spread), by candidate group. (b) Mean weight on
+persistence over 64 test windows and all variates, per dataset.
+The error of GNA changes little with the lookback (0.297–0.310), whereas the plain backbone needs
+a long window to reach it: retrieval substitutes for context that a short lookback lacks, but on ETTm1
+it does not add to a long one. GNA is therefore most useful where the lookback has to stay short.
+Where retrieval fails: ETTh.
+On ETTh1 and ETTh2, GNA is worse than GridTST, and the loss is
+a far-horizon effect: at H = 720 on ETTh1, GNA is 5.5% better over steps 1–96 and 16.5% worse
+over steps 337–720. The evidence points to the level of retrieved futures drifting from the truth far
+ahead: a hindsight oracle over the same eligible windows shows that level-free futures would reduce
+the error by 26% (ETTh1) and 36% (ETTh2), while raw ones barely help (App. I).
+8
+LIMITATIONS AND FUTURE WORK
+GNA needs a history of windows with observed futures, so it cannot help at a cold start. The level
+drift of retrieved futures limits it on non-stationary series at long horizons, and the gate cannot fully
+ignore irrelevant neighbors: with mismatched neighbors the model is worse than without retrieval
+(Sec. 6), and on ETTh it keeps weight on drifting futures. On ETTm1, retrieval does not improve a
+long lookback (L = 336). The fixed fusion weights slightly hurt on PEMS04. Our training cache of
+assembled slots grows as O(NKD(L + H)) (36 GB on ECL, 106 GB on PEMS07), although the
+8
+
+[[PAGE 9]]
+Preprint. Under review.
+retrieval index itself is small. The main table and the ablations use one seed (three seeds in App. E),
+we evaluate at L = 96 except for one lookback study on ETTm1, and the shared retrieval settings
+were not tuned per dataset. Future work includes a learned level correction of retrieved futures, better
+per-variate retrieval (App. I), approximate search, and forecasting-based anomaly detection.
+9
+CONCLUSION
+We presented GNA, a retrieval layer that assembles neighbors both as whole past windows and per
+variate, and learns per forecast step and variate how much to trust them. Under a strict protocol,
+with a fixed lookback, causal retrieval and retrieval constants shared by all datasets, it improves two
+Transformer backbones in most settings of twelve benchmarks and gives the lowest MSE on eight
+of them. Both granularities are needed, and the gains are largest where the lookback says least: far
+ahead and on sensor networks. Its failures on hourly non-stationary series point to level-aware use of
+retrieved futures as the next step.
+AI USE STATEMENT
+In this work, we used generative AI tools (an LLM-based coding assistant) for implementation, for
+running and analyzing experiments, for help with result interpretation, and for help with methodology
+design: the assistant proposed and screened variants of individual components, while the central idea
+of granular neighbor assembly and the final design are the authors’. We have not used generative AI
+tools for synthetic data generation, theoretical model development, mathematical formulation, proof
+assistance or translation, and qualitative analysis is not applicable to this work. Additionally, we used
+generative AI tools for figure creation, code editing, literature analysis (checking citations and related
+work), paper drafting and proofreading: the tools drafted parts of the text, which the authors edited
+and verified. We have reviewed all AI-assisted work: numbers in the text were checked against the
+stored result files, the causality of retrieval was audited programmatically for every retrieval bank,
+and every reference was checked against its source. We take responsibility for the final content of
+this work, including text, claims or artifacts produced with the aid of generative AI.
+ETHICS STATEMENT
+This work uses public benchmark datasets, which contain no personal data. We see no specific ethical
+risks beyond those of forecasting in general.
+REPRODUCIBILITY STATEMENT
+Sec. 3 and App. A describe the method; App. B lists all hyperparameters, App. C the datasets and
+splits, and App. G the hardware and cost. The eligibility rule (Eq. 1) was audited for every bank. All
+results use fixed seeds; App. E reports three seeds. Code will be released upon acceptance.
+REFERENCES
+Fanpu Cao, Lu Dai, Jindong Han, and Hui Xiong. Enhancing multivariate time series forecasting with
+global temporal retrieval. In The Fourteenth International Conference on Learning Representations,
+2026a. URL https://openreview.net/forum?id=QUJBPSfyui.
+Fanpu Cao, Shu Yang, Zhengjian Chen, Ye Liu, and Laizhong Cui. Ister: Linear transformer
+for efficient multivariate time series forecasting. In ICASSP 2026 - 2026 IEEE International
+Conference on Acoustics, Speech and Signal Processing (ICASSP), pp. 3571–3575. IEEE, May
+2026b. doi: 10.1109/icassp55912.2026.11463971. URL http://dx.doi.org/10.1109/
+ICASSP55912.2026.11463971.
+Xin Cheng, Xiuying Chen, Shuqi Li, Di Luo, Xun Wang, Dongyan Zhao, and Rui Yan. Leveraging
+2D information for long-term time series forecasting with vanilla transformers. arXiv e-prints,
+(arXiv:2405.13810):arXiv:2405.13810, May 2024. doi: 10.48550/arXiv.2405.13810.
+Jingru Fei, Kun Yi, Wei Fan, Qi Zhang, and Zhendong Niu. Amplifier: Bringing attention to neglected
+low-energy components in time series forecasting. In Proceedings of the Thirty-Ninth AAAI
+9
+
+[[PAGE 10]]
+Preprint. Under review.
+Conference on Artificial Intelligence and Thirty-Seventh Conference on Innovative Applications of
+Artificial Intelligence and Fifteenth Symposium on Educational Advances in Artificial Intelligence,
+AAAI’25/IAAI’25/EAAI’25. AAAI Press, 2025. ISBN 978-1-57735-897-8. doi: 10.1609/aaai.
+v39i11.33267. URL https://doi.org/10.1609/aaai.v39i11.33267.
+Lu Han, Xu-Yang Chen, Han-Jia Ye, and De-Chuan Zhan. SOFTS: Efficient multivariate time series
+forecasting with series-core fusion. In The Thirty-Eighth Annual Conference on Neural Information
+Processing Systems, 2024. URL https://openreview.net/forum?id=89AUi5L1uA.
+Sungwon Han, Seungeon Lee, Meeyoung Cha, Sercan O Arik, and Jinsung Yoon. Retrieval augmented
+time series forecasting. In Forty-Second International Conference on Machine Learning, 2025.
+URL https://openreview.net/forum?id=GUDnecJdJU.
+Kyle Hundman, Valentino Constantinou, Christopher Laporte, Ian Colwell, and Tom Soderstrom. De-
+tecting spacecraft anomalies using lstms and nonparametric dynamic thresholding. In Proceedings
+of the 24th ACM SIGKDD International Conference on Knowledge Discovery & Data Mining, pp.
+387–395, 2018.
+Gautier Izacard and Edouard Grave. Distilling knowledge from reader to retriever for question
+answering. In ICLR 2021 - 9th International Conference on Learning Representations, Vienna,
+Austria, May 2021. URL https://hal.science/hal-03463398.
+Taesung Kim, Jinhee Kim, Yunwon Tae, Cheonbok Park, Jang-Ho Choi, and Jaegul Choo. Reversible
+instance normalization for accurate time-series forecasting against distribution shift. In Interna-
+tional Conference on Learning Representations, 2022. URL https://openreview.net/
+forum?id=cGDAkQo1C0p.
+Guokun Lai, Wei-Cheng Chang, Yiming Yang, and Hanxiao Liu. Modeling long- and short-term
+temporal patterns with deep neural networks. In The 41st International ACM SIGIR Conference on
+Research & Development in Information Retrieval, Sigir ’18, pp. 95–104, New York, NY, USA,
+2018. Association for Computing Machinery. ISBN 978-1-4503-5657-2. doi: 10.1145/3209978.
+3210006. URL https://doi.org/10.1145/3209978.3210006.
+Jeffrey K. Lazo, Rebecca E. Morss, and Julie L. Demuth. 300 billion served: Sources, perceptions,
+uses, and values of weather forecasts. Bulletin of the American Meteorological Society, 90(6):
+785–798, 2009. doi: 10.1175/2008BAMS2604.1. URL https://api.semanticscholar.
+org/CorpusID:17851127.
+Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin, Naman
+Goyal, Heinrich Küttler, Mike Lewis, Wen-tau Yih, Tim Rocktäschel, Sebastian Riedel,
+and Douwe Kiela.
+Retrieval-augmented generation for knowledge-intensive NLP tasks.
+In
+H. Larochelle, M. Ranzato, R. Hadsell, M.F. Balcan, and H. Lin (eds.), Advances in Neu-
+ral Information Processing Systems, volume 33, pp. 9459–9474. Curran Associates, Inc.,
+2020.
+URL https://proceedings.neurips.cc/paper_files/paper/2020/
+file/6b493230205f780e1bc26945df7481e5-Paper.pdf.
+Shengsheng Lin, Weiwei Lin, Xinyi HU, Wentai Wu, Ruichao Mo, and Haocheng Zhong. CycleNet:
+Enhancing time series forecasting through modeling periodic patterns. In The Thirty-Eighth Annual
+Conference on Neural Information Processing Systems, 2024. URL https://openreview.
+net/forum?id=clBiQUgj4w.
+Shengsheng Lin, Haojun Chen, Haijie Wu, Chunyun Qiu, and Weiwei Lin. Temporal query network
+for efficient multivariate time series forecasting. In Forty-Second International Conference on
+Machine Learning, 2025. URL https://openreview.net/forum?id=e24CueVty2.
+Jingwei Liu, Ling Yang, Hongyan Li, and Shenda Hong.
+Retrieval-augmented diffusion
+models for time series forecasting.
+In A. Globerson, L. Mackey, D. Belgrave, A. Fan,
+U. Paquet, J. Tomczak, and C. Zhang (eds.), Advances in Neural Information Process-
+ing Systems, volume 37, pp. 2766–2786. Curran Associates, Inc., 2024a.
+doi: 10.52202/
+079017-0091.
+URL https://proceedings.neurips.cc/paper_files/paper/
+2024/file/053ee34c0971568bfa5c773015c10502-Paper-Conference.pdf.
+10
+
+[[PAGE 11]]
+Preprint. Under review.
+Minhao Liu, Ailing Zeng, Muxi Chen, Zhijian Xu, Qiuxia LAI, Lingna Ma, and Qiang Xu. SCINet:
+Time series modeling and forecasting with sample convolution and interaction. In S. Koyejo,
+S. Mohamed, A. Agarwal, D. Belgrave, K. Cho, and A. Oh (eds.), Advances in Neural Information
+Processing Systems, volume 35, pp. 5816–5828. Curran Associates, Inc., 2022. doi: 10.52202/
+068431-0421.
+URL https://proceedings.neurips.cc/paper_files/paper/
+2022/file/266983d0949aed78a16fa4782237dea7-Paper-Conference.pdf.
+Yong Liu, Tengge Hu, Haoran Zhang, Haixu Wu, Shiyu Wang, Lintao Ma, and Ming-
+sheng Long.
+iTransformer: Inverted Transformers Are Effective for Time Series Forecast-
+ing.
+In B. Kim, Y. Yue, S. Chaudhuri, K. Fragkiadaki, M. Khan, and Y. Sun (eds.),
+International Conference on Learning Representations, volume 2024, pp. 11116–11140,
+2024b. URL https://proceedings.iclr.cc/paper_files/paper/2024/file/
+2ea18fdc667e0ef2ad82b2b4d65147ad-Paper-Conference.pdf.
+Edward N. Lorenz. Atmospheric predictability as revealed by naturally occurring analogues. Journal
+of the Atmospheric Sciences, 26(4):636–646, 1969.
+doi: 10.1175/1520-0469(1969)26<636:
+APARBN>2.0.CO;2.
+Yuqi Nie, Nam H Nguyen, Phanwadee Sinthong, and Jayant Kalagnanam. A time series is worth
+64 words: Long-term forecasting with transformers.
+In The Eleventh International Confer-
+ence on Learning Representations, 2023. URL https://openreview.net/forum?id=
+Jbdc0vTOcol.
+Kanghui Ning, Zijie Pan, Yu Liu, Yushan Jiang, James Y. Zhang, Kashif Rasul, Anderson Schneider,
+Lintao Ma, Yuriy Nevmyvaka, and Dongjin Song. TS-RAG: Retrieval-augmented generation
+based time series foundation models are stronger zero-shot forecaster. In The Thirty-Ninth Annual
+Conference on Neural Information Processing Systems, 2025. URL https://openreview.
+net/forum?id=PymOnHw4Ty.
+Kutay Tire, Ege Onur Taga, Muhammed Emrullah Ildiz, and Samet Oymak. Retrieval Augmented
+Time Series Forecasting, April 2026. URL http://arxiv.org/abs/2411.08249.
+Vladimir Vapnik and Akshay Vashist. A new learning paradigm: Learning using privileged informa-
+tion. Neural Networks, 22(5–6):544–557, 2009. doi: 10.1016/j.neunet.2009.06.042.
+Shiyu Wang, Haixu Wu, Xiaoming Shi, Tengge Hu, Huakun Luo, Lintao Ma, James Y. Zhang,
+and JUN ZHOU. TimeMixer: Decomposable multiscale mixing for time series forecasting.
+In The Twelfth International Conference on Learning Representations, 2024a. URL https:
+//openreview.net/forum?id=7oLshfEIC2.
+Yulong Wang, Yushuo Liu, Xiaoyi Duan, and Kai Wang. FilterTS: Comprehensive frequency fil-
+tering for multivariate time series forecasting. In Proceedings of the Thirty-Ninth AAAI Con-
+ference on Artificial Intelligence and Thirty-Seventh Conference on Innovative Applications
+of Artificial Intelligence and Fifteenth Symposium on Educational Advances in Artificial In-
+telligence, AAAI’25/IAAI’25/EAAI’25. AAAI Press, 2025a. ISBN 978-1-57735-897-8. doi:
+10.1609/aaai.v39i20.35438. URL https://doi.org/10.1609/aaai.v39i20.35438.
+Yuxuan Wang, Haixu Wu, Jiaxiang Dong, Guo Qin, Haoran Zhang, Yong Liu, Yunzhong
+Qiu, Jianmin Wang, and Mingsheng Long.
+TimeXer: Empowering transformers for time
+series forecasting with exogenous variables.
+In A. Globerson, L. Mackey, D. Belgrave,
+A. Fan, U. Paquet, J. Tomczak, and C. Zhang (eds.), Advances in Neural Information Pro-
+cessing Systems, volume 37, pp. 469–498. Curran Associates, Inc., 2024b.
+doi: 10.52202/
+079017-0015.
+URL https://proceedings.neurips.cc/paper_files/paper/
+2024/file/0113ef4642264adc2e6924a3cbbdf532-Paper-Conference.pdf.
+Zihan Wang, Fanheng Kong, Shi Feng, Ming Wang, Xiaocui Yang, Han Zhao, Daling Wang, and Yifei
+Zhang. Is Mamba effective for time series forecasting? Neurocomputing, 619:129178, 2025b. ISSN
+0925-2312. doi: 10.1016/j.neucom.2024.129178. URL https://www.sciencedirect.
+com/science/article/pii/S0925231224019490.
+Haixu Wu, Jiehui Xu, Jianmin Wang, and Mingsheng Long.
+Autoformer:
+Decomposi-
+tion transformers with auto-correlation for long-term series forecasting.
+In M. Ranzato,
+11
+
+[[PAGE 12]]
+Preprint. Under review.
+A. Beygelzimer, Y. Dauphin, P.S. Liang, and J. Wortman Vaughan (eds.), Advances in Neu-
+ral Information Processing Systems, volume 34, pp. 22419–22430. Curran Associates, Inc.,
+2021.
+URL https://proceedings.neurips.cc/paper_files/paper/2021/
+file/bcc0d400288793e8bdcd7c19a8ac0c2b-Paper.pdf.
+Haixu Wu, Tengge Hu, Yong Liu, Hang Zhou, Jianmin Wang, and Mingsheng Long. TimesNet:
+Temporal 2D-variation modeling for general time series analysis. In The Eleventh International
+Conference on Learning Representations, 2023. URL https://openreview.net/forum?
+id=ju_Uqw384Oq.
+Sidney Yakowitz. Nearest-neighbour methods for time series analysis. Journal of Time Series
+Analysis, 8(2):235–247, 1987. doi: 10.1111/j.1467-9892.1987.tb00435.x.
+Ailing Zeng, Muxi Chen, Lei Zhang, and Qiang Xu. Are transformers effective for time series
+forecasting? In Proceedings of the Thirty-Seventh AAAI Conference on Artificial Intelligence
+and Thirty-Fifth Conference on Innovative Applications of Artificial Intelligence and Thirteenth
+Symposium on Educational Advances in Artificial Intelligence, AAAI’23/IAAI’23/EAAI’23. AAAI
+Press, 2023. ISBN 978-1-57735-880-0. doi: 10.1609/aaai.v37i9.26317. URL https://doi.
+org/10.1609/aaai.v37i9.26317.
+Huanyu Zhang, Chang Xu, Yi-Fan Zhang, Zhang Zhang, Liang Wang, Jiang Bian, and Tieniu Tan.
+TimeRAF: Retrieval-augmented foundation model for zero-shot time series forecasting. arXiv
+preprint arXiv:2412.20810, 2024.
+Yunhao Zhang and Junchi Yan. Crossformer: Transformer utilizing cross-dimension dependency
+for multivariate time series forecasting. In The Eleventh International Conference on Learning
+Representations, 2023. URL https://openreview.net/forum?id=vSVLM2j9eie.
+Haoyi Zhou, Shanghang Zhang, Jieqi Peng, Shuai Zhang, Jianxin Li, Hui Xiong, and Wancai Zhang.
+Informer: Beyond Efficient Transformer for Long Sequence Time-Series Forecasting. Proceedings
+of the AAAI Conference on Artificial Intelligence, 35(12):11106–11115, May 2021. ISSN 2374-
+3468, 2159-5399. doi: 10.1609/aaai.v35i12.17325. URL https://ojs.aaai.org/index.
+php/AAAI/article/view/17325.
+Yingbo Zhou, Yutong Ye, Zhiwei Ling, Shuhao Li, Rui Qian, Jian Xiong, Li Sun, and Dejing
+Dou. PAMNet: Cycle-aware phase-amplitude modulation network for multivariate time series
+forecasting, 2026. URL https://arxiv.org/abs/2605.02938.
+12
+
+[[PAGE 13]]
+Preprint. Under review.
+A
+METHOD DETAILS
+This section shows the three components of GNA in detail and the order in which they are trained
+and used. Figure 7 shows the stages from training to deployment.
+Slots.
+Slot futures follow Eq. 4; slot pasts are scaled in the same way and are used only by the gate.
+The per-variate match score (Sec. 3.3) compares the univariate pasts of query and candidate in the
+query’s normalization: 0.30 times their MSE over the full window, 0.25 times their MSE over the
+last 32 steps, 0.20 times the MSE of their first differences, 0.10 times the squared difference of the
+standard deviations of their first differences, and 0.15 times their MSE on every (L/16)-th step.
+Symbol
+Meaning
+D, L, H
+number of variates; lookback; horizon
+t, s, h
+origin of the query; origin of a bank window; forecast step
+Xt, Yt, ˆYt
+query window xt−L+1:t; target xt+1:t+H; forecast
+µt,d, σt,d
+mean and standard deviation of variate d in the query window
+ϕT , ψ, ϕ
+teacher embedder; training-only future head; retrieval embedder (student)
+zi, dz
+teacher embedding of window i; its size
+Pi, Qi, τF , τz, λ
+target and embedding neighbor distributions; temperatures; KL weight
+N, C, M
+windows in the bank; fused candidates per query (200); per-variate pool (50)
+ρ(s), ¯rϕ, ¯rj, wj
+fused rank of candidate s (Eq. 3); normalized ranks; weight of signal j
+wreg, wseas, wcal, dr
+weights of the three context signals; size of the regime features (App. A)
+K, sk,d
+slots per query (5 global, 5 per-variate); source window of slot k for variate d
+c0, ck
+persistence forecast; future of slot k, in the query’s normalization (Eq. 4)
+gk
+gate weights per step and variate, summing to one over k = 0, . . . , K
+f, R, α, β
+backbone; cross-attention term; their learned scales (Eq. 5)
+Table 2: Notation.
+Retrieval embedding.
+Figure 6 shows how the embedder is trained. All reported runs add a small
+auxiliary term to Eq. 2, λ KL(Pi ∥Qi) with λ = 0.1, which matches the embedding’s neighbor
+distribution over a batch, Qi(j) = softmaxj̸=i(cos(zi, zj)/τz), to one defined by future similarity,
+Pi(j) = softmaxj̸=i(−MSE(Yi, Yj)/τF ), with τF = 0.5 and τz = 0.1. Removing it changes the
+test MSE of the full model on ETTm2 by −0.2% on average (−0.8 to +1.3% per horizon), so the main
+text presents the future-prediction objective alone. The retrieval embedder ϕ is a small Transformer
+over the L time steps, distilled from the frozen teacher by minimizing MSE(ϕ(X), ϕT (X)) + 1 −
+cos(ϕ(X), ϕT (X)) over training windows. The student is much smaller than the teacher, whose first
+layer alone has 512 LD weights (42M on Traffic), so embedding every window of the bank stays
+cheap.
+Rank fusion.
+Eq. 3 uses three context signals. Regime: the Euclidean distance between fixed
+regime features of the two windows (a dr-dimensional linear projection and binned statistics, fitted
+on training windows), weight wreg = 1. Seasonality: ¯rseas(s) = 0 if t −s is one of up to eight
+lags at which the autocorrelation of the training series peaks (computed on the leading regime
+components) and 1 otherwise, weight wseas = 0.25. Calendar: the rank of the mismatch between
+the time-stamp features (such as time of day and day of week) of the two windows’ forecast periods,
+weight wcal = 0.5. All ranks are normalized to [0, 1]. The shortlist takes candidates greedily in rank
+order at a minimum distance from those already taken.
+Gate inputs.
+For slot k and variate d, the gate MLP receives: the MSE and MAE between the slot’s
+past and the query’s past, their correlation, the absolute gap at the last observed step, the variance of
+the slot’s past, the slot type (global or per-variate), the MSE averaged over all variates (whether the
+past situation fits the whole system), and the calendar match between the slot’s and the query’s time
+stamps (ETT, ECL, Traffic and Weather). It outputs one logit per forecast step. Two learned per-step
+scales add tanh of the difference between ck and the query’s last value (the change the slot proposes)
+and |ck −¯c| (disagreement with the mean slot future) to the logits. Persistence c0 has its own learned
+per-step logit, and a softmax over k = 0, . . . , K gives gk. The retrieval distance is not a gate input.
+13
+
+[[PAGE 14]]
+Preprint. Under review.
+Xi
+ϕT
+head ψ
+LT = MSE
+ ψ(zi), Yi
+
+future Yi
+zi
+teacher
+ϕT
+ϕ (small Transformer)
+distill: MSE + (1 −cos) on z
+frozen
+used for
+retrieval
+student
+green: future values, used only as training targets; at test time ϕ sees only the past window
+Figure 6: Training the future-aware embedder. Top: the teacher ϕT embeds a training window, and
+the head ψ predicts the window’s future from the embedding zi (Eq. 2); green: future values, used
+only as training targets. Bottom: the small Transformer ϕ used for retrieval is distilled from the
+frozen teacher and sees only the past window.
+Offline
+training data
+Train teacher ϕT
+predict the
+window’s future
+Distill student ϕ
+small transformer
+Build bank
+embed windows, causal
+ranking, assemble slots
+Train forecaster
+gate, backbone,
+cross-attention
+1
+2
+3
+4
+Test period
+models frozen
+Add windows
+whose future is
+now observed
+Embed query
+Xt with ϕ
+Retrieve eligible
+windows, assemble
+K slots
+Forecast
+ˆYt
+5
+6
+7
+8
+ϕ
+forecaster
+bank
+next origin t+1: newly completed windows join the bank
+Figure 7: Order of operations. Offline, on training data only (top): (1) train the teacher embedder;
+(2) distill the student ϕ; (3) build the bank: embed all windows, rank the causally eligible candidates
+of every query and assemble their slots; (4) train the forecaster on these slots. Test period, with frozen
+models (bottom), for each forecast origin t: (5) add the windows whose futures have been observed
+by t to the bank; (6) embed the query Xt with ϕ; (7) retrieve eligible windows and assemble K slots;
+(8) forecast ˆYt. Dashed arrows: the embedder, bank and forecaster carried over from training. Green
+arrow: the bank grows as t advances, without retraining.
+B
+IMPLEMENTATION DETAILS AND HYPERPARAMETERS
+Table 3 lists the settings shared by all datasets, horizons and both backbones: the embedder objective,
+retrieval, fusion and assembly. Tables 4 and 5 give the per-dataset backbone and embedder settings.
+GridTST architectures follow the configurations of the official repository where one exists. We ran no
+systematic hyperparameter search. Table 6 compares parameter counts: with iTransformer, GNA uses
+a smaller iTransformer than the plain baseline and, including the retrieval embedder ϕ (the teacher is
+used only in training), has fewer parameters than the plain backbone on every dataset and horizon.
+14
+
+[[PAGE 15]]
+Preprint. Under review.
+Group
+Setting
+Value
+Protocol
+Lookback L
+96
+Seed (single-seed runs)
+2023
+Retrieval policy
+causal history index
+Candidate eligibility
+non-overlapping with query
+Embedder
+Architecture
+Transformer
+Objective
+future-MSE ranking
+Future temperature τF
+0.5
+Embedding temperature τz
+0.1
+Ranking-loss weight
+0.1
+Learning rate
+0.0003
+Max epochs / patience
+50 / 10
+Retrieval
+Neighbors per query K
+10
+Global (coherent) slots
+5
+Neighbor assembly
+mixed (global + per-variate)
+Global slot spacing (steps)
+1
+Per-variate slot spacing (steps)
+96
+Candidate pool
+50
+Shortlist policy
+episode-diverse
+Ranking
+hybrid rank fusion
+Ranked candidates (hybrid)
+200
+Regime weight
+1
+Seasonal weight
+0.25
+Calendar weight
+0.5
+Neighbor future transport
+raw
+Forecaster
+Max epochs / patience
+10 / 10
+Table 3: Hyperparameters shared by all datasets, horizons and both backbones.
+GridTST backbone and training
+Dataset
+batch
+lr
+dmodel
+layers
+patch
+stride
+PEMS03
+32
+0.001
+64
+3
+16
+16
+PEMS04
+32
+0.0005
+64
+3
+16
+16
+PEMS07
+32
+0.001
+64
+3
+16
+16
+PEMS08
+32
+0.001
+64
+3
+16
+16
+ETTh1
+32
+0.001
+96/96/128/256
+3
+48/48/48/64
+48/48/96/16
+ETTh2
+32
+0.001/0.001/0.001/0.0001
+96/96/128/256
+3
+48/48/48/64
+48/48/96/16
+ETTm1
+32
+0.001
+64/64/32/64
+3
+48/48/32/4
+48/48/16/4
+ETTm2
+32
+0.001
+64/64/32/64
+3
+48/48/32/4
+48/48/16/4
+ECL
+32
+0.001
+256
+3
+8
+8
+Solar
+32
+0.001
+64
+3
+16
+16
+Traffic
+8
+0.001
+256
+5
+16
+8
+Weather
+32
+0.001
+128
+4
+16
+16
+Table 4: Per-dataset GridTST settings; a/b/c/d are the values for the four horizons in order.
+iTransformer
+Retrieval embedder
+Dataset
+batch
+lr
+dmodel
+layers
+dmodel
+emb.
+layers
+heads
+cal.
+PEMS03
+32
+0.001
+384
+4
+256
+128
+2
+4
+no
+PEMS04
+32
+0.0005
+896
+4
+256
+128
+2
+4
+no
+PEMS07
+32
+0.001
+64/64/256/256
+3/3/4/4
+256
+128
+2
+4
+no
+PEMS08
+32
+0.001
+64/64/256/256
+3/3/4/4
+256
+128
+2
+4
+no
+ETTh1
+32
+0.001
+64
+1
+32
+32
+1
+2
+yes
+ETTh2
+32
+0.001/0.001/0.001/0.0001
+64
+1
+32
+32
+1
+2
+yes
+ETTm1
+32
+0.001
+64
+1
+32
+32
+1
+2
+yes
+ETTm2
+32
+0.001
+64
+1
+32
+32
+1
+2
+yes
+ECL
+32
+0.001
+350
+2
+256
+128
+2
+4
+yes
+Solar
+32
+0.001
+200
+4
+256
+128
+2
+4
+no
+Traffic
+8
+0.001
+300
+4
+256
+128
+2
+4
+yes
+Weather
+32
+0.001
+300
+2
+32
+128
+1
+2
+yes
+Table 5: Per-dataset iTransformer and embedder settings; a/b/c/d are the values for the four horizons
+in order; cal.: weight of the calendar term in the ranking.
+15
+
+[[PAGE 16]]
+Preprint. Under review.
+GridTST
+iTransformer
+Dataset
+Backbone
+GNA
+Ratio
+Backbone
+GNA
+Ratio
+Embedder
+PEMS03
+0.16 – 0.20
+2.59 – 2.70
+13.84 – 16.46
+6.37 – 6.41
+6.01 – 6.11
+0.94 – 0.95
+1.81
+PEMS04
+0.16 – 0.20
+5.25 – 5.45
+27.90 – 33.34
+25.32 – 25.41
+24.44 – 24.67
+0.97
+1.79
+PEMS07
+0.16 – 0.20
+2.14 – 2.49
+12.69 – 13.98
+3.21 – 6.41
+2.06 – 3.91
+0.61 – 0.64
+1.96
+PEMS08
+0.16 – 0.19
+1.93 – 2.29
+11.73 – 12.90
+3.21 – 6.41
+1.85 – 3.71
+0.57 – 0.58
+1.75
+ETTh1
+0.29 – 1.94
+0.36 – 2.12
+1.09 – 1.25
+0.84 – 3.58
+0.10 – 0.24
+0.05 – 0.14
+0.02
+ETTh2
+0.29 – 1.94
+0.36 – 2.12
+1.09 – 1.25
+0.22 – 0.30
+0.10 – 0.24
+0.43 – 0.79
+0.02
+ETTm1
+0.13 – 1.30
+0.23 – 1.47
+1.13 – 1.78
+0.22 – 0.30
+0.10 – 0.24
+0.43 – 0.79
+0.02
+ETTm2
+0.13 – 1.30
+0.23 – 1.47
+1.13 – 1.78
+0.22 – 0.30
+0.10 – 0.24
+0.43 – 0.79
+0.02
+ECL
+1.51 – 3.59
+4.00 – 6.60
+1.84 – 2.64
+4.83 – 5.15
+3.92 – 4.66
+0.81 – 0.91
+1.80
+Solar
+0.19 – 0.48
+2.16 – 2.72
+5.73 – 11.07
+3.26 – 3.58
+2.96 – 3.37
+0.91 – 0.94
+1.74
+Traffic
+2.28 – 4.20
+4.77 – 7.15
+1.70 – 2.09
+6.41 – 6.73
+4.62 – 5.27
+0.72 – 0.78
+1.95
+Weather
+0.62 – 1.18
+1.14 – 2.16
+1.83 – 1.84
+4.83 – 5.15
+1.62 – 2.26
+0.33 – 0.44
+0.02
+Table 6: Trainable parameters in millions (ranges over horizons). GNA: forecaster plus retrieval
+embedder; ratio: GNA / backbone.
+C
+DATASETS
+Table 7 summarizes the datasets. We use the standard chronological splits and standardize every
+variate with the mean and standard deviation of the training split; all errors are computed on this
+scale.
+Dataset
+Variates Sampling
+Train
+Val
+Test
+Split
+Lookback
+Horizons
+PEMS03
+358
+5 min
+15,724
+5,242
+5,242 60:20:20
+96 {12,
+24,
+48,
+96}
+PEMS04
+307
+5 min
+10,195
+3,398
+3,399 60:20:20
+96 {12,
+24,
+48,
+96}
+PEMS07
+883
+5 min
+16,934
+5,645
+5,645 60:20:20
+96 {12,
+24,
+48,
+96}
+PEMS08
+170
+5 min
+10,713
+3,571
+3,572 60:20:20
+96 {12,
+24,
+48,
+96}
+ETTh1/ETTh2
+7
+1 h
+8,640
+2,880
+2,880 60:20:20
+96 {96, 192, 336, 720}
+ETTm1/ETTm2
+7 15 min
+34,560 11,520 11,520 60:20:20
+96 {96, 192, 336, 720}
+ECL
+321
+1 h
+18,412
+2,632
+5,260 70:10:20
+96 {96, 192, 336, 720}
+Solar
+137 10 min
+36,792
+5,256 10,512 70:10:20
+96 {96, 192, 336, 720}
+Traffic
+862
+1 h
+12,280
+1,756
+3,508 70:10:20
+96 {96, 192, 336, 720}
+Weather
+21 10 min
+36,887
+5,270 10,539 70:10:20
+96 {96, 192, 336, 720}
+Table 7: Dataset statistics. Train, Val and Test give the number of time steps in each split.
+D
+FULL RESULTS
+Table 8 compares each backbone with and without retrieval. The per-horizon results and the compari-
+son with all 18 baselines are in Tables 9 and 10. Figure 8 shows the MSE per horizon, and Fig. 9 how
+the gate distributes its weight on average.
+16
+
+[[PAGE 17]]
+Preprint. Under review.
+12 24
+48
+96
+0.1
+0.2
+Test MSE
+PEMS03
+12 24
+48
+96
+0.1
+0.2
+0.3
+PEMS04
+12 24
+48
+96
+0.0
+0.5
+1.0
+1.5
+PEMS07
+12 24
+48
+96
+0.2
+0.4
+PEMS08
+96 192
+336
+720
+0.4
+0.5
+0.6
+Test MSE
+ETTh1
+96 192
+336
+720
+0.3
+0.4
+0.5
+0.6
+ETTh2
+96 192
+336
+720
+0.3
+0.4
+ETTm1
+96 192
+336
+720
+0.2
+0.3
+0.4
+ETTm2
+96 192
+336
+720
+Horizon
+0.125
+0.150
+0.175
+0.200
+Test MSE
+ECL
+96 192
+336
+720
+Horizon
+0.18
+0.20
+0.22
+0.24
+Solar
+96 192
+336
+720
+Horizon
+0.40
+0.45
+Traffic
+96 192
+336
+720
+Horizon
+0.2
+0.3
+Weather
+GNA w/ GridTST
+GridTST
+GNA w/ iTransformer
+iTransformer
+Figure 8: Test MSE per horizon H for every dataset: GNA and the plain backbones.
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Mean gate weight
+PEMS03
+PEMS04
+PEMS07
+PEMS08
+ETTh1
+ETTh2
+ETTm1
+ETTm2
+ECL
+Solar
+Traffic
+Weather
+GridTST
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Mean gate weight
+iTransformer
+Persistence
+Global slots
+Per-variate slots
+Figure 9: How the gate splits its weight between persistence (c0), global slots and per-variate slots,
+averaged over forecast steps, test windows and variates. The backbone term αf(Xt) is added outside
+the gate and is not part of this split.
+17
+
+[[PAGE 18]]
+Preprint. Under review.
+Backbone only
+GNA (this work)
+Dataset
+iTransformer
+GridTST
+iTransformer
+GridTST
+ICLR 2024b, our run
+arXiv 2024, our run
+this work
+this work
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+Short-term forecasting
+PEMS03
+0.119
+0.227
+0.153
+0.260
+0.084
+0.183
+0.082
+0.182
+PEMS04
+0.120
+0.231
+0.174
+0.283
+0.083
+0.184
+0.080
+0.182
+PEMS07
+0.581
+0.503
+0.134
+0.241
+0.067
+0.156
+0.065
+0.155
+PEMS08
+0.259
+0.312
+0.184
+0.275
+0.076
+0.176
+0.076
+0.176
+Long-term forecasting
+ETTh1
+0.457
+0.449
+0.456
+0.448
+0.473
+0.464
+0.463
+0.459
+ETTh2
+0.384
+0.407
+0.395
+0.412
+0.427
+0.441
+0.420
+0.437
+ETTm1
+0.408
+0.412
+0.386
+0.402
+0.365
+0.389
+0.359
+0.386
+ETTm2
+0.292
+0.336
+0.287
+0.332
+0.278
+0.331
+0.272
+0.329
+ECL
+0.176
+0.267
+0.174
+0.266
+0.154
+0.255
+0.153
+0.252
+Solar
+0.236
+0.262
+0.228
+0.278
+0.201
+0.243
+0.198
+0.245
+Traffic
+0.423
+0.283
+0.412
+0.271
+0.409
+0.263
+0.397
+0.269
+Weather
+0.260
+0.280
+0.245
+0.272
+0.239
+0.273
+0.235
+0.270
+1st count
+1
+1
+1
+1
+1
+3
+10
+8
+2nd count
+1
+1
+2
+3
+9
+6
+0
+2
+Retrieval vs baseline
+2
+2
+2
+2
+10
+10
+10
+10
+Per-task
+1st count
+4
+5
+0
+6
+14
+18
+39
+23
+2nd count
+4
+4
+12
+7
+28
+19
+4
+18
+Retrieval vs baseline
+5
+8
+5
+10
+42
+40
+43
+37
+Red, bold: best in row.
+Blue, underline: 2nd-best in row.
+Table 8: Retrieval vs. no retrieval with the same backbone, data and lookback (L = 96): test MSE
+and MAE averaged over the four horizons, for GridTST and iTransformer without retrieval (backbone
+only) and with retrieval (GNA). All numbers are our runs. With iTransformer, GNA uses a smaller
+iTransformer configuration than the plain baseline (App. B). Our iTransformer runs are far worse
+than the published results on PEMS07 and PEMS08, a known reproduction issue; Table 1 uses the
+published numbers.
+18
+
+[[PAGE 19]]
+Preprint. Under review.
+GNA (this work)
+Baselines
+Dataset
+H
+w/ GridTST
+w/ iTransformer
+GridTST
+iTransformer
+arXiv 2024, our run
+ICLR 2024b, our run
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+PEMS03
+12
+0.057
+0.156
+0.060
+0.160
+0.069
+0.177
+0.072
+0.177
+24
+0.070
+0.171
+0.072
+0.174
+0.099
+0.215
+0.094
+0.203
+48
+0.092
+0.193
+0.093
+0.192
+0.173
+0.283
+0.132
+0.243
+96
+0.111
+0.209
+0.111
+0.207
+0.273
+0.366
+0.176
+0.285
+Avg
+0.082
+0.182
+0.084
+0.183
+0.153
+0.260
+0.119
+0.227
+PEMS04
+12
+0.066
+0.165
+0.070
+0.171
+0.086
+0.194
+0.081
+0.188
+24
+0.075
+0.176
+0.077
+0.178
+0.121
+0.240
+0.100
+0.212
+48
+0.085
+0.187
+0.086
+0.188
+0.189
+0.303
+0.133
+0.246
+96
+0.096
+0.199
+0.096
+0.199
+0.300
+0.395
+0.165
+0.277
+Avg
+0.080
+0.182
+0.083
+0.184
+0.174
+0.283
+0.120
+0.231
+PEMS07
+12
+0.050
+0.140
+0.051
+0.141
+0.064
+0.164
+0.066
+0.164
+24
+0.060
+0.150
+0.060
+0.152
+0.096
+0.201
+0.087
+0.190
+48
+0.070
+0.161
+0.073
+0.162
+0.153
+0.265
+0.689
+0.619
+96
+0.081
+0.168
+0.083
+0.169
+0.224
+0.335
+1.482
+1.037
+Avg
+0.065
+0.155
+0.067
+0.156
+0.134
+0.241
+0.581
+0.503
+PEMS08
+12
+0.059
+0.157
+0.059
+0.156
+0.078
+0.182
+0.088
+0.193
+24
+0.068
+0.169
+0.068
+0.169
+0.114
+0.223
+0.138
+0.243
+48
+0.079
+0.181
+0.080
+0.182
+0.188
+0.290
+0.319
+0.353
+96
+0.097
+0.198
+0.097
+0.196
+0.354
+0.406
+0.492
+0.459
+Avg
+0.076
+0.176
+0.076
+0.176
+0.184
+0.275
+0.259
+0.312
+ETTh1
+96
+0.378
+0.402
+0.384
+0.404
+0.379
+0.401
+0.387
+0.405
+192
+0.446
+0.447
+0.435
+0.438
+0.436
+0.433
+0.441
+0.436
+336
+0.461
+0.457
+0.473
+0.465
+0.490
+0.464
+0.491
+0.462
+720
+0.566
+0.529
+0.599
+0.549
+0.521
+0.493
+0.509
+0.494
+Avg
+0.463
+0.459
+0.473
+0.464
+0.456
+0.448
+0.457
+0.449
+ETTh2
+96
+0.305
+0.358
+0.301
+0.357
+0.318
+0.356
+0.301
+0.350
+192
+0.386
+0.408
+0.390
+0.414
+0.383
+0.401
+0.380
+0.399
+336
+0.440
+0.451
+0.420
+0.444
+0.426
+0.433
+0.424
+0.432
+720
+0.551
+0.529
+0.595
+0.551
+0.451
+0.458
+0.430
+0.447
+Avg
+0.420
+0.437
+0.427
+0.441
+0.395
+0.412
+0.384
+0.407
+ETTm1
+96
+0.297
+0.341
+0.298
+0.341
+0.323
+0.363
+0.342
+0.377
+192
+0.341
+0.371
+0.342
+0.370
+0.360
+0.380
+0.383
+0.396
+336
+0.373
+0.400
+0.373
+0.398
+0.401
+0.412
+0.418
+0.418
+720
+0.424
+0.431
+0.448
+0.446
+0.463
+0.453
+0.487
+0.457
+Avg
+0.359
+0.386
+0.365
+0.389
+0.386
+0.402
+0.408
+0.412
+ETTm2
+96
+0.169
+0.258
+0.172
+0.261
+0.179
+0.262
+0.186
+0.272
+192
+0.223
+0.298
+0.234
+0.305
+0.246
+0.306
+0.254
+0.314
+336
+0.297
+0.346
+0.290
+0.342
+0.310
+0.348
+0.316
+0.351
+720
+0.398
+0.414
+0.416
+0.415
+0.413
+0.411
+0.414
+0.407
+Avg
+0.272
+0.329
+0.278
+0.331
+0.287
+0.332
+0.292
+0.336
+ECL
+96
+0.125
+0.223
+0.124
+0.222
+0.149
+0.240
+0.148
+0.239
+192
+0.144
+0.241
+0.144
+0.242
+0.162
+0.254
+0.166
+0.258
+336
+0.158
+0.257
+0.155
+0.256
+0.176
+0.270
+0.179
+0.273
+720
+0.186
+0.286
+0.193
+0.298
+0.209
+0.300
+0.211
+0.300
+Avg
+0.153
+0.252
+0.154
+0.255
+0.174
+0.266
+0.176
+0.267
+Solar
+96
+0.183
+0.217
+0.184
+0.214
+0.196
+0.253
+0.206
+0.236
+192
+0.190
+0.236
+0.197
+0.232
+0.223
+0.272
+0.239
+0.263
+336
+0.201
+0.258
+0.205
+0.259
+0.239
+0.289
+0.251
+0.274
+720
+0.217
+0.269
+0.218
+0.268
+0.255
+0.299
+0.250
+0.275
+Avg
+0.198
+0.245
+0.201
+0.243
+0.228
+0.278
+0.236
+0.262
+Traffic
+96
+0.365
+0.250
+0.370
+0.242
+0.388
+0.260
+0.394
+0.270
+192
+0.391
+0.264
+0.393
+0.254
+0.403
+0.265
+0.413
+0.277
+336
+0.395
+0.268
+0.405
+0.262
+0.414
+0.271
+0.425
+0.283
+720
+0.437
+0.293
+0.468
+0.296
+0.443
+0.288
+0.460
+0.301
+Avg
+0.397
+0.269
+0.409
+0.263
+0.412
+0.271
+0.423
+0.283
+Weather
+96
+0.155
+0.203
+0.157
+0.205
+0.158
+0.203
+0.176
+0.216
+192
+0.202
+0.248
+0.205
+0.251
+0.207
+0.247
+0.225
+0.257
+336
+0.255
+0.290
+0.258
+0.291
+0.269
+0.293
+0.281
+0.299
+720
+0.327
+0.341
+0.334
+0.344
+0.346
+0.345
+0.358
+0.350
+Avg
+0.235
+0.270
+0.239
+0.273
+0.245
+0.272
+0.260
+0.280
+1st count
+39
+23
+14
+18
+0
+6
+4
+5
+Table 9: Per-horizon results with a fixed lookback of 96 (H: forecast horizon; Avg: mean over the
+four horizons, as in the main table). Best in red bold, second underlined, per row over the columns
+shown. 1st count over individual horizons only.
+19
+
+[[PAGE 20]]
+Preprint. Under review.
+GNA (this work)
+Backbones
+Retrieval-based
+Dataset
+w/ GridTST
+w/ iTransformer
+GridTST
+iTransformer
+GTR
+RAFT‡
+arXiv 2024, our run
+ICLR 2024b
+ICLR 2026a
+ICML 2025
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+PEMS03
+0.082
+0.182
+0.084
+0.183
+0.153
+0.260
+0.113
+0.221
+0.087
+0.189
+0.144
+0.230
+PEMS04
+0.080
+0.182
+0.083
+0.184
+0.174
+0.283
+0.111
+0.221
+0.087
+0.189
+0.104
+0.210
+PEMS07
+0.065
+0.155
+0.067
+0.156
+0.134
+0.241
+0.101
+0.204
+0.076
+0.169
+0.094
+0.193
+PEMS08
+0.076
+0.176
+0.076
+0.176
+0.184
+0.275
+0.150
+0.226
+0.142
+0.222
+0.151
+0.234
+ETTh1
+0.463
+0.459
+0.473
+0.464
+0.456
+0.448
+0.454
+0.447
+0.439
+0.434
+0.428
+0.433
+ETTh2
+0.420
+0.437
+0.427
+0.441
+0.395
+0.412
+0.383
+0.407
+0.372
+0.400
+0.382
+0.410
+ETTm1
+0.359
+0.386
+0.365
+0.389
+0.386
+0.402
+0.407
+0.410
+0.367
+0.389
+0.381
+0.400
+ETTm2
+0.272
+0.329
+0.278
+0.331
+0.287
+0.332
+0.288
+0.332
+0.268
+0.315
+0.281
+0.330
+ECL
+0.153
+0.252
+0.154
+0.255
+0.174
+0.266
+0.178
+0.270
+0.166
+0.260
+0.175
+0.272
+Solar
+0.198
+0.245
+0.201
+0.243
+0.228
+0.278
+0.233
+0.262
+0.194
+0.245
+0.301
+0.303
+Traffic
+0.397
+0.269
+0.409
+0.263
+0.412
+0.271
+0.428
+0.282
+0.470
+0.280
+0.414
+0.284
+Weather
+0.235
+0.270
+0.239
+0.273
+0.245
+0.272
+0.258
+0.278
+0.239
+0.268
+0.270
+0.309
+1st count
+8
+3
+1
+2
+0
+0
+0
+0
+1
+0
+0
+0
+Other forecasters
+Dataset
+TQNet
+Amplifier
+FilterTS
+S-Mamba
+CycleNet
+SOFTS
+TimeXer
+ICML 2025
+AAAI 2025
+AAAI 2025a
+Neurocomputing 2025b
+NeurIPS 2024
+NeurIPS 2024
+NeurIPS 2024b
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+PEMS03
+0.097
+0.203
+0.131‡
+0.239‡
+0.134‡
+0.246‡
+0.122
+0.228
+0.118‡
+0.226‡
+0.104
+0.210
+0.112‡
+0.214‡
+PEMS04
+0.091
+0.197
+0.135‡
+0.249‡
+0.125‡
+0.241‡
+0.103
+0.211
+0.119‡
+0.232‡
+0.102
+0.208
+0.105‡
+0.209‡
+PEMS07
+0.075
+0.171
+0.122‡
+0.226‡
+0.120‡
+0.220‡
+0.089
+0.188
+0.113‡
+0.214‡
+0.087
+0.184
+0.085‡
+0.182‡
+PEMS08
+0.142
+0.229
+0.183‡
+0.271‡
+0.180‡
+0.266‡
+0.148
+0.224
+0.150‡
+0.246‡
+0.138
+0.219
+0.175‡
+0.250‡
+ETTh1
+0.441
+0.434
+0.430
+0.428
+0.433
+0.430
+0.455
+0.450
+0.457
+0.441
+0.449
+0.442
+0.437
+0.437
+ETTh2
+0.378
+0.402
+0.359
+0.391
+0.372
+0.396
+0.381
+0.405
+0.388
+0.409
+0.373
+0.400
+0.367
+0.396
+ETTm1
+0.377
+0.393
+0.381
+0.394
+0.385
+0.396
+0.398
+0.405
+0.379
+0.396
+0.393
+0.403
+0.382
+0.397
+ETTm2
+0.277
+0.323
+0.276
+0.323
+0.276
+0.321
+0.288
+0.332
+0.266
+0.314
+0.287
+0.330
+0.274
+0.322
+ECL
+0.164
+0.259
+0.171
+0.265
+0.180
+0.271
+0.170
+0.265
+0.168
+0.259
+0.174
+0.264
+0.171
+0.270
+Solar
+0.198
+0.256
+0.241‡
+0.270‡
+0.215‡
+0.277‡
+0.240
+0.273
+0.210
+0.261
+0.229
+0.256
+0.237‡
+0.302‡
+Traffic
+0.445
+0.276
+0.482
+0.315
+0.471
+0.315
+0.414
+0.276
+0.472
+0.301
+0.409
+0.267
+0.466
+0.287
+Weather
+0.242
+0.269
+0.243
+0.271
+0.244
+0.274
+0.251
+0.276
+0.243
+0.271
+0.255
+0.278
+0.241
+0.271
+1st count
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+Other forecasters (cont.)
+Concurrent preprints
+Dataset
+TimeMixer
+PatchTST‡
+TimesNet
+Crossformer‡
+DLinear‡
+Ister
+PAMNet†
+ICLR 2024a
+ICLR 2023
+ICLR 2023
+ICLR 2023
+AAAI 2023
+ICASSP 2026b
+arXiv 2026 (preprint)
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+MSE
+MAE
+PEMS03
+0.167‡
+0.267‡
+0.180
+0.291
+0.147‡
+0.248‡
+0.169
+0.281
+0.278
+0.375
+0.108
+0.217
+0.091
+0.188
+PEMS04
+0.185‡
+0.287‡
+0.195
+0.307
+0.129‡
+0.241‡
+0.209
+0.314
+0.295
+0.388
+0.106
+0.213
+0.085
+0.180
+PEMS07
+0.181‡
+0.271‡
+0.211
+0.303
+0.124‡
+0.225‡
+0.235
+0.315
+0.329
+0.395
+0.092
+0.193
+0.078
+0.163
+PEMS08
+0.226‡
+0.299‡
+0.280
+0.321
+0.193‡
+0.271‡
+0.268
+0.307
+0.379
+0.416
+0.136
+0.226
+0.137
+0.211
+ETTh1
+0.447
+0.440
+0.469
+0.454
+0.458
+0.450
+0.529
+0.522
+0.456
+0.452
+0.438
+0.438
+0.420
+0.424
+ETTh2
+0.364
+0.395
+0.387
+0.407
+0.414
+0.427
+0.942
+0.684
+0.559
+0.515
+0.349
+0.387
+0.374
+0.393
+ETTm1
+0.381
+0.395
+0.387
+0.400
+0.400
+0.406
+0.513
+0.496
+0.403
+0.407
+0.386
+0.399
+0.365
+0.384
+ETTm2
+0.275
+0.323
+0.281
+0.326
+0.291
+0.333
+0.757
+0.610
+0.350
+0.401
+0.279
+0.325
+0.264
+0.308
+ECL
+0.182
+0.272
+0.205
+0.290
+0.192
+0.295
+0.244
+0.334
+0.212
+0.300
+0.167
+0.260
+0.161
+0.251
+Solar
+0.216
+0.280
+0.270
+0.307
+0.301‡
+0.319‡
+0.641
+0.639
+0.330
+0.401
+—
+—
+0.204
+0.228
+Traffic
+0.484
+0.297
+0.481
+0.304
+0.620
+0.336
+0.550
+0.304
+0.625
+0.383
+0.399
+0.270
+0.440
+0.263
+Weather
+0.240
+0.271
+0.259
+0.281
+0.259
+0.287
+0.259
+0.315
+0.265
+0.317
+0.243
+0.271
+0.240
+0.263
+1st count
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+1
+1
+2
+8
+Table 10: All compared models, lookback 96, horizon-averaged. Baseline numbers are taken from the
+respective publications (GridTST: our own lookback-96 run). †Concurrent preprint, not peer-reviewed.
+Best in red bold, second underlined, over all models shown. ‡Lookback-96 result reported by another
+paper, because the method’s own paper uses a different lookback or omits the dataset: RAFT by GTR
+(Cao et al., 2026a); PatchTST, DLinear, Crossformer, and TimesNet on Solar/PEMS by iTransformer
+(Liu et al., 2024b); CycleNet on PEMS and TimeXer on Solar/PEMS by TQNet (Lin et al., 2025);
+Amplifier and FilterTS on Solar/PEMS and TimeMixer on PEMS by PAMNet (Zhou et al., 2026).
+CycleNet: CycleNet/MLP variant.
+20
+
+[[PAGE 21]]
+Preprint. Under review.
+E
+SEED ROBUSTNESS
+We repeat all twelve datasets with seeds 2023 (the tracked runs in all other tables), 2024 and 2025,
+for GNA and for the plain backbone (Table 11). GNA with GridTST beats the plain backbone in
+every seed on 10 of 12 datasets and is worse in every seed on ETTh1 and ETTh2. Retrieval also
+stabilizes training. The seed-to-seed variation of GNA is a median 0.3% of the MSE (at most 0.8%),
+against a median 4% and up to 20% on PEMS for the plain GridTST. On PEMS, the seed-2023
+backbone run used in the main table is the best of its three seeds, so the main-table comparison
+there is conservative. Relative to seed noise, all but four ablation effects in Fig. 4 exceed twice
+the full model’s seed standard deviation; the four within this noise (hollow markers) are Weather
+without global slots, PEMS08 without rank fusion, and ETTm1 and Weather without the future-aware
+embedding.
+Dataset
+GridTST
+GNA w/ GridTST
+GNA w/ iTransformer
+Reduction
+Seeds won
+PEMS03
+0.191 ± 0.0331
+0.082 ± 0.0001
+0.084 ± 0.0001
++56.9%
+3/3
+PEMS04
+0.225 ± 0.0445
+0.080 ± 0.0001
+0.082 ± 0.0001
++64.4%
+3/3
+PEMS07
+0.166 ± 0.0281
+0.065 ± 0.0000
+0.067 ± 0.0003
++60.7%
+3/3
+PEMS08
+0.231 ± 0.0413
+0.076 ± 0.0002
+0.076 ± 0.0003
++67.3%
+3/3
+ETTh1
+0.455 ± 0.0028
+0.460 ± 0.0027
+0.471 ± 0.0039
+−1.1%
+0/3
+ETTh2
+0.389 ± 0.0054
+0.417 ± 0.0034
+0.423 ± 0.0085
+−7.2%
+0/3
+ETTm1
+0.389 ± 0.0026
+0.361 ± 0.0022
+0.368 ± 0.0026
++7.2%
+3/3
+ETTm2
+0.286 ± 0.0010
+0.273 ± 0.0022
+0.280 ± 0.0028
++4.7%
+3/3
+ECL
+0.189 ± 0.0127
+0.153 ± 0.0001
+0.153 ± 0.0008
++18.9%
+3/3
+Solar
+0.251 ± 0.0197
+0.198 ± 0.0006
+0.201 ± 0.0005
++21.0%
+3/3
+Traffic
+0.414 ± 0.0020
+0.397 ± 0.0007
+0.410 ± 0.0005
++4.1%
+3/3
+Weather
+0.248 ± 0.0027
+0.236 ± 0.0012
+0.239 ± 0.0003
++5.0%
+3/3
+Table 11: Test MSE, mean ± standard deviation over three seeds (2023, 2024, 2025), each seed
+first averaged over the four horizons. Reduction: MSE of GNA with GridTST relative to the plain
+backbone (seed means). Seeds won: seeds in which GNA is better.
+F
+ABLATION DETAILS AND QUALITATIVE EXAMPLE
+All ablation arms use the full GNA recipe with GridTST (seed 2023, L = 96, 10 epochs) and change
+exactly one thing; the control is the tracked full model. Each arm and what it tests:
+• w/o relevance (mismatched): each query keeps its own window but receives the complete neighbor
+set (slots, slot types, masks, calendar match) of a different query. At validation and test time,
+that query is drawn uniformly from the training split, so all neighbors stay strictly past; during
+training, it lies at least L + H windows away. Architecture, parameter count and training recipe are
+unchanged, and the swap is applied identically in training, validation and test, so only the relevance
+of the neighbors changes.
+• w/o retrieval: the plain backbone.
+• w/o per-variate slots: ten global slots, i.e. the global half of the full model doubled.
+• w/o global slots: ten per-variate slots from the spaced pool.
+• w/o future-aware embedding: the embedding ranking is replaced by the cosine similarity of the
+standardized raw lookback windows; fusion, eligibility, spacing and assembly are unchanged.
+• w/o rank fusion: ranking by the learned embedding alone, without regime, seasonal and calendar
+terms.
+All ablation banks were audited for causality. Table 13 lists the numbers. Fig. 10 shows a typical
+forecast.
+Retrieved-future quality.
+The ablations above measure forecasts. Table 12 measures the retrieved
+futures themselves, before any model sees them, by comparing each slot’s future with the query’s
+true future. The learned ranking returns slot futures whose average is 0.1–4.0% closer to the truth
+21
+
+[[PAGE 22]]
+Preprint. Under review.
+than with raw-window ranking; the best single slot changes little. Per-variate slots contain a much
+closer candidate for every variate: the best per-variate slot is on average 17–45% closer than the best
+global slot, and closer on every dataset and at every horizon (12–48%). Their plain average is not
+always better (PEMS08: +11%), so the gain depends on choosing among them, which is the role of
+the gate.
+Learned vs. raw-window ranking
+Per-variate vs. global slots
+Dataset
+Mean of slots
+Best slot
+Mean of slots
+Best slot
+PEMS04
+−4.0
+−0.2
+−4.4
+−17.2
+PEMS08
+−1.3
++0.7
++11.0
+−24.2
+ETTm1
+−0.1
++0.7
+−15.8
+−24.4
+ETTm2
+−3.4
+−0.7
+−13.8
+−26.7
+Weather
+−2.6
+−1.4
+−25.8
+−45.2
+Table 12: Quality of the retrieved futures, without any forecasting model: % change of the MSE
+between retrieved slot futures and the query’s true future on the test set (standardized scale, mean over
+the four horizons; negative = closer to the truth). Mean of slots: the average of the K slot futures;
+best slot: per variate, the closest of the K slot futures in hindsight. Left: the full bank vs. the same
+bank ranked by raw-window similarity. Right: ten per-variate slots vs. ten global slots (the ablation
+banks).
+PEMS04
+PEMS08
+ETTm1
+ETTm2
+Weather
+Full model, MSE
+0.080
+0.076
+0.359
+0.272
+0.235
+Full model, MAE
+0.182
+0.176
+0.386
+0.329
+0.270
+MSE increase vs. full model (%)
+w/o relevance (mismatched neighbors)
++201.5
++246.8
++10.3
++21.1
++5.9
+w/o per-variate slots
++3.5
++8.3
++4.8
++1.9
++5.5
+w/o global slots
++13.0
++15.8
++2.5
++3.4
++0.3
+w/o future-aware embedding
++7.4
++5.1
++1.1
++3.9
++0.9
+w/o rank fusion (embedding only)
+-1.1
++0.4
++4.1
++12.0
++4.5
+w/o retrieval (backbone only)
++116.5
++142.1
++7.7
++5.7
++4.4
+MAE increase vs. full model (%)
+w/o relevance (mismatched neighbors)
++86.4
++96.0
++6.4
++11.1
++5.9
+w/o per-variate slots
++2.5
++5.0
++2.6
++0.8
++3.0
+w/o global slots
++7.3
++8.4
++1.9
++1.2
++0.5
+w/o future-aware embedding
++3.8
++0.9
++0.3
++0.6
++0.1
+w/o rank fusion (embedding only)
+-0.7
++1.4
++2.6
++5.6
++3.1
+w/o retrieval (backbone only)
++55.8
++56.3
++4.2
++0.8
++0.6
+Table 13: Ablations with the GridTST backbone, horizon-averaged, single seed. Positive: worse
+without the component.
+Slots per query K (GNA)
+Lookback L (ETTm1)
+Dataset
+K = 5
+K = 10
+K = 20
+L
+GridTST
+GNA
+Change
+PEMS08
+0.101
+0.097
+0.096
+48
+0.466
+0.310
+−33.4%
+ETTm1
+0.303
+0.297
+0.295
+96
+0.323
+0.297
+−8.0%
+192
+0.301
+0.297
+−1.2%
+336
+0.288
+0.303
++5.3%
+Table 14: Sensitivity at H = 96 (test MSE, GridTST backbone, seed 2023). Left: number of slots
+per query, half global and half per-variate (K = 10: reported runs). Right: lookback L for the plain
+GridTST and GNA, each with its own embedder and bank per L; change: GNA relative to GridTST.
+22
+
+[[PAGE 23]]
+Preprint. Under review.
+−1
+0
+1
+2
+3
+GridTST
+Normalized value
+Sensor 6
+−1
+0
+1
+2
+3
+Sensor 190
+−1
+0
+1
+2
+3
+Sensor 39
+−100
+0
+100
+Time step
+−1
+0
+1
+2
+3
+iTransformer
+Normalized value
+−100
+0
+100
+Time step
+−1
+0
+1
+2
+3
+−100
+0
+100
+Time step
+−1
+0
+1
+2
+3
+Lookback
+Ground truth
+Without retrieval (backbone)
+With retrieval (GNA)
+Figure 10: A typical PEMS04 test window (H = 96): ground truth and the forecasts of GNA and of
+the plain backbone, for both backbones. The window and variate were chosen by a fixed rule (median
+gain of GNA over the backbone; variate with the largest target spread), not by appearance.
+G
+COMPUTATIONAL COST
+All experiments run on one NVIDIA RTX PRO 6000 Blackwell GPU (96 GB) with an AMD Ryzen
+Threadripper PRO 7955WX CPU (16 cores) and 124 GB RAM, using Python 3.13, PyTorch 2.12
+(CUDA 13.0) and NumPy 2.4. Table 15 reports resource use at L = H = 96, with one stage at a time
+on an otherwise idle GPU. The bank is built once before training; the index holds what retrieval needs
+(embeddings, rankings, regime features). Our implementation also caches every query’s assembled
+slots for fast training. This cache is 14 to 90 times larger than the index and could be replaced by
+assembling the slots on the fly. Table 16 breaks down the latency of one online forecast. Retrieval
+takes 19–25 ms per query on the CPU and is dominated by the exact search, which approximate
+search would make sublinear in N.
+Retrieval bank (built once)
+Train
+GPU energy GPU mem.
+wall
+CPU index cache
+(s/epoch)
+(Wh/run)
+(GB)
+Dataset
+D
+(min) (min) (GB)
+(GB)
+w/o with
+w/o
+with
+w/o
+with
+ETTm1
+7
+5.2
+12.4
+0.15
+2.0
+10
+15
+3
+5
+0.8
+0.8
+Weather
+21
+5.5
+12.2
+0.19
+5.0
+13
+19
+6
+9
+1.0
+1.1
+PEMS08 170
+3.3
+5.2
+0.17
+12.8
+14
+17
+10
+14
+4.1
+4.8
+ECL
+321
+7.0
+10.4
+0.40
+36.3
+78
+89
+98
+111
+15.1
+19.2
+Table 15: Resource use at L = 96 (GridTST backbone, batch size 32) on an otherwise idle GPU:
+bank construction (wall-clock and CPU time, index and training-cache size), training time per epoch,
+GPU energy per training run and GPU memory. w/o: the same model with retrieval disabled.
+23
+
+[[PAGE 24]]
+Preprint. Under review.
+Retrieval stages (ms)
+Retrieval (ms) Forecast
+Dataset
+D
+N
+Embed
+Search
+Fusion
+Assembly
+median
+p90
+(ms)†
+ETTm1
+7
+57,601
+0.7
+18.9
+0.6
+0.9
+21.2
+26.7
+≤0.6
+Weather
+21
+52,697
+0.7
+22.5
+0.6
+1.2
+25.2
+41.3
+≤0.7
+PEMS08
+170
+17,665
+2.4
+11.7
+0.4
+4.4
+19.1
+23.1
+≤2.1
+ECL
+321
+26,305
+2.2
+12.3
+0.6
+8.0
+23.3
+29.0
+≤3.2
+Table 16: Latency of one forecast by stage. Retrieval runs on the CPU for one query at a time (8
+threads; median and 90th percentile over 200 test queries after 20 warm-up queries): embedding the
+query with ϕ, exact search over the eligible bank, rank fusion, and slot assembly. D: variates; N:
+bank windows. †Full test-set evaluation time per window on the GPU (batch size 32, including data
+loading), an upper bound on the forward pass.
+H
+COMPARISON WITH RETRIEVAL-BASED FORECASTING METHODS
+Table 17 compares GNA with retrieval-based forecasting methods, based on each paper’s description.
+Among these methods, only GNA trains its retrieval embedding to predict each window’s own future
+and combines whole-window and per-variate neighbors in one multivariate model; its bank also grows
+causally during the test period, whereas RAFT and RATD search the training data and TS-RAG and
+TimeRAF a knowledge base fixed before testing. TimeRAF also learns its retriever, but from the
+forecaster’s error on retrieved candidates; TS-RAG, RAF and TimeRAF retrieve univariate segments,
+i.e. for each variate on its own.
+Method
+Retrieved
+Similarity
+Assembly
+How it enters the model
+Bank at test time
+RAFT
+(Han
+et al., 2025)
+(history,
+future)
+patches of the series
+Pearson correlation of
+offset-removed raw win-
+dows, at several down-
+sampling periods
+top-m
+windows,
+softmax-weighted
+sum
+projected,
+combined
+with an MLP forecaster
+training data
+GTR
+(Cao
+et al., 2026a)
+segment of a learned
+global-cycle
+embed-
+ding (no past win-
+dows)
+absolute position within
+a fixed global cycle
+one aligned segment
+fused with the input (lin-
+ear map, 2D convolu-
+tion, residual), then an
+MLP backbone
+learned parameters
+RATD
+(Liu
+et al., 2024a)
+(history, future) win-
+dows
+distance between pre-
+trained encoder embed-
+dings of the histories
+k nearest whole win-
+dows
+guide
+a
+diffusion
+denoiser
+(reference-
+modulated attention)
+training data
+TS-RAG
+(Ning et al.,
+2025)
+(context, future) pairs,
+univariate
+Euclidean
+distance
+of frozen foundation-
+model encoder embed-
+dings
+top-k futures
+adaptive retrieval mixer
+on a frozen foundation
+model
+fixed
+knowledge
+base (multi-domain,
+or
+the
+dataset’s
+training set)
+TimeRAF
+(Zhang et al.,
+2024)
+univariate
+segments
+of input length (multi-
+domain
+knowledge
+base)
+learned retriever, trained
+so that candidates that
+lower the foundation
+model’s forecast error
+score higher
+top-8, averaged
+channel
+prompting
+(MLP, residual) on a
+foundation model
+fixed
+knowledge
+base (multi-domain,
+or
+the
+dataset’s
+training set)
+RAF
+(Tire
+et al., 2026)
+(context, future) seg-
+ments, univariate
+ℓ2
+distance
+of
+foundation-model
+encoder embeddings
+best match
+prepended to the input
+context of a foundation
+model
+other series of the
+dataset, before the
+query’s
+forecast
+window
+GNA
+(this
+work)
+(history, future) win-
+dows
+learned
+embedding
+trained to predict the
+future,
+fused
+with
+regime,
+seasonal and
+calendar ranks
+global slots + per-
+variate
+re-ranked
+slots
+learned gate over per-
+sistence
+and
+futures,
+backbone term, cross-
+attention
+strictly
+causal,
+grows with the test
+period
+Table 17: Retrieval-based forecasting methods compared by what they retrieve, how they measure
+similarity, how they assemble and use the retrieved information, and which data their bank contains
+at test time.
+I
+ORACLE-CEILING DETAILS
+To separate the quality of the retrieved candidates from the model’s ability to use them, we use oracles
+that choose past windows with hindsight, using the true future, from the same causally eligible bank.
+24
+
+[[PAGE 25]]
+Preprint. Under review.
+Choosing among thousands of windows with the target includes selection luck, so absolute oracle
+numbers are optimistic. The comparison between raw and level-free futures is fair, since both use
+the same windows. Figure 11 shows the headroom between the retrieved slots and the best past
+windows. Figures 12 and 13 relate retrieval quality and gate trust to the forecast gain across all
+datasets, horizons and backbones. For ETTh (Table 18, Fig. 14), the analysis below uses full test-set
+predictions of the tracked runs.
+ETTh diagnosis.
+On ETTh1 and ETTh2, GNA is worse than GridTST. The loss is a far-horizon
+effect (Fig. 14). At H = 720 on ETTh1, GNA is 5.5% better than GridTST over steps 1–96 and
+16.5% worse over steps 337–720, which carry all of the excess error. ETTh2 is worse at nearly every
+step, with 60% of the gate weight on neighbors (32% on ETTh1). The loss grows with the hindsight
+level offset between the gate-weighted neighbor futures and the truth (Spearman 0.25 and 0.32),
+but not with the level gap at the forecast origin, which the gate can observe: retrieved futures look
+aligned at the start and drift further out. A hindsight oracle over the same eligible windows supports
+this reading (Table 18): the mean of the ten best raw past futures barely beats GridTST at H = 720
+(−5.8%, −0.9%), whereas the same windows with level-free futures, shifted to start at the query’s
+last value, would reduce the error by 26% and 36%. A fixed shift hurts ECL and Traffic, so a learned
+level correction is the natural next step.
+Test MSE
+ETTh1/720
+ETTh2/720
+GridTST (no retrieval)
+0.521
+0.451
+GNA (this work)
+0.566
+0.551
+Best of the K retrieved slots
+0.712
+0.535
+Best past window(s), raw futures
+Best single
+0.640
+0.519
+Mean of 10 best
+0.491
+0.447
+Best past window(s), level-free futures
+Best single
+0.596
+0.380
+Mean of 10 best
+0.386
+0.289
+Table 18: Oracle retrieval ceiling on ETTh at H = 720 (diagnostic; oracle rows choose windows
+with the true future from the same causally eligible bank). Level-free futures are shifted to start at the
+query’s last observed value.
+0.2
+0.5
+1
+2
+Oracle MSE / GridTST MSE
+PEMS03
+PEMS04
+PEMS07
+PEMS08
+ETTh1
+ETTh2
+ETTm1
+ETTm2
+ECL
+Solar
+Traffic
+Weather
+(a) Per-variate choice
+0.2
+0.5
+1
+2
+Oracle MSE / GridTST MSE
+(b) Whole history
+Best of the K retrieved slots
+Best slot per variate
+Best past window
+Figure 11: Retrieval headroom at H = 96, relative to GridTST, with oracle choices that use the true
+future: (a) best of the K retrieved slots vs. the best slot chosen per variate; (b) vs. the best single past
+window.
+25
+
+[[PAGE 26]]
+Preprint. Under review.
+0.1
+0.2
+0.5
+1
+Best retrieved slot MSE / backbone MSE
+−40
+−20
+0
+20
+40
+60
+80
+100
+MSE reduction vs. backbone (%)
+GridTST (ρ=−0.45)
+iTransformer (ρ=−0.40)
+PEMS
+ETT
+Other
+Figure 12: Retrieval quality vs. forecast gain, one point per dataset, horizon and backbone; ρ:
+Spearman correlation.
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Mean gate weight on retrieved neighbors
+−40
+−20
+0
+20
+40
+60
+80
+100
+MSE reduction vs. backbone (%)
+GridTST (ρ=0.71)
+iTransformer (ρ=0.53)
+PEMS
+ETT
+Other
+Figure 13: Learned trust vs. forecast gain, one point per dataset, horizon and backbone. x: mean
+gate weight on retrieved slots (the rest goes to persistence c0; the backbone term is added outside the
+gate); y: MSE reduction relative to the plain backbone; ρ: Spearman correlation.
+26
+
+[[PAGE 27]]
+Preprint. Under review.
+0
+96
+336
+720
+Forecast step h
+1.0
+1.1
+1.2
+1.3
+1.4
+1.5
+MSE ratio, GNA / GridTST
+ETTh1
+ETTh2
+Figure 14: ETTh at H = 720: ratio of the test MSE of GNA to that of GridTST per forecast step
+(24-step moving average). Below 1: retrieval helps.
+27

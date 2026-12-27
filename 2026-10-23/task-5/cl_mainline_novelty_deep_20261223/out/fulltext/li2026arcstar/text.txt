@@ -1,0 +1,3085 @@
+[[PAGE 1]]
+ARC-STAR: Auditable Post-Hoc Correction for PDE Foundation
+Models
+Chengze Lia,∗, Lingwei Weia, Li Sunb, Hongbo Lvc, Jie Yanga, Hanrong Zhanga, Kening
+Zhenga, Wei-Chieh Huanga, Enze Maa, Philip S. Yua
+aDepartment of Computer Science, University of Illinois Chicago, 851 S. Morgan
+Street, Chicago, IL, 60607, USA
+bSchool of Computer Science, Beijing University of Posts and Telecommunications, No. 10 Xitucheng
+Road, Haidian District, Beijing, 100876, China
+cSchool of Control and Computer Engineering, North China Electric Power University, No. 2 Beinong
+Road, Changping District, Beijing, 102206, China
+Abstract
+Partial differential equation foundation models (PDE-FMs) are neural networks pretrained
+on simulations of many physical systems to predict how fields such as fluid velocity evolve.
+However, in a forecast over several steps, each step takes the previous prediction as its
+input and inherits earlier errors while adding its own, so the error tends to grow with
+every step. A correction network can reduce this error without changing the weights of
+the model, but we find that the error it leaves is uneven in space, with one fifth of the
+field carrying over 40% of it on average. To address this problem, we propose ARC-STAR,
+a post-hoc correction framework with two complementary stages. (i) A global corrector
+reads the current state and the forecast of the frozen model and corrects the forecast at
+every grid point. (ii) A local refiner reduces the remaining error with a second correction
+of the entire field. The uneven distribution of this error also allows the correction to be
+limited to the blocks ranked highest by a score computed from the current state and the
+output of the global corrector. The stages are trained one after the other on reference
+trajectories while the frozen model is only run forward, so the error each removes can be
+measured separately. On five incompressible-flow benchmarks, the local refiner removes
+up to 90% of the error left by the global corrector, and a refiner trained on a fine-tuned
+model achieves the lowest error in the main comparison on four.
+Keywords:
+PDE foundation model, Post-hoc correction, Neural operator, Spatial routing,
+Autoregressive rollout, Incompressible flow
+1. Introduction
+Partial differential equation foundation models (PDE-FMs) are neural networks pre-
+trained on simulations of many physical systems (Hao et al., 2024; Herde et al., 2024b; Liu
+et al., 2024; McCabe et al., 2024; Serrano et al., 2025). They build on neural operators,
+which learn mappings from problem inputs to solution fields (Kovachki et al., 2023; Li
+et al., 2021; Lu et al., 2021). In a forecasting task, the input is the current state of a
+system, given by fields such as velocity and pressure, and the output is the state one time
+step later. Learning this evolution supports the use of neural models in fluid simulation
+∗Corresponding author.
+Email address: chengze6@uic.edu (Chengze Li)
+arXiv:2605.22222v4  [cs.LG]  30 Nov 2026
+
+[[PAGE 2]]
+NS-SL
+KF
+NS-PwC
+NS-G
+NS-Sines
+top 20%: 51.6%
+top 20%: 41.0%
+top 20%: 40.3%
+top 20%: 43.3%
+top 20%: 35.8%
+0
+1
+uniform
+2
+3
+≥4
+Block share of error (%)
+20
+30
+40
+50
+60
+NS-SL
+KF
+NS-PwC
+NS-G
+NS-Sines
+uniform error: 20.3%
+median 51.7%
+median 41.0%
+median 40.4%
+median 43.3%
+median 35.8%
+Share of squared velocity error carried by the 13 highest-error blocks (top 20%), in %
+(a) Median development example of each benchmark; outlined: the 13 highest-error blocks (top 20%)
+(b) All 60 development initial conditions of each benchmark
+Figure 1: The error that remains after the global corrector is concentrated in space. (a) Share
+of the one-step velocity error in each of the 64 blocks, for the median development trajectory of each
+benchmark. White outlines mark the 13 highest-error blocks, one fifth of the field. (b) Share carried by
+the 13 highest-error blocks in each of the 60 development trajectories per benchmark. A uniform error
+would give 20.3%. The blocks are ranked by their observed error, which requires the true solution.
+and weather forecasting (Kochkov et al., 2021; Lam et al., 2023; Pathak et al., 2022;
+Stachenfeld et al., 2022). To forecast several steps ahead, the model is applied repeatedly,
+and each step takes the previous prediction as its input. Every step therefore inherits the
+errors of the earlier steps and adds its own, so the forecast error tends to grow with the
+number of steps (Lippe et al., 2023). A common remedy is to fine-tune the model on the
+target flow, which changes its weights. We consider the complementary setting, in which
+the pretrained model can be run but its weights cannot be updated and no gradient passes
+through it, so fine-tuning is not available. We call this fixed model the base model.
+Two lines of research are relevant to this setting. The first reduces the error of multi-
+step forecasts by refining or correcting predictions. PDE-Refiner trains a neural predictor
+to refine its own output by iterative denoising (Lippe et al., 2023), and learned corrections
+add a network to a coarse numerical solver and train it through the solver (Kochkov et al.,
+2021; Um et al., 2020). The second decides where computation should be spent. Adaptive
+mesh refinement refines the grid only where a local error indicator is large (Berger &
+Oliger, 1984; Dörfler, 1996), and uncertainty estimates indicate where the prediction of a
+neural network is unreliable (Gal & Ghahramani, 2016; Lakshminarayanan et al., 2017).
+These two lines have developed largely separately. A learned correction is usually applied
+to the whole field and judged by its average error, so little is known about where its
+remaining error lies. To find out, we train such a correction, the global corrector, on the
+frozen Poseidon-T model (Herde et al., 2024b) for five flow benchmarks. Each corrected
+field is then divided into 64 blocks, and the share of the remaining one-step error in each
+block is measured on 60 held-out development trajectories per benchmark. Fig. 1 shows
+the result, and two observations follow:
+❶The remaining error is concentrated in a few blocks. In each trajectory, we rank
+the 64 blocks by their error and consider the 13 blocks with the largest error, which
+cover one fifth of the field. If the error were uniform, these blocks would carry 20% of it.
+2
+
+[[PAGE 3]]
+In all 300 trajectories they carry more than 30%, and 43% on average. A correction of
+the whole field thus leaves an error that is far from uniform.
+❷A score that needs no true solution indicates these blocks. The ranking above
+requires the true solution, which is not available when a forecast is made. We therefore
+score each block with two quantities that are available at that time, namely the change
+of the velocity from the current state to the corrected forecast and the gradient of the
+kinetic energy of the forecast. On all five benchmarks, blocks with a higher score tend
+to have a larger error. Such a score can guide the choice of blocks at prediction time,
+when the true solution is unknown.
+These observations suggest correcting a frozen model in two stages. A first stage
+corrects the whole field, and a second stage reduces the uneven error that it leaves. The
+second stage should act most strongly where the remaining error is large. The rest of
+the field, however, still carries more than half of this error on average, so the second
+stage should refine the whole field by default and be limited to the highest-scoring blocks
+only when necessary. Both observations concern a single step, so whether a second stage
+improves forecasts over several steps, and whether the score selects useful blocks, must
+be tested. We ask: How can a separately trained correction reduce the forecast
+error of a frozen PDE foundation model and act where its error remains?
+Our approach. To answer this question, we propose ARC-STAR, a post-hoc correction
+framework that corrects the forecast of a frozen base model in two stages. A global corrector
+first corrects the whole predicted field. A local refiner then corrects the result a second
+time, and its training gives more weight to the regions where the remaining error is large.
+By default the refiner acts on the whole field, and a blockwise version refines only the
+highest-scoring blocks when the second correction is limited to part of the field. Both
+networks are trained on reference trajectories, and training only runs the base model
+forward. The two stages are evaluated separately, so the error that each one removes is
+reported on its own, which makes the correction auditable. Since the refiner only needs a
+fixed predictor that supplies its input, it can also be added to a fine-tuned model.
+Our contributions are threefold:
+• Uneven remaining error. We show that, after a global correction of a frozen
+PDE-FM, one fifth of the field carries 43% of the remaining error on average, and
+that a score computed without the true solution correlates with this error.
+• Staged post-hoc correction. We propose ARC-STAR, which corrects a frozen
+base model with a global corrector and a local refiner. It requires only forward passes
+through the base model, reports the error removed by each stage, and can limit the
+second correction to the blocks selected by the score.
+• Benchmark evidence. On all five benchmarks, ARC-STAR on the frozen base
+model is more accurate than the two other correctors in our comparison. Added to
+a fine-tuned model, its refiner achieves the lowest error in the main comparison on
+four, and the ARC-STAR score is the best of ten block-selection rules on average.
+2. Related Work
+From neural operators to PDE foundation models. Neural operators learn mappings from
+problem inputs to solution fields, with DeepONet and FNO as influential formulations (Ko-
+vachki et al., 2023; Li et al., 2021; Lu et al., 2021). Later operators handle multiple scales
+3
+
+[[PAGE 4]]
+and irregular geometries (Gupta et al., 2021; Li et al., 2023; Rahman et al., 2023) or
+build on attention and convolution instead of Fourier layers (Cao, 2021; Raonić et al.,
+2023), and community benchmarks compare these architectures on common data (Gupta
+& Brandstetter, 2023; Takamoto et al., 2022). Such operators are usually trained from
+scratch for each equation. PDE foundation models such as Poseidon, DPOT, MPP and
+Walrus instead pretrain a single network on many equations, so that it can be reused on
+new ones (Hao et al., 2024; Herde et al., 2024b; McCabe et al., 2025, 2024). Reusing such
+a model normally means fine-tuning its weights on the new task. ARC-STAR studies the
+case in which the weights stay fixed and only the forecasts of the model are corrected.
+From forecast correction to targeted refinement. The errors that accumulate over the
+steps of a forecast can be reduced in two ways. The first improves the predictor itself.
+Fine-tuning and low-rank adapters update the pretrained weights on the new flow (Herde
+et al., 2024b; Hu et al., 2022), physics-informed and regularized objectives change the
+training loss (Li et al., 2024; Nie & Suzuki, 2026; Raissi et al., 2019; Zhu et al., 2025), and
+PDE-Refiner trains the predictor to refine its own output by iterative denoising (Lippe
+et al., 2023). All of these methods need access to the weights of the predictor. The second
+way keeps the predictor and adds a learned correction to its output. Such corrections
+were first developed for coarse numerical solvers, where the correction network is trained
+through a differentiable solver over several steps, so that it learns from the states that it
+produces itself (Kochkov et al., 2021; Um et al., 2020). Wei et al. (2025) further show that
+a correction added directly to the state can amplify errors over these steps. ARC-STAR
+follows the second way for a frozen neural predictor. It also trains its corrections over
+several steps, each of which starts from the corrected output of the previous one, but it
+passes no gradient through the predictor. A further question is where a correction should
+be applied. Adaptive mesh refinement answers it for numerical solvers with local error
+indicators that select the regions to refine (Berger & Oliger, 1984; Dörfler, 1996), and Roy
+et al. (2025) use a residual-based indicator to decide when a neural operator hands over
+to a numerical solver. ARC-STAR studies this question for a frozen neural predictor. It
+corrects the whole forecast with a global corrector and refines the result with a second
+network. When only part of the field may be refined, it selects the blocks with quantities
+that are available at prediction time.
+3. Methodology
+3.1. Problem setting and overview
+We consider a pretrained PDE foundation model H, the base model, whose weights
+stay fixed. Let xt denote the state at time t on a grid of M points, and let x∗
+t+1 denote
+the true next state. The base model predicts the next state as ˆxt+1 = H(xt). It is only
+run forward, and no gradient is passed through it. Our goal is to bring this prediction
+closer to x∗
+t+1. In a forecast over several steps, the corrected prediction serves as the input
+of the next step. We correct only the two velocity channels u and v. In our evaluation
+interface, density is fixed at one and pressure at zero (Appendix A). The operator Πuv
+selects these two channels from a state, and Π⊤
+uv writes a two-channel correction back into
+a state without changing the other channels.
+ARC-STAR corrects the forecast in two stages (Fig. 2). The global corrector computes
+a correction for the whole field (Sec. 3.2). The local refiner then corrects the output of
+the global corrector a second time (Sec. 3.3). It refines the whole field by default, and a
+blockwise version refines only selected blocks when the second correction must be limited.
+4
+
+[[PAGE 5]]
+Local 
+Refiner
+Output: 𝑥!"#
+$%&
+III. Inference
+Pretrained 
+PDE Models
+Global 
+Corrector
+Input: 𝑥!
+Autoregressive rollout
+Local 
+Refiner
+II. Training Local Refiner
+Pretrained 
+PDE Models
+Global 
+Corrector
+𝑥!"#
+$
+Autoregressive rollout
+Center crop
+Patch Refinement 
+𝑥!"#
+∗
+𝓛𝒍𝒓
+𝑥!"#
+%&'
+Pretrained 
+PDE Models
+Global 
+Corrector
+𝑥#!"#
+𝑥!"#
+$
+Autoregressive rollout
+I. Training Global Corrector
+FNO
+𝛿'
+𝑥!"#
+'
+𝑥!"#
+∗
+𝓛𝒈𝒄
+𝑥#!"# 
+…
+Fourier layer 1
+𝑥!
+𝑥!"#
+)*+
+𝑥!
+𝑥#!"#
+𝑥!"#
+'
+𝑆!
+𝑟!
+Patch sampler
+Top-k mask
+Score map
+𝑥!
+Fourier layer T
+Projection
+𝑥!"#
+'
+𝑥!
+⨁
+𝑥!"#
+(
+Ω)
+⨁
+𝛿)!
+Sparse residual on selected blocks
+⨁
+s"(𝑡)
+Block scores
+Selected halo patches
+Refiner Net
+Figure 2: Overview of ARC-STAR. I. The global corrector is trained on top of the frozen base model.
+II. The local refiner is trained on the fields corrected by the global stage. III. At inference, a score
+computed from the current state and the output of the global corrector selects the blocks that the local
+refiner processes. Panels II and III show the blockwise version of the refiner. The full-field version, which
+is the default, applies the second correction to the whole field in one pass.
+In that case, a score computed from the current state and the output of the global corrector
+selects the blocks (Sec. 3.4). The subscripts ϕ, θ and ψ denote trainable parameters.
+3.2. Global corrector
+The global corrector Gϕ reads the current state and the forecast of the base model and
+adds a velocity correction to the forecast:
+xg
+t+1 = ˆxt+1 + Π⊤
+uvGϕ(xt, ˆxt+1).
+(1)
+We call xg
+t+1 the post-global forecast. Gϕ is a Fourier neural operator (Li et al., 2021). In
+a forecast over several steps, the input of Gϕ is a state that it has corrected itself. We
+therefore train it on forecasts of N steps instead of single steps. Starting from the true
+state zt = xt, every step applies the base model and then the corrector,
+ˆzt+i = H(sg(zt+i−1)),
+zt+i = ˆzt+i + Π⊤
+uvGϕ(sg(zt+i−1), ˆzt+i),
+i = 1, . . . , N.
+(2)
+The operator sg detaches the gradient, so each corrected state is passed to the next step
+as a constant. The loss is the mean squared velocity error of the N corrected states,
+Lgc(ϕ) =
+1
+2NM
+N
+X
+i=1
+Πuv
+ x∗
+t+i −zt+i
+2
+2 ,
+(3)
+where the factor 2NM counts the two velocity channels, the N steps and the M grid
+points. We use N = 5. The checkpoint with the lowest validation error is kept and frozen.
+3.3. Local refiner
+We train two versions of the refiner. The full-field version refines every grid point and
+is the default. The blockwise version refines only selected blocks, which makes it possible
+to limit the second correction to part of the field. Both versions read the current state
+and the post-global forecast and correct the velocity of this forecast.
+5
+
+[[PAGE 6]]
+Blockwise version. The field is divided into B non-overlapping blocks {Ωb}B
+b=1.
+For
+block b, the refiner Lθ reads a window Wb, which contains the block and a margin of h
+pixels around it. The window is cut from the current state and the post-global forecast,
+Wb = [xt, xg
+t+1]|Ω+h
+b , where Ω+h
+b
+denotes the enlarged block and ·|Ωthe restriction of a
+field to a region Ω. The output of Lθ is cropped to the block, which gives a correction δb.
+Adding this correction to the velocity inside the block yields the refined forecast xhyb
+t+1:
+Πuv xhyb
+t+1
+
+Ωb = Πuv xg
+t+1
+
+Ωb + wH ⊙δb,
+b ∈St.
+(4)
+Here St is the set of refined blocks, ⊙is the elementwise product, and wH is a Hann window
+that lets the correction vanish at the border of the block. Blocks outside St keep their
+post-global values. Since each block is corrected from its own window, a refiner trained
+on all blocks can be applied to any subset of them. Lθ is a ConvNeXt-style network (Liu
+et al., 2022), the blocks have 16×16 pixels, and the margin is h = 8 pixels.
+Full-field version. When the whole field is refined, blocks are not needed. A second network
+Cψ with the same architecture corrects the entire field in one pass:
+Πuvxhyb
+t+1 = Πuvxg
+t+1 + c Cψ([xt, xg
+t+1]),
+(5)
+where the constant c ≃0.352 is the root-mean-square value of the Hann window, so the
+output of Cψ is scaled on average like the windowed output of Lθ. Cψ uses periodic padding
+and has no block borders. We use the full-field version unless the number of refined blocks
+is limited. We call such a limit a block budget, and under a block budget we use the
+blockwise version. We also evaluate the blockwise version on all blocks.
+Training. The refiner is trained after the global corrector has been frozen, in two steps
+(Algorithm 1). In the first step, it learns on stored fields to predict the velocity error that
+remains in the post-global forecast. Blocks with a larger error receive a larger weight in
+this step, which directs the refiner to the regions where the remaining error is concentrated
+(Appendix B). In the second step, it is trained on forecasts of several steps in the same way
+as the global corrector. The whole field is refined at every step, and each corrected state
+is detached before the next step. Block selection is not used during training. Algorithm 1
+states the procedure for the blockwise version, and the full-field version is trained in the
+same two steps on whole fields. Because the refiner only needs a fixed predictor that
+supplies its input forecasts, the same procedure applies when the pair (H, Gϕ) is replaced
+by another fixed predictor, such as a fine-tuned model.
+3.4. Inference and stage-wise audit
+Block selection. Under a block budget, only k of the B blocks are refined, and a score
+decides which ones. Ideally, these would be the blocks with the largest remaining error,
+but this error is unknown at prediction time. The score therefore uses only the current
+state and the post-global forecast. At every pixel p, it adds the change of the velocity over
+the step to the gradient of the kinetic energy of the forecast:
+rt(p) = |∆ut(p)| + |∆vt(p)| + λKE
+ |∂xKg
+t+1(p)| + |∂yKg
+t+1(p)|
+
+.
+(6)
+Here ∆ut = ug
+t+1 −ut and ∆vt = vg
+t+1 −vt are the changes of the two velocity components,
+Kg
+t+1 = 1
+2((ug
+t+1)2 + (vg
+t+1)2) is the kinetic energy of the forecast, and λKE = 0.05 is a fixed
+weight. The score is thus large where the flow changes quickly in time or in space. It
+6
+
+[[PAGE 7]]
+Algorithm 1 Training and deployment of ARC-STAR with the blockwise refiner.
+Require: training and validation trajectories; forecast length N; blocks {Ωb}B
+b=1.
+Step 1: train the global corrector Gϕ (Fig. 2.I).
+1: for each sampled trajectory and start t do
+2:
+zt ←xt
+▷initial state
+3:
+for i = 1, . . . , N do
+4:
+ˆzt+i ←H(sg(zt+i−1))
+▷frozen base model, forward only
+5:
+zt+i ←ˆzt+i + Π⊤
+uvGϕ(sg(zt+i−1), ˆzt+i)
+▷corrected state
+6:
+end for
+7:
+minimize Lgc of Eq. (3) w.r.t. ϕ
+8: end for
+9: select Gϕ on the validation trajectories and freeze it.
+Step 2a: pretraining of Lθ on stored fields (Fig. 2.II).
+10: Store [xt, xg
+t+1] and the remaining velocity error Πuv(x∗
+t+1 −xg
+t+1). For 3,000 updates,
+sample windows Wb and minimize the weighted squared difference between wH ⊙δb
+and the remaining error in Ωb, plus a small penalty on the correction (Appendix B).
+Step 2b: training of Lθ inside the forecast loop, k=B (Fig. 2.II).
+11: for epoch e = 1, . . . , 200 and each training trajectory do
+12:
+for forecast step i = 1, . . . , Ne, with Ne = 1, 2, 5 for e ≤30, 31 ≤e ≤60, e > 60
+do
+13:
+apply (H, Gϕ) without gradients, then Lθ on every block via Eq. (4) ⇒xhyb
+t+i;
+detach before the next step
+14:
+end for
+15:
+minimize the mean velocity MSE of the Ne corrected states plus the same penalty
+w.r.t. θ
+16: end for
+17: select Lθ on the validation trajectories among the epochs e ≥61.
+Step 3: deployment (Fig. 2.III).
+18: Choose the budget k; select the blocks by Eqs. (6)–(7); apply Eq. (4) on St(k); feed
+the corrected state back.
+requires neither the true solution nor an additional network evaluation. We average the
+score over each block and refine the k blocks with the highest average:
+sb(t) =
+1
+|Ωb|
+X
+p∈Ωb
+rt(p),
+St(k) = TopK
+ {sb(t)}B
+b=1, k
+
+.
+(7)
+With k = B all blocks are refined, and with k = 0 none. One step of the corrected forecast
+with the blockwise refiner is therefore
+xt
+H
+−−→ˆxt+1
+Gϕ
+−−→xg
+t+1
+Lθ, St(k)
+−−−−−→xhyb
+t+1 =: xt+1.
+(8)
+Stage-wise audit. To see what each stage contributes, we evaluate three systems separately:
+the uncorrected base model, the base model with the global corrector, and the complete
+system with both stages. Let Eraw, Eglob and Ehyb denote their forecast errors. We report
+A = 1 −Eglob
+Eraw ,
+Jloc = 1 −Ehyb
+Eglob,
+(9)
+7
+
+[[PAGE 8]]
+where A is the share of the error of the base model removed by the global stage and Jloc
+the share of the remaining error removed by the local stage. The total reduction is
+1 −Ehyb
+Eraw = A + (1 −A)Jloc.
+(10)
+We call the correction auditable because both shares are reported for every benchmark.
+4. Experiments
+We ask four questions. RQ1: How does ARC-STAR compare with other correctors,
+with models trained from scratch and with fine-tuning? RQ2: How much does each stage
+contribute? RQ3: Which blocks should be refined under a block budget? RQ4: Does the
+local refiner also help other predictors and longer forecasts?
+4.1. Experimental Settings
+Benchmarks and evaluation. The base model is Poseidon-T (Herde et al., 2024b).
+We use five families of two-dimensional incompressible flows from the Poseidon benchmark
+suite on 128×128 periodic grids: shear layers (NS-SL), Kolmogorov flow (KF), piecewise-
+constant initial vorticity (NS-PwC), Gaussian initial conditions (NS-G) and sinusoidal
+initial conditions (NS-Sines). The last two belong to the pretraining data of Poseidon,
+and the other three are new to it. For each family, all trained methods use the same
+200 training and 20 validation trajectories, the 240 official test trajectories are used for
+evaluation only, and a separate set of 60 development trajectories is used for Figs. 1 and 4.
+We report the mean squared error of the velocity, averaged over ten forecast steps and over
+the test trajectories. One forecast step advances the state by one stored snapshot, to which
+we assign a lead time of 0.05. This is half the stride in the public training configuration
+of the base model. Appendix A at the end of this manuscript describes the data, the
+evaluation protocol and the statistical tests.
+Methods compared. Unless stated otherwise, ARC-STAR denotes the frozen base
+model with the global corrector and the full-field refiner, which Table 2 evaluates. The
+ARC-STAR row of Table 1 is the full-field refiner added to the model fine-tuned for
+200 epochs, and Sec. 4.4 uses the blockwise refiner to study block budgets. Table 1 lists
+three groups of baselines: six models trained from scratch, three adaptations of the base
+model, each trained for 200 epochs, and two correctors of the frozen base model. Of
+the two correctors, Leray projection enforces incompressibility, and DenseRes is a single
+learned correction network in the style of Um et al. (2020). Appendices B and C give the
+network sizes and training settings, and Appendix E reports longer fine-tuning schedules.
+Differences between mean errors are descriptive, and Appendix A reports the 75 paired
+tests that were registered before the evaluation.
+4.2. Comparison with Other Methods (RQ1)
+Table 1 compares ARC-STAR with the three groups of baselines.
+Obs. ❶On the fine-tuned model, ARC-STAR achieves the lowest error on four of the five
+benchmarks. Added to the model fine-tuned for 200 epochs, the local refiner lowers the
+error of that model by a factor of at least 2.4 on every benchmark. The resulting errors
+are the lowest in Table 1 on four benchmarks and the second lowest on KF.
+8
+
+[[PAGE 9]]
+Table 1: Ten-step velocity MSE on five benchmarks. Mean over 240 test trajectories, lower is better.
+Bold marks the lowest and underline the second-lowest entry of each column. The ARC-STAR row is
+the full-field refiner added to the fine-tuned model, and Table 2 reports ARC-STAR on the frozen base
+model. ResNet diverged on four KF test trajectories.
+Method
+NS-SL
+KF
+NS-PwC
+NS-G
+NS-Sines
+Poseidon-T, frozen, uncorrected (Herde et al., 2024b)
+5.18 × 10−2
+5.07 × 10−2
+4.93 × 10−2
+1.79 × 10−1
+1.14 × 10−2
+Trained from scratch
+FNO (Li et al., 2021)
+9.15 × 10−4
+3.72 × 10−5
+3.78 × 10−5
+8.98 × 10−4
+1.27 × 10−3
+UNO (Rahman et al., 2023)
+4.35 × 10−4
+1.57 × 10−4
+1.54 × 10−4
+1.32 × 10−3
+6.77 × 10−3
+U-Net (Ronneberger et al., 2015)
+2.42 × 10−3
+1.48 × 10−3
+1.37 × 10−3
+2.26 × 10−2
+1.23 × 10−2
+ResNet (He et al., 2016)
+7.93 × 10−3
+diverged
+1.38 × 10−3
+3.47 × 10−2
+1.27 × 10−2
+PDEArena (Gupta & Brandstetter, 2023)
+1.48 × 10−3
+7.86 × 10−6
+2.10 × 10−5
+3.36 × 10−4
+1.44 × 10−4
+PDE-Refiner (Lippe et al., 2023)
+5.80 × 10−3
+8.02 × 10−4
+8.64 × 10−4
+4.25 × 10−2
+1.43 × 10−2
+Adaptation of the base model (200 epochs)
+Poseidon-FT (Herde et al., 2024b)
+3.22 × 10−4
+5.85 × 10−5
+3.88 × 10−5
+1.50 × 10−4
+4.68 × 10−4
+Poseidon-LoRA (Hu et al., 2022)
+2.82 × 10−4
+2.67 × 10−4
+2.75 × 10−5
+1.24 × 10−4
+3.55 × 10−4
+Poseidon partial FT (Herde et al., 2024b)
+1.62 × 10−3
+3.55 × 10−4
+2.61 × 10−4
+7.11 × 10−4
+8.49 × 10−4
+Correction of the frozen base model
+Leray projection (Chorin, 1968)
+3.54 × 10−2
+4.92 × 10−2
+4.84 × 10−2
+6.35 × 10−2
+1.10 × 10−2
+DenseRes (Um et al., 2020)
+1.25 × 10−3
+1.21 × 10−3
+9.77 × 10−4
+2.60 × 10−3
+4.34 × 10−4
+Ours
+ARC-STAR on Poseidon-FT
+5.05 × 10−5
+1.78 × 10−5
+6.36 × 10−6
+6.13 × 10−5
+9.80 × 10−5
+Obs. ❷On the frozen base model, ARC-STAR has the lowest error among the correctors.
+Its errors in Table 2 are below those of Leray projection and DenseRes on all five bench-
+marks. ARC-STAR also outperforms five of the six models trained from scratch on every
+benchmark, and the sixth, PDEArena, on three.
+Obs. ❸ARC-STAR competes with fine-tuning without changing the base model. The three
+adaptation methods in Table 1 train weights inside the base model, whereas ARC-STAR
+only runs it forward. Despite this more limited access, ARC-STAR on the frozen base
+model reaches lower errors than the model fine-tuned for 200 epochs and than LoRA on
+four benchmarks, and than partial fine-tuning on all five. ARC-STAR also complements
+fine-tuning. Its refiner needs only a fixed predictor, so it can be placed on top of the
+fine-tuned model, where it yields the lowest errors of Table 1 on four benchmarks.
+4.3. Contribution of Each Stage (RQ2)
+Table 2 lists the error of the frozen base model after each stage of ARC-STAR.
+Obs. ❹The global corrector removes most of the error of the base model. It eliminates
+more than 90% of the error of the uncorrected base model on every benchmark and more
+than 99% on four. The corrector thereby adapts the frozen base model to the benchmark
+flows and to their time step, which is half the stride of its training configuration. On
+the even target frames, which the uncorrected base model can reach at its own stride,
+ARC-STAR still has the lower error on four of the five benchmarks (Appendix E).
+Obs. ❺The local refiner removes a large part of what remains. The full-field refiner removes
+more than 80% of the post-global error on KF, NS-PwC and NS-Sines, and 45% and 62%
+on NS-SL and NS-G. Fig. 4 shows where this error is removed in three examples. The
+full-field refiner also leaves a smaller error than the blockwise refiner on every benchmark,
+even with all blocks refined (Appendix D), and is therefore our default.
+9
+
+[[PAGE 10]]
+Table 2: Stage-wise audit of ARC-STAR on the frozen base model. Ten-step velocity MSE after
+each stage, and the share of its input error that each stage removes, computed from the unrounded mean
+errors. The two shares are A and Jloc of Eq. (9). Raw denotes the uncorrected base model.
+Ten-step velocity MSE
+Stage-wise recovery (%)
+Benchmark
+Raw
+Global only
+ARC-STAR
+Global stage
+Local stage
+NS-SL
+5.18 × 10−2
+3.74 × 10−4
+2.06 × 10−4
+99.3
+44.9
+KF
+5.07 × 10−2
+8.03 × 10−5
+1.38 × 10−5
+99.8
+82.8
+NS-PwC
+4.93 × 10−2
+1.12 × 10−4
+1.15 × 10−5
+99.8
+89.8
+NS-G
+1.79 × 10−1
+5.66 × 10−4
+2.16 × 10−4
+99.7
+61.7
+NS-Sines
+1.14 × 10−2
+1.12 × 10−3
+1.70 × 10−4
+90.2
+84.8
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+0.8
+0.86
+0.90
+0.94
+0.98
+1.02
+1.06
+matched random
+Share of refined blocks k/B
+H10 MSE / matched random
+(a) Error at each block budget
+0.9
+1
+Spectral high-frequency fraction
+Gradient saliency
+Reverse-step consistency
+Learned error head
+TTA variance
+PCA reconstruction error
+Mahalanobis novelty
+kNN novelty
+Wavelet high-frequency energy
+ARC-STAR score (ours)
+1.029
+1.015
+0.960
+0.956
+0.954
+0.949
+0.931
+0.922
+0.913
+0.899
+H10 MSE / matched random
+(b) Mean over the eight budgets
+Figure 3: Comparison of ten block-selection rules. Each rule chooses the blocks that the blockwise
+refiner corrects. We plot the resulting ten-step error divided by the error obtained when the same number
+of blocks is chosen at random, averaged over the five benchmarks, so values below 1 are better than
+random selection. (a) The ratio at each of eight block budgets. (b) Its mean over these budgets. Each rule
+has the same color in both panels and is named in (b). The thick orange line is the ARC-STAR score.
+4.4. Block Selection under a Budget (RQ3)
+We now refine only k of the B=64 blocks with the blockwise refiner and compare
+ten rules for choosing them. Besides the ARC-STAR score, we build nine rules from
+indicators that are used elsewhere in machine learning: high-frequency content (Mallat,
+1999), novelty (Lee et al., 2018; Sun et al., 2022), predictive uncertainty (Gal & Ghahramani,
+2016; Lakshminarayanan et al., 2017), learned error prediction, self-consistency (Laine &
+Aila, 2017) and gradient saliency (Simonyan et al., 2013). Appendix F defines each rule.
+All rules share the base model, the global corrector, the refiner and the number of refined
+blocks, so only the choice of blocks differs. Fig. 3 reports the error of each rule divided by
+the error obtained with the same number of randomly chosen blocks.
+Obs. ❻The ARC-STAR score gives the lowest error on average. Averaged over the eight
+budgets and the five benchmarks, the score lowers the error by 10% relative to random
+selection, more than any of the nine other rules. It ranks first at seven of the eight budgets
+and is within 0.3% of the best rule at the eighth. Wavelet high-frequency energy is the
+closest competitor. The score requires no fitting and no additional network evaluations,
+whereas four of the other rules are fitted and three need extra network passes.
+10
+
+[[PAGE 11]]
+NS-SL
+59.8% MSE reduction
+KF
+80.6% MSE reduction
+NS-G
+60.8% MSE reduction
+−25
+0
+25
+∂xv−∂yu
+0.0
+0.4
+0.8
+Raw error norm
+0.00
+0.05
+0.10
+Shared velocity error norm scale
+−0.025
+0.000
+0.025
+Post-global − ARC-STAR error
+−10
+0
+10
+∂xv−∂yu
+0.00
+0.25
+0.50
+Raw error norm
+0.00
+0.03
+0.06
+Shared velocity error norm scale
+−0.015
+0.000
+0.015
+Post-global − ARC-STAR error
+−50
+0
+50
+∂xv−∂yu
+0.0
+0.8
+1.6
+Raw error norm
+0.00
+0.15
+0.30
+Shared velocity error norm scale
+−0.04
+0.00
+0.04
+Post-global − ARC-STAR error
+Ground truth
+vorticity
+Raw
+velocity error
+Post-global error
+ARC-STAR error
+Error reduction
+Figure 4: Examples of the two stages on the frozen base model. The median development
+trajectory of NS-SL, KF and NS-G at forecast step 10. The columns show the true vorticity, the error of
+the uncorrected base model, the error after the global stage, the error of ARC-STAR, and the difference
+between the last two, where red marks a reduced error. The percentage is the reduction of the step-10
+MSE by the local stage in that example.
+Obs. ❼A block budget gives direct control over the accuracy of the second stage. The error
+decreases steadily as more blocks are refined, for every rule and every benchmark, so the
+budget sets how much of the remaining error is removed. With a quarter of the blocks,
+the score already gives a lower error than random selection on at least 228 of the 240 test
+trajectories of each benchmark (Appendix D). Appendix H reports the inference cost.
+4.5. Other Predictors and Longer Forecasts (RQ4)
+Obs. ❽The local refiner also improves other predictors. We train a separate refiner with
+the same recipe for four other fixed predictors: an FNO trained from scratch, a second
+FNO of the size of the global corrector, the fine-tuned model and PDEArena. On the first
+three, the full-field refiner reduces the error on every benchmark, by at least 30%. On
+PDEArena, it cuts the error by 88% on NS-SL and 41% on NS-PwC and leaves it within
+2% on the other three benchmarks (Appendix G).
+Obs. ❾The gains persist over longer forecasts. Beyond the ten-step window, we compare
+forecasts of up to 100 steps with reference solutions obtained by continuing the simulations
+numerically, on the four benchmarks for which these solutions pass our accuracy checks.
+At the longest horizon of each benchmark, the full-field refiner still improves all four
+predictors included in this evaluation (Appendix G).
+11
+
+[[PAGE 12]]
+5. Conclusion
+We presented ARC-STAR, a post-hoc correction framework for PDE foundation
+models that are kept frozen. Its central idea is to correct in stages and to measure each
+stage separately. A global corrector acts on the whole field, and a local refiner reduces
+the uneven error that remains. Both stages require only forward passes through the base
+model. On five incompressible-flow benchmarks, ARC-STAR yields lower errors than the
+other correctors of the frozen base model that we evaluate, and its refiner, added to a
+fine-tuned model, achieves the lowest error in the main comparison on four benchmarks.
+When only part of the field is refined, a score that needs no true solution selects blocks
+more effectively on average than nine alternative rules. Together, these results support
+staged correction as a practical way to improve a pretrained PDE model whose weights
+stay fixed, and they motivate tests on larger grids and other base models.
+References
+Berger, M. J., & Oliger, J. (1984). Adaptive mesh refinement for hyperbolic partial
+differential equations. Journal of Computational Physics, 53, 484–512. doi:10.1016/
+0021-9991(84)90073-1.
+Cao, S. (2021). Choose a transformer: Fourier or Galerkin. In Advances in Neural
+Information Processing Systems. URL: https://proceedings.neurips.cc/paper/
+2021/hash/d0921d442ee91b896ad95059d13df618-Abstract.html.
+Chorin, A. J. (1968). Numerical solution of the Navier–Stokes equations. Mathematics of
+Computation, 22, 745–762. doi:10.1090/S0025-5718-1968-0242392-2.
+Dörfler, W. (1996). A convergent adaptive algorithm for Poisson’s equation. SIAM Journal
+on Numerical Analysis, 33, 1106–1124. doi:10.1137/0733054.
+Gal, Y., & Ghahramani, Z. (2016). Dropout as a Bayesian approximation: Representing
+model uncertainty in deep learning. In International Conference on Machine Learning
+(pp. 1050–1059). URL: https://proceedings.mlr.press/v48/gal16.html.
+Gupta, G., Xiao, X., & Bogdan, P. (2021). Multiwavelet-based operator learning for
+differential equations. In Advances in Neural Information Processing Systems.
+Gupta, J. K., & Brandstetter, J. (2023).
+Towards multi-spatiotemporal-scale gener-
+alized PDE modeling. Transactions on Machine Learning Research. URL: https:
+//openreview.net/forum?id=dPSTDbGtBY.
+Hao, Z., Su, C., Liu, S., Berner, J., Ying, C., Su, H., Anandkumar, A., Song, J., &
+Zhu, J. (2024). DPOT: Auto-regressive denoising operator transformer for large-scale
+PDE pre-training. In International Conference on Machine Learning. URL: https:
+//arxiv.org/abs/2403.03542.
+He, K., Zhang, X., Ren, S., & Sun, J. (2016). Deep residual learning for image recognition.
+In IEEE Conference on Computer Vision and Pattern Recognition (pp. 770–778).
+doi:10.1109/CVPR.2016.90.
+12
+
+[[PAGE 13]]
+Herde, M., Raonić, B., Rohner, T., Käppeli, R., Molinaro, R., de Bézenac, E., & Mishra,
+S. (2024a). Poseidon benchmark datasets NS-SL, FNS-KF, NS-PwC, NS-Gauss and
+NS-Sines. Hugging Face, https://huggingface.co/camlab-ethz. [dataset] Revisions
+used: NS-SL 9b53e617, FNS-KF 0c38465b, NS-PwC 2454b54f, NS-Gauss 698d6555,
+NS-Sines a006f14b.
+Herde, M., Raonić, B., Rohner, T., Käppeli, R., Molinaro, R., de Bézenac, E., & Mishra,
+S. (2024b). Poseidon: Efficient foundation models for PDEs. In Advances in Neural
+Information Processing Systems. URL: https://arxiv.org/abs/2405.19101.
+Holm, S. (1979). A simple sequentially rejective multiple test procedure. Scandinavian
+Journal of Statistics, 6, 65–70. URL: https://www.jstor.org/stable/4615733.
+Hu, E. J., Shen, Y., Wallis, P., Allen-Zhu, Z., Li, Y., Wang, S., Wang, L., & Chen, W. (2022).
+LoRA: Low-rank adaptation of large language models. In International Conference on
+Learning Representations. URL: https://openreview.net/forum?id=nZeVKeeFYf9.
+Kochkov, D., Smith, J. A., Alieva, A., Wang, Q., Brenner, M. P., & Hoyer, S. (2021).
+Machine learning–accelerated computational fluid dynamics. Proceedings of the National
+Academy of Sciences, 118, e2101784118. doi:10.1073/pnas.2101784118.
+Kovachki, N., Li, Z., Liu, B., Azizzadenesheli, K., Bhattacharya, K., Stuart, A., &
+Anandkumar, A. (2023). Neural operator: Learning maps between function spaces
+with applications to PDEs. Journal of Machine Learning Research, 24, 1–97. URL:
+https://jmlr.org/papers/v24/21-1524.html.
+Laine, S., & Aila, T. (2017). Temporal ensembling for semi-supervised learning. In
+International Conference on Learning Representations. URL: https://openreview.
+net/forum?id=BJ6oOfqge.
+Lakshminarayanan, B., Pritzel, A., & Blundell, C. (2017). Simple and scalable predictive
+uncertainty estimation using deep ensembles.
+In Advances in Neural Information
+Processing Systems. URL: https://proceedings.neurips.cc/paper_files/paper/
+2017/file/9ef2ed4b7fd2c810847ffa5fa85bce38-Paper.pdf.
+Lam, R., Sanchez-Gonzalez, A., Willson, M., Wirnsberger, P., Fortunato, M., Alet, F.,
+Ravuri, S., Ewalds, T., Eaton-Rosen, Z., Hu, W., Merose, A., Hoyer, S., Holland, G.,
+Vinyals, O., Stott, J., Pritzel, A., Mohamed, S., & Battaglia, P. (2023). Learning
+skillful medium-range global weather forecasting. Science, 382, 1416–1421. doi:10.
+1126/science.adi2336.
+Lee, K., Lee, K., Lee, H., & Shin, J. (2018). A simple unified framework for detecting
+out-of-distribution samples and adversarial attacks. In Advances in Neural Information
+Processing Systems (pp. 7167–7177).
+Li, Z., Huang, D. Z., Liu, B., & Anandkumar, A. (2023). Fourier neural operator with
+learned deformations for PDEs on general geometries. Journal of Machine Learning Re-
+search, 24, 1–26. URL: https://www.jmlr.org/papers/volume24/23-0064/23-0064.
+pdf.
+13
+
+[[PAGE 14]]
+Li, Z., Kovachki, N., Azizzadenesheli, K., Liu, B., Bhattacharya, K., Stuart, A., &
+Anandkumar, A. (2021). Fourier neural operator for parametric partial differential
+equations. In International Conference on Learning Representations. URL: https:
+//openreview.net/forum?id=c8P9NQVtmnO.
+Li, Z., Zheng, H., Kovachki, N., Jin, D., Chen, H., Liu, B., Azizzadenesheli, K., &
+Anandkumar, A. (2024). Physics-informed neural operator for learning partial differential
+equations. ACM/IMS Journal of Data Science, 1, 1–27. doi:10.1145/3648506.
+Lippe,
+P.,
+Veeling,
+B.
+S.,
+Perdikaris,
+P.,
+Turner,
+R.
+E.,
+&
+Brandstet-
+ter,
+J.
+(2023).
+PDE-Refiner:
+Achieving
+accurate
+long
+rollouts
+with
+neu-
+ral
+PDE
+solvers.
+In
+Advances
+in
+Neural
+Information
+Processing
+Sys-
+tems.
+URL: https://proceedings.neurips.cc/paper_files/paper/2023/hash/
+d529b943af3dba734f8a7d49efcb6d09-Abstract-Conference.html.
+Liu, Y., Sun, J., He, X., Pinney, G., Zhang, Z., & Schaeffer, H. (2024). PROSE-FD: A
+multimodal PDE foundation model for learning multiple operators for forecasting fluid
+dynamics. URL: https://arxiv.org/abs/2409.09811. arXiv:2409.09811.
+Liu, Z., Mao, H., Wu, C.-Y., Feichtenhofer, C., Darrell, T., & Xie, S. (2022). A ConvNet
+for the 2020s. In IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(pp. 11966–11976). doi:10.1109/CVPR52688.2022.01167.
+Lu, L., Jin, P., Pang, G., Zhang, Z., & Karniadakis, G. E. (2021). Learning nonlinear
+operators via DeepONet based on the universal approximation theorem of operators.
+Nature Machine Intelligence, 3, 218–229. doi:10.1038/s42256-021-00302-5.
+Mallat, S. (1999). A Wavelet Tour of Signal Processing. (2nd ed.). Academic Press.
+McCabe, M., Mukhopadhyay, P., Marwah, T., Regaldo-Saint Blancard, B., Rozet, F.,
+Diaconu, C., Meyer, L., Wong, K. W. K., Sotoudeh, H., Bietti, A., Espejo, I., Fear, R.,
+Golkar, S., Hehir, T., Hirashima, K., Krawezik, G., Lanusse, F., Morel, R., Ohana, R.,
+Parker, L., Pettee, M., Shen, J., Cho, K., Cranmer, M., & Ho, S. (2025). Walrus: A
+cross-domain foundation model for continuum dynamics. arXiv:2511.15684.
+McCabe, M., Régaldo-Saint Blancard, B., Parker, L. H., Ohana, R., Cranmer, M., Bietti,
+A., Eickenberg, M., Golkar, S., Krawezik, G., Lanusse, F., Pettee, M., Tesileanu, T.,
+Cho, K., & Ho, S. (2024). Multiple physics pretraining for spatiotemporal surrogate
+models. In Advances in Neural Information Processing Systems (pp. 119301–119335).
+doi:10.52202/079017-3791.
+Nie, F., & Suzuki, Y. (2026). Jacobian-adaptive weighting for stability: Enhancing long-
+term rollout of neural partial differential equation solvers via spatially-adaptive regulariza-
+tion. URL: https://arxiv.org/abs/2603.05538. doi:10.48550/arXiv.2603.05538.
+arXiv:2603.05538.
+Pathak, J., Subramanian, S., Harrington, P., Raja, S., Chattopadhyay, A., Mardani, M.,
+Kurth, T., Hall, D., Li, Z., Azizzadenesheli, K., Hassanzadeh, P., Kashinath, K., &
+Anandkumar, A. (2022). FourCastNet: A global data-driven high-resolution weather
+model using adaptive Fourier neural operators. URL: https://arxiv.org/abs/2202.
+11214. arXiv:2202.11214.
+14
+
+[[PAGE 15]]
+Rahman, M. A., Ross, Z. E., & Azizzadenesheli, K. (2023). U-NO: U-shaped neural
+operators. Transactions on Machine Learning Research. URL: https://openreview.
+net/forum?id=j3oQF9coJd.
+Raissi, M., Perdikaris, P., & Karniadakis, G. E. (2019). Physics-informed neural networks:
+A deep learning framework for solving forward and inverse problems involving nonlinear
+partial differential equations. Journal of Computational Physics, 378, 686–707. doi:10.
+1016/j.jcp.2018.10.045.
+Raonić, B., Molinaro, R., De Ryck, T., Rohner, T., Bartolucci, F., Alaifari, R., Mishra,
+S., & de Bézenac, E. (2023). Convolutional neural operators for robust and accurate
+learning of PDEs.
+In Advances in Neural Information Processing Systems.
+URL:
+https://openreview.net/forum?id=MtekhXRP4h.
+Ronneberger, O., Fischer, P., & Brox, T. (2015). U-Net: Convolutional networks for
+biomedical image segmentation. In Medical Image Computing and Computer-Assisted
+Intervention (MICCAI) (pp. 234–241). doi:10.1007/978-3-319-24574-4_28.
+Roy, R., Nayak, D., & Goswami, S. (2025). ANCHOR: Error-controlled adaptive numerical
+correction for neural operator time marching. URL: https://arxiv.org/abs/2512.
+19643. doi:10.48550/arXiv.2512.19643. arXiv:2512.19643.
+Serrano, L., Kassaï Koupaï, A., Wang, T. X., Erbacher, P., & Gallinari, P. (2025). Zebra:
+In-context generative pretraining for solving parametric PDEs. In Proceedings of the
+42nd International Conference on Machine Learning (pp. 53940–53988). PMLR volume
+267 of Proceedings of Machine Learning Research. URL: https://proceedings.mlr.
+press/v267/serrano25a.html.
+Simonyan, K., Vedaldi, A., & Zisserman, A. (2013). Deep inside convolutional networks:
+Visualising image classification models and saliency maps. URL: https://arxiv.org/
+abs/1312.6034. arXiv:1312.6034.
+Stachenfeld, K., Fielding, D. B., Kochkov, D., Cranmer, M., Pfaff, T., Godwin, J., Cui, C.,
+Ho, S., Battaglia, P., & Sanchez-Gonzalez, A. (2022). Learned coarse models for efficient
+turbulence simulation. In International Conference on Learning Representations. URL:
+https://openreview.net/forum?id=msRBojTz-Nh.
+Sun, Y., Ming, Y., Zhu, X., & Li, Y. (2022). Out-of-distribution detection with deep
+nearest neighbors. In International Conference on Machine Learning (pp. 20827–20840).
+URL: https://proceedings.mlr.press/v162/sun22d.html.
+Takamoto, M., Praditia, T., Leiteritz, R., MacKinlay, D., Alesiani, F., Pflüger, D., &
+Niepert, M. (2022). PDEBench: An extensive benchmark for scientific machine learning.
+In Advances in Neural Information Processing Systems.
+Um, K., Brand, R., Fei, Y. R., Holl, P., & Thuerey, N. (2020). Solver-in-the-loop: Learning
+from differentiable physics to interact with iterative PDE-solvers. In Advances in Neural
+Information Processing Systems. URL: https://proceedings.neurips.cc/paper/
+2020/hash/43e4e6a6f341e00671e123714de019a8-Abstract.html.
+15
+
+[[PAGE 16]]
+Wei, H., Franz, A., List, B., & Thuerey, N. (2025). INC: An indirect neural corrector for
+auto-regressive hybrid PDE solvers. In Advances in Neural Information Processing Sys-
+tems. URL: https://arxiv.org/abs/2511.12764. doi:10.48550/arXiv.2511.12764.
+arXiv:2511.12764.
+Zhu, C., Xu, X., Han, J., & Chen, J. (2025). Physics-informed temporal alignment for auto-
+regressive PDE foundation models. In Proceedings of the 42nd International Conference
+on Machine Learning (pp. 80223–80258). PMLR volume 267 of Proceedings of Machine
+Learning Research. URL: https://proceedings.mlr.press/v267/zhu25w.html.
+16
+
+[[PAGE 17]]
+Tables produced by the evaluation pipeline keep its names. Raw is the frozen base model
+without correction, Global the base model with the global corrector, Local the blockwise
+refiner and A2 the full-field refiner, so that Global+A2 is ARC-STAR on the frozen base
+model. HP or PoseidonHP is the fine-tuned model (Poseidon-FT), and HP+A2 is the
+ARC-STAR row of Table 1. Dense-FNO is the FNO baseline, Direct an FNO of the size
+of the global corrector trained without the base model, and A1 a control that continues the
+training of the global corrector. A parent is the fixed predictor to which a refiner is added,
+q = k/B is the share of refined blocks, and an IC is one initial condition, that is, one
+trajectory. J-cal, J-dev and J-test denote the calibration, development and test cases.
+Appendix A. Data, Evaluation Protocol and Statistics
+A.1. Benchmarks and interface
+We use five families of two-dimensional incompressible flows from the Poseidon bench-
+mark suite (Herde et al., 2024b) on 128 × 128 periodic grids: shear layers (NS-SL),
+Kolmogorov flow (KF), piecewise-constant initial vorticity (NS-PwC), Gaussian initial
+conditions (NS-G) and sinusoidal initial conditions (NS-Sines). All models are evaluated
+through one common interface, a four-channel state with density, the two velocity compo-
+nents and pressure. In this interface, density and pressure are fixed to one and zero, KF is
+modeled without its forcing channel, and errors are computed on the two velocity channels.
+Models that use other inputs or outputs internally, such as PDE-Refiner, which reads the
+velocity only, are wrapped to this interface. All models advance by one stored snapshot
+per step, ∆t = 0.05. The public training code of Poseidon samples every second snapshot,
+so its lead times are multiples of 0.1, and a step of 0.05 lies between two points of this grid.
+Appendix E therefore also evaluates the uncorrected base model with other lead times.
+A.2. Data roles
+Table A.1 lists the data roles. The training and validation trajectories of each family
+come from the first official data file, which lies in the official training partition. The
+calibration, development and test cases are validation and test rows of the last official
+data file, downloaded from the official repositories (Herde et al., 2024a) at fixed revisions
+(NS-SL 9b53e617, FNS-KF 0c38465b, NS-PwC 2454b54f, NS-Gauss 698d6555 and NS-Sines
+a006f14b). The 120 validation rows are divided into calibration and development cases
+by a fixed hash. No initial field of the evaluation cases coincides with an initial field of
+the training files. For NS-G and NS-Sines, which are pretraining families of Poseidon, the
+validation rows belong to the validation partition of the pretraining data.
+Table A.1: Data roles per family. One trajectory is the unit of every reported summary.
+Role
+Source
+Size
+Use
+Training
+first official data file
+200
+all trained models
+Validation
+first official data file
+20
+checkpoint selection
+Calibration (J-cal)
+official validation rows
+60
+block budget of the registered tests
+Development (J-dev)
+official validation rows
+60
+Figs. 1 and 4, score diagnostics, timing
+Test (J-test)
+official test rows
+240
+all reported errors and tests
+17
+
+[[PAGE 18]]
+A.3. Metric
+The reported error is the mean squared error of the velocity over ten forecast steps.
+Forecasts start from frames 5 and 10, so all targets lie within the 21 stored frames. The
+error is averaged over the steps and then over the two starts, which gives one value per
+test trajectory. For the blockwise refiner, this value is also averaged over its three training
+seeds, except in the comparison of selection rules in Appendix F, which uses the first seed.
+The tables report the mean of these values over the 240 test trajectories. A trajectory with
+a non-finite prediction stays in the denominator, so no mean is reported for a method that
+fails on a trajectory. This happened only for the ResNet baseline, on four KF trajectories.
+A.4. Block budget
+The budget of the blockwise refiner in the registered tests was fixed on the calibration
+cases. The candidates were k/B ∈{0.25, 0.5, 1}. A budget is eligible if the refiner lowers
+the error of its predictor by at least 2% in a significant majority of the 60 calibration cases,
+according to a one-sided exact binomial test at level 0.1/3, and the smallest eligible budget
+is selected. This rule selected k/B = 0.25 for all 20 pairs of predictor and benchmark.
+A.5. Statistical tests
+Seventy-five paired comparisons were registered before the test data were evaluated.
+They compare the blockwise refiner at the calibrated budget with its predictor (20 tests),
+with the full-field refiner (20), and with continued training of the global corrector, LoRA
+and fine-tuning (15), and they compare the score with random selection of the same
+number of blocks (20). Each comparison is an exact two-sided sign test over the 240
+test trajectories, and one Holm correction at level 0.05 covers all 75 tests (Holm, 1979).
+A method is called favored when its test is significant after this correction and it has
+the lower error on the majority of trajectories. Table D.3 lists all outcomes. All other
+comparisons in the article are differences of mean errors and are descriptive. The tests
+condition on the trained models and do not cover the variability of retraining.
+The protocol registered the blockwise refiner as the second stage and the full-field
+refiner as its comparator. The full-field refiner was favored in all 20 comparisons, and the
+article therefore presents it as the default version of the local refiner. This presentation
+and the choice of the configuration listed in Table 1 were decided after the test evaluation,
+and no model was retrained or re-selected for them. The baselines of Table C.1, the longer
+schedules of Appendix E, the selection rules of Appendix F and the refiner on PDEArena
+were also run after the registered tests, each with one training run.
+A.6. Reference for longer forecasts
+Forecasts beyond the 21 stored frames are compared with a numerical continuation
+of the data. An independently implemented pseudo-spectral solver integrates every test
+trajectory from its first stored frame on a 256 × 256 grid with adaptive third-order Runge–
+Kutta steps. A horizon is used for a benchmark only if all 240 trajectories pass three
+checks. The solver must reproduce the stored frames with a relative velocity error of at
+most 10−3, and it must agree with a solution on a coarser grid within 10−3 and with a
+solution with larger time steps within 10−4. These tolerances were fixed in advance. KF
+and NS-PwC qualify up to 100 steps, NS-G up to 60 and NS-SL up to 20. NS-Sines was
+excluded during development because its reference did not qualify at 100 steps.
+18
+
+[[PAGE 19]]
+Appendix B. Implementation of ARC-STAR
+B.1. Architecture
+Global corrector. Gϕ is a Fourier neural operator (Li et al., 2021). The four-channel state
+and the four-channel forecast of the base model are concatenated with two coordinate
+channels. A 1×1 convolution lifts this input to 64 channels, six Fourier layers with 16
+modes per axis follow, and a two-layer projection returns the two velocity channels. The
+output layer is initialized at zero, so training starts from the forecast of the base model.
+The corrector has 12.6 million parameter elements, mostly complex spectral weights.
+Local refiner. The blockwise refiner reads windows of 32 × 32 pixels, that is, a block of
+16 × 16 pixels with a margin of eight pixels. A window has eight channels, four from
+the current state and four from the post-global forecast. A 3×3 convolution lifts it to 96
+channels, six ConvNeXt blocks (Liu et al., 2022) follow, and a 3×3 convolution returns
+the two velocity channels. The output is cropped to the block and multiplied by the outer
+product of two Hann windows of length 16. Because this window is zero on the first and
+last row and column, 60 of the 256 pixels of a block are never corrected. The refiner has
+483,938 parameters. The full-field refiner has the same layers and parameter count. It
+applies its convolutions to the whole field with periodic padding and multiplies its output
+by the constant c ≃0.352, the root-mean-square value of the Hann window.
+The block size, the margin, the window and the score weight λKE = 0.05 were fixed
+during development and were not tuned on the evaluation data.
+B.2. Training
+All stages use the 200 training and 20 validation trajectories of each family, and
+checkpoints are selected on the validation trajectories only.
+Global corrector. The loss is the velocity error over five forecast steps with the state
+detached between steps (Eq. (3)), and the starting frame is drawn from {3, 5, 7, 10}. We
+use AdamW with learning rate 3 × 10−4, weight decay 10−4, one trajectory per update,
+gradient-norm clipping at one, and a cosine schedule over at most 300 epochs with a
+patience of 40 epochs.
+Local refiner, first step. The post-global forecasts and their velocity errors are stored for
+the starting frames 3, 5, 7, 10 and 13. The refiner is trained for 3,000 updates to predict
+the error of a block from its window. A block with velocity error eb in a field with mean
+block error ¯e receives the weight
+ab = clip
+
+0.25 +
+eb
+max(¯e, 10−12), 0.25, 8
+
+,
+(B.1)
+and the loss is the weighted squared error of the windowed correction plus 10−4 times its
+mean square. We use Adam with learning rate 5 × 10−4 and 256 windows per update. The
+full-field refiner uses batches of eight stored fields with the same block weights.
+Local refiner, second step. The pretrained refiner is trained inside the forecast loop with
+a new Adam optimizer, learning rate 10−4, gradient-norm clipping at one and a cosine
+schedule over 200 epochs. Each epoch visits the 200 training trajectories once, with one
+trajectory per update. The forecast has one step in epochs 1–30, two steps in epochs 31–60
+and five steps afterwards, and each corrected state is detached before the next step. The
+19
+
+[[PAGE 20]]
+whole field is refined during training. The loss is the mean velocity error of the corrected
+states plus the same penalty on the correction. Only epochs from 61 on are eligible for
+selection, the eligible epoch with the lowest five-step validation error is kept, and training
+stops after 30 eligible epochs without improvement.
+The blockwise refiner is trained with three seeds for every predictor, and their errors
+are averaged per test trajectory. All other networks of ARC-STAR are trained once.
+Appendix C. Baselines
+All trained baselines use the same 200 training and 20 validation trajectories as
+ARC-STAR, and their checkpoints are selected by the error of a five-step forecast on
+the validation trajectories. With one exception, the training loss is the velocity error
+of a five-step forecast in which the state is detached between steps. The exception is
+PDE-Refiner, which is trained with its own single-step denoising objective on pairs of
+consecutive true frames. Each baseline has one training run. Table C.1 lists the training
+budgets of the baselines that were added after the registered tests.
+Adaptation of the base model. Poseidon-FT fine-tunes all 20.8 million weights of Poseidon-
+T for 200 epochs with the parameter groups and learning rates of the official training
+code (Herde et al., 2024b), AdamW, batches of 40 trajectories, gradient-norm clipping at
+five and a cosine schedule. Poseidon-LoRA (Hu et al., 2022) trains rank-16 adapters on
+the attention and feed-forward layers of all 32 blocks, 1.66 million weights, with the same
+optimizer settings. Its learning rate was chosen among three candidates on the validation
+trajectories. Partial fine-tuning trains only the patch-recovery layer, the last decoder
+stage and the normalization parameters, 0.84% of the weights, with the settings of LoRA.
+Appendix E reports longer schedules of these baselines.
+Models trained from scratch. The FNO baseline (Li et al., 2021) has width 48, four Fourier
+layers and 16 modes per axis, with 4.7 million parameter elements. It is trained with
+Adam, learning rate 10−3, batches of eight trajectories and a cosine schedule over 200
+epochs. UNO (Rahman et al., 2023), a U-Net (Ronneberger et al., 2015), a ResNet (He
+et al., 2016) and the Fourier U-Net of PDEArena (Gupta & Brandstetter, 2023) predict
+a velocity increment that is added to the current velocity. They are trained with Adam,
+initial learning rate 10−3, a cosine schedule, batches of eight trajectories and 25 updates
+per epoch. The number of epochs was fixed for each architecture before training so that the
+five families finish within twelve hours, which gave 2,000 epochs for UNO, the U-Net and
+the ResNet and 1,100 for the Fourier U-Net. PDE-Refiner (Lippe et al., 2023) is trained
+from scratch as an iterative predictor with eight refinement steps, so each predicted frame
+costs nine network evaluations. It uses Adam with learning rate 10−4, an exponential
+moving average of the weights and 1,600 epochs.
+Correctors of the frozen base model. Leray projection (Chorin, 1968) applies the spectral
+divergence-free projection to the velocity predicted by the uncorrected base model at
+every step. DenseRes is a single learned correction in the style of Um et al. (2020). A
+convolutional network with 0.3 million parameters reads the current state and the forecast
+of the base model and adds a velocity increment to the forecast. It is trained with the
+recipe of the global corrector for 300 epochs.
+20
+
+[[PAGE 21]]
+Table C.1: Baselines trained in the second experiment round (seed zero, 200 training trajectories). Trained
+is the number of trained parameters. DenseRes adds its parameters to the frozen base model, Poseidon-FT
+trains all 20,774,444 parameters of the base model, and partial fine-tuning trains 174,176 of them. Wall is
+the recorded range over the five families of the worker wall time on shared GPUs, including validation,
+and Selected the range of the selected epochs (earliest minimum of the validation error).
+Method
+Trained Epochs Updates Optimizer, initial rate
+Batch
+Wall (h)
+Selected
+UNO (Rahman et al., 2023)
+10,861,122
+2,000
+50,000 Adam, 10−3
+8
+5.7–7.7
+216–1,727
+U-Net (Ronneberger et al., 2015)
+2,398,722
+2,000
+50,000 Adam, 10−3
+8
+3.1–3.7
+181–1,819
+ResNet (He et al., 2016)
+595,362
+2,000
+50,000 Adam, 10−3
+8
+1.8–3.6
+239–1,614
+PDEArena Fourier U-Net (Gupta & Brandstetter, 2023) 179,323,330
+1,100
+27,500 Adam, 10−3
+8
+5.7–10.0
+35–1,053
+PDE-Refiner (Lippe et al., 2023)
+12,379,970
+1,600
+200,000 Adam, 10−4
+8
+7.2–11.4 1,530–1,590
+DenseRes (frozen base model)
+301,378
+300
+60,000 AdamW, 3 × 10−4
+1
+8.0–9.1
+240–298
+Poseidon-FT, 450 epochs
+20,774,444
+450
+2,250 AdamW, official groups
+40
+1.20–1.26
+369–440
+Poseidon-FT, 900 epochs
+20,774,444
+900
+4,500 AdamW, official groups
+40
+2.34–2.46
+799–857
+Partial FT, 200 epochs
+174,176
+200
+1,000 AdamW, 10−4 (KF 3 × 10−4) 40
+0.45–0.47
+161–193
+Partial FT, 1,800 epochs
+174,176
+1,800
+9,000 AdamW, 10−4 (KF 3 × 10−4) 40
+4.06–4.21 1,563–1,714
+Appendix D. Complete Results on the Test Trajectories
+Table D.1 lists the ten-step errors of all configurations of the main study. Table D.2
+gives the errors of the blockwise refiner at three budgets next to the full-field refiner. On
+the frozen base model, the blockwise refiner removes 17–34% of the post-global error with
+a quarter of the blocks and 27–75% with all blocks, compared with 45–90% for the full-field
+refiner. For the four predictors of the main study, the full-field refiner lowers the error in
+all 20 pairs of predictor and benchmark, by 31–90%.
+Table D.3 summarizes the 75 registered tests. The blockwise refiner at the calibrated
+budget is favored over its predictor in all 20 tests, and the score is favored over random
+selection in all 20. The full-field refiner is favored over the blockwise refiner in all 20. On
+the frozen base model, fine-tuning and LoRA for 200 epochs are each favored over the
+blockwise refiner on NS-PwC, NS-G and NS-Sines, whereas the blockwise refiner is favored
+over fine-tuning on NS-SL and over LoRA on NS-SL and KF.
+21
+
+[[PAGE 22]]
+Table D.1: Ten-step velocity MSE of all configurations of the main study, averaged over starts 5 and
+10. No configuration failed on any of the 240 test trajectories. Rows with Local use the calibrated block
+budget and the mean of the three refiner seeds.
+Method
+KF
+NS-G
+NS-SL
+NS-PwC
+NS-Sines
+Raw
+5.07 × 10−2 1.79 × 10−1 5.18 × 10−2 4.93 × 10−2 1.14 × 10−2
+Global
+8.03 × 10−5 5.66 × 10−4 3.74 × 10−4 1.12 × 10−4 1.12 × 10−3
+Direct
+6.34 × 10−4 8.68 × 10−4 1.63 × 10−3 9.38 × 10−5 1.02 × 10−3
+Dense-FNO
+3.72 × 10−5 8.98 × 10−4 9.15 × 10−4 3.78 × 10−5 1.27 × 10−3
+PoseidonHP
+5.85 × 10−5 1.50 × 10−4 3.22 × 10−4 3.88 × 10−5 4.68 × 10−4
+LoRA
+2.67 × 10−4 1.24 × 10−4 2.82 × 10−4 2.75 × 10−5 3.55 × 10−4
+Global continued (A1)
+8.03 × 10−5 5.66 × 10−4 3.74 × 10−4 1.12 × 10−4 1.12 × 10−3
+Global + full-field (A2)
+1.38 × 10−5 2.16 × 10−4 2.06 × 10−4 1.15 × 10−5 1.70 × 10−4
+Direct + full-field (A2)
+1.26 × 10−4 5.57 × 10−4 1.13 × 10−3 5.79 × 10−5 3.62 × 10−4
+Dense-FNO + full-field (A2) 1.21 × 10−5 3.80 × 10−4 4.37 × 10−4 1.17 × 10−5 2.64 × 10−4
+PoseidonHP + full-field (A2) 1.78 × 10−5 6.13 × 10−5 5.05 × 10−5 6.36 × 10−6 9.80 × 10−5
+Global + Local
+5.88 × 10−5 4.60 × 10−4 3.11 × 10−4 7.36 × 10−5 8.31 × 10−4
+Direct + Local
+4.79 × 10−4 7.23 × 10−4 1.47 × 10−3 8.06 × 10−5 8.36 × 10−4
+Dense-FNO + Local
+2.87 × 10−5 6.64 × 10−4 7.12 × 10−4 2.89 × 10−5 9.47 × 10−4
+PoseidonHP + Local
+4.69 × 10−5 1.20 × 10−4 1.77 × 10−4 2.92 × 10−5 3.47 × 10−4
+Table D.2: Calibration and native coverage sensitivity (descriptive). Successes are the J-cal practical
+successes (of 60) at q = 0.25, 0.5 and 1; every positive coverage was eligible in every pair, so the rule
+selected q∗= 0.25. The MSE columns give the native H10 mean error of Local on J-test at each coverage,
+averaged over the three seeds within each initial condition (q = 0 is the parent), then A2 and the ratio of
+Local at full coverage to A2. Only q∗= 0.25 enters the confirmatory tests.
+Family
+Parent
+Successes
+q = 0
+q = 0.25
+q = 0.5
+q = 1
+A2 q=1/A2
+KF
+Global
+60/60/60 8.03 × 10−5 5.88 × 10−5 4.63 × 10−5 2.74 × 10−5 1.38 × 10−5
+1.98
+Direct
+60/60/60 6.34 × 10−4 4.79 × 10−4 3.64 × 10−4 2.13 × 10−4 1.26 × 10−4
+1.69
+Dense-FNO 60/60/60 3.72 × 10−5 2.87 × 10−5 2.46 × 10−5 1.87 × 10−5 1.21 × 10−5
+1.55
+HP
+60/60/60 5.85 × 10−5 4.69 × 10−5 3.88 × 10−5 2.67 × 10−5 1.78 × 10−5
+1.49
+NS-G
+Global
+60/60/60 5.66 × 10−4 4.60 × 10−4 4.05 × 10−4 3.34 × 10−4 2.16 × 10−4
+1.54
+Direct
+48/49/49 8.68 × 10−4 7.23 × 10−4 6.80 × 10−4 6.38 × 10−4 5.57 × 10−4
+1.15
+Dense-FNO 60/60/60 8.98 × 10−4 6.64 × 10−4 5.97 × 10−4 5.24 × 10−4 3.80 × 10−4
+1.38
+HP
+60/60/60 1.50 × 10−4 1.20 × 10−4 1.07 × 10−4 9.15 × 10−5 6.13 × 10−5
+1.49
+NS-SL
+Global
+60/60/60 3.74 × 10−4 3.11 × 10−4 2.84 × 10−4 2.71 × 10−4 2.06 × 10−4
+1.32
+Direct
+60/60/60 1.63 × 10−3 1.47 × 10−3 1.40 × 10−3 1.36 × 10−3 1.13 × 10−3
+1.21
+Dense-FNO 60/60/60 9.15 × 10−4 7.12 × 10−4 6.37 × 10−4 6.01 × 10−4 4.37 × 10−4
+1.38
+HP
+60/60/60 3.22 × 10−4 1.77 × 10−4 1.28 × 10−4 1.07 × 10−4 5.05 × 10−5
+2.13
+NS-PwC
+Global
+60/60/60 1.12 × 10−4 7.36 × 10−5 5.47 × 10−5 2.78 × 10−5 1.15 × 10−5
+2.43
+Direct
+48/48/49 9.38 × 10−5 8.06 × 10−5 7.26 × 10−5 6.46 × 10−5 5.79 × 10−5
+1.12
+Dense-FNO 60/60/60 3.78 × 10−5 2.89 × 10−5 2.49 × 10−5 1.92 × 10−5 1.17 × 10−5
+1.64
+HP
+60/60/60 3.88 × 10−5 2.92 × 10−5 2.31 × 10−5 1.48 × 10−5 6.36 × 10−6
+2.32
+NS-Sines Global
+60/60/60 1.12 × 10−3 8.31 × 10−4 6.53 × 10−4 4.08 × 10−4 1.70 × 10−4
+2.40
+Direct
+60/60/60 1.02 × 10−3 8.36 × 10−4 7.19 × 10−4 5.55 × 10−4 3.62 × 10−4
+1.53
+Dense-FNO 60/60/60 1.27 × 10−3 9.47 × 10−4 7.66 × 10−4 5.14 × 10−4 2.64 × 10−4
+1.95
+HP
+60/60/60 4.68 × 10−4 3.47 × 10−4 2.75 × 10−4 1.86 × 10−4 9.80 × 10−5
+1.90
+22
+
+[[PAGE 23]]
+Table D.3: All 75 prespecified paired comparisons on the 240 test initial conditions per family, given
+as treatment wins/losses (no ties occurred). Unmarked entries favor the treatment and † entries favor
+the reference after one global Holm adjustment at level 0.05; ns marks the only comparison without a
+directional conclusion (adjusted p = 0.33). A favored arm wins more initial conditions but need not have
+the lower mean error. A1 selected epoch zero in all families and therefore equals Global, so its row in C2
+repeats the row of Global in comparison C1.
+Comparison
+Parent
+KF
+NS-G
+NS-SL
+NS-PwC
+NS-Sines
+C1 Local vs. parent
+Global
+240/0
+240/0
+240/0
+240/0
+240/0
+Direct
+240/0
+225/15
+240/0
+199/41
+240/0
+Dense-FNO
+240/0
+240/0
+240/0
+240/0
+240/0
+HP
+240/0
+239/1
+240/0
+240/0
+240/0
+C2 Local vs. A2
+Global
+0/240†
+0/240†
+2/238†
+0/240†
+0/240†
+Direct
+0/240†
+14/226†
+0/240†
+29/211†
+0/240†
+Dense-FNO
+0/240†
+0/240†
+0/240†
+0/240†
+0/240†
+HP
+0/240†
+0/240†
+0/240†
+0/240†
+0/240†
+C2 Global+Local vs. A1
+Global
+240/0
+240/0
+240/0
+240/0
+240/0
+C2 Global+Local vs. LoRA
+Global
+239/1
+0/240†
+160/80
+1/239†
+0/240†
+C2 Global+Local vs. HP
+Global
+128/112ns
+0/240†
+172/68
+0/240†
+1/239†
+C3 Score vs. matched random Global
+237/3
+236/4
+239/1
+236/4
+228/12
+Direct
+186/54
+195/45
+239/1
+170/70
+239/1
+Dense-FNO
+240/0
+240/0
+240/0
+240/0
+240/0
+HP
+188/52
+234/6
+240/0
+214/26
+236/4
+23
+
+[[PAGE 24]]
+Appendix E. Longer Fine-Tuning and the Time Stride of the Base Model
+Longer schedules. Table E.1 reports fine-tuning for 200, 450, 900 and 1,800 epochs, together
+with LoRA, partial fine-tuning and the ARC-STAR configurations. Each schedule is
+trained from the pretrained weights with a cosine schedule that covers its own length. The
+error of fine-tuning decreases with the length of the schedule on every benchmark. With
+450 epochs, fine-tuning is more accurate than ARC-STAR on the frozen base model on
+NS-SL and NS-G, with 900 epochs on four benchmarks, and with 1,800 epochs on all five.
+The fine-tuned model with the full-field refiner, the ARC-STAR row of Table 1, is more
+accurate than fine-tuning alone for 450 epochs on all five benchmarks, for 900 epochs on
+three and for 1,800 epochs on two. The table also lists the recorded training times. Both
+stages of ARC-STAR use one trajectory per update and need 13 to 14 hours per family
+on shared GPUs, compared with 0.7 hours for 200 epochs of fine-tuning and about 5 hours
+for a schedule of 1,800 epochs.
+The time stride of the base model. Table E.2 lists rows that need no training. Persistence
+returns the starting frame at every step. In the row with direct lead times, the uncorrected
+base model predicts each of the ten target frames in a single pass from the starting frame.
+This avoids the accumulation of errors over steps, but five of its ten lead times still lie
+between the lead times of the public training configuration. Table E.3 therefore compares
+the methods on the even target frames, where the uncorrected base model can advance
+in steps of 0.1. On these frames it is far less accurate than every trained configuration
+on NS-SL, KF and NS-PwC. On NS-G, a pretraining family, it is more accurate than
+ARC-STAR on the frozen base model. On NS-Sines it is more accurate than the global
+corrector alone and less accurate than ARC-STAR.
+Table E.1: Schedule length of fine-tuning: mean H10 velocity MSE on the 240 test initial conditions and
+recorded worker wall time (range over the five families, shared GPUs). Every schedule is trained from the
+pretrained weights with a cosine schedule covering its own length; no schedule continues a shorter one.
+The last three rows are the ARC-STAR configurations, repeated for reference. No wall time is listed for
+the first of them, which adds the training of a refiner to the 200 epochs of fine-tuning.
+Configuration
+Wall (h)
+NS-SL
+KF
+NS-PwC
+NS-G
+NS-Sines
+Poseidon-FT, 200 epochs
+0.65–0.70
+3.22 × 10−4
+5.85 × 10−5
+3.88 × 10−5
+1.50 × 10−4
+4.68 × 10−4
+Poseidon-FT, 450 epochs
+1.20–1.26 1.88 × 10−4
+2.04 × 10−5
+1.51 × 10−5
+8.76 × 10−5
+3.08 × 10−4
+Poseidon-FT, 900 epochs
+2.34–2.46 1.01 × 10−4
+9.54 × 10−6
+7.87 × 10−6
+5.56 × 10−5
+2.19 × 10−4
+Poseidon-FT, 1,800 epochs
+4.8–5.0
+5.83 × 10−5
+5.53 × 10−6
+5.36 × 10−6
+4.51 × 10−5
+1.52 × 10−4
+Poseidon-LoRA, 200 epochs
+0.59–0.61
+2.82 × 10−4
+2.67 × 10−4
+2.75 × 10−5
+1.24 × 10−4
+3.55 × 10−4
+Poseidon-LoRA, 1,800 epochs
+5.2–5.4
+6.25 × 10−5
+2.53 × 10−5
+5.58 × 10−6
+4.69 × 10−5
+1.85 × 10−4
+Partial FT, 200 epochs
+0.45–0.47 1.62 × 10−3
+3.55 × 10−4
+2.61 × 10−4
+7.11 × 10−4
+8.49 × 10−4
+Partial FT, 1,800 epochs
+4.06–4.21
+2.59 × 10−4
+2.04 × 10−5
+2.51 × 10−5
+1.18 × 10−4
+3.36 × 10−4
+ARC-STAR on Poseidon-FT, row of Table 1
+–
+5.05 × 10−5
+1.78 × 10−5
+6.36 × 10−6
+6.13 × 10−5
+9.80 × 10−5
+ARC-STAR, full-field
+13.1–14.0
+2.06 × 10−4
+1.38 × 10−5
+1.15 × 10−5
+2.16 × 10−4
+1.70 × 10−4
+ARC-STAR, blockwise, all blocks
+13.8–14.8
+2.71 × 10−4
+2.74 × 10−5
+2.78 × 10−5
+3.34 × 10−4
+4.08 × 10−4
+Table E.2: Rows that need no training: mean H10 velocity MSE on the 240 test initial conditions.
+Configuration
+NS-SL
+KF
+NS-PwC
+NS-G
+NS-Sines
+Persistence
+6.46 × 10−2
+1.29 × 10−2
+1.28 × 10−2
+1.19 × 10−1
+9.43 × 10−2
+Raw, benchmark interface (steps of 0.05) 5.18 × 10−2
+5.07 × 10−2
+4.93 × 10−2
+1.79 × 10−1
+1.14 × 10−2
+Raw, direct lead time
+1.57 × 10−2
+2.09 × 10−3
+1.66 × 10−3
+4.87 × 10−4
+5.50 × 10−4
+24
+
+[[PAGE 25]]
+Table E.3: Even-frame comparison: mean velocity MSE over target offsets 2, 4, 6, 8 and 10 from start
+frames 5 and 10 on the 240 test initial conditions. The uncorrected base model (Raw) is stepped at 0.05
+(benchmark interface) or at 0.1 (five steps); the other rows are the saved predictions of the main study on
+the same frames (the two blockwise rows average the three refiner seeds).
+Configuration
+NS-SL
+KF
+NS-PwC
+NS-G
+NS-Sines
+Raw, steps of 0.05
+5.75 × 10−2
+5.42 × 10−2
+5.24 × 10−2
+1.96 × 10−1
+1.27 × 10−2
+Raw, steps of 0.1
+3.77 × 10−2
+7.77 × 10−3
+7.45 × 10−3
+7.09 × 10−5
+2.82 × 10−4
+Poseidon-FT, official recipe
+3.57 × 10−4
+6.49 × 10−5
+4.26 × 10−5
+1.66 × 10−4
+5.17 × 10−4
+Poseidon-LoRA
+3.13 × 10−4
+3.08 × 10−4
+3.04 × 10−5
+1.37 × 10−4
+3.91 × 10−4
+Global corrector only
+4.36 × 10−4
+8.83 × 10−5
+1.23 × 10−4
+6.31 × 10−4
+1.25 × 10−3
+ARC-STAR, blockwise local stage, k/B = 0.25
+3.67 × 10−4
+6.47 × 10−5
+8.07 × 10−5
+5.13 × 10−4
+9.33 × 10−4
+ARC-STAR, blockwise local stage, all blocks
+3.22 × 10−4
+3.04 × 10−5
+3.06 × 10−5
+3.77 × 10−4
+4.62 × 10−4
+ARC-STAR on frozen Poseidon-T (full-field local stage)
+2.49 × 10−4
+1.57 × 10−5
+1.30 × 10−5
+2.47 × 10−4
+1.97 × 10−4
+ARC-STAR on Poseidon-FT (full-field local stage)
+5.87 × 10−5
+2.05 × 10−5
+7.20 × 10−6
+6.94 × 10−5
+1.13 × 10−4
+25
+
+[[PAGE 26]]
+Appendix F. Block Selection
+Rules. The
+budget
+study
+evaluates
+the
+following
+rules
+at
+the
+block
+budgets
+k ∈{6, 13, 16, 19, 26, 32, 38, 51} of B = 64 on the 240 test trajectories.
+All runs
+share the frozen base model, the global corrector and the blockwise refiner of the first
+seed. At every forecast step the rule assigns one score to each block from the current state
+and the post-global forecast, and the k blocks with the highest scores are refined.
+• ARC-STAR score: Eqs. (6)–(7).
+• Wavelet high-frequency energy (Mallat, 1999): block mean of the squared difference
+between the forecast velocity and its average over 2 × 2 cells (one-level Haar detail).
+• Spectral high-frequency fraction: share of the spectral energy of the block’s forecast
+velocity outside the central 8 × 8 band of its 16 × 16 Fourier transform.
+• kNN novelty (Sun et al., 2022), Mahalanobis novelty (Lee et al., 2018) and PCA
+reconstruction error: computed on six standardized block features of the forecast (mean
+and variance of u and v, mean absolute central differences of u and v) as, respectively,
+the mean distance to the eight nearest of 8,192 stored training blocks, the squared
+Mahalanobis distance with ridge 10−4, and the squared residual after projection onto
+the three leading principal directions of these features.
+• TTA variance, a proxy for predictive uncertainty: variance of the post-global velocity
+over the unperturbed forecast and three forecasts from inputs perturbed by Gaussian
+velocity noise of standard deviation 10−3. It needs three additional passes of the base
+model and of the corrector per step.
+• Reverse-step consistency: the base model is stepped backwards (lead time −∆t) from
+the post-global forecast, and the block mean of the absolute velocity difference to the
+current state is used; one additional pass of the base model per step.
+• Gradient saliency (Simonyan et al., 2013): block mean of the absolute gradient of the
+summed output velocities of the global corrector with respect to its input velocities; one
+additional forward and backward pass through the corrector per step.
+• Learned error head: a three-layer convolutional network (width 64) that reads the
+current velocity, the forecast velocity and their difference and regresses the block error;
+2,500 AdamW updates (learning rate 10−4, weight decay 10−4, four frames per batch),
+selected by the earliest minimum of the validation error evaluated every 100 updates.
+• Matched random: k blocks drawn uniformly at random, independently at every step,
+with seeds fixed per family, initial condition, start, step and refiner seed.
+• Oracle: the k blocks with the largest one-step velocity error of the post-global forecast
+with respect to the ground truth. It uses labels and is reported as a diagnostic only. It
+is not an upper bound, because it ranks blocks by their error before refinement and not
+by the gain that refining them brings.
+The fitted rules were fitted on the 200 training trajectories.
+Results. Table F.1 summarizes the cost and the ranks of the rules, and Tables F.2 and F.3
+list all values. These two tables divide the error by the error without refinement, whereas
+Fig. 3 divides it by the error of random selection. Over the 40 combinations of benchmark
+and budget, the ARC-STAR score has the lowest mean rank, 1.48, ahead of wavelet
+energy with 2.33. It is the best rule in 22 combinations and wavelet energy in the other
+26
+
+[[PAGE 27]]
+18. The score is the best rule at every budget on KF and NS-PwC. On NS-SL, NS-G and
+NS-Sines, wavelet energy is lower at 18 of the 24 budgets, by at most 2.3%. Relative to
+random selection, the error of the score is 4.8–16.4% lower in every combination. Averaged
+over the five benchmarks, the score has the lowest error at the seven budgets up to k = 38,
+and at k = 51 wavelet energy is 0.3% lower. This comparison uses one refiner seed. In the
+registered comparison with three seeds at k/B = 0.25, the score is favored over random
+selection in all 20 tests (Table D.3).
+Agreement between score and error. On the development cases, we compute the rank
+correlation between the block scores and the block errors of the forecast over the 64 blocks
+of a field and average it for each case. For the frozen base model with the global corrector,
+Table F.4 gives a correlation of 0.47 to 0.55 on four benchmarks and 0.88 on NS-SL.
+Display of Fig. 1. Figure 1 uses saved J-dev block-error arrays for the Global predictor
+at observed input frame 10. In panel (a), the displayed initial condition of each family
+is the lower median of the top-13 error share at that frame; the outlined blocks and the
+percentage use this same displayed map. Panel (b) shows the top-13 error share at the
+same frame for all 60 J-dev initial conditions of each family (range over the 300 initial
+conditions: 30.7–60.6%; family medians 51.7, 41.0, 40.4, 43.3 and 35.8% for NS-SL, KF,
+NS-PwC, NS-G and NS-Sines), with a small vertical jitter that carries no information.
+The target next state is used only for this offline one-step diagnostic. No training or
+test-set selection is involved. The color of a block with error share s is taken at position
+(min(s, 4%)/4%)0.55 of a magma scale whose black end is not used, so that shares of 4%
+and more are drawn with the lightest step; this mapping affects the display only, and the
+error shares are unchanged. A uniform field assigns 1/64 = 1.5625% of the error to each
+block and 13/64 = 20.3125% to 13 blocks.
+Table F.1: Selection rules of the routing frontier (local-refiner seed zero, eight interior budgets, 240 test
+initial conditions). Fitted: the rule has parameters fitted on the historical training trajectories. Extra
+passes: additional forward passes of the base model / of the global corrector per rollout step; Bwd.: a
+backward pass through the global corrector is needed. Rank: mean rank of the cohort-mean error among
+the ten rules over the 40 family–budget cells (1 is best), with the number of cells in which the rule is first
+and its worst rank. The last six columns give the error relative to matched random selection, averaged
+over the eight budgets (below one is better than random); All is the mean over the five families, the
+quantity of panel (b) of Fig. 3. aOne pass of the three-layer head.
+Extra
+Rank
+Error relative to matched random
+Rule
+Fitted passes Bwd. Mean First Worst NS-SL
+KF NS-PwC NS-G NS-Sines
+All
+ARC-STAR score
+no
+0 / 0
+no
+1.48
+22
+3
+0.902 0.910
+0.854 0.912
+0.914 0.899
+Wavelet high-frequency energy
+no
+0 / 0
+no
+2.33
+18
+5
+0.900 0.944
+0.908 0.910
+0.901 0.913
+kNN novelty
+yes
+0 / 0
+no
+3.62
+0
+6
+0.919 0.927
+0.876 0.922
+0.969 0.922
+Mahalanobis novelty
+yes
+0 / 0
+no
+4.17
+0
+8
+0.914 0.938
+0.891 0.929
+0.982 0.931
+PCA reconstruction error
+yes
+0 / 0
+no
+5.33
+0
+8
+0.913 0.956
+0.930 0.959
+0.986 0.949
+TTA variance
+no
+3 / 3
+no
+6.38
+0
+10
+0.931 0.967
+0.937 0.998
+0.938 0.954
+Learned error head
+yes
+0 / 0a
+no
+6.50
+0
+9
+0.941 0.961
+0.939 0.977
+0.960 0.956
+Reverse-step consistency
+no
+1 / 0
+no
+6.72
+0
+9
+0.950 0.975
+0.952 0.964
+0.958 0.960
+Gradient saliency
+no
+0 / 1
+yes
+9.03
+0
+10
+1.001 1.008
+1.051 0.981
+1.036 1.015
+Spectral high-frequency fraction no
+0 / 0
+no
+9.45
+0
+10
+0.954 1.059
+1.100 0.991
+1.042 1.029
+Label-using oracle (diagnostic)
+no
+0 / 0
+no
+–
+–
+–
+0.883 0.831
+0.763 0.870
+0.828 0.835
+27
+
+[[PAGE 28]]
+Table F.2: Routing frontier (NS-SL, KF, NS-PwC): cohort-mean H10 velocity MSE divided by the
+global-only value for each selection rule and block budget k of B = 64 (local-refiner seed zero, 240 test
+initial conditions). Bold marks the lowest value among the ten rules that use no labels at each interior
+budget. The columns k = 0 and k = 64 do not depend on the rule.
+Selection rule
+k=0
+k=6
+k=13
+k=16
+k=19
+k=26
+k=32
+k=38
+k=51
+k=64
+NS-SL (global-only error 3.74 × 10−4)
+ARC-STAR score
+1.000
+0.919
+0.854
+0.832
+0.814
+0.778
+0.758
+0.746
+0.730
+0.723
+Wavelet HF energy
+1.000 0.915 0.850
+0.829
+0.811
+0.778
+0.759
+0.746
+0.729
+0.723
+kNN novelty
+1.000
+0.931
+0.875
+0.855
+0.835
+0.798
+0.773
+0.757
+0.734
+0.723
+Mahalanobis novelty
+1.000
+0.925
+0.865
+0.845
+0.826
+0.792
+0.771
+0.758
+0.736
+0.723
+PCA reconstruction
+1.000
+0.922
+0.865
+0.846
+0.829
+0.795
+0.771
+0.755
+0.733
+0.723
+TTA variance
+1.000
+0.935
+0.880
+0.860
+0.843
+0.813
+0.792
+0.775
+0.745
+0.723
+Learned error head
+1.000
+0.934
+0.883
+0.866
+0.851
+0.823
+0.803
+0.787
+0.760
+0.723
+Reverse-step consistency 1.000
+0.944
+0.899
+0.883
+0.868
+0.838
+0.812
+0.788
+0.745
+0.723
+Gradient saliency
+1.000
+0.973
+0.944
+0.931
+0.919
+0.889
+0.864
+0.839
+0.783
+0.723
+Spectral HF fraction
+1.000
+0.952
+0.912
+0.893
+0.876
+0.836
+0.809
+0.786
+0.744
+0.723
+Matched random
+1.000
+0.974
+0.942
+0.930
+0.918
+0.888
+0.862
+0.837
+0.781
+0.723
+Oracle (uses labels)
+1.000
+0.889
+0.826
+0.808
+0.792
+0.764
+0.749
+0.738
+0.727
+0.723
+KF (global-only error 8.03 × 10−5)
+ARC-STAR score
+1.000 0.865
+0.773
+0.739
+0.708
+0.640
+0.587
+0.537
+0.437
+0.356
+Wavelet HF energy
+1.000
+0.905
+0.813
+0.777
+0.743
+0.666
+0.606
+0.549
+0.441
+0.356
+kNN novelty
+1.000
+0.882
+0.789
+0.755
+0.722
+0.653
+0.597
+0.545
+0.442
+0.356
+Mahalanobis novelty
+1.000
+0.894
+0.797
+0.762
+0.730
+0.660
+0.605
+0.554
+0.449
+0.356
+PCA reconstruction
+1.000
+0.896
+0.812
+0.780
+0.748
+0.678
+0.620
+0.565
+0.455
+0.356
+TTA variance
+1.000
+0.910
+0.824
+0.789
+0.757
+0.685
+0.626
+0.570
+0.457
+0.356
+Learned error head
+1.000
+0.907
+0.817
+0.787
+0.758
+0.694
+0.623
+0.558
+0.449
+0.356
+Reverse-step consistency 1.000
+0.908
+0.827
+0.794
+0.763
+0.693
+0.635
+0.579
+0.463
+0.356
+Gradient saliency
+1.000
+0.923
+0.847
+0.816
+0.786
+0.718
+0.661
+0.605
+0.484
+0.356
+Spectral HF fraction
+1.000
+0.949
+0.886
+0.858
+0.829
+0.761
+0.702
+0.642
+0.507
+0.356
+Matched random
+1.000
+0.930
+0.852
+0.819
+0.787
+0.712
+0.651
+0.591
+0.469
+0.356
+Oracle (uses labels)
+1.000
+0.828
+0.718
+0.680
+0.645
+0.573
+0.521
+0.476
+0.400
+0.356
+NS-PwC (global-only error 1.12 × 10−4)
+ARC-STAR score
+1.000 0.806
+0.695
+0.657
+0.621
+0.546
+0.488
+0.435
+0.332
+0.249
+Wavelet HF energy
+1.000
+0.870
+0.755
+0.711
+0.670
+0.583
+0.516
+0.454
+0.337
+0.249
+kNN novelty
+1.000
+0.830
+0.717
+0.677
+0.639
+0.560
+0.500
+0.443
+0.336
+0.249
+Mahalanobis novelty
+1.000
+0.848
+0.728
+0.686
+0.648
+0.570
+0.508
+0.452
+0.342
+0.249
+PCA reconstruction
+1.000
+0.862
+0.760
+0.721
+0.684
+0.601
+0.535
+0.473
+0.353
+0.249
+TTA variance
+1.000
+0.877
+0.769
+0.728
+0.688
+0.604
+0.538
+0.475
+0.353
+0.249
+Learned error head
+1.000
+0.878
+0.767
+0.733
+0.701
+0.631
+0.541
+0.464
+0.343
+0.249
+Reverse-step consistency 1.000
+0.877
+0.775
+0.737
+0.700
+0.618
+0.551
+0.489
+0.360
+0.249
+Gradient saliency
+1.000
+0.924
+0.840
+0.804
+0.767
+0.686
+0.619
+0.553
+0.410
+0.249
+Spectral HF fraction
+1.000
+0.942
+0.870
+0.837
+0.804
+0.726
+0.658
+0.589
+0.428
+0.249
+Matched random
+1.000
+0.914
+0.818
+0.779
+0.740
+0.653
+0.581
+0.512
+0.371
+0.249
+Oracle (uses labels)
+1.000
+0.768
+0.638
+0.594
+0.555
+0.476
+0.420
+0.372
+0.294
+0.249
+28
+
+[[PAGE 29]]
+Table F.3: Routing frontier (NS-G, NS-Sines): cohort-mean H10 velocity MSE divided by the global-only
+value for each selection rule and block budget k of B = 64 (local-refiner seed zero, 240 test initial
+conditions). Bold marks the lowest value among the ten rules that use no labels at each interior budget.
+The columns k = 0 and k = 64 do not depend on the rule.
+Selection rule
+k=0
+k=6
+k=13
+k=16
+k=19
+k=26
+k=32
+k=38
+k=51
+k=64
+NS-G (global-only error 5.66 × 10−4)
+ARC-STAR score
+1.000 0.899
+0.836
+0.815
+0.794
+0.752
+0.720
+0.694
+0.649
+0.597
+Wavelet HF energy
+1.000
+0.904
+0.839
+0.817
+0.796
+0.752
+0.720
+0.689
+0.634
+0.597
+kNN novelty
+1.000
+0.905
+0.843
+0.821
+0.801
+0.758
+0.730
+0.709
+0.656
+0.597
+Mahalanobis novelty
+1.000
+0.908
+0.850
+0.829
+0.811
+0.770
+0.753
+0.709
+0.647
+0.597
+PCA reconstruction
+1.000
+0.941
+0.880
+0.861
+0.841
+0.798
+0.762
+0.740
+0.655
+0.597
+TTA variance
+1.000
+0.946
+0.905
+0.887
+0.885
+0.841
+0.810
+0.775
+0.689
+0.597
+Learned error head
+1.000
+0.954
+0.889
+0.873
+0.866
+0.829
+0.789
+0.739
+0.664
+0.597
+Reverse-step consistency 1.000
+0.929
+0.887
+0.868
+0.853
+0.805
+0.770
+0.733
+0.664
+0.597
+Gradient saliency
+1.000
+0.953
+0.892
+0.889
+0.871
+0.823
+0.781
+0.746
+0.672
+0.597
+Spectral HF fraction
+1.000
+0.959
+0.914
+0.895
+0.877
+0.833
+0.797
+0.745
+0.674
+0.597
+Matched random
+1.000
+0.962
+0.921
+0.889
+0.886
+0.843
+0.806
+0.767
+0.681
+0.597
+Oracle (uses labels)
+1.000
+0.864
+0.794
+0.770
+0.749
+0.710
+0.691
+0.672
+0.622
+0.597
+NS-Sines (global-only error 1.12 × 10−3)
+ARC-STAR score
+1.000
+0.876
+0.783
+0.748
+0.715
+0.645
+0.590
+0.539
+0.446
+0.372
+Wavelet HF energy
+1.000 0.869 0.773
+0.736
+0.703
+0.633
+0.580
+0.532
+0.440
+0.372
+kNN novelty
+1.000
+0.904
+0.822
+0.789
+0.758
+0.690
+0.634
+0.581
+0.472
+0.372
+Mahalanobis novelty
+1.000
+0.903
+0.824
+0.793
+0.764
+0.700
+0.647
+0.597
+0.487
+0.372
+PCA reconstruction
+1.000
+0.913
+0.836
+0.805
+0.775
+0.706
+0.647
+0.592
+0.478
+0.372
+TTA variance
+1.000
+0.893
+0.802
+0.767
+0.734
+0.663
+0.607
+0.556
+0.454
+0.372
+Learned error head
+1.000
+0.908
+0.818
+0.785
+0.753
+0.687
+0.632
+0.571
+0.456
+0.372
+Reverse-step consistency 1.000
+0.903
+0.816
+0.782
+0.750
+0.679
+0.625
+0.573
+0.466
+0.372
+Gradient saliency
+1.000
+0.941
+0.873
+0.844
+0.815
+0.746
+0.688
+0.628
+0.499
+0.372
+Spectral HF fraction
+1.000
+0.948
+0.882
+0.853
+0.823
+0.752
+0.694
+0.631
+0.495
+0.372
+Matched random
+1.000
+0.930
+0.853
+0.821
+0.788
+0.716
+0.655
+0.597
+0.478
+0.372
+Oracle (uses labels)
+1.000
+0.827
+0.714
+0.676
+0.641
+0.573
+0.523
+0.481
+0.411
+0.372
+29
+
+[[PAGE 30]]
+Table F.4: Score diagnostics on the 60 development cases with true input states. ρ is the rank correlation
+over the 64 blocks of a field, averaged within each case and then over the cases. The error of a block is
+its one-step squared velocity error before refinement. The gain of a block is the decrease of this error
+when the blockwise refiner corrects the block, so a positive gain is an improvement. Negative fraction is
+the fraction of blocks whose gain, averaged over the three refiner seeds, is negative. No case had a failed
+frame, and this analysis adds no confirmatory tests.
+Family
+Parent
+ρ(score,error) ρ(score,gain) Negative fraction
+KF
+Global
+0.466
+0.434
+0
+KF
+Direct
+0.455
+0.363
+0.0185
+KF
+Dense-FNO
+0.466
+0.435
+0
+KF
+HP
+0.48
+0.472
+0
+NS-G
+Global
+0.495
+0.432
+5.21 × 10−5
+NS-G
+Direct
+0.486
+0.346
+0.0336
+NS-G
+Dense-FNO
+0.515
+0.459
+0.000391
+NS-G
+HP
+0.543
+0.481
+0.000599
+NS-SL
+Global
+0.877
+0.87
+2.6 × 10−5
+NS-SL
+Direct
+0.802
+0.802
+0.0153
+NS-SL
+Dense-FNO
+0.84
+0.832
+0.0108
+NS-SL
+HP
+0.869
+0.876
+0.000547
+NS-PwC Global
+0.499
+0.472
+0
+NS-PwC Direct
+0.552
+0.386
+0.0492
+NS-PwC Dense-FNO
+0.483
+0.448
+0
+NS-PwC HP
+0.495
+0.484
+0
+NS-Sines Global
+0.554
+0.541
+0
+NS-Sines Direct
+0.494
+0.436
+0
+NS-Sines Dense-FNO
+0.473
+0.44
+0
+NS-Sines HP
+0.497
+0.478
+0
+30
+
+[[PAGE 31]]
+Appendix G. Other Predictors and Longer Forecasts
+Other predictors. Besides the frozen base model with the global corrector, the main study
+trains refiners on three other fixed predictors: the FNO baseline, an FNO of the size of
+the global corrector that is trained without the base model, and the fine-tuned model.
+Table D.2 lists their errors with and without a refiner.
+PDEArena. A further experiment adds the full-field refiner to the Fourier U-Net of
+PDEArena. The predictor is the checkpoint selected for each family in Appendix C, and
+it is kept frozen. The refiner is trained with the recipe of Appendix B.2 and the settings
+used for the fine-tuned model. The test trajectories of each family were evaluated once,
+with all settings fixed beforehand. Table G.2 gives the results. The refiner lowers the mean
+error by 88.2% on NS-SL, 41.0% on NS-PwC and 1.5% on NS-Sines. On NS-G the mean
+error changes by less than 0.02%, and on KF it is 0.6% higher, so PDEArena alone has
+the lowest KF error among the methods of Table 1.
+Longer forecasts. Table G.1 reports the longest horizon that qualifies for each benchmark
+according to Appendix A.6. The full-field refiner lowers the error of its predictor in all 16
+pairs. The blockwise refiner at a quarter of the blocks lowers it in 15 pairs, the exception
+being the fine-tuned model on NS-PwC. With all blocks, the blockwise refiner increases
+the error of the fine-tuned model on KF and NS-PwC. At these horizons the fine-tuned
+model alone is more accurate than ARC-STAR on the frozen base model on NS-G and
+NS-SL and less accurate on KF and NS-PwC. These comparisons are descriptive.
+Display of Fig. 4. Fig. 4 shows the frozen base model with the global corrector and the
+full-field refiner on development cases, at start frame 5 and forecast step 10. For each
+family, the displayed case is the lower median, over the 60 development cases, of the
+reduction of the step-10 velocity error by the refiner (cases 1498, 1345 and 896, with
+reductions of 59.8%, 80.6% and 60.8%). Over the 60 cases the reduction ranges from
+27.3% to 73.6% on NS-SL, from 67.9% to 87.1% on KF and from 22.9% to 81.2% on NS-G.
+The last column is the error norm after the global stage minus the error norm after the
+refiner, with a symmetric color limit at the 95th percentile of its magnitude.
+31
+
+[[PAGE 32]]
+Table G.1: Descriptive mean velocity MSE at each family’s longest whole-cohort-qualified horizon H,
+averaged over the horizon from start frame 10 and over all 240 test initial conditions (none failed); targets
+after frame 20 are the numerical continuation. Local keeps the native-calibrated q∗= 0.25, and full
+coverage (q = 1) is given as a ratio to the parent. Gain is relative to the parent and can be negative.
+NS-Sines was excluded from long horizons before the formal study. No long-horizon tests are performed.
+Family
+H
+Parent
+Parent MSE
+Local MSE Gain (%) q=1/parent
+A2 MSE
+KF
+100 Global
+8.89 × 10−3 8.13 × 10−3
+8.5
+0.83
+7.21 × 10−3
+Direct
+4.70 × 10−2 4.25 × 10−2
+9.5
+0.77
+3.17 × 10−2
+Dense-FNO
+5.40 × 10−3 3.86 × 10−3
+28.6
+0.66
+3.17 × 10−3
+HP
+1.01 × 10−2 1.00 × 10−2
+0.2
+1.81
+8.81 × 10−3
+NS-G
+60
+Global
+2.53 × 10−2 2.27 × 10−2
+10.4
+0.81
+1.71 × 10−2
+Direct
+5.30 × 10−2 4.70 × 10−2
+11.4
+0.64
+2.98 × 10−2
+Dense-FNO
+2.53 × 10−2 2.16 × 10−2
+14.4
+0.77
+1.67 × 10−2
+HP
+9.21 × 10−3 8.07 × 10−3
+12.3
+0.81
+6.87 × 10−3
+NS-SL
+20
+Global
+5.05 × 10−3 4.79 × 10−3
+5.2
+0.91
+4.29 × 10−3
+Direct
+2.82 × 10−2 2.73 × 10−2
+3.0
+0.93
+2.43 × 10−2
+Dense-FNO
+1.56 × 10−2 1.44 × 10−2
+7.6
+0.89
+1.27 × 10−2
+HP
+1.81 × 10−3 1.23 × 10−3
+31.9
+0.47
+5.36 × 10−4
+NS-PwC 100 Global
+6.48 × 10−3 5.41 × 10−3
+16.5
+0.60
+2.88 × 10−3
+Direct
+2.42 × 10−2 2.31 × 10−2
+4.8
+0.79
+1.76 × 10−2
+Dense-FNO
+2.98 × 10−3 2.59 × 10−3
+13.1
+0.78
+2.00 × 10−3
+HP
+3.49 × 10−3 3.70 × 10−3
+−6.2
+3.93
+1.89 × 10−3
+Table G.2: Full-field local stage on the frozen PDEArena predictor: H10 velocity MSE (mean over the 240
+test initial conditions) of the predictor alone and with the local stage, change of the mean, number of
+initial conditions on which the local stage has the lower error, and ratio of the two means with a bootstrap
+95% interval (2,000 resamples). Epoch: selected epoch and number of epochs run in the rollout phase;
+Updates: optimizer steps of that phase in thousands, after 3,000 steps on cached fields; Wall: training
+time in hours on shared GPUs. No rollout failed.
+Benchmark
+PDEArena
+With local stage
+Change (%)
+Lower error Ratio (95% interval)
+Epoch
+Updates
+Wall
+NS-SL
+1.48 × 10−3
+1.76 × 10−4
+−88.2
+240 of 240
+0.118 (0.108–0.129)
+185 of 200
+40.0
+3.2
+KF
+7.86 × 10−6
+7.91 × 10−6
++0.6
+90 of 240
+1.006 (1.004–1.008)
+103 of 133
+26.6
+1.6
+NS-PwC
+2.10 × 10−5
+1.24 × 10−5
+−41.0
+239 of 240
+0.590 (0.561–0.620)
+189 of 200
+40.0
+2.6
+NS-G
+3.36 × 10−4
+3.36 × 10−4
++0.01
+144 of 240
+1.000 (0.998–1.002)
+147 of 177
+35.4
+2.9
+NS-Sines
+1.44 × 10−4
+1.42 × 10−4
+−1.5
+230 of 240
+0.985 (0.982–0.988)
+114 of 144
+28.8
+1.8
+32
+
+[[PAGE 33]]
+Table H.1: Deployment H10 median wall time in milliseconds: batch 1, 60 ICs, three warmups, and
+sampled absence of competing GPU processes. Local intervals give the minimum–maximum of the three
+separate seed medians, not confidence intervals. The Local/A2 ratio uses separate medians on the same
+physical GPU for every displayed pair. All rollouts complete H10. †: KF parents were measured on a
+different physical GPU from Local/A2; their parent-relative ratios are not reported. Both devices are
+RTX 5090s, but model identity alone does not establish comparability.
+Family
+Parent
+Parent ms
+Local ms A2 ms
+Local/A2
+KF
+Global
+485.5† 512.3–513.0
+500.7 1.023–1.025
+KF
+Direct
+23.6†
+51.9–52.1
+40.4 1.285–1.290
+KF
+Dense-FNO
+17.5†
+46.2–46.4
+34.7 1.333–1.338
+KF
+HP
+463.1† 491.6–492.6
+479.7 1.025–1.027
+NS-G
+Global
+484.6 513.4–513.9
+502.6 1.022–1.023
+NS-G
+Direct
+23.1
+52.0–52.0
+40.4 1.287–1.288
+NS-G
+Dense-FNO
+17.5
+46.3–46.4
+34.7 1.334–1.336
+NS-G
+HP
+464.4 493.0–494.8
+482.6 1.022–1.025
+NS-SL
+Global
+469.5 496.2–497.0
+485.0 1.023–1.025
+NS-SL
+Direct
+22.6
+50.3–50.3
+39.3 1.278–1.280
+NS-SL
+Dense-FNO
+18.4
+44.8–44.9
+33.9 1.323–1.327
+NS-SL
+HP
+449.7 477.7–478.1
+464.9 1.027–1.028
+NS-PwC Global
+473.3 501.5–502.6
+491.9 1.020–1.022
+NS-PwC Direct
+22.5
+50.8–50.9
+40.1 1.266–1.268
+NS-PwC Dense-FNO
+17.0
+45.3–46.6
+34.2 1.325–1.363
+NS-PwC HP
+453.2 481.6–483.4
+468.9 1.027–1.031
+NS-Sines Global
+470.6 499.3–501.5
+487.8 1.024–1.028
+NS-Sines Direct
+22.5
+50.7–50.9
+39.7 1.278–1.282
+NS-Sines Dense-FNO
+16.9
+45.2–45.4
+34.1 1.328–1.331
+NS-Sines HP
+450.2 479.2–480.0
+466.8 1.027–1.028
+Appendix H. Inference Cost
+Table H.1 reports the median time of a ten-step forecast of one trajectory on an
+NVIDIA RTX 5090, measured on the 60 development cases after three warm-up runs. For
+the two predictors that contain the Poseidon model, the blockwise refiner at a quarter of
+the blocks is 2–3% slower than the full-field refiner, and for the two FNO predictors it is
+27–36% slower. The 16 selected blocks read windows of 32 × 32 pixels, which together
+contain as many input pixels as the whole field, and the blocks must in addition be scored,
+extracted and written back. Outside KF, whose predictors were timed on a different device,
+the full-field refiner adds 15 to 19 ms to the forecast of its predictor, which takes about
+0.5 s for the predictors that contain the Poseidon model.
+33

@@ -1,0 +1,59 @@
+C=$(nvidia-smi -i 0 --query-compute-apps=pid --format=csv,noheader)
+rc=$?
+set -eu
+set -o pipefail
+date -Is
+printf 'GPU0 compute query rc=%s\n' "$rc"
+if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+printf '%s\n' "$C" | awk '/^[[:space:]]*[0-9]+[[:space:]]*$/{n++;next} /^[[:space:]]*$/{next} {bad++} END{if(bad){print "unrecognised rows",bad;exit 3};print "GPU0 compute rows",n+0}'
+unset C
+test "$(id -un)" = thsxw
+test "$(hostname)" = arm-a100
+id -un
+hostname
+V=/home/thsxw/cl464/venv310
+P=$V/bin/python
+M=MIG-1f985427-c4d5-5325-8248-9d6294931ce8
+uname -mr
+LC_ALL=C lscpu | awk '/^Model name:/{print}'
+nproc
+awk '/Cpus_allowed_list/{print}' /proc/self/status
+awk '{print "load1/5/15",$1,$2,$3}' /proc/loadavg
+awk '/^(MemTotal|MemAvailable|SwapFree):/{print}' /proc/meminfo
+df -B1 --output=source,target,size,avail /home/thsxw /tmp3 /home/thsxw/labdrive_home
+sha256sum "$P"
+for f in "$V"/lib/python3.10/site-packages/{torch,numpy,nvidia_cuda_runtime_cu12}-*.dist-info/METADATA; do
+ if test -f "$f"; then awk '/^(Name|Version):/{print} /^Version:/{exit}' "$f"; fi
+done
+test -z "${LD_PRELOAD:-}"
+test "$(sha256sum "$P" | cut -d' ' -f1)" = 03bb5d246e83c44204ef38044b062fdc46c2835881874e763c44c48b4304c490
+export CUDA_VISIBLE_DEVICES="$M" CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_CACHE_DISABLE=1
+"$P" -I -B -S - <<'GPU0_ID'
+"""Identity only. CUDA driver API, no context, allocations or model imports."""
+import ctypes as c
+import os, uuid, sys
+if os.environ['CUDA_VISIBLE_DEVICES']!='MIG-1f985427-c4d5-5325-8248-9d6294931ce8':
+    raise RuntimeError('instance differs')
+print('python',sys.version.split()[0],sys.executable,'visible',os.environ['CUDA_VISIBLE_DEVICES'],flush=True)
+cu=c.CDLL('libcuda.so.1')
+def call(name,*args):
+    rc=getattr(cu,name)(*args)
+    if rc: raise RuntimeError((name,rc))
+call('cuInit',0)
+n=c.c_int()
+call('cuDeviceGetCount',c.byref(n))
+print('CUDA count',n.value,flush=True)
+if n.value!=1: raise RuntimeError('visibility')
+dev=c.c_int()
+call('cuDeviceGet',c.byref(dev),0)
+u=c.create_string_buffer(16)
+bus=c.create_string_buffer(64)
+mem=c.c_size_t()
+call('cuDeviceGetUuid_v2',u,dev)
+call('cuDeviceGetPCIBusId',bus,64,dev)
+call('cuDeviceTotalMem_v2',c.byref(mem),dev)
+actual='MIG-'+str(uuid.UUID(bytes=u.raw))
+print('CUDA ordinal 0',actual,bus.value.decode(),'bytes',mem.value,flush=True)
+if actual!=os.environ['CUDA_VISIBLE_DEVICES']: raise RuntimeError('uuid')
+GPU0_ID
+date -Is

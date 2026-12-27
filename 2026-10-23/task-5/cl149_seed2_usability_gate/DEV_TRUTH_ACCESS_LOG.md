@@ -1387,3 +1387,176 @@ JSON 回执原文：
 
 ## 第 84 条（CL1005，multi_object_autobot_exploratory）
 {"code_freeze_sha256": "2b33a1f78120c07b5ddb2eea266357b5b045c5c26909f6b30a7723237936103f", "design_sha256": "20dcab0f4d7b7e359e93870bb424375fb32b636d9854b8eea0e134bba16f904e", "event": "reserved_before_open", "number": 84, "purpose": "multi_object_autobot_exploratory", "reader": "cl131.scoring.H5Truth (check_split first), once per seed, in memory only", "script_sha256": "c986f6b56516047e960abb3b079ffd61010df0a91d00599d8bd40113d85f6b28", "seeds": [20261006, 20261007, 20261008], "server": "241 CPU", "split": "dev", "task": "CL1005 AutoBot multi-object supplementary analysis (dev, exploratory; owner released the 11-18 dev closure 12-11)", "timestamp": "2026-12-11T15:13:50.588697+08:00"}
+
+## 第 85 条（CL1015，wayformer_nuplan_policy31_convert）
+{"event": "reserved_before_open", "instruction_record_sha256": "21dae07d9566245dd82010b32166f944719768dde3eab17790258f3be7132af3", "ledger_sha256": "0010142df508811959bb2d0f31118ce3bbcdfcd62e6c643bd2a23e0ef51aff95", "number": 85, "output_root": "/home/thsxw/cl788/wayformer_nuplan_policy31_formal_20261211_a01", "profile_sha256": "d576452a7cad5de61ebfc5860a0052b1716a1d1ff23ca68f2887d0f72aba1cd0", "purpose": "wayformer_nuplan_policy31_convert", "registration_sha256": "405f50ad76e8516c7698a1e8c42f4221807cf4481e0422e272f9b4ee0f99a69e", "runtime_manifest_sha256": "cc34e4ca16b3ea9b755c0e984a3ebef39e549cbb876c2f433d938adf18ebef49", "score_receipt_sha256": "309dacb555fa5d74afb9ff09e86c362918c0d7b4ca81cf13f068d23f7c5ff4e2", "scores": "/home/thsxw/cl812_s06_production_01/real_score_06_01/primary/formal", "script_sha256": "d2798784bc6d3e3ea8eab9e85f2c305824b1ab10ce35df042877b195f780cf66", "seed": 20261006, "server": "241 CPU (no GPU)", "split": "dev", "task": "CL1015 Wayformer nuPlan policy31 round-1 conversion; opens this seed's committed dev score table once (owner instruction 2026-12-11 16:52)", "timestamp": "2026-12-11T16:55:31.674258+08:00", "wrapper_sha256": "0fcf0067102e911b9d6f97ed9413cf2106ac9ccb87198616f459345d4af7f020"}
+
+## 第 86 条（CL1015，wayformer_nuplan_policy31_convert）
+{"event": "reserved_before_open", "instruction_record_sha256": "21dae07d9566245dd82010b32166f944719768dde3eab17790258f3be7132af3", "ledger_sha256": "e1ff1f4510f132a03680f6be09d0fa871a5b8409fe65965e43e478497bf14a59", "number": 86, "output_root": "/home/thsxw/cl788/wayformer_nuplan_policy31_formal_20261211_a01", "profile_sha256": "d576452a7cad5de61ebfc5860a0052b1716a1d1ff23ca68f2887d0f72aba1cd0", "purpose": "wayformer_nuplan_policy31_convert", "registration_sha256": "405f50ad76e8516c7698a1e8c42f4221807cf4481e0422e272f9b4ee0f99a69e", "runtime_manifest_sha256": "cc34e4ca16b3ea9b755c0e984a3ebef39e549cbb876c2f433d938adf18ebef49", "score_receipt_sha256": "f62f6ff59cef807e14943bc51287167e5019fdb047279e931be4e6fec0eb7b01", "scores": "/home/thsxw/cl812_s07_rehearsal_01/real_score_07_01/primary/formal", "script_sha256": "d2798784bc6d3e3ea8eab9e85f2c305824b1ab10ce35df042877b195f780cf66", "seed": 20261007, "server": "241 CPU (no GPU)", "split": "dev", "task": "CL1015 Wayformer nuPlan policy31 round-1 conversion; opens this seed's committed dev score table once (owner instruction 2026-12-11 16:52)", "timestamp": "2026-12-11T16:55:31.677558+08:00", "wrapper_sha256": "0fcf0067102e911b9d6f97ed9413cf2106ac9ccb87198616f459345d4af7f020"}
+
+## 第 87 条（CL1015，wayformer_nuplan_policy31_convert）
+{"event": "reserved_before_open", "instruction_record_sha256": "21dae07d9566245dd82010b32166f944719768dde3eab17790258f3be7132af3", "ledger_sha256": "23f2999d931aea3be7bf47bd66779e51d908a7cc11ec2df4e437e9023b04a798", "number": 87, "output_root": "/home/thsxw/cl788/wayformer_nuplan_policy31_formal_20261211_a01", "profile_sha256": "d576452a7cad5de61ebfc5860a0052b1716a1d1ff23ca68f2887d0f72aba1cd0", "purpose": "wayformer_nuplan_policy31_convert", "registration_sha256": "405f50ad76e8516c7698a1e8c42f4221807cf4481e0422e272f9b4ee0f99a69e", "runtime_manifest_sha256": "cc34e4ca16b3ea9b755c0e984a3ebef39e549cbb876c2f433d938adf18ebef49", "score_receipt_sha256": "f18243b17c397b533c89ce79c17881eedf13837c5d3eae98a2f3c17d5f19aafc", "scores": "/home/thsxw/cl812_s08_rehearsal_01/real_score_08_01/primary/formal", "script_sha256": "d2798784bc6d3e3ea8eab9e85f2c305824b1ab10ce35df042877b195f780cf66", "seed": 20261008, "server": "241 CPU (no GPU)", "split": "dev", "task": "CL1015 Wayformer nuPlan policy31 round-1 conversion; opens this seed's committed dev score table once (owner instruction 2026-12-11 16:52)", "timestamp": "2026-12-11T16:55:31.677583+08:00", "wrapper_sha256": "0fcf0067102e911b9d6f97ed9413cf2106ac9ccb87198616f459345d4af7f020"}
+
+## 第 84 条（续，CL1005，结束记录；第 85–87 条为他线在本条开启之后追加）
+{"event": "closed", "number": 84, "outputs_sha256": {"PER_WINDOW_s20261006.csv": "662680a389a2f36cf227d4ea72e692c0a927eef64e1016b61fb50b3aff3b83b3", "PER_WINDOW_s20261007.csv": "e220d23998bc36c8aa13b548559e9e5dc8ffcd26f9f0d63f071eb36efa560c03", "PER_WINDOW_s20261008.csv": "31db4b3919d2b616c480a98e777fc699e8ab87d2fb2d0782647722ed665102bb", "RUN_CHECKS.json": "fbae9ba89fdbffac94947ee6920f0c6975851a805a3e1dd08ff21ef1f688c69f", "SUMMARY.json": "20fb218956715a64ae06853da2bc9c0a8c6e8b81d7a58a66dde57dd7fcf4cd34"}, "purpose": "multi_object_autobot_exploratory", "run": "241 /home/thsxw/cl131/cl1005_multiobj/real, 15:19:05-18:01:55, rc 0 (ssh #6794 launch, #6814 end)", "split": "dev", "task": "CL1005 AutoBot multi-object supplementary analysis (dev, exploratory; owner released the 11-18 dev closure 12-11)", "timestamp": "2026-12-11T18:02:44.384254+08:00", "truth_reads": "one H5Truth per seed (3), check_split dev/scoring unlocked; truth identical across seeds", "written_to_disk": "aggregates, per-fold choices and per-window scalars only; no error fields, r-hat or truth coordinates"}
+
+## 第 85–87 条（续，CL1015，结束记录）
+{"conversion_receipt_sha256": "13b668166893b456e4930e9003d5cf371f4202e21f1c770521895db0bddaec5e", "event": "closed", "first_actual_open": "2026-12-11T18:16:26.867+08:00", "label_header_sha256": "d6aaa008ed94494d199f7976a18825b2986e6590b538aac9b34567c21efa5568", "number": 85, "purpose": "wayformer_nuplan_policy31_convert", "report_sha256": "d39631652ba1587a22698593348757c8dff561ccfefeaf9b48c80e9e730fa635", "run": "241 job /home/thsxw/cl788/wayformer_nuplan_policy31_convert_cl1015_a01, 18:15:51.964-18:19:45.857, rc 0 (ssh #6821 launch, #6823 readback)", "seed": 20261006, "slice_completed": "2026-12-11T18:17:34.776+08:00", "split": "dev", "status": "opened_once_and_slice_completed", "task": "CL1015 Wayformer nuPlan policy31 round-1 conversion", "timestamp": "2026-12-11T18:41:22.082333+08:00"}
+{"conversion_receipt_sha256": "13b668166893b456e4930e9003d5cf371f4202e21f1c770521895db0bddaec5e", "event": "closed", "first_actual_open": "2026-12-11T18:17:34.809+08:00", "label_header_sha256": "d6aaa008ed94494d199f7976a18825b2986e6590b538aac9b34567c21efa5568", "number": 86, "purpose": "wayformer_nuplan_policy31_convert", "report_sha256": "d39631652ba1587a22698593348757c8dff561ccfefeaf9b48c80e9e730fa635", "run": "241 job /home/thsxw/cl788/wayformer_nuplan_policy31_convert_cl1015_a01, 18:15:51.964-18:19:45.857, rc 0 (ssh #6821 launch, #6823 readback)", "seed": 20261007, "slice_completed": "2026-12-11T18:18:36.297+08:00", "split": "dev", "status": "opened_once_and_slice_completed", "task": "CL1015 Wayformer nuPlan policy31 round-1 conversion", "timestamp": "2026-12-11T18:41:22.082333+08:00"}
+{"conversion_receipt_sha256": "13b668166893b456e4930e9003d5cf371f4202e21f1c770521895db0bddaec5e", "event": "closed", "first_actual_open": "2026-12-11T18:18:36.297+08:00", "label_header_sha256": "d6aaa008ed94494d199f7976a18825b2986e6590b538aac9b34567c21efa5568", "number": 87, "purpose": "wayformer_nuplan_policy31_convert", "report_sha256": "d39631652ba1587a22698593348757c8dff561ccfefeaf9b48c80e9e730fa635", "run": "241 job /home/thsxw/cl788/wayformer_nuplan_policy31_convert_cl1015_a01, 18:15:51.964-18:19:45.857, rc 0 (ssh #6821 launch, #6823 readback)", "seed": 20261008, "slice_completed": "2026-12-11T18:19:43.185+08:00", "split": "dev", "status": "opened_once_and_slice_completed", "task": "CL1015 Wayformer nuPlan policy31 round-1 conversion", "timestamp": "2026-12-11T18:41:22.082333+08:00"}
+
+## 第 88 条（CL1019，wayformer_nuplan_policy31_fit）
+{"conversion_receipt_sha256": "13b668166893b456e4930e9003d5cf371f4202e21f1c770521895db0bddaec5e", "event": "reserved_before_open", "instruction_record_sha256": "bdaada0a3739a8e4b4a32673cff0782e5c29a3a2b0a6fa1f41f33aeb2d2b60ec", "label_header_sha256": "d6aaa008ed94494d199f7976a18825b2986e6590b538aac9b34567c21efa5568", "mode": "own", "number": 88, "output_root": "/home/thsxw/cl788/wayformer_nuplan_policy31_formal_20261211_a01", "profile_sha256": "d576452a7cad5de61ebfc5860a0052b1716a1d1ff23ca68f2887d0f72aba1cd0", "purpose": "wayformer_nuplan_policy31_fit", "registration_sha256": "405f50ad76e8516c7698a1e8c42f4221807cf4481e0422e272f9b4ee0f99a69e", "runtime_manifest_sha256": "cc34e4ca16b3ea9b755c0e984a3ebef39e549cbb876c2f433d938adf18ebef49", "script_sha256": "d2798784bc6d3e3ea8eab9e85f2c305824b1ab10ce35df042877b195f780cf66", "server": "241 GPU1", "split": "dev", "task": "CL1019 Wayformer nuPlan policy31 round-1 fit; opens the assembled dev label table once for this mode (owner instruction 2026-12-12 13:24)", "timestamp": "2026-12-12T13:25:44.757626+08:00", "unlock_sha256": "6e8d6ff60fbdb458cb90d4ef3136b52aa94908250b216846f27afc43c3450baa", "wrapper_sha256": "0fcf0067102e911b9d6f97ed9413cf2106ac9ccb87198616f459345d4af7f020"}
+
+## 第 89 条（CL1019，wayformer_nuplan_policy31_fit）
+{"conversion_receipt_sha256": "13b668166893b456e4930e9003d5cf371f4202e21f1c770521895db0bddaec5e", "event": "reserved_before_open", "instruction_record_sha256": "bdaada0a3739a8e4b4a32673cff0782e5c29a3a2b0a6fa1f41f33aeb2d2b60ec", "label_header_sha256": "d6aaa008ed94494d199f7976a18825b2986e6590b538aac9b34567c21efa5568", "mode": "additive", "number": 89, "output_root": "/home/thsxw/cl788/wayformer_nuplan_policy31_formal_20261211_a01", "profile_sha256": "d576452a7cad5de61ebfc5860a0052b1716a1d1ff23ca68f2887d0f72aba1cd0", "purpose": "wayformer_nuplan_policy31_fit", "registration_sha256": "405f50ad76e8516c7698a1e8c42f4221807cf4481e0422e272f9b4ee0f99a69e", "runtime_manifest_sha256": "cc34e4ca16b3ea9b755c0e984a3ebef39e549cbb876c2f433d938adf18ebef49", "script_sha256": "d2798784bc6d3e3ea8eab9e85f2c305824b1ab10ce35df042877b195f780cf66", "server": "241 GPU1", "split": "dev", "task": "CL1019 Wayformer nuPlan policy31 round-1 fit; opens the assembled dev label table once for this mode (owner instruction 2026-12-12 13:24)", "timestamp": "2026-12-12T13:25:44.757626+08:00", "unlock_sha256": "6e8d6ff60fbdb458cb90d4ef3136b52aa94908250b216846f27afc43c3450baa", "wrapper_sha256": "0fcf0067102e911b9d6f97ed9413cf2106ac9ccb87198616f459345d4af7f020"}
+
+## 第 90 条（CL1019，wayformer_nuplan_policy31_fit）
+{"conversion_receipt_sha256": "13b668166893b456e4930e9003d5cf371f4202e21f1c770521895db0bddaec5e", "event": "reserved_before_open", "instruction_record_sha256": "bdaada0a3739a8e4b4a32673cff0782e5c29a3a2b0a6fa1f41f33aeb2d2b60ec", "label_header_sha256": "d6aaa008ed94494d199f7976a18825b2986e6590b538aac9b34567c21efa5568", "mode": "loso_mean", "number": 90, "output_root": "/home/thsxw/cl788/wayformer_nuplan_policy31_formal_20261211_a01", "profile_sha256": "d576452a7cad5de61ebfc5860a0052b1716a1d1ff23ca68f2887d0f72aba1cd0", "purpose": "wayformer_nuplan_policy31_fit", "registration_sha256": "405f50ad76e8516c7698a1e8c42f4221807cf4481e0422e272f9b4ee0f99a69e", "runtime_manifest_sha256": "cc34e4ca16b3ea9b755c0e984a3ebef39e549cbb876c2f433d938adf18ebef49", "script_sha256": "d2798784bc6d3e3ea8eab9e85f2c305824b1ab10ce35df042877b195f780cf66", "server": "241 GPU1", "split": "dev", "task": "CL1019 Wayformer nuPlan policy31 round-1 fit; opens the assembled dev label table once for this mode (owner instruction 2026-12-12 13:24)", "timestamp": "2026-12-12T13:25:44.757626+08:00", "unlock_sha256": "6e8d6ff60fbdb458cb90d4ef3136b52aa94908250b216846f27afc43c3450baa", "wrapper_sha256": "0fcf0067102e911b9d6f97ed9413cf2106ac9ccb87198616f459345d4af7f020"}
+
+- 2026-12-12 13:02（241）：MTR nuPlan 开发集输入建置，build, not a read。打开 2,915 个开发场景；锚点之后的帧在内存里清零，不写盘；没有读标签、得分或判定。登记件 3684806cbe4749a42ea4e16eb31300572efaef88e708ce2512f68f45ccac8e8c，结果 149ecd1b1e8097fe2d7d9e09b5981a08eaec93b7d2eaf57336dbc40879aceef7。执行：CL829 MTR nuPlan 执行会话；依据：SUPPLEMENT_CL1017_20 第 1 节 fd62a9275a51a24be21ee714b0f857b22c3767ba89187ee5490a538955325608。（科研（7）2026-12-12T15:10:34+08:00 按执行方行文 a98b5dc5… 补记，建置在先、记录在后）
+
+## 第 91 条（CL1085，wayformer_nuplan_d2_b）
+{"attempt_rule": "one launch; a stop with no OPEN_BOUNDARY.json in the output dir did not open the table and may be relaunched only under a new authority written by the coordinator; with OPEN_BOUNDARY.json present, stop and report", "claim_wrapper_sha256": "ac949d1ebc41725af2e31fc7381866eaaf77157ab72651e8c0ac143b3dfb081d", "config_sha256": "07c8f1efc6763158d346a9b8f48118c58bc77a23fcbb12f81b0fa8db37d2c594", "entry_sha256": "332e84f026adcbed278b69094a7de40807a0ad980d7d1e9211bd789734e7df8e", "event": "reserved_before_open", "f1_output_dir": "/home/thsxw/cl788/wayformer_nuplan_postfit_cl1025/cl1083_formal_day_01_f1", "instruction_record_sha256": "82b77f5bb800f6f6b6e5d22057ad5a0adeee3433087898725f0ebc57afa485e8", "label_header_sha256": "d6aaa008ed94494d199f7976a18825b2986e6590b538aac9b34567c21efa5568", "launcher_sha256": "637e960117bbfad588405b0a231a958c5626209a67db67f0af70817649ff8288", "mode": "formal", "number": 91, "output_dir": "/home/thsxw/cl788/wayformer_nuplan_postfit_cl1025/cl1083_formal_day_01", "purpose": "wayformer_nuplan_d2_b", "reader_sha256": "0b72c4173a2474228020a67d6c40d2221bef75eff82b4a0e8d8c7264260d4bf5", "server": "241 CPU only", "split": "dev", "task": "CL1085 Wayformer nuPlan D2-B formal read; opens the assembled dev label table once (valid only when the owner forwards RELEASE_CL1085_WF_D2B_FORMAL.md)", "timestamp": "2026-12-13T13:07:23.742763+08:00", "unlock_sha256": "6e8d6ff60fbdb458cb90d4ef3136b52aa94908250b216846f27afc43c3450baa"}
+
+## 第 91 条（续，CL1085，结束记录）
+{"appended_by": "coordinator session, gate record GATE_CL1088_CL1085_WF_D2B_FORMAL_RETURN_r2.md 861b091d9b14bee443084f8e6086897b6270ad7cb9daa9716c13caf6a5fc5847", "attempt": 1, "authority_sha256": "60d158cd76bf5a2d069427c30a12eb7c1f0eb62b21624f311aa910e5cb8750b3", "ended": "2026-12-13T13:15:47+0800", "event": "closed_after_open", "executor_draft_sha256": "df1a693e17d128026935a9f3e347afa4e23a73b87f44dcc697c476eb0f4253ad", "exit_code": 0, "f1": "PASS", "f1_output_dir": "/home/thsxw/cl788/wayformer_nuplan_postfit_cl1025/cl1083_formal_day_01_f1", "not_read": ["holdout", "confirmation set", "truth H5"], "number": 91, "open_count": 1, "opened": "2026-12-13T13:15:46+0800", "output_dir": "/home/thsxw/cl788/wayformer_nuplan_postfit_cl1025/cl1083_formal_day_01", "owner_approval": "2026-12-13 13:25:32 owner agreed to append the closing entry for 91", "p7_comparison": "16/16 PASS", "pre_open": "2026-12-13T13:15:45+0800", "readback_at": "2026-12-13T13:17:33+08:00", "readback_log": "7286_10.4.42.241", "release_sha256": "07511f538938e297ac9277940e77721c606a0f3d4f092c2ed93d3573ca957e5d", "rerun": false, "reservation": {"byte_count": 1475, "byte_offset": 400951, "record_sha256": "4fb6a2abcd14ce899d5638a491db3a93017c0dd545249290c6f85b558047269e"}, "retained_sha256": {"compare.json": "6d8a8a6b6cc457befc42ff160bf6e1d4cc511a00ce26c186aee8f09eb8156b4d", "day_points.json": "5beec70b91bca2e68aa449acd253b39482b8de1f204e04f4b5005e572cd98174", "day_table.csv": "121d3f21f8ae379940f888aa4b44dfe977486a31437a76a24be87d3e5710d663", "f1_results.json": "cc0753119d1b5555c29553e07e1b4aaea575fd6ffca7e561df28a0873fdf586b", "f1_summary.csv": "6b45a50e1e30da0ed7adeaba76f34f61af09791d7390d894b22e864121082bfd", "internal_check.json": "f68ee8b0b7b1ec1b9bd0846e101f305a26327c7c01db0ea4aa3796ea9a40f980", "run_record.json": "69d72dacf74b01b21d0e69903b221fd2e904768f45ed710f430390a575bf9693"}, "server": "241 CPU only", "split": "dev", "task": "CL1085 Wayformer nuPlan D2-B"}
+
+## 第 88–90 条（续，CL1019，结束记录）
+{"appended_by": "coordinator session, gate record GATE_CL1089_CL1019_WF31_FIT_RETURN.md da924411e752ec6fc84077cc0d48d5a7968c9cf1a880570c141368c3702b0575", "end": "2026-12-12T19:21:18.973+08:00", "event": "closed_after_open", "executor_draft_sha256": "e283b9a8adc99cb39881a743cb657b7f111ae365c8a4421033d9d136af49ba5e", "mode": "own", "number": 88, "open": "2026-12-12T13:33:55.349+08:00", "open_count": 1, "owner_approval": "2026-12-13 13:39:19 owner agreed to append the closing entries for 88-90", "report_sha256": "ea2f76012f045e62fe194e8752bd6dcdd46e5818719214a9ab9f159d74ba1526", "reservation": {"byte_count": 1237, "byte_offset": 396441, "record_sha256": "5bb20ac9b9cf9cbb7db59a76155946761e58db7fd36d9c46fbd785985124ee9c"}, "returncode": 0, "split": "dev", "start": "2026-12-12T13:33:34.950+08:00", "task": "CL1019"}
+{"appended_by": "coordinator session, gate record GATE_CL1089_CL1019_WF31_FIT_RETURN.md da924411e752ec6fc84077cc0d48d5a7968c9cf1a880570c141368c3702b0575", "end": "2026-12-12T23:38:48.049+08:00", "event": "closed_after_open", "executor_draft_sha256": "e283b9a8adc99cb39881a743cb657b7f111ae365c8a4421033d9d136af49ba5e", "mode": "additive", "number": 89, "open": "2026-12-12T19:22:34.211+08:00", "open_count": 1, "owner_approval": "2026-12-13 13:39:19 owner agreed to append the closing entries for 88-90", "report_sha256": "46ea1f5721cac1dfe924c0838b5b7575509800876c6b75e058fee4fd84223c8c", "reservation": {"byte_count": 1242, "byte_offset": 397738, "record_sha256": "29c49a86f56f0c9a2b2816765424b87642f3599bfc87faedc17213069c2973e6"}, "returncode": 0, "split": "dev", "start": "2026-12-12T19:21:19.057+08:00", "task": "CL1019"}
+{"appended_by": "coordinator session, gate record GATE_CL1089_CL1019_WF31_FIT_RETURN.md da924411e752ec6fc84077cc0d48d5a7968c9cf1a880570c141368c3702b0575", "end": "2026-12-13T03:20:13.007+08:00", "event": "closed_after_open", "executor_draft_sha256": "e283b9a8adc99cb39881a743cb657b7f111ae365c8a4421033d9d136af49ba5e", "mode": "loso_mean", "number": 90, "open": "2026-12-12T23:39:06.422+08:00", "open_count": 1, "owner_approval": "2026-12-13 13:39:19 owner agreed to append the closing entries for 88-90", "report_sha256": "377f005695ed5bd34e9fc031f430b9d161152c0eddf96eed21ba5b78a1708fda", "reservation": {"byte_count": 1243, "byte_offset": 399040, "record_sha256": "182b110e33f0073994a6ef0c2c42cd9ca9fc40cd26069f80e418a13dddf2dedf"}, "returncode": 0, "split": "dev", "start": "2026-12-12T23:38:48.130+08:00", "task": "CL1019"}
+
+## 补记 CL1227（负责人签署，Wayformer nuPlan 开发侧 O4 及 B 范围，行政事项，不占访问序号）
+
+签署人　负责人。来源为 Codex「科研（9）」本回合负责人消息，原文从 Sign: 起至代码块结束前，UTF-8、LF，含末尾换行。按原消息逐字核对。
+会话 01a27474-120c-7171-8551-6a17736d87c1
+回合 01a27535-1647-7d20-bbc4-27b9eea87675
+消息 01a27535-16c3-7d33-a4b1-abd03b3caea4
+Codex 回合 startedAt 1797262743，即 2026-12-14T15:39:03.000Z（台北 2026-12-14T23:39:03.000+08:00）。该字段为回合开始时刻，不推定签字落笔的独立时刻。
+外部存档时间取 Google Drive createdTime（UTC）。同一文件的 modifiedTime 相等，云端 SHA256 与本机相同。下列时间只证明存档时间。两份待签件的存档时间早于签署，签署原文的存档时间在后。
+签署原文　OWNER_CL1227_O4_B_SIGN.txt
+SHA256 1d1dfec134e25a62fd8e3b29c589d89fafdc2eca9c3b80b1bb7a7f46f1821b4f
+Drive 1oK35w9oVqgdpzz2bNA5XkS_h1X9C0gMe　2026-12-14T15:41:31.415Z
+O4 补充最终版本　ADDENDUM_CL1226_O4_UNKNOWN_EXIT_r3.md
+SHA256 25edf593ede7c4e7c290beeccfa497234c703f1e77bd968ddb2b7bf375ec0ebf
+Drive 14-OlL6t91gBmYIEO0qu4h5RnbvA5ixJX　2026-12-14T15:35:54.771Z
+B 范围签字单最终版本　SIGN_CL1226_B_241_FIRST.md
+SHA256 56c6692315eb04ae45bcf5e2d9b66b5df2b3d02b8b8c31b2c997c226d105e237
+Drive 1z_MGSHMP8ciAnLPfOVTHeSa2j3YEQrG6　2026-12-14T15:35:49.631Z
+
+**负责人签署原文**
+
+```text
+Sign:
+一、O4 补充：同意 ADDENDUM_CL1226_O4_UNKNOWN_EXIT_r3.md
+25edf593ede7c4e7c290beeccfa497234c703f1e77bd968ddb2b7bf375ec0ebf
+第 2、3 节作为首次真实启动前的补充规则，保留第 1 节结案。
+明示差异：原登记中“未封存的部分输出不读、直接删除”，改为“不读、隔离，待负责人亲口点名主机与路径后删除”，依据为负责人服务器删除须点名的规则；残件在任何情况下不读。此句随本签署记录。
+二、B 范围：同意 SIGN_CL1226_B_241_FIRST.md
+56c6692315eb04ae45bcf5e2d9b66b5df2b3d02b8b8c31b2c997c226d105e237
+第 1、2 节所列开发盲终拟合首次尝试范围和第 3、4 节限制，以上述 O4 同时签署为条件。范围签署不代替缺项验收，正式签发仍须补齐第 3 节全部证据并按完整摘要另签。
+三、CL1225（9e342039…）已阅，裁定照录无误，不签发正式读取。
+请把本签署原文、外部时间戳和两份文件最终 SHA 记入唯一桌面日志并回读，台账同步。
+```
+
+**保管人核记**　科研（9）。CL1216 的首次尝试结案保留。06、07、08 均未下发、未启动、未预约，启动／访问／未知合计 0／0／0。残件在任何情况下不读，隔离待负责人亲口点名主机和路径后删除。签署差异随原文保存，不改已签文件。B 只签范围，正式签发仍待第 3 节证据完整并按确切摘要另签。此条不授 7b 第 13 项、任何实际访问、重试、部署或删除权。CL1225 仅已阅。没有打开 H5、读者、科学输出或私有标记。本次无新增访问。
+CL286 修订 12 结项有协调台账依据。操作仅限本次互斥追加，后续办理预约时须重新核对当时的并发与保留状态。上述存档时间不代替注册仓库的提交凭据。
+
+## 补记 CL1227（续，O4 r3 与 B 范围签署的外部时间戳，行政事项，不占访问序号）
+
+负责人明确授权只推三行。仓库及上次登记提交已在推送前报告，CL148、原冻结、CL1060 和实际 main 一致。
+仓库 YatmingLuk/agent-selection-audit-registrations　分支 main
+CL148 b16c4bd2a1c320a4375d0ba569f339a57fdb217b
+Wayformer nuPlan 原登记冻结 277c9aaa9762d675dc0961a467c34eb978656388
+上次登记 CL1060 及本次父提交 d6fb6d062842733f4d7775a77f3878f5c4437f50
+本次登记 CL1227 285766c467abc8125a22ffa71e4540df7f7cc85a
+Git 提交时间 2026-12-14T23:46:53+08:00（台北）
+推送开始及成功返回区间（UTC）2026-12-14T15:47:16.624034+00:00 至 2026-12-14T15:47:22.152593+00:00，退出码 0。
+核验结束（UTC）2026-12-14T15:47:43.241084+00:00。推送后远端 main 查询与重新克隆均证实该提交、父提交、提交时间及唯一新增文件的字节。Git 提交时间与远端接收时间分列，未推定服务器接收的精确秒数。
+https://github.com/YatmingLuk/agent-selection-audit-registrations/commit/285766c467abc8125a22ffa71e4540df7f7cc85a
+新增清单 SHA256_CL1227.txt，文件自身 SHA256 d04e9766357ad0e8e4252ba7ed0509394db62f632a167d76cd464a092def36c7。清单原文如下。
+
+```text
+25edf593ede7c4e7c290beeccfa497234c703f1e77bd968ddb2b7bf375ec0ebf  ADDENDUM_CL1226_O4_UNKNOWN_EXIT_r3.md
+56c6692315eb04ae45bcf5e2d9b66b5df2b3d02b8b8c31b2c997c226d105e237  SIGN_CL1226_B_241_FIRST.md
+1d1dfec134e25a62fd8e3b29c589d89fafdc2eca9c3b80b1bb7a7f46f1821b4f  OWNER_CL1227_O4_B_SIGN.txt
+```
+
+只增加上述三份文件的文件名和 SHA256。未将原文、正本、数据或本机路径推入仓库。签署范围、残件隔离规则及 CL1216 计数不变。B 未正式签发，CL1225 未签发，未预约、未启动、未访问。
+
+
+## 行政接续 CL1303-WF241-CUSTODY · 2026-12-15T23:56:39.0826525+08:00
+负责人于台北 2026-12-15T23:36:27+08:00 确认 OWNER_CL1303.txt 第 12–31 行（T5\cl1303_keyan10_mainlines，SHA-256 066c8986bc2cbfac6aec2be5a727f1693d5fb8b0066495d6a3d60b4b7284aea9），签 T5\cl1302_keyan10_preparation\site\SIGN_CL1302_CUSTODY_r2.md（SHA-256 fd0d99e4e8f7a8a4fbb145f3803ccf76d0d6215cc176c156a2f23309e1a2a334）。补充登记索引 T5\cl1303_keyan10_mainlines\RULINGS_CL1303.tsv（SHA-256 97c9a4a982fff6e320b2a78f1d05097a2682a1f3a7217abc21f5f896dac1920b）。外部时间戳另核，未在此办理。
+仅就 Wayformer nuPlan 241 本次开发盲终拟合，科研（9）已于 2026-12-15T23:52:40.6168969+08:00 解除独占。科研（10）会话 01a279ce-2ada-7b43-a86a-dfd5b1985e6f 以同锁核对 B3、旧方受限回执、既有前缀、实尾、尝试及待核一致。回读无误并获交接确认后，按签字稿第 10–19 行前瞻承接唯一桌面日志保管、获准凭据核对及回读。原 CL1210、O4、B 范围及后续在岗称谓相应衔接，既往事实原样保留。
+本记录仅为职责接续。不编访问号或尝试号，不预约，不作启动、访问、评分或实验放行，不改变既往计数、首成锁、待核与退出未知处置。无签发、下发、启动、独审或其他实验权限转移。三颗启动继续暂缓。交接确认前不作后续动作。
+
+
+## 第 92 号 · 预约 · 2026-12-20T20:10:14.215033+08:00
+Wayformer nuPlan CL1330 · wf20261006_a01 · seed 20261006 · dev / scoring · 241 GPU0 · P_diff CUDA
+陆一铭批准 2026-12-20T19:53:49.264+08:00，cl1330_keyan10/wf/OWNER_WF241.md SHA256 a618fb05ebbfd3ddcc91190e61e715b435510eb06c00ce48e2e3dc0e6f8c5d22，申请第1–4项。
+科研（10）保管 01a279ce-2ada-7b43-a86a-dfd5b1985e6f，执行 01a26fb5-7104-7da0-8102-6bb476b7b4fa，关联预记 4d86dd230b82923c34b35554882cdd6ec5464136985bb2eb56e63c22ba873736，开发 H5 b31ee1e9dee5d99e2ae2b26febfb26fe03c0e7fb32c0cc079f8fa658725b8560。
+遵守盲拟合，不查看标签、窗口、预测或封存策略，仅核准行政证与公开回执。禁止重试。
+仅预约首次尝试，计划一个读取器生命周期，2915 独立开发窗各取一次，进程内复用。尚不计启动或访问。
+
+
+## 第 93 号 · 关联结账 · 2026-12-20T20:12:52.556552+08:00
+Wayformer nuPlan CL1330 · wf20261006_a01 · seed 20261006 · dev / scoring · 241 GPU0 · P_diff CUDA
+陆一铭批准 2026-12-20T19:53:49.264+08:00，cl1330_keyan10/wf/OWNER_WF241.md SHA256 a618fb05ebbfd3ddcc91190e61e715b435510eb06c00ce48e2e3dc0e6f8c5d22，申请第1–4项。
+科研（10）保管 01a279ce-2ada-7b43-a86a-dfd5b1985e6f，执行 01a26fb5-7104-7da0-8102-6bb476b7b4fa，关联预记 4d86dd230b82923c34b35554882cdd6ec5464136985bb2eb56e63c22ba873736，开发 H5 b31ee1e9dee5d99e2ae2b26febfb26fe03c0e7fb32c0cc079f8fa658725b8560。
+遵守盲拟合，不查看标签、窗口、预测或封存策略，仅核准行政证与公开回执。禁止重试。
+原预记保留。管理发令 1，行政入口退出 1。外层 NOT_INVOKED，在资源复核时止于拟合调用前。06 拟合启动 0，开发数据访问 0，读取器生命周期 0，取窗 0，未知 0，拟合无子进程退出码。控制端中断 1，拟合中断 0，重启 0。07、08 未预约未发。三颗合计启动 0，访问 0，未知 0。无归档声明，原号 HOLD，禁止自动重发。#10258、#10259，对账原件 SHA256 067e34c7dc9bc29575f1affb01da0ccb289deb624f21c79cab7da801b766d71f。
+
+
+## 第 94 号 · 预约 · 2026-12-20T20:35:37.781041+08:00
+Wayformer nuPlan CL1330 · wf20261006_a01 · seed 20261006 · dev / scoring · 241 GPU0 · P_diff CUDA
+陆一铭批准 2026-12-20T19:53:49.264+08:00，cl1330_keyan10/wf/OWNER_WF241.md SHA256 a618fb05ebbfd3ddcc91190e61e715b435510eb06c00ce48e2e3dc0e6f8c5d22，申请第1–4项。
+科研（10）保管 01a279ce-2ada-7b43-a86a-dfd5b1985e6f，执行 01a26fb5-7104-7da0-8102-6bb476b7b4fa，关联预记 51d4aab3fc7abad4bfc87099fd6ea1639b9bb21b8c926a416c8012a520b0a852，开发 H5 b31ee1e9dee5d99e2ae2b26febfb26fe03c0e7fb32c0cc079f8fa658725b8560。
+遵守盲拟合，不查看标签、窗口、预测或封存策略，仅核准行政证与公开回执。禁止重试。
+仅预约首次尝试，计划一个读取器生命周期，2915 独立开发窗各取一次，进程内复用。尚不计启动或访问。
+06 行政接续 adm02。补充批准 cb709cd1652b91cc2aba48bfb129b5ae11c1a084ee91499f8b4d9113858f4d17。引用 06 原票 beaf724e665ac630343de273001d6b17b7d8f5e4ebc940c4fe61d1057ca421a8 和未调用原证 78b0cbaf1cbee8312180268655391bd61b56342caa37e807f9f1a1f682226dfc。原行政中断 1，旧票失败锁继续保留，未重启拟合。
+
+
+## 第 95 号 · 关联结账 · 2026-12-20T20:52:01.079335+08:00
+Wayformer nuPlan CL1330 · wf20261006_a01 · seed 20261006 · dev / scoring · 241 GPU0 · P_diff CUDA
+陆一铭批准 2026-12-20T19:53:49.264+08:00，cl1330_keyan10/wf/OWNER_WF241.md SHA256 a618fb05ebbfd3ddcc91190e61e715b435510eb06c00ce48e2e3dc0e6f8c5d22，申请第1–4项。
+科研（10）保管 01a279ce-2ada-7b43-a86a-dfd5b1985e6f，执行 01a26fb5-7104-7da0-8102-6bb476b7b4fa，关联预记 51d4aab3fc7abad4bfc87099fd6ea1639b9bb21b8c926a416c8012a520b0a852，开发 H5 b31ee1e9dee5d99e2ae2b26febfb26fe03c0e7fb32c0cc079f8fa658725b8560。
+遵守盲拟合，不查看标签、窗口、预测或封存策略，仅核准行政证与公开回执。禁止重试。
+首成锁定。启动 1，确认开发访问 1，读取器 1 次，取窗 2915，未知 0，中断 0，重启 0，退出 0。本批累计启动 1，确认访问 1，未知 0。归档仅核声明，封存引用 117fcac1dd603d2b44b93e4fc3f830a398083d70d27b5225c9b9cacd6b421586。公开回执 7acc2d3ac99de6a147b98addc09322f7a16db32fd4a7ab5a5d780ab0e25b587d，外层 7789037408beef21d1139da47ad99e16ac2694278e1f43ecde4d1a56021ac2d3。
+06 行政接续 adm02。补充批准 cb709cd1652b91cc2aba48bfb129b5ae11c1a084ee91499f8b4d9113858f4d17。引用 06 原票 beaf724e665ac630343de273001d6b17b7d8f5e4ebc940c4fe61d1057ca421a8 和未调用原证 78b0cbaf1cbee8312180268655391bd61b56342caa37e807f9f1a1f682226dfc。原行政中断 1，旧票失败锁继续保留，未重启拟合。
+
+
+## 第 96 号 · 预约 · 2026-12-20T20:52:29.734142+08:00
+Wayformer nuPlan CL1330 · wf20261007_a01 · seed 20261007 · dev / scoring · 241 GPU0 · P_diff CUDA
+陆一铭批准 2026-12-20T19:53:49.264+08:00，cl1330_keyan10/wf/OWNER_WF241.md SHA256 a618fb05ebbfd3ddcc91190e61e715b435510eb06c00ce48e2e3dc0e6f8c5d22，申请第1–4项。
+科研（10）保管 01a279ce-2ada-7b43-a86a-dfd5b1985e6f，执行 01a26fb5-7104-7da0-8102-6bb476b7b4fa，关联预记 963bbaf830bc1f0d8546d0edbceec8a45c455de146dcf1872d8fc2e64696df16，开发 H5 b31ee1e9dee5d99e2ae2b26febfb26fe03c0e7fb32c0cc079f8fa658725b8560。
+遵守盲拟合，不查看标签、窗口、预测或封存策略，仅核准行政证与公开回执。禁止重试。
+仅预约首次尝试，计划一个读取器生命周期，2915 独立开发窗各取一次，进程内复用。尚不计启动或访问。
+首次独立预记，前序含 06 行政接续 adm02。补充批准 cb709cd1652b91cc2aba48bfb129b5ae11c1a084ee91499f8b4d9113858f4d17。引用 06 原票 beaf724e665ac630343de273001d6b17b7d8f5e4ebc940c4fe61d1057ca421a8 和未调用原证 78b0cbaf1cbee8312180268655391bd61b56342caa37e807f9f1a1f682226dfc。原行政中断 1，旧票失败锁继续保留，未重启拟合。
+
+
+## 第 97 号 · 关联结账 · 2026-12-20T21:08:29.555609+08:00
+Wayformer nuPlan CL1330 · wf20261007_a01 · seed 20261007 · dev / scoring · 241 GPU0 · P_diff CUDA
+陆一铭批准 2026-12-20T19:53:49.264+08:00，cl1330_keyan10/wf/OWNER_WF241.md SHA256 a618fb05ebbfd3ddcc91190e61e715b435510eb06c00ce48e2e3dc0e6f8c5d22，申请第1–4项。
+科研（10）保管 01a279ce-2ada-7b43-a86a-dfd5b1985e6f，执行 01a26fb5-7104-7da0-8102-6bb476b7b4fa，关联预记 963bbaf830bc1f0d8546d0edbceec8a45c455de146dcf1872d8fc2e64696df16，开发 H5 b31ee1e9dee5d99e2ae2b26febfb26fe03c0e7fb32c0cc079f8fa658725b8560。
+遵守盲拟合，不查看标签、窗口、预测或封存策略，仅核准行政证与公开回执。禁止重试。
+首成锁定。启动 1，确认开发访问 1，读取器 1 次，取窗 2915，未知 0，中断 0，重启 0，退出 0。本批累计启动 2，确认访问 2，未知 0。归档仅核声明，封存引用 35a65abb729015766148eb0a1c187891083e910872b6198380754bf57827eb37。公开回执 feaa226b7b12eaec406a76e0c5d441b65c21959d8ab72f19a0c16f31c5db7803，外层 e49f65b24c48846fdfe805898a4bd6d86ee57b9190d67c0b9838ef1128ab237b。
+首次独立预记，前序含 06 行政接续 adm02。补充批准 cb709cd1652b91cc2aba48bfb129b5ae11c1a084ee91499f8b4d9113858f4d17。引用 06 原票 beaf724e665ac630343de273001d6b17b7d8f5e4ebc940c4fe61d1057ca421a8 和未调用原证 78b0cbaf1cbee8312180268655391bd61b56342caa37e807f9f1a1f682226dfc。原行政中断 1，旧票失败锁继续保留，未重启拟合。
+
+
+## 第 98 号 · 预约 · 2026-12-20T21:08:56.492376+08:00
+Wayformer nuPlan CL1330 · wf20261008_a01 · seed 20261008 · dev / scoring · 241 GPU0 · P_diff CUDA
+陆一铭批准 2026-12-20T19:53:49.264+08:00，cl1330_keyan10/wf/OWNER_WF241.md SHA256 a618fb05ebbfd3ddcc91190e61e715b435510eb06c00ce48e2e3dc0e6f8c5d22，申请第1–4项。
+科研（10）保管 01a279ce-2ada-7b43-a86a-dfd5b1985e6f，执行 01a26fb5-7104-7da0-8102-6bb476b7b4fa，关联预记 cc30653808e5a2b2c94b2a76f736807003e8ab29a637f391dfa0fdc52f0228f4，开发 H5 b31ee1e9dee5d99e2ae2b26febfb26fe03c0e7fb32c0cc079f8fa658725b8560。
+遵守盲拟合，不查看标签、窗口、预测或封存策略，仅核准行政证与公开回执。禁止重试。
+仅预约首次尝试，计划一个读取器生命周期，2915 独立开发窗各取一次，进程内复用。尚不计启动或访问。
+首次独立预记，前序含 06 行政接续 adm02。补充批准 cb709cd1652b91cc2aba48bfb129b5ae11c1a084ee91499f8b4d9113858f4d17。引用 06 原票 beaf724e665ac630343de273001d6b17b7d8f5e4ebc940c4fe61d1057ca421a8 和未调用原证 78b0cbaf1cbee8312180268655391bd61b56342caa37e807f9f1a1f682226dfc。原行政中断 1，旧票失败锁继续保留，未重启拟合。
+
+
+## 第 99 号 · 关联结账 · 2026-12-20T21:25:19.431378+08:00
+Wayformer nuPlan CL1330 · wf20261008_a01 · seed 20261008 · dev / scoring · 241 GPU0 · P_diff CUDA
+陆一铭批准 2026-12-20T19:53:49.264+08:00，cl1330_keyan10/wf/OWNER_WF241.md SHA256 a618fb05ebbfd3ddcc91190e61e715b435510eb06c00ce48e2e3dc0e6f8c5d22，申请第1–4项。
+科研（10）保管 01a279ce-2ada-7b43-a86a-dfd5b1985e6f，执行 01a26fb5-7104-7da0-8102-6bb476b7b4fa，关联预记 cc30653808e5a2b2c94b2a76f736807003e8ab29a637f391dfa0fdc52f0228f4，开发 H5 b31ee1e9dee5d99e2ae2b26febfb26fe03c0e7fb32c0cc079f8fa658725b8560。
+遵守盲拟合，不查看标签、窗口、预测或封存策略，仅核准行政证与公开回执。禁止重试。
+首成锁定。启动 1，确认开发访问 1，读取器 1 次，取窗 2915，未知 0，中断 0，重启 0，退出 0。本批累计启动 3，确认访问 3，未知 0。归档仅核声明，封存引用 01256791427cfc8ac48f90cbc576af1d25aaf4427e31019d0399278e30d66746。公开回执 f267ae1af1748a71865005dd10cae757b5d3040fcd0ca08a80b6d9332a69fcb0，外层 8acaeb9c7f6215e1a9998c0cd15f1a50005e4145a679984ea0ed84a7dd148bcd。
+首次独立预记，前序含 06 行政接续 adm02。补充批准 cb709cd1652b91cc2aba48bfb129b5ae11c1a084ee91499f8b4d9113858f4d17。引用 06 原票 beaf724e665ac630343de273001d6b17b7d8f5e4ebc940c4fe61d1057ca421a8 和未调用原证 78b0cbaf1cbee8312180268655391bd61b56342caa37e807f9f1a1f682226dfc。原行政中断 1，旧票失败锁继续保留，未重启拟合。

@@ -1,0 +1,4 @@
+- 新候选 `RELEASE_CANDIDATE_MTR_WOMD_20261225_r3.json` {{S first_read_two_kept/RELEASE_CANDIDATE_MTR_WOMD_20261225_r3.json}}，摘要 `@CAND@`。它代替今天 13:24 交付里的那一份 {{S first_read_s_donor/RELEASE_CANDIDATE_MTR_WOMD_20261225.json}}；两份只差第四节表里那七个程序的摘要，别的一格没动。更正件第一节“放行草稿”那一格改填它。
+- 还空着六格 {{E first_read_two_kept/records/CANDIDATE_20261225_r3.txt | still open 6}}：科学锁的路径和摘要（上一份交付叫解锁文件，填更正件）、负责人批示的路径和摘要、起止时间。有一格空着，放行检查就拒绝。
+- 程序清单另存一份 `PROGRAMS_MTR_WOMD_20261225_r3.json` {{S first_read_two_kept/PROGRAMS_MTR_WOMD_20261225_r3.json}}，它的摘要就是第一节那个清单摘要。
+- 文件名里的 `r2` 是中间一版，没有交付过，不要用 {{N 文件名}}。

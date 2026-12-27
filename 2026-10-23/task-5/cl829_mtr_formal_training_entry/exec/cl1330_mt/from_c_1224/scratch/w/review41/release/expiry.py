@@ -1,0 +1,20 @@
+"""The release ends after the first seed was read."""
+from base import *
+here = folder('expiry')
+T = 75
+t0 = time.time_ns()
+rel, pin = release(here, valid_from_ns=t0 - 10 ** 9, expires_ns=t0 + T * 10 ** 9)
+call(rel, pin, 'prelabel')
+call(rel, pin, '20261006')
+print('labels opened', labels(here), '| HANDED_20261006 there:', (here / 'root/admin/HANDED_20261006.json').exists())
+time.sleep(max(0, T + 1 - (time.time_ns() - t0) / 1e9))
+print('the period of validity is over; the same line again')
+call(rel, pin, 'all')
+call(rel, pin, '20261007')
+call(rel, pin, 'joint')
+print('  joint said', step_said(here / 'root', 'joint'))
+now = time.time_ns()
+rel2, pin2 = release(here, valid_from_ns=now - 10 ** 9, expires_ns=now + 10 ** 14)
+print('a second release, equal but for a later end, for the same root')
+call(rel2, pin2, 'all')
+print('the first seed is never started again, 07 and 08 not at all: ACCESS', sorted(p.name for p in (here / 'root/admin').glob('ACCESS*')))

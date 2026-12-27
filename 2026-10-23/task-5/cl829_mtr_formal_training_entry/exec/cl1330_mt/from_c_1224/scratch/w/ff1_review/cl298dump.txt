@@ -1,0 +1,664 @@
+===== cl298_core.py
+     1	"""CL298 extended core (SPEC_CL298_v0_2.md ee74e296...): one fit per seed, dataset-independent.
+     2	
+     3	Single entry `score_ext` (the counterpart of CL279 analysis_core.run/score_errors): the caller injects the window table
+     4	(dev), the F0 matrix, the stored ledger actions, the error y0 - y (from its own truth source), the aggregator, the keep
+     5	masks and the P6 grid.  Nothing here opens a file.  The bound modules are imported unchanged; the statements taken from
+     6	cl259_run.run (f3b87a55...) and cl290_run.run (d976dac9...) keep their order, batches and float64 arithmetic:
+     7	
+     8	  tables     analysis_core.correction_tables (shared strict path) -> C-med (P10, P3 fallback) per exclusion set;
+     9	             P10 strata of the same build_prior call kept for N6.
+    10	  residuals  R_of / Rout / G_c as cl259_run.py:231-236.
+    11	  ridge      fit / pred / BASEB (F0) as cl290_run.py:384-414 (= cl259_run.py:254-291).
+    12	  C, CG      cl259_run.py:277-313 (F0 branch), selection by cl244_core.select_lam_alpha / cl253_core.select_joint3.
+    13	  pass 2     per replaceable window: scoring call (label-free; menu of the source window, prior lam * rhat of the
+    14	             receiving window) then a separate realisation call (cl259_core.window_realized with the receiving
+    15	             window's residuals).  S: source = the window itself; S_donor: source = first_donor(w).
+    16	  S, S_donor cl290_run.py:555-590 (s_arm / lam_keys).
+    17	  N1-N6      cl259_run.py:460-529 (F0 only).
+    18	  M1, M2     cl290_run.py:777-803 (outer folds only, no tuning).
+    19	  N6-1se     SPEC_CL298_v0_2.md section 4 (addendum 04 draft v0.5 section 6; NOT FROZEN in addendum 04).
+    20	"""
+    21	import math
+    22	from types import SimpleNamespace
+    23	
+    24	import numpy as np
+    25	
+    26	from . import analysis_core as AC
+    27	from . import cl240_core as C
+    28	from . import cl243_core as P
+    29	from . import cl244_core as Q
+    30	from . import cl245_core as Z
+    31	from . import cl248_core as W
+    32	from . import cl253_core as K5
+    33	from . import cl259_core as K9
+    34	
+    35	N_FOLDS = 5
+    36	RSS_LIMIT_GB = 12.0
+    37	UNFROZEN = '补充说明 04 未冻结'
+    38	N_ARMS = tuple('%s|F0' % nm for nm in K9.N_ARMS)
+    39	GATED = ('CG|F0', 'S|F0', 'Sdonor|F0') + N_ARMS + ('M1', 'M2', 'N6-1se')
+    40	
+    41	
+    42	class ResourceStop(RuntimeError):
+    43	    pass
+    44	
+    45	
+    46	class N6SEStop(RuntimeError):
+    47	    """N6-1se: fewer than two units in the inner holdout -> the sample SE is undefined; stop and report."""
+    48	
+    49	
+    50	def rss_gb():
+    51	    try:
+    52	        with open('/proc/self/status') as f:
+    53	            for line in f:
+    54	                if line.startswith('VmRSS:'):
+    55	                    return float(line.split()[1]) / 1048576.0
+    56	    except OSError:
+    57	        return None
+    58	    return None
+    59	
+    60	
+    61	def rss_check(where, chk):
+    62	    g = rss_gb()
+    63	    chk.setdefault('rss_gb', {})[where] = g
+    64	    if g is not None and g > RSS_LIMIT_GB:
+    65	        raise ResourceStop('resident memory %.2f GB exceeds %.0f GB at %s' % (g, RSS_LIMIT_GB, where))
+    66	
+    67	
+    68	def lam_out(v):
+    69	    return 'dir' if v == K9.DIR else v
+    70	
+    71	
+    72	# ------------------------------------------------------------------------------------------------ units for N6-1se
+    73	def scenario_units(dev, z, keep):
+    74	    """WOMD: one unit per kept scenario (all of them, zeros included)."""
+    75	    return np.asarray(z, dtype=np.float64)[np.asarray(keep, dtype=bool)]
+    76	
+    77	
+    78	def day_units(dev, z, keep):
+    79	    """nuPlan form (synthetic checks only): per recording the mean over its kept windows, per vehicle-day the mean over
+    80	    its recordings with a kept window; one value per day with a kept window (zeros included)."""
+    81	    z = np.asarray(z, dtype=np.float64); keep = np.asarray(keep, dtype=bool)
+    82	    by_rec = {}
+    83	    for k in np.flatnonzero(keep):
+    84	        by_rec.setdefault(int(dev.rec[k]), []).append(k)
+    85	    by_day = {}
+    86	    for r, ks in sorted(by_rec.items()):
+    87	        by_day.setdefault(int(dev.day[ks[0]]), []).append(math.fsum(z[ks]) / len(ks))
+    88	    return np.array([math.fsum(v) / len(v) for _, v in sorted(by_day.items())], dtype=np.float64)
+    89	
+    90	
+    91	def select_1se(rows, u_star, se):
+    92	    """N6-1se threshold choice among the 12 original P6 rows of (alpha*, kappa*): U >= U* - SE, then the lowest rate,
+    93	    then the smallest grid number.  No SEL_TOL_MM, no new quantile."""
+    94	    ok = [c for c in rows if c['U'] >= u_star - se]
+    95	    return min(ok, key=lambda c: (c['rate'], c['grid']))
+    96	
+    97	
+    98	# ------------------------------------------------------------------------------------------------ scoring / realisation
+    99	def score_menu(Y, s0, sw, pri, chunk=64):
+   100	    """Scoring call (label-free): cl243_core.dhat on the source window's original action axis Y for every prior of pri,
+   101	    first maximum over the swap rows in ledger order (cl259_core.pick_dhat).  Returns (score (P,), j (P,))."""
+   102	    return K9.pick_dhat(Y, s0, sw, pri, chunk=chunk)[0]
+   103	
+   104	
+   105	def realize_menu(Y, s0, sw, res5, a_p, j):
+   106	    """Realisation call: realised gains of the source menu under the receiving window's residuals res5 (5, 30, 2)
+   107	    (cl259_core.window_realized), taken at the already fixed swap index j of each prior (outer fold a_p)."""
+   108	    return K9.window_realized(Y, s0, sw, res5)[a_p, j]
+   109	
+   110	
+   111	_G = None
+   112	
+   113	
+   114	def _p2(k):
+   115	    return pass2_window(_G, k)
+   116	
+   117	
+   118	def pass2_window(G, k):
+   119	    acts, donor, base_of, R_of, fold = G['acts'], G['donor'], G['base_of'], G['R_of'], G['fold']
+   120	    a_p, ch = G['a_p'], G['chunk']
+   121	    pri = K9.prior_stack(base_of(k), K9.LAM8)[G['pri_run']]
+   122	    Y, kind = acts[k]['Y'], acts[k]['kind']
+   123	    s0 = int(np.flatnonzero(kind == C.A_S0)[0]); sw = kind == C.A_REP
+   124	    sS, jS = score_menu(Y, s0, sw, pri, ch)
+   125	    d = int(donor[k])
+   126	    if d >= 0:
+   127	        Yd, kd = acts[d]['Y'], acts[d]['kind']
+   128	        s0d = int(np.flatnonzero(kd == C.A_S0)[0]); swd = kd == C.A_REP
+   129	        sD, jD = score_menu(Yd, s0d, swd, pri, ch)
+   130	    # ---- realisation (after the winners are fixed); residuals of the receiving window k
+   131	    g = int(fold[k])
+   132	    res5 = np.stack([R_of[Z.model_key(a, g)][k] for a in range(N_FOLDS)])
+   133	    uS = realize_menu(Y, s0, sw, res5, a_p, jS)
+   134	    if d >= 0:
+   135	        uD = realize_menu(Yd, s0d, swd, res5, a_p, jD)
+   136	    else:
+   137	        sD = np.full(len(pri), np.nan); jD = np.full(len(pri), -1, dtype=np.int64); uD = np.full(len(pri), np.nan)
+   138	    return k, (sS, jS, uS), (sD, jD, uD)
+   139	
+   140	
+   141	# ------------------------------------------------------------------------------------------------ main entry
+   142	def score_ext(dev, X, Y0, E, acts, donor, pc, agg, keep_of, *, strict_tables, external=None, n6_1se_units=None,
+   143	              workers=1, chunk=64, folds_run=None, log=print, _debug=None):
+   144	    """dev: n, window_id, fold, day, rec, v0, repl.  X (n, 36): F0 matrix (rows of non-replaceable windows unused).
+   145	    Y0, E (n, 30, 2): S0 Top-1 and y0 - y.  acts {k: {'Y', 'kind', 'M6', 'k0'}} for every replaceable window k (Y: full
+   146	    float64 Top-1 action axis of the ledger).  donor (n,): first_donor.  pc: grid_thresholds, SEL_TOL_MM.
+   147	    agg(dev, values, keep) -> {'mean'}.  keep_of(a): windows outside outer fold a.  n6_1se_units: None (skip N6-1se)
+   148	    or units(dev, z, keep).  folds_run: outer folds to run (timing only; default all).  _debug: synthetic tests only (a
+   149	    dict that receives references to intermediate objects; it changes no computation)."""
+   150	    global _G
+   151	    chk = {}
+   152	    n = dev.n
+   153	    fold, day, rec, v0, repl = dev.fold, dev.day, dev.rec, dev.v0, dev.repl
+   154	    folds_run = list(range(N_FOLDS)) if folds_run is None else list(folds_run)
+   155	    r_idx = np.flatnonzero(repl)
+   156	    n_rep = int(len(r_idx))
+   157	    pos_r = np.full(n, -1, dtype=np.int64); pos_r[r_idx] = np.arange(n_rep)
+   158	    grid_api = SimpleNamespace(grid_thresholds=pc.grid_thresholds, agg3=agg)
+   159	    tol = pc.SEL_TOL_MM
+   160	    keys = Z.all_keys(3)
+   161	    allowed = {K: ~np.isin(fold, sorted(K)) for K in keys}
+   162	    elig = {K: repl & allowed[K] for K in keys}
+   163	    if not (E.shape == (n, 30, 2) and Y0.shape == (n, 30, 2) and np.isfinite(E).all()):
+   164	        raise ValueError('error / S0 arrays')
+   165	    # ================================================================ C-med tables (shared strict path), residuals
+   166	    tables = AC.correction_tables(dev, E, keys, elig, strict_tables)
+   167	    strata10 = {K: P.build_prior(E, v0, day, rec, elig[K], 'P10')['strata'] for K in keys if len(K) <= 2}
+   168	
+   169	    def et(K, k):
+   170	        return tables[Z.resid_key(K, fold[k])][k]
+   171	    R_of = {K: np.stack([E[k] - et(K, k) for k in range(n)]) for K in keys if len(K) <= 2}
+   172	    Rout = np.stack([R_of[frozenset({int(fold[k])})][k] for k in range(n)])
+   173	    Etil = np.stack([tables[frozenset({int(fold[k])})][k] for k in range(n)])
+   174	    Gc = Q.corr_gain(E, Etil)
+   175	    ext_gain = Q.corr_gain(E, external(v0)) if external is not None else None
+   176	    del tables
+   177	    rss_check('after_tables', chk)
+   178	    # ================================================================ ridge fits, BASEB (F0)
+   179	    fits = {}
+   180	
+   181	    def fit(K, alpha):
+   182	        key = (K, alpha)
+   183	        if key not in fits:
+   184	            m = allowed[K] & repl
+   185	            fits[key] = Q.Ridge(X[m], R_of[K][m].reshape(-1, 60), alpha)
+   186	        return fits[key]
+   187	
+   188	    def pred(K, alpha, idx):
+   189	        return fit(K, alpha).predict(X[idx]).reshape(-1, 30, 2)
+   190	    BASEB = {}
+   191	    for alpha in K5.ALPHAS_B:
+   192	        BASEB[alpha] = {a: np.zeros((n, 30, 2)) for a in range(N_FOLDS)}
+   193	    for a in range(N_FOLDS):
+   194	        tr = np.flatnonzero((fold != a) & repl)
+   195	        for alpha in K5.ALPHAS_B:
+   196	            ph = np.empty((len(tr), 30, 2))
+   197	            for b in range(N_FOLDS):
+   198	                if b == a:
+   199	                    continue
+   200	                mb = fold[tr] == b
+   201	                ph[mb] = pred(Z.model_key(a, b), alpha, tr[mb])
+   202	            for g_ in range(N_FOLDS):
+   203	                m = np.flatnonzero((fold == g_) & repl)
+   204	                BASEB[alpha][a][m] = ph[fold[tr] == g_] if g_ != a else pred(frozenset({a}), alpha, m)
+   205	    # ================================================================ C, CG (F0)
+   206	    TOT, INC, ACT, PF = {'baseline': Gc}, {}, {}, {}
+   207	    incC = np.zeros(n); incCG = np.zeros(n); actCG = np.zeros(n, dtype=bool)
+   208	    PF['C|F0'], PF['CG|F0'] = [], []
+   209	    for a in folds_run:
+   210	        keep = keep_of(a)
+   211	        tr = np.flatnonzero((fold != a) & repl); te = np.flatnonzero((fold == a) & repl)
+   212	        Rtr = np.stack([R_of[Z.model_key(a, fold[k])][k] for k in tr])
+   213	        cC, cG = [], []
+   214	        for alpha in K5.ALPHAS_B:
+   215	            ph = BASEB[alpha][a][tr]
+   216	            for lam in K5.LAM_C_B:
+   217	                inc = np.zeros(n); inc[tr] = K5.c_outer(Rtr, ph, lam)
+   218	                cC.append({'lam': lam, 'alpha': alpha, 'U': agg(dev, inc, keep)['mean']})
+   219	            for lam in K5.LAM_GATED_B:
+   220	                p = lam * ph
+   221	                for c in Z.grid_candidates(grid_api, dev, W.gate_score(p), Q.corr_gain(Rtr, p), tr, keep):
+   222	                    c['lam'] = lam; c['alpha'] = alpha
+   223	                    cG.append(c)
+   224	        chC = Q.select_lam_alpha(cC)
+   225	        incC[te] = K5.c_outer(Rout[te], BASEB[chC['alpha']][a][te], chC['lam'])
+   226	        chG = K5.select_joint3(cG, tol)
+   227	        gi, ga, _ = K5.cg_outer(Rout[te], BASEB[chG['alpha']][a][te], chG['lam'], chG['tau'])
+   228	        incCG[te], actCG[te] = gi, ga
+   229	        PF['C|F0'].append({'outer_fold': a, 'chosen': {'alpha': chC['alpha'], 'lam': chC['lam'], 'inner_U': chC['U']}})
+   230	        PF['CG|F0'].append({'outer_fold': a, 'chosen': chG})
+   231	    TOT['C|F0'], INC['C|F0'], ACT['C|F0'] = Gc + incC, incC, repl.copy()
+   232	    TOT['CG|F0'], INC['CG|F0'], ACT['CG|F0'] = Gc + incCG, incCG, actCG
+   233	    rss_check('after_C_CG', chk)
+   234	    # ================================================================ pass 2: scoring then realisation (memory only)
+   235	    AB = [(a, alpha) for a in range(N_FOLDS) for alpha in K9.ALPHAS]
+   236	    ab_pos = {x: j for j, x in enumerate(AB)}
+   237	    a_of = np.array([a for a, _ in AB], dtype=np.int64)
+   238	    NA, N8 = len(AB), len(K9.LAM8)
+   239	    set_run = [j for j, (a, _) in enumerate(AB) if a in folds_run]
+   240	    pri_run = np.array([j * N8 + li for j in set_run for li in range(N8)], dtype=np.int64)
+   241	    ip_, il_ = pri_run // N8, pri_run % N8
+   242	
+   243	    def base_of(k):
+   244	        return np.stack([BASEB[alpha][a][k] for a, alpha in AB])
+   245	    SS = {nm: (np.full((NA, N8, n), np.nan), np.full((NA, N8, n), -1, dtype=np.int64), np.full((NA, N8, n), np.nan))
+   246	          for nm in ('S', 'donor')}
+   247	    _G = {'acts': acts, 'donor': donor, 'base_of': base_of, 'R_of': R_of, 'fold': fold, 'a_p': a_of[ip_],
+   248	          'chunk': int(chunk), 'pri_run': pri_run}
+   249	
+   250	    def store(res):
+   251	        k, s_, d_ = res
+   252	        for nm, v in (('S', s_), ('donor', d_)):
+   253	            for t in range(3):
+   254	                SS[nm][t][ip_, il_, k] = v[t]
+   255	    ks = [int(k) for k in r_idx]
+   256	    if workers > 1:
+   257	        import multiprocessing as mp
+   258	        with mp.get_context('fork').Pool(int(workers)) as pool:
+   259	            for cnt, res in enumerate(pool.imap(_p2, ks, chunksize=4)):
+   260	                store(res)
+   261	                if (cnt + 1) % 500 == 0:
+   262	                    log('pass 2 %d/%d windows' % (cnt + 1, n_rep))
+   263	                    rss_check('pass2', chk)
+   264	    else:
+   265	        for cnt, k in enumerate(ks):
+   266	            store(pass2_window(_G, k))
+   267	            if (cnt + 1) % 500 == 0:
+   268	                log('pass 2 %d/%d windows' % (cnt + 1, n_rep))
+   269	                rss_check('pass2', chk)
+   270	    _G = None
+   271	    rss_check('after_pass2', chk)
+   272	
+   273	    # ================================================================ S, S_donor (s_arm / lam_keys)
+   274	    def s_arm(store_nm, chooser):
+   275	        act = np.zeros(n, dtype=bool); inc = np.zeros(n); jch = np.full(n, -1, dtype=np.int64); sels = []
+   276	        for a in folds_run:
+   277	            keep = keep_of(a)
+   278	            tr = r_idx[fold[r_idx] != a]; te = r_idx[fold[r_idx] == a]
+   279	            cands = []
+   280	            for alpha in K9.ALPHAS:
+   281	                for li, lam in enumerate(K9.LAM8):
+   282	                    p_ = ab_pos[(a, alpha)]
+   283	                    s_, u_ = SS[store_nm][0][p_, li], SS[store_nm][2][p_, li]
+   284	                    for c in Z.grid_candidates(grid_api, dev, s_[tr], u_[tr], tr, keep):
+   285	                        c['lam'] = lam; c['alpha'] = alpha
+   286	                        c['_x'] = (store_nm, alpha, li, lam)
+   287	                        cands.append(c)
+   288	            ch = chooser(cands)
+   289	            _, alpha, li, lam = ch['_x']
+   290	            p_ = ab_pos[(a, alpha)]
+   291	            s_, j_, u_ = (v_[p_, li] for v_ in SS[store_nm])
+   292	            on = te[np.isfinite(s_[te]) & (s_[te] > ch['tau'])]
+   293	            act[on] = True; inc[on] = u_[on]; jch[on] = j_[on]
+   294	            o = {k_: v_ for k_, v_ in ch.items() if k_ != '_x'}
+   295	            o['lam'] = lam_out(o['lam'])
+   296	            sels.append({'outer_fold': a, 'chosen': o})
+   297	        return act, inc, jch, sels
+   298	    actS, incS, jS, PF['S|F0'] = s_arm('S', lambda cs: K5.select_joint3(cs, tol))
+   299	    TOT['S|F0'] = Z.total_with_action(Gc, actS, incS); INC['S|F0'] = np.where(actS, incS, 0.0); ACT['S|F0'] = actS
+   300	    actD, incD, jD, PF['Sdonor|F0'] = s_arm('donor', lambda cs: K9.select_s(cs, tol))
+   301	    TOT['Sdonor|F0'] = Z.total_with_action(Gc, actD, incD); INC['Sdonor|F0'] = np.where(actD, incD, 0.0)
+   302	    ACT['Sdonor|F0'] = actD
+   303	    del SS
+   304	    rss_check('after_S', chk)
+   305	    # ================================================================ N1-N6 (F0)
+   306	    n6fit = {K: K9.n6_fit(R_of[K][elig[K]], strata10[K][elig[K]]) for K in keys if len(K) <= 2}
+   307	    chk['N6_layers_per_exclusion_set'] = {'min': int(min(len(v_) for v_ in n6fit.values())),
+   308	                                          'max': int(max(len(v_) for v_ in n6fit.values()))}
+   309	    fcache = {}
+   310	
+   311	    def fields(arm, a, alpha):
+   312	        key = (arm, a, alpha)
+   313	        if key not in fcache:
+   314	            rh = BASEB[alpha][a][r_idx]
+   315	            if arm in ('N1', 'N3', 'N4'):
+   316	                u = rh if arm == 'N1' else (K9.n3_field(rh) if arm == 'N3' else
+   317	                                            np.stack([K9.n4_field(rh[j], acts[int(k)]['M6'], acts[int(k)]['k0'])
+   318	                                                      for j, k in enumerate(r_idx)]))
+   319	                fcache[key] = {'u': u, 'g': W.gate_score(rh)}
+   320	            elif arm in ('N2', 'N5'):
+   321	                fcache[key] = {'rh': rh}
+   322	            else:
+   323	                V = np.zeros((n_rep, 30, 2)); mk = np.zeros(n_rep); has = np.zeros(n_rep, dtype=bool)
+   324	                for g_ in range(N_FOLDS):
+   325	                    K = Z.model_key(a, g_)
+   326	                    m = np.flatnonzero(fold[r_idx] == g_)
+   327	                    V[m], mk[m], has[m] = K9.n6_lookup(n6fit[K], strata10[K][r_idx[m]])
+   328	                fcache[key] = {'V': V, 'mk': mk, 'has': has, 'ip': K9.n6_inner(rh, V)}
+   329	        return fcache[key]
+   330	
+   331	    def corr(arm, a, alpha, prm, sel_):
+   332	        F = fields(arm, a, alpha)
+   333	        if arm in ('N1', 'N3', 'N4'):
+   334	            c, ok = K9.step_corr(F['u'][sel_], prm['p'])
+   335	            return c, K9.gate_nan(F['g'][sel_], ok)
+   336	        if arm == 'N2':
+   337	            c, ok = K9.n2_corr(F['rh'][sel_], prm['p'])
+   338	            return c, K9.gate_nan(W.gate_score(F['rh'][sel_]), ok)
+   339	        if arm == 'N5':
+   340	            c, sd_, ok = K9.n5_corr(F['rh'][sel_], prm['lam'], prm['b'])
+   341	            return c, K9.gate_nan(sd_, ok)
+   342	        c, aip, ok = K9.n6_corr(F['ip'][sel_], F['V'][sel_], F['mk'][sel_], F['has'][sel_], prm['p'])
+   343	        return c, K9.gate_nan(aip, ok)
+   344	    grids = {nm: [{'p': s} for s in K9.STEPS] for nm in ('N1', 'N2', 'N3', 'N4')}
+   345	    grids['N5'] = [{'lam': lam, 'b': b} for lam in K9.LAM8 for b in K9.STEPS]
+   346	    grids['N6'] = [{'p': kp} for kp in K9.KAPPAS]
+   347	    forced = {}
+   348	    n6 = {}                                                   # per a: chosen row, its 12 rows, tr / te
+   349	    c6_out = np.zeros((n, 30, 2))
+   350	    for full_nm in N_ARMS:
+   351	        arm = full_nm.split('|')[0]
+   352	        chooser = K9.select_n5 if arm == 'N5' else K9.select_step
+   353	        inc = np.zeros(n); act = np.zeros(n, dtype=bool); sels = []; nforced = 0
+   354	        for a in folds_run:
+   355	            keep = keep_of(a)
+   356	            tr = np.flatnonzero((fold != a) & repl); te = np.flatnonzero((fold == a) & repl)
+   357	            Rtr = np.stack([R_of[Z.model_key(a, fold[k])][k] for k in tr])
+   358	            ptr, pte = pos_r[tr], pos_r[te]
+   359	            cands = []
+   360	            for alpha in K9.ALPHAS:
+   361	                for prm in grids[arm]:
+   362	                    c, sc = corr(arm, a, alpha, prm, ptr)
+   363	                    for cd in Z.grid_candidates(grid_api, dev, sc, Q.corr_gain(Rtr, c), tr, keep):
+   364	                        cd['alpha'] = alpha
+   365	                        cd.update(prm)
+   366	                        cands.append(cd)
+   367	            ch = chooser(cands, tol)
+   368	            c, sc = corr(arm, a, ch['alpha'], ch, pte)
+   369	            gi, ga = W.gated(Q.corr_gain(Rout[te], c), sc, ch['tau'])
+   370	            inc[te], act[te] = gi, ga
+   371	            nforced += int(np.sum(~np.isfinite(sc)))
+   372	            sels.append({'outer_fold': a, 'chosen': dict(ch)})
+   373	            if arm == 'N6':
+   374	                c6_out[te] = np.where(ga[:, None, None], c, 0.0)
+   375	                rows = [cd for cd in cands if cd['alpha'] == ch['alpha'] and cd['p'] == ch['p']]
+   376	                n6[a] = {'ch': ch, 'rows': rows, 'tr': tr, 'te': te, 'Rtr': Rtr, 'ptr': ptr, 'pte': pte, 'keep': keep,
+   377	                         'c': c, 'sc': sc}
+   378	            rss_check('N_%s_a%d' % (arm, a), chk)
+   379	        TOT[full_nm], INC[full_nm], ACT[full_nm] = Gc + inc, inc, act
+   380	        PF[full_nm] = sels
+   381	        forced[full_nm] = nforced
+   382	    chk['N_forced_not_acting_outer_windows'] = forced
+   383	    # ================================================================ N6-1se (addendum 04 not frozen)
+   384	    if n6_1se_units is not None:
+   385	        inc1 = np.zeros(n); act1 = np.zeros(n, dtype=bool); sels1 = []
+   386	        for a in folds_run:
+   387	            x = n6[a]; ch = x['ch']; tr, te = x['tr'], x['te']
+   388	            ci, sci = corr('N6', a, ch['alpha'], ch, x['ptr'])
+   389	            gii, gai = W.gated(Q.corr_gain(x['Rtr'], ci), sci, ch['tau'])
+   390	            z = np.zeros(n); z[tr] = gii
+   391	            zu = n6_1se_units(dev, z, x['keep'])
+   392	            D = int(len(zu))
+   393	            if D < 2:
+   394	                raise N6SEStop('N6-1se: outer fold %d has D = %d units (< 2)' % (a, D))
+   395	            se = float(np.std(zu, ddof=1) / math.sqrt(D))
+   396	            if len(x['rows']) != 12:
+   397	                raise RuntimeError('N6-1se: expected the 12 P6 rows of (alpha*, kappa*), got %d' % len(x['rows']))
+   398	            ch1 = select_1se(x['rows'], ch['U'], se)
+   399	            gi1, ga1 = W.gated(Q.corr_gain(Rout[te], x['c']), x['sc'], ch1['tau'])
+   400	            inc1[te], act1[te] = gi1, ga1
+   401	            o = dict(ch1)
+   402	            o.update({'U_star': ch['U'], 'tau_star': ch['tau'], 'SE': se, 'D_units': D,
+   403	                      'agg_z_equals_U_star': bool(agg(dev, z, x['keep'])['mean'] == ch['U']), 'flag': UNFROZEN})
+   404	            sels1.append({'outer_fold': a, 'chosen': o})
+   405	        TOT['N6-1se'], INC['N6-1se'], ACT['N6-1se'] = Gc + inc1, inc1, act1
+   406	        PF['N6-1se'] = sels1
+   407	    # ================================================================ M1, M2 (outer only, no tuning)
+   408	    incM1 = np.zeros(n); actM1 = np.zeros(n, dtype=bool)
+   409	    incM2 = np.zeros(n); actM2 = np.zeros(n, dtype=bool); n_m1_g0 = 0; n_m2_nodonor = 0
+   410	    act6 = ACT['N6|F0']
+   411	    for a in folds_run:
+   412	        ch = n6[a]['ch']
+   413	        te = np.flatnonzero((fold == a) & repl)
+   414	        pte = pos_r[te]
+   415	        F = fields('N6', a, ch['alpha'])
+   416	        rh = BASEB[ch['alpha']][a][te]
+   417	        on6 = act6[te]
+   418	        g_ = W.gate_score(rh)
+   419	        use = on6 & (g_ > 0)
+   420	        n_m1_g0 += int(np.sum(on6 & ~(g_ > 0)))
+   421	        cM1 = np.where(use[:, None, None], (ch['p'] * (F['mk'][pte] / np.where(use, g_, 1.0)))[:, None, None] * rh, c6_out[te])
+   422	        cM1 = np.where(on6[:, None, None], cM1, 0.0)
+   423	        incM1[te] = np.where(on6, Q.corr_gain(Rout[te], cM1), 0.0); actM1[te] = on6
+   424	        dte = donor[te]
+   425	        hasd = dte >= 0
+   426	        n_m2_nodonor += int(np.sum(~hasd))
+   427	        rhd = np.zeros((len(te), 30, 2))
+   428	        rhd[hasd] = BASEB[ch['alpha']][a][dte[hasd]]
+   429	        ip2 = K9.n6_inner(rhd, F['V'][pte])
+   430	        c2, aip2, ok2 = K9.n6_corr(ip2, F['V'][pte], F['mk'][pte], F['has'][pte] & hasd, ch['p'])
+   431	        gi2, ga2 = W.gated(Q.corr_gain(Rout[te], c2), K9.gate_nan(aip2, ok2), ch['tau'])
+   432	        incM2[te], actM2[te] = gi2, ga2
+   433	    TOT['M1'], INC['M1'], ACT['M1'] = Gc + incM1, incM1, actM1
+   434	    TOT['M2'], INC['M2'], ACT['M2'] = Gc + incM2, incM2, actM2
+   435	    chk['M1_acted_with_g_rhat_0_kept_c6'] = n_m1_g0
+   436	    chk['M2_windows_without_donor'] = n_m2_nodonor
+   437	    if _debug is not None:
+   438	        _debug.update(BASEB=BASEB, fields=fields, act6=act6, c6_out=c6_out, n6=n6, Rout=Rout, donor=donor, pos_r=pos_r)
+   439	    else:
+   440	        del fcache
+   441	    rss_check('end', chk)
+   442	    return SimpleNamespace(baseline=Gc, external=ext_gain, totals=TOT, increments=INC, acted=ACT, per_fold=PF,
+   443	                           s_choice=jS, donor_choice=jD, checks=chk,
+   444	                           calibration=Etil, n6_fixed=c6_out)
+===== gain20.py
+     1	"""CL1320. In-memory descriptions in mm. No scores, files, bootstrap or access control.
+     2	Caller verifies the original scope, frozen units, ordered keys, folds and gate first.
+     3	A defect in an existing arm, support, or point is not an optional missing statistic.
+     4	"""
+     5	from collections import Counter
+     6	from math import fsum, isfinite
+     7	from numbers import Real
+     8	
+     9	SEEDS=(20261006,20261007,20261008)
+    10	BASE=('h_S','h_N','p','q')
+    11	
+    12	class Conflict(ValueError):
+    13	    pass
+    14	
+    15	def require(ok):
+    16	    if not ok:
+    17	        raise Conflict("original identity, support or score conflict")
+    18	
+    19	def number(z):
+    20	    require(isinstance(z, Real) and not isinstance(z,bool) and isfinite(z))
+    21	    return float(z)
+    22	
+    23	def same(x,y,eps):
+    24	    require(abs(number(x)-number(y))<=eps)
+    25	
+    26	def derive(d,base):
+    27	    hs,hn,p,q=(base[k] for k in BASE)
+    28	    b=hn-hs
+    29	    a=d-b
+    30	    return dict(net_improve=a,net_avoid=b,cost_improve=p-a,cost_avoid=q-b,R=d-hn)
+    31	
+    32	def single(triples,weight,points,eps):
+    33	    # X,Y,D from native paired vectors, no reconstruction from endpoint means.
+    34	    require(number(eps)>=0 and len(weight)==len(triples)>0)
+    35	    require(all(w>0 and isfinite(w) for w in weight))
+    36	    same(fsum(weight),1.,1e-12)
+    37	    rows=[]
+    38	    for t in triples:
+    39	        x,y,d=map(number,t)
+    40	        same(x-y,d,eps)
+    41	        a=max(x,0.)-max(y,0.)
+    42	        b=max(-y,0.)-max(-x,0.)
+    43	        rows.append((x,y,d,max(-x,0.),max(-y,0.),max(a,0.),max(b,0.),
+    44	                     a,b,max(d,0.),min(x,d),abs(x)-abs(y),a+b-d))
+    45	    def avg(i):
+    46	        return fsum(w*r[i] for w,r in zip(weight,rows))
+    47	    x,y,d=(avg(i) for i in range(3))
+    48	    require(len(points)==3)
+    49	    for u,v in zip((x,y,d),points):
+    50	        same(u,v,eps)
+    51	    base=dict(zip(BASE,(avg(i) for i in range(3,7))))
+    52	    val=derive(d,base)
+    53	    a,b=val['net_improve'],val['net_avoid']
+    54	    # min(C,N6)-S = min(C-S,N6-S). No choice after pooling.
+    55	    checks=((a,avg(7)),(b,avg(8)),(base['p']+base['q'],avg(9)),
+    56	            (val['R'],avg(10)),(val['R'],a-base['h_S']),(a-b,avg(11)))
+    57	    if any(abs(r[12])>eps for r in rows) or any(abs(u-v)>eps for u,v in checks):
+    58	        return None
+    59	    return base
+    60	
+    61	def collect(members,streams,weight,points,eps):
+    62	    # Same complete support for each member. Only four new totals per member leave.
+    63	    require(tuple(s for s in SEEDS if s in members)==tuple(members))
+    64	    require(set(members)==set(streams)==set(points))
+    65	    result={}
+    66	    for s in members:
+    67	        result[str(s)]=single(streams[s],weight,points[s],eps)
+    68	    return result
+    69	
+    70	def report(passing,base,d):
+    71	    # Authorized paper presentation only. d holds the original unrounded D points.
+    72	    require(tuple(s for s in SEEDS if s in passing)==tuple(passing))
+    73	    require(set(base)==set(map(str,passing)) and set(d)==set(passing))
+    74	    available=[s for s in passing if base[str(s)] is not None]
+    75	    one={str(s):derive(number(d[s]),base[str(s)]) for s in available}
+    76	    pooled=None
+    77	    if len(available)==len(passing)>=2:
+    78	        n=len(passing)
+    79	        means={k:fsum(base[str(s)][k] for s in passing)/n for k in BASE}
+    80	        pooled=derive(fsum(d[s] for s in passing)/n,means)
+    81	    return dict(per=one,combined=pooled)
+    82	
+    83	def plan_weights(pop):
+    84	    # Never use window count as the weight of a recording or a recording count
+    85	    # as the weight of a day. Identical recording names may occur on different days.
+    86	    require(len(pop.keys)==len(set(pop.keys))==len(pop.vday)==len(pop.recording)==pop.n>0)
+    87	    cells=list(zip(pop.vday,pop.recording))
+    88	    counts=Counter(cells)
+    89	    records=Counter(day for day,rec in counts)
+    90	    return [1./(len(records)*records[day]*counts[day,rec]) for day,rec in cells]
+    91	
+    92	def heldout(pop,loss,registered):
+    93	    # AutoBot only. Call after registered 24-field match, MAIN_SEAL and donor match.
+    94	    require(set(loss)==set(SEEDS) and pop.n==4817)
+    95	    streams={}
+    96	    points={}
+    97	    for s in SEEDS:
+    98	        c,n,u=(loss[s][arm] for arm in ('C-med','N6','S'))
+    99	        require(len(c)==len(n)==len(u)==pop.n)
+   100	        streams[s]=[(number(i)-number(k),number(i)-number(j),number(j)-number(k))
+   101	                    for i,j,k in zip(c,n,u)]
+   102	        d=number(registered['S-N6'][str(s)]['point'])
+   103	        y=number(registered['N6-C-med'][str(s)]['point'])
+   104	        points[s]=(d+y,y,d)
+   105	    for key,col in [('S-N6',2),('N6-C-med',1)]:
+   106	        same(fsum(v[col] for v in points.values())/3,registered[key]['average']['point'],1e-9)
+   107	    return collect(SEEDS,streams,plan_weights(pop),points,1e-9)
+   108	
+   109	def wf(parts,gate):
+   110	    require(tuple(part[0] for part in parts)==SEEDS)
+   111	    base={}
+   112	    for s,z,*_ in parts:
+   113	        require(z.gate==gate[s])
+   114	        if not z.gate['pass']:
+   115	            continue
+   116	        m,independent,eps=z.duals
+   117	        require(len(z.W1)==len(z.W4)==len(z.W2)==5858)
+   118	        require(m.shape==independent.shape==(5858,8))
+   119	        points=tuple(fsum(independent[:,i])/5858 for i in (5,2,4))
+   120	        triples=list(zip(z.W1,z.W4,z.W2))
+   121	        for (x,y,d),row in zip(triples,m):
+   122	            same(x,row[5],eps)
+   123	            same(y,row[2],eps)
+   124	            same(d,row[4],eps)
+   125	        b=single(triples,[1./5858]*5858,points,eps)
+   126	        if b is not None:
+   127	            direct=fsum(r[6]-max(r[0],r[3]) for r in independent)/5858
+   128	            if abs(direct-(points[2]-b['h_N']))>eps:
+   129	                b=None
+   130	        base[str(s)]=b
+   131	    return base
+   132	
+   133	def t1(products,joint,eps):
+   134	    # After existing alignment and acceptance in the same domain; never E9.
+   135	    require(joint['model'] in ('NDPNet','DenseTNT'))
+   136	    require(tuple(p['seed'] for p in products)==SEEDS)
+   137	    require(all(p['scope']=='T1' and p['model']==joint['model'] for p in products))
+   138	    passing=tuple(p['seed'] for p in products if p['gate']['pass'])
+   139	    require(passing==tuple(joint['passing']))
+   140	    streams={}
+   141	    points={}
+   142	    keys=tuple((r['id'],r['index'],r['fold']) for r in products[0]['scenes'])
+   143	    require(len(keys)==len({r[0] for r in keys})>0)
+   144	    require([a[0] for a in keys]==[w for w,ok in products[0]['census'] if ok])
+   145	    for p in products:
+   146	        require(p['census']==products[0]['census'])
+   147	        require(tuple((r['id'],r['index'],r['fold']) for r in p['scenes'])==keys)
+   148	        s=p['seed']
+   149	        if s in passing:
+   150	            rows=(r['F0-29'] for r in p['scenes'])
+   151	            streams[s]=[(r['W1'],r['W4'],r['W2']) for r in rows]
+   152	            v=joint['per_seed'][str(s)]['views']['F0-29']
+   153	            points[s]=tuple(v[k]['point'] for k in ('W1','W4','W2'))
+   154	    return collect(passing,streams,[1./len(keys)]*len(keys),points,eps)
+===== tables21.py
+     1	"""Restricted table projection only. No file reads, writing or approval.
+     2	Source objects must be authenticated and aligned by the original caller.
+     3	"""
+     4	from math import fsum, isfinite
+     5	from . import gain20 as g
+     6	from .gain20 import SEEDS, require, number
+     7	
+     8	def layout(line,passing,base,d,three=False):
+     9	    # The two supplemental cells go next to W2; R has no band.
+    10	    passing=tuple(passing)
+    11	    require(line in ('WF36','DenseTNT','NDPNet','ARM','Q6','MTR-F','WF-plan','MTR-plan'))
+    12	    require(three == (line in ('Q6','WF-plan','MTR-plan','ARM')))
+    13	    require(set(d)==set(passing) and tuple(s for s in SEEDS if s in passing)==passing)
+    14	    if base is None:base={}
+    15	    require(set(base)<=set(map(str,passing)))
+    16	    original={s:number(d[s]) for s in passing}
+    17	    clean={}
+    18	    for s in passing:
+    19	        cell=base.get(str(s))
+    20	        if cell is None or (isinstance(cell,dict) and (set(g.BASE)-set(cell) or
+    21	                any(cell[k] is None for k in g.BASE))):
+    22	            clean[str(s)]=None
+    23	        else:
+    24	            require(type(cell) is dict and set(cell)==set(g.BASE))
+    25	            clean[str(s)]={k:number(cell[k]) for k in g.BASE}
+    26	            require(all(v>=0 for v in clean[str(s)].values()))
+    27	    if three and passing!=SEEDS:
+    28	        # Don't invoke the generic two-seed pool for incomplete three-system sets.
+    29	        values={str(s):g.report((s,),{str(s):clean[str(s)]},{s:original[s]})['per'].get(str(s))
+    30	                for s in passing}
+    31	        pooled=None
+    32	    else:
+    33	        reports=g.report(passing,clean,original)
+    34	        values,pooled=reports['per'],reports['combined']
+    35	    main=[]; appendix=[]
+    36	    def row(members,point,desc,raw):
+    37	        key=(line,members,'mm')
+    38	        if desc is None:
+    39	            main.append(key+(point,None,None))
+    40	            appendix.append(key+(None,)*7)
+    41	            return
+    42	        a,b=desc['net_improve'],desc['net_avoid']
+    43	        main.append(key+(point,a,b))
+    44	        appendix.append(key+tuple(raw[k] for k in g.BASE)+
+    45	                        (desc['cost_improve'],desc['cost_avoid'],desc['R']))
+    46	    for s in passing:row((s,),original[s],values.get(str(s)),clean[str(s)])
+    47	    if (passing==SEEDS if three else len(passing)>=2):
+    48	        n=len(passing)
+    49	        means=None if pooled is None else {k:fsum(v[k] for v in clean.values())/n for k in g.BASE}
+    50	        row(passing,fsum(original.values())/n,pooled,means)
+    51	    return dict(W2_side_mm=tuple(main),gain_appendix_mm=tuple(appendix),
+    52	                absent=tuple(s for s in SEEDS if s not in passing),pool_available=pooled is not None)
+    53	
+    54	def mtr_f(members,formal,points,ordered_ids,eps):
+    55	    require(len(ordered_ids)==len(set(ordered_ids))>0)
+    56	    w=[1./len(ordered_ids)]*len(ordered_ids)
+    57	    base=g.collect(members,formal,w,points,eps)
+    58	    return layout('MTR-F',members,base,{s:points[s][2] for s in members})
+    59	
+    60	def plan(line,pop,triples,points,eps):
+    61	    require(line in ('WF-plan','MTR-plan'))
+    62	    base=g.collect(SEEDS,triples,g.plan_weights(pop),points,eps)
+    63	    return layout(line,SEEDS,base,{s:points[s][2] for s in SEEDS},True)

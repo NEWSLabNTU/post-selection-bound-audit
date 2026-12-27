@@ -1,0 +1,689 @@
+@@@@ FILE /mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/entry/predict_ledger_243_ndpnet.py 0c6702b56b373afb6a42fcba80d0589b51cd4a829e26aabb23ca614fcd6966d9
+"""Seed-specific prediction ledger. Invoke once per model/checkpoint; never scores labels."""
+import argparse,gzip,hashlib,io,json,math,os,sqlite3,sys
+from pathlib import Path
+import numpy as np
+import torch
+from shared_actions import actions
+from registered_pool import eligible_ids
+HERE=Path(__file__).parent
+NROOT=Path('/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/sources')
+DROOT=Path('/home/thsxw/ndpnet_densetnt_dense_linux_20261202/run03')
+def sha(p):
+    h=hashlib.sha256()
+    with Path(p).open('rb') as f:
+        for b in iter(lambda:f.read(8*1024*1024),b''):h.update(b)
+    return h.hexdigest()
+def check_ids(observed,expected):
+    if list(observed)!=list(expected):raise ValueError('Consumed ordered physical IDs differ')
+def main():
+    ap=argparse.ArgumentParser()
+    ap.add_argument('--model',choices=['ndpnet','densetnt'],required=True);ap.add_argument('--seed',type=int,required=True)
+    ap.add_argument('--checkpoint',type=Path,required=True);ap.add_argument('--inputs',type=Path,required=True);ap.add_argument('--output',type=Path,required=True)
+    ap.add_argument('--tie-rehearsal',action='store_true');ap.add_argument('--device',default='cpu');ap.add_argument('--rehearsal',action='store_true');args=ap.parse_args()
+    assert not args.tie_rehearsal or args.rehearsal
+    assert sha(args.inputs/'windows.jsonl')=='7ebad77db0aa01e62e54ea1ddfd7ac60b07f1ac62f667f02bea2df6a30daff90'
+    torch.set_num_threads(1);torch.manual_seed(args.seed);np.random.seed(args.seed)
+    args.output.mkdir(parents=True,exist_ok=False)
+    checkpoint_bytes=args.checkpoint.read_bytes()
+    checkpoint_hash=hashlib.sha256(checkpoint_bytes).hexdigest()
+    state=torch.load(io.BytesIO(checkpoint_bytes),map_location='cpu',weights_only=False)
+    del checkpoint_bytes
+    if args.model=='ndpnet':
+        sys.path[:0]=[str(NROOT/'deps'),str(NROOT/'ndpnet/formal')]
+        from womd_data import native_scene,target_graph,SingleSceneFeatures,load_scenario
+        from train_womd import build_model,center_prediction
+        from torch_geometric.data import Batch
+        model=build_model();model.load_state_dict(state['state_dict'],strict=True)
+        if not args.rehearsal:
+            cfg=json.loads((args.checkpoint.parent/'training_config.json').read_text())
+            assert args.checkpoint.name=='epoch32.ckpt' and state['epoch']==32 and cfg['seed']==args.seed and cfg['members']==387903
+            assert state['global_step']==math.ceil(cfg['members']/(cfg['batch_size']*cfg['accumulate']))*32
+        features=None  # load_scenario installs native map protobuf classes before feature initialization
+    else:
+        sys.path[:0]=[str(DROOT/'densetnt/formal')]
+        from womd_dense import model_args,VectorNet
+        import scenario_to_m2i as bridge
+        from google.protobuf import descriptor_pb2,descriptor_pool,message_factory
+        pool=descriptor_pool.DescriptorPool()
+        for d in descriptor_pb2.FileDescriptorSet.FromString((HERE/'scenario_descriptor_set.pb').read_bytes()).file:pool.Add(d)
+        cls=message_factory.GetMessageClass(pool.FindMessageTypeByName('waymo.open_dataset.Scenario'))
+        dargs=model_args(args.output);dargs.do_train=False;dargs.do_eval=True
+        model=VectorNet(dargs);model.load_state_dict(state['model'],strict=True)
+        if not args.rehearsal:
+            expected_order={20261006:'0ac5dd553f093291dc618f186bba06f6e3b7b1b9e0f6a9992a285342bead653d',20261007:'2aaba10e6c563ce7fbffa5faf46c7e20958ba2384c03d7ce9c3c77813dafc611'}
+            assert args.checkpoint.name=='last.pt' and state['epoch']==30 and state['run']==dict(seed=args.seed,order_sha256=expected_order[args.seed],members=387903,batch_size=16,updates_per_epoch=24244)
+    model.to(args.device).eval();del state
+    rows=[json.loads(x) for x in (args.inputs/'windows.jsonl').read_text().splitlines()]
+    if args.tie_rehearsal:rows=[next(r for r in rows if r['window_id']=='c9584e07f386939f')]
+    elif args.rehearsal:rows=[next(r for r in rows if r['outside'] and len(r['roster'])>2)]
+    db=sqlite3.connect(args.output/'predictions.sqlite')
+    db.execute('CREATE TABLE metadata (key TEXT PRIMARY KEY,value TEXT)')
+    db.execute('CREATE TABLE predictions (model TEXT,seed INTEGER,checkpoint_sha256 TEXT,window_id TEXT,sdc_id INTEGER,anchor INTEGER,action TEXT,consumed_ids TEXT,outgoing INTEGER,incoming INTEGER,top_index INTEGER,xy60 BLOB,scores BLOB,PRIMARY KEY(window_id,action)) WITHOUT ROWID')
+    metadata=dict(model=args.model,seed=args.seed,checkpoint=str(args.checkpoint),checkpoint_sha256=checkpoint_hash,rehearsal=args.rehearsal,frame='WOMD world xy metres',xy_dtype='<f8',xy_shape=[6,60,2],scores_dtype='<f8',mode_order='native unchanged; zero-based; top_index=argmax(scores)',comparison='xy60[:, :30, :]',action_table_sha256=sha(args.inputs/'windows.jsonl'),adapter_sha256=sha(__file__),action_code_sha256=sha(HERE/'shared_actions.py'))
+    db.executemany('INSERT INTO metadata VALUES (?,?)',[(k,json.dumps(v)) for k,v in metadata.items()]);db.commit()
+    evidence=[];count=0
+    with torch.inference_mode():
+        for row in rows:
+            raw=gzip.decompress((args.inputs/row['payload']).read_bytes());assert hashlib.sha256(raw).hexdigest()==row['payload_sha256']
+            if args.model=='ndpnet':
+                scene=load_scenario(raw,(HERE/'scenario_descriptor_set.pb').read_bytes())
+                if features is None:features=SingleSceneFeatures(str(args.output/'feature_runtime'),split='test',num_historical_steps=21,num_future_steps=60)
+                record=native_scene(scene,features,[row['sdc_id']])
+                pool=eligible_ids(scene);accepted=row['roster']+row['outside']
+                assert len(accepted)==len(set(accepted)) and set(pool)==set(accepted)
+                assert set(record['ranks'][row['sdc_id']])==set(accepted)
+            else:
+                scene=cls.FromString(raw);worldmap=bridge.roadgraph(scene)
+            selected=actions(row,args.rehearsal and not args.tie_rehearsal)
+            if args.tie_rehearsal:selected=(a for a in selected if a[0]=='R:1:194')
+            for key,roster,outgoing,incoming in selected:
+                if args.tie_rehearsal:assert outgoing==302 and incoming==3213 and roster[-1]==3213
+                if args.model=='ndpnet':
+                    graph=Batch.from_data_list([target_graph(record,row['sdc_id'],roster,training=False)]).to(args.device)
+                    consumed=graph['agent'].id.tolist();check_ids(consumed,roster)
+                    modes,scores,_=center_prediction(model,graph)
+                    local=modes[0,:,:,:2].cpu().numpy().astype(np.float64);scores=scores[0].cpu().numpy()
+                    x,y,h=row['pose'];c,s=math.cos(h),math.sin(h)
+                    xy=local@np.array([[c,s],[-s,c]])+np.array([x,y])
+                else:
+                    # Verify ordered physical state rows at the native Cython encoder boundary.
+                    original=bridge.utils_cython.get_agents;capture={}
+                    def capture_agents(states,valid,types,*rest,**kwargs):
+                        capture.update(states=states.copy(),valid=valid.copy(),types=types.copy())
+                        result=original(states,valid,types,*rest,**kwargs);capture['spans']=result[1].copy();return result
+                    bridge.utils_cython.get_agents=capture_agents
+                    try:item=bridge.vector_input(scene,roster,20,60,dargs,False,worldmap)
+                    finally:bridge.utils_cython.get_agents=original
+                    tracks={t.id:t for t in scene.tracks}
+                    expected=np.asarray([[ (v.center_x,v.center_y,v.length,v.width,v.heading,v.velocity_x,v.velocity_y) for v in tracks[i].states[:21]] for i in roster],np.float32)
+                    expected[:,:,:2]=bridge.utils_cython.get_normalized(expected[:,:,:2],item['normalizer'])
+                    assert np.array_equal(capture['states'],expected)
+                    assert np.array_equal(capture['valid'],[[v.valid for v in tracks[i].states[:21]] for i in roster])
+                    assert capture['types'].tolist()==[tracks[i].object_type for i in roster]
+                    assert capture['spans'].tolist()==[[20*i,20*(i+1)] for i in range(len(roster))]
+                    assert item['map_start_polyline_idx']==len(roster)
+                    consumed=list(roster);check_ids(consumed,roster)
+                    result=model([item],torch.device(args.device));xy=np.asarray(result[0][0]);scores=np.asarray(result[1][0])
+                assert xy.shape==(6,60,2) and scores.shape==(6,) and np.isfinite(xy).all() and np.isfinite(scores).all()
+                top=int(scores.argmax());xy=np.asarray(xy,dtype='<f8');scores=np.asarray(scores,dtype='<f8')
+                db.execute('INSERT INTO predictions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',(args.model,args.seed,checkpoint_hash,row['window_id'],row['sdc_id'],20,key,json.dumps(consumed),outgoing,incoming,top,xy.tobytes(),scores.tobytes()))
+                count+=1
+                if args.rehearsal:evidence.append(dict(window_id=row['window_id'],action=key,outgoing=outgoing,incoming=incoming,consumed_ids=consumed,top_index=top,scores=scores.tolist(),xy60=xy.tolist(),pose=row['pose']))
+            db.commit()
+    actual=db.execute('SELECT COUNT(*) FROM predictions').fetchone()[0];assert actual==count
+    if args.rehearsal:
+        assert count==(1 if args.tie_rehearsal else 4)
+        for key,ids,top,blob,scoreblob in db.execute('SELECT action,consumed_ids,top_index,xy60,scores FROM predictions'):
+            e=next(e for e in evidence if e['action']==key)
+            assert json.loads(ids)==e['consumed_ids'] and top==e['top_index']
+            assert np.array_equal(np.frombuffer(blob,dtype='<f8').reshape(6,60,2),e['xy60'])
+            assert np.array_equal(np.frombuffer(scoreblob,dtype='<f8'),e['scores'])
+        (args.output/'rehearsal.json').write_text(json.dumps(evidence))
+    db.close()
+    summary=dict(**metadata,predictions=count,sqlite_bytes=(args.output/'predictions.sqlite').stat().st_size,prediction_sha256=sha(args.output/'predictions.sqlite'))
+    (args.output/'receipt.json').write_text(json.dumps(summary,indent=2));print('LEDGER_RESULT',json.dumps(summary),flush=True)
+if __name__=='__main__':main()
+
+@@@@ END
+@@@@ DIFF 07_progress against 243_ndpnet
+1,125c1,127
+< """Seed-specific prediction ledger. Invoke once per model/checkpoint; never scores labels."""
+< import argparse,gzip,hashlib,io,json,math,os,sqlite3,sys
+< from pathlib import Path
+< import numpy as np
+< import torch
+< from shared_actions import actions
+< from registered_pool import eligible_ids
+< HERE=Path(__file__).parent
+< NROOT=Path('/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/sources')
+< DROOT=Path('/home/thsxw/ndpnet_densetnt_dense_linux_20261202/run03')
+< def sha(p):
+<     h=hashlib.sha256()
+<     with Path(p).open('rb') as f:
+<         for b in iter(lambda:f.read(8*1024*1024),b''):h.update(b)
+<     return h.hexdigest()
+< def check_ids(observed,expected):
+<     if list(observed)!=list(expected):raise ValueError('Consumed ordered physical IDs differ')
+< def main():
+<     ap=argparse.ArgumentParser()
+<     ap.add_argument('--model',choices=['ndpnet','densetnt'],required=True);ap.add_argument('--seed',type=int,required=True)
+<     ap.add_argument('--checkpoint',type=Path,required=True);ap.add_argument('--inputs',type=Path,required=True);ap.add_argument('--output',type=Path,required=True)
+<     ap.add_argument('--tie-rehearsal',action='store_true');ap.add_argument('--device',default='cpu');ap.add_argument('--rehearsal',action='store_true');args=ap.parse_args()
+<     assert not args.tie_rehearsal or args.rehearsal
+<     assert sha(args.inputs/'windows.jsonl')=='7ebad77db0aa01e62e54ea1ddfd7ac60b07f1ac62f667f02bea2df6a30daff90'
+<     torch.set_num_threads(1);torch.manual_seed(args.seed);np.random.seed(args.seed)
+<     args.output.mkdir(parents=True,exist_ok=False)
+<     checkpoint_bytes=args.checkpoint.read_bytes()
+<     checkpoint_hash=hashlib.sha256(checkpoint_bytes).hexdigest()
+<     state=torch.load(io.BytesIO(checkpoint_bytes),map_location='cpu',weights_only=False)
+<     del checkpoint_bytes
+<     if args.model=='ndpnet':
+<         sys.path[:0]=[str(NROOT/'deps'),str(NROOT/'ndpnet/formal')]
+<         from womd_data import native_scene,target_graph,SingleSceneFeatures,load_scenario
+<         from train_womd import build_model,center_prediction
+<         from torch_geometric.data import Batch
+<         model=build_model();model.load_state_dict(state['state_dict'],strict=True)
+<         if not args.rehearsal:
+<             cfg=json.loads((args.checkpoint.parent/'training_config.json').read_text())
+<             assert args.checkpoint.name=='epoch32.ckpt' and state['epoch']==32 and cfg['seed']==args.seed and cfg['members']==387903
+<             assert state['global_step']==math.ceil(cfg['members']/(cfg['batch_size']*cfg['accumulate']))*32
+<         features=None  # load_scenario installs native map protobuf classes before feature initialization
+<     else:
+<         sys.path[:0]=[str(DROOT/'densetnt/formal')]
+<         from womd_dense import model_args,VectorNet
+<         import scenario_to_m2i as bridge
+<         from google.protobuf import descriptor_pb2,descriptor_pool,message_factory
+<         pool=descriptor_pool.DescriptorPool()
+<         for d in descriptor_pb2.FileDescriptorSet.FromString((HERE/'scenario_descriptor_set.pb').read_bytes()).file:pool.Add(d)
+<         cls=message_factory.GetMessageClass(pool.FindMessageTypeByName('waymo.open_dataset.Scenario'))
+<         dargs=model_args(args.output);dargs.do_train=False;dargs.do_eval=True
+<         model=VectorNet(dargs);model.load_state_dict(state['model'],strict=True)
+<         if not args.rehearsal:
+<             expected_order={20261006:'0ac5dd553f093291dc618f186bba06f6e3b7b1b9e0f6a9992a285342bead653d',20261007:'2aaba10e6c563ce7fbffa5faf46c7e20958ba2384c03d7ce9c3c77813dafc611'}
+<             assert args.checkpoint.name=='last.pt' and state['epoch']==30 and state['run']==dict(seed=args.seed,order_sha256=expected_order[args.seed],members=387903,batch_size=16,updates_per_epoch=24244)
+<     model.to(args.device).eval();del state
+<     rows=[json.loads(x) for x in (args.inputs/'windows.jsonl').read_text().splitlines()]
+<     if args.tie_rehearsal:rows=[next(r for r in rows if r['window_id']=='c9584e07f386939f')]
+<     elif args.rehearsal:rows=[next(r for r in rows if r['outside'] and len(r['roster'])>2)]
+<     db=sqlite3.connect(args.output/'predictions.sqlite')
+<     db.execute('CREATE TABLE metadata (key TEXT PRIMARY KEY,value TEXT)')
+<     db.execute('CREATE TABLE predictions (model TEXT,seed INTEGER,checkpoint_sha256 TEXT,window_id TEXT,sdc_id INTEGER,anchor INTEGER,action TEXT,consumed_ids TEXT,outgoing INTEGER,incoming INTEGER,top_index INTEGER,xy60 BLOB,scores BLOB,PRIMARY KEY(window_id,action)) WITHOUT ROWID')
+<     metadata=dict(model=args.model,seed=args.seed,checkpoint=str(args.checkpoint),checkpoint_sha256=checkpoint_hash,rehearsal=args.rehearsal,frame='WOMD world xy metres',xy_dtype='<f8',xy_shape=[6,60,2],scores_dtype='<f8',mode_order='native unchanged; zero-based; top_index=argmax(scores)',comparison='xy60[:, :30, :]',action_table_sha256=sha(args.inputs/'windows.jsonl'),adapter_sha256=sha(__file__),action_code_sha256=sha(HERE/'shared_actions.py'))
+<     db.executemany('INSERT INTO metadata VALUES (?,?)',[(k,json.dumps(v)) for k,v in metadata.items()]);db.commit()
+<     evidence=[];count=0
+<     with torch.inference_mode():
+<         for row in rows:
+<             raw=gzip.decompress((args.inputs/row['payload']).read_bytes());assert hashlib.sha256(raw).hexdigest()==row['payload_sha256']
+<             if args.model=='ndpnet':
+<                 scene=load_scenario(raw,(HERE/'scenario_descriptor_set.pb').read_bytes())
+<                 if features is None:features=SingleSceneFeatures(str(args.output/'feature_runtime'),split='test',num_historical_steps=21,num_future_steps=60)
+<                 record=native_scene(scene,features,[row['sdc_id']])
+<                 pool=eligible_ids(scene);accepted=row['roster']+row['outside']
+<                 assert len(accepted)==len(set(accepted)) and set(pool)==set(accepted)
+<                 assert set(record['ranks'][row['sdc_id']])==set(accepted)
+<             else:
+<                 scene=cls.FromString(raw);worldmap=bridge.roadgraph(scene)
+<             selected=actions(row,args.rehearsal and not args.tie_rehearsal)
+<             if args.tie_rehearsal:selected=(a for a in selected if a[0]=='R:1:194')
+<             for key,roster,outgoing,incoming in selected:
+<                 if args.tie_rehearsal:assert outgoing==302 and incoming==3213 and roster[-1]==3213
+<                 if args.model=='ndpnet':
+<                     graph=Batch.from_data_list([target_graph(record,row['sdc_id'],roster,training=False)]).to(args.device)
+<                     consumed=graph['agent'].id.tolist();check_ids(consumed,roster)
+<                     modes,scores,_=center_prediction(model,graph)
+<                     local=modes[0,:,:,:2].cpu().numpy().astype(np.float64);scores=scores[0].cpu().numpy()
+<                     x,y,h=row['pose'];c,s=math.cos(h),math.sin(h)
+<                     xy=local@np.array([[c,s],[-s,c]])+np.array([x,y])
+<                 else:
+<                     # Verify ordered physical state rows at the native Cython encoder boundary.
+<                     original=bridge.utils_cython.get_agents;capture={}
+<                     def capture_agents(states,valid,types,*rest,**kwargs):
+<                         capture.update(states=states.copy(),valid=valid.copy(),types=types.copy())
+<                         result=original(states,valid,types,*rest,**kwargs);capture['spans']=result[1].copy();return result
+<                     bridge.utils_cython.get_agents=capture_agents
+<                     try:item=bridge.vector_input(scene,roster,20,60,dargs,False,worldmap)
+<                     finally:bridge.utils_cython.get_agents=original
+<                     tracks={t.id:t for t in scene.tracks}
+<                     expected=np.asarray([[ (v.center_x,v.center_y,v.length,v.width,v.heading,v.velocity_x,v.velocity_y) for v in tracks[i].states[:21]] for i in roster],np.float32)
+<                     expected[:,:,:2]=bridge.utils_cython.get_normalized(expected[:,:,:2],item['normalizer'])
+<                     assert np.array_equal(capture['states'],expected)
+<                     assert np.array_equal(capture['valid'],[[v.valid for v in tracks[i].states[:21]] for i in roster])
+<                     assert capture['types'].tolist()==[tracks[i].object_type for i in roster]
+<                     assert capture['spans'].tolist()==[[20*i,20*(i+1)] for i in range(len(roster))]
+<                     assert item['map_start_polyline_idx']==len(roster)
+<                     consumed=list(roster);check_ids(consumed,roster)
+<                     result=model([item],torch.device(args.device));xy=np.asarray(result[0][0]);scores=np.asarray(result[1][0])
+<                 assert xy.shape==(6,60,2) and scores.shape==(6,) and np.isfinite(xy).all() and np.isfinite(scores).all()
+<                 top=int(scores.argmax());xy=np.asarray(xy,dtype='<f8');scores=np.asarray(scores,dtype='<f8')
+<                 db.execute('INSERT INTO predictions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',(args.model,args.seed,checkpoint_hash,row['window_id'],row['sdc_id'],20,key,json.dumps(consumed),outgoing,incoming,top,xy.tobytes(),scores.tobytes()))
+<                 count+=1
+<                 if args.rehearsal:evidence.append(dict(window_id=row['window_id'],action=key,outgoing=outgoing,incoming=incoming,consumed_ids=consumed,top_index=top,scores=scores.tolist(),xy60=xy.tolist(),pose=row['pose']))
+<             db.commit()
+<     actual=db.execute('SELECT COUNT(*) FROM predictions').fetchone()[0];assert actual==count
+<     if args.rehearsal:
+<         assert count==(1 if args.tie_rehearsal else 4)
+<         for key,ids,top,blob,scoreblob in db.execute('SELECT action,consumed_ids,top_index,xy60,scores FROM predictions'):
+<             e=next(e for e in evidence if e['action']==key)
+<             assert json.loads(ids)==e['consumed_ids'] and top==e['top_index']
+<             assert np.array_equal(np.frombuffer(blob,dtype='<f8').reshape(6,60,2),e['xy60'])
+<             assert np.array_equal(np.frombuffer(scoreblob,dtype='<f8'),e['scores'])
+<         (args.output/'rehearsal.json').write_text(json.dumps(evidence))
+<     db.close()
+<     summary=dict(**metadata,predictions=count,sqlite_bytes=(args.output/'predictions.sqlite').stat().st_size,prediction_sha256=sha(args.output/'predictions.sqlite'))
+<     (args.output/'receipt.json').write_text(json.dumps(summary,indent=2));print('LEDGER_RESULT',json.dumps(summary),flush=True)
+< if __name__=='__main__':main()
+---
+> """Seed-specific prediction ledger. Invoke once per model/checkpoint; never scores labels."""
+> import argparse,gzip,hashlib,io,json,math,os,sqlite3,sys
+> from pathlib import Path
+> import numpy as np
+> import torch
+> from shared_actions import actions
+> from registered_pool import eligible_ids
+> HERE=Path(__file__).parent
+> NROOT=Path('/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/sources')
+> DROOT=Path('/home/thsxw/ndpnet_densetnt_dense_linux_20261202/run03')
+> def sha(p):
+>     h=hashlib.sha256()
+>     with Path(p).open('rb') as f:
+>         for b in iter(lambda:f.read(8*1024*1024),b''):h.update(b)
+>     return h.hexdigest()
+> def check_ids(observed,expected):
+>     if list(observed)!=list(expected):raise ValueError('Consumed ordered physical IDs differ')
+> def main():
+>     ap=argparse.ArgumentParser()
+>     ap.add_argument('--model',choices=['ndpnet','densetnt'],required=True);ap.add_argument('--seed',type=int,required=True)
+>     ap.add_argument('--checkpoint',type=Path,required=True);ap.add_argument('--inputs',type=Path,required=True);ap.add_argument('--output',type=Path,required=True)
+>     ap.add_argument('--tie-rehearsal',action='store_true');ap.add_argument('--device',default='cpu');ap.add_argument('--rehearsal',action='store_true');args=ap.parse_args()
+>     assert not args.tie_rehearsal or args.rehearsal
+>     assert sha(args.inputs/'windows.jsonl')=='7ebad77db0aa01e62e54ea1ddfd7ac60b07f1ac62f667f02bea2df6a30daff90'
+>     torch.set_num_threads(1);torch.manual_seed(args.seed);np.random.seed(args.seed)
+>     args.output.mkdir(parents=True,exist_ok=False)
+>     checkpoint_bytes=args.checkpoint.read_bytes()
+>     checkpoint_hash=hashlib.sha256(checkpoint_bytes).hexdigest()
+>     state=torch.load(io.BytesIO(checkpoint_bytes),map_location='cpu',weights_only=False)
+>     del checkpoint_bytes
+>     if args.model=='ndpnet':
+>         sys.path[:0]=[str(NROOT/'deps'),str(NROOT/'ndpnet/formal')]
+>         from womd_data import native_scene,target_graph,SingleSceneFeatures,load_scenario
+>         from train_womd import build_model,center_prediction
+>         from torch_geometric.data import Batch
+>         model=build_model();model.load_state_dict(state['state_dict'],strict=True)
+>         if not args.rehearsal:
+>             cfg=json.loads((args.checkpoint.parent/'training_config.json').read_text())
+>             assert args.checkpoint.name=='epoch32.ckpt' and state['epoch']==32 and cfg['seed']==args.seed and cfg['members']==387903
+>             assert state['global_step']==math.ceil(cfg['members']/(cfg['batch_size']*cfg['accumulate']))*32
+>         features=None  # load_scenario installs native map protobuf classes before feature initialization
+>     else:
+>         sys.path[:0]=[str(DROOT/'densetnt/formal')]
+>         from womd_dense import model_args,VectorNet
+>         import scenario_to_m2i as bridge
+>         from google.protobuf import descriptor_pb2,descriptor_pool,message_factory
+>         pool=descriptor_pool.DescriptorPool()
+>         for d in descriptor_pb2.FileDescriptorSet.FromString((HERE/'scenario_descriptor_set.pb').read_bytes()).file:pool.Add(d)
+>         cls=message_factory.GetMessageClass(pool.FindMessageTypeByName('waymo.open_dataset.Scenario'))
+>         dargs=model_args(args.output);dargs.do_train=False;dargs.do_eval=True
+>         model=VectorNet(dargs);model.load_state_dict(state['model'],strict=True)
+>         if not args.rehearsal:
+>             expected_order={20261006:'0ac5dd553f093291dc618f186bba06f6e3b7b1b9e0f6a9992a285342bead653d',20261007:'2aaba10e6c563ce7fbffa5faf46c7e20958ba2384c03d7ce9c3c77813dafc611'}
+>             assert args.checkpoint.name=='last.pt' and state['epoch']==30 and state['run']==dict(seed=args.seed,order_sha256=expected_order[args.seed],members=387903,batch_size=16,updates_per_epoch=24244)
+>     model.to(args.device).eval();del state
+>     rows=[json.loads(x) for x in (args.inputs/'windows.jsonl').read_text().splitlines()]
+>     if args.tie_rehearsal:rows=[next(r for r in rows if r['window_id']=='c9584e07f386939f')]
+>     elif args.rehearsal:rows=[next(r for r in rows if r['outside'] and len(r['roster'])>2)]
+>     db=sqlite3.connect(args.output/'predictions.sqlite')
+>     db.execute('CREATE TABLE metadata (key TEXT PRIMARY KEY,value TEXT)')
+>     db.execute('CREATE TABLE predictions (model TEXT,seed INTEGER,checkpoint_sha256 TEXT,window_id TEXT,sdc_id INTEGER,anchor INTEGER,action TEXT,consumed_ids TEXT,outgoing INTEGER,incoming INTEGER,top_index INTEGER,xy60 BLOB,scores BLOB,PRIMARY KEY(window_id,action)) WITHOUT ROWID')
+>     metadata=dict(model=args.model,seed=args.seed,checkpoint=str(args.checkpoint),checkpoint_sha256=checkpoint_hash,rehearsal=args.rehearsal,frame='WOMD world xy metres',xy_dtype='<f8',xy_shape=[6,60,2],scores_dtype='<f8',mode_order='native unchanged; zero-based; top_index=argmax(scores)',comparison='xy60[:, :30, :]',action_table_sha256=sha(args.inputs/'windows.jsonl'),adapter_sha256=sha(__file__),action_code_sha256=sha(HERE/'shared_actions.py'))
+>     db.executemany('INSERT INTO metadata VALUES (?,?)',[(k,json.dumps(v)) for k,v in metadata.items()]);db.commit()
+>     evidence=[];count=0
+>     with torch.inference_mode():
+>         for window_number, row in enumerate(rows, start=1):
+>             raw=gzip.decompress((args.inputs/row['payload']).read_bytes());assert hashlib.sha256(raw).hexdigest()==row['payload_sha256']
+>             if args.model=='ndpnet':
+>                 scene=load_scenario(raw,(HERE/'scenario_descriptor_set.pb').read_bytes())
+>                 if features is None:features=SingleSceneFeatures(str(args.output/'feature_runtime'),split='test',num_historical_steps=21,num_future_steps=60)
+>                 record=native_scene(scene,features,[row['sdc_id']])
+>                 pool=eligible_ids(scene);accepted=row['roster']+row['outside']
+>                 assert len(accepted)==len(set(accepted)) and set(pool)==set(accepted)
+>                 assert set(record['ranks'][row['sdc_id']])==set(accepted)
+>             else:
+>                 scene=cls.FromString(raw);worldmap=bridge.roadgraph(scene)
+>             selected=actions(row,args.rehearsal and not args.tie_rehearsal)
+>             if args.tie_rehearsal:selected=(a for a in selected if a[0]=='R:1:194')
+>             for key,roster,outgoing,incoming in selected:
+>                 if args.tie_rehearsal:assert outgoing==302 and incoming==3213 and roster[-1]==3213
+>                 if args.model=='ndpnet':
+>                     graph=Batch.from_data_list([target_graph(record,row['sdc_id'],roster,training=False)]).to(args.device)
+>                     consumed=graph['agent'].id.tolist();check_ids(consumed,roster)
+>                     modes,scores,_=center_prediction(model,graph)
+>                     local=modes[0,:,:,:2].cpu().numpy().astype(np.float64);scores=scores[0].cpu().numpy()
+>                     x,y,h=row['pose'];c,s=math.cos(h),math.sin(h)
+>                     xy=local@np.array([[c,s],[-s,c]])+np.array([x,y])
+>                 else:
+>                     # Verify ordered physical state rows at the native Cython encoder boundary.
+>                     original=bridge.utils_cython.get_agents;capture={}
+>                     def capture_agents(states,valid,types,*rest,**kwargs):
+>                         capture.update(states=states.copy(),valid=valid.copy(),types=types.copy())
+>                         result=original(states,valid,types,*rest,**kwargs);capture['spans']=result[1].copy();return result
+>                     bridge.utils_cython.get_agents=capture_agents
+>                     try:item=bridge.vector_input(scene,roster,20,60,dargs,False,worldmap)
+>                     finally:bridge.utils_cython.get_agents=original
+>                     tracks={t.id:t for t in scene.tracks}
+>                     expected=np.asarray([[ (v.center_x,v.center_y,v.length,v.width,v.heading,v.velocity_x,v.velocity_y) for v in tracks[i].states[:21]] for i in roster],np.float32)
+>                     expected[:,:,:2]=bridge.utils_cython.get_normalized(expected[:,:,:2],item['normalizer'])
+>                     assert np.array_equal(capture['states'],expected)
+>                     assert np.array_equal(capture['valid'],[[v.valid for v in tracks[i].states[:21]] for i in roster])
+>                     assert capture['types'].tolist()==[tracks[i].object_type for i in roster]
+>                     assert capture['spans'].tolist()==[[20*i,20*(i+1)] for i in range(len(roster))]
+>                     assert item['map_start_polyline_idx']==len(roster)
+>                     consumed=list(roster);check_ids(consumed,roster)
+>                     result=model([item],torch.device(args.device));xy=np.asarray(result[0][0]);scores=np.asarray(result[1][0])
+>                 assert xy.shape==(6,60,2) and scores.shape==(6,) and np.isfinite(xy).all() and np.isfinite(scores).all()
+>                 top=int(scores.argmax());xy=np.asarray(xy,dtype='<f8');scores=np.asarray(scores,dtype='<f8')
+>                 db.execute('INSERT INTO predictions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',(args.model,args.seed,checkpoint_hash,row['window_id'],row['sdc_id'],20,key,json.dumps(consumed),outgoing,incoming,top,xy.tobytes(),scores.tobytes()))
+>                 count+=1
+>                 if args.rehearsal:evidence.append(dict(window_id=row['window_id'],action=key,outgoing=outgoing,incoming=incoming,consumed_ids=consumed,top_index=top,scores=scores.tolist(),xy60=xy.tolist(),pose=row['pose']))
+>             db.commit()
+>             if args.model == "ndpnet" and not args.rehearsal:
+>                 print(f"NDP_LEDGER_PROGRESS windows={window_number} actions={count}", flush=True)
+>     actual=db.execute('SELECT COUNT(*) FROM predictions').fetchone()[0];assert actual==count
+>     if args.rehearsal:
+>         assert count==(1 if args.tie_rehearsal else 4)
+>         for key,ids,top,blob,scoreblob in db.execute('SELECT action,consumed_ids,top_index,xy60,scores FROM predictions'):
+>             e=next(e for e in evidence if e['action']==key)
+>             assert json.loads(ids)==e['consumed_ids'] and top==e['top_index']
+>             assert np.array_equal(np.frombuffer(blob,dtype='<f8').reshape(6,60,2),e['xy60'])
+>             assert np.array_equal(np.frombuffer(scoreblob,dtype='<f8'),e['scores'])
+>         (args.output/'rehearsal.json').write_text(json.dumps(evidence))
+>     db.close()
+>     summary=dict(**metadata,predictions=count,sqlite_bytes=(args.output/'predictions.sqlite').stat().st_size,prediction_sha256=sha(args.output/'predictions.sqlite'))
+>     (args.output/'receipt.json').write_text(json.dumps(summary,indent=2));print('LEDGER_RESULT',json.dumps(summary),flush=True)
+> if __name__=='__main__':main()
+@@@@ FILE /mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203_s08_20261211/run_exact.sh 1629b1b06f08ae1b25ae5a8d14016e483842d6c0ca9aa76730dc25f1124f9b3f
+#!/bin/bash
+# Seed 08, one run authorized by CL1017.
+set -eu
+W=/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203
+S="/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203_s08_20261211"
+C="$S/weights/epoch32.ckpt"
+A="$W/entry/predict_ledger_243_ndpnet_s07_progress.py"
+I="$S/native_v1"
+O="$S/ledger_ndpnet_20261008"
+G=GPU-504f0769-b94e-4232-054b-4e32ae1ebbbb
+test ! -e "$O"
+test "$(findmnt -T "$S" -n -o SOURCE)" = /dev/sda1
+test "$(nvidia-smi --query-gpu=uuid --format=csv,noheader)" = "$G"
+nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader
+df -B1 --output=avail "$S"
+sha256sum -c <<EOF_SUMS
+91260117e385fa9890dec66427989df4972b29407c3b026cec5db7ed03477d17  $C
+49b45376ec0026359e0bd63fb6360fcb9f71e35be591551d0a577ec75cfb3e65  $S/weights/training_config.json
+7ebad77db0aa01e62e54ea1ddfd7ac60b07f1ac62f667f02bea2df6a30daff90  $I/windows.jsonl
+c223049d6e3d4b65e7d7f80e6c7ef39296cc2f45853df21f36a3022c085cddf2  $A
+36419fc0410243d129e1d4e4256e21ac088d70d78f62f9b28cf83f298ec7ab1a  $W/entry/shared_actions.py
+d36b6404b861e8633e5b87f4d5eda4a11cea2f8766ca4940c7d2aa325aedf293  $W/entry/readback_ledger.py
+EOF_SUMS
+cd "$W"
+export CUDA_VISIBLE_DEVICES="$G" PYTHONDONTWRITEBYTECODE=1 TMPDIR="$S" XDG_CACHE_HOME="$S" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+"$W/venv/bin/python" -B "$A" --model ndpnet --seed 20261008 --checkpoint "$C" --inputs "$I" --output "$O" --device cuda:0
+CUDA_VISIBLE_DEVICES= "$W/venv/bin/python" -B entry/readback_ledger.py --ledger "$O" --index "$I/windows.jsonl" --model ndpnet --seed 20261008 --checkpoint-sha 91260117e385fa9890dec66427989df4972b29407c3b026cec5db7ed03477d17 --adapter-sha c223049d6e3d4b65e7d7f80e6c7ef39296cc2f45853df21f36a3022c085cddf2 --actions-sha 36419fc0410243d129e1d4e4256e21ac088d70d78f62f9b28cf83f298ec7ab1a
+echo NDP08_FORMAL_READBACK_COMPLETE
+
+
+@@@@ END
+@@@@ DIFF run.sh against run_exact.sh
+28a29
+> 
+@@@@ FILE /mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/RUN_NDP06_243_FORMAL_BATCH1_PENDING_APPROVAL.sh 4465f64c18891af30252b77b8979ec91b2fd62c281a9b328f7e6c1b8e49d78a8
+#!/bin/bash
+# NDPNet 06 WOMD; invoke only after the owner separately releases this exact full run.
+set -eu
+W=/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203
+N=/home/thsxw/labdrive_home/ndpnet_densetnt_evalprep_20261203/private_ndpnet_s06_20261209
+GPU=GPU-504f0769-b94e-4232-054b-4e32ae1ebbbb
+O="$W/ledger_ndpnet_20261006"
+C="$N/epoch32.ckpt"
+CK=acf535295ab8535c826174e8bffb4393de57e02eaf60b7c045c273d4f0ef534b
+AD=0c6702b56b373afb6a42fcba80d0589b51cd4a829e26aabb23ca614fcd6966d9
+AC=36419fc0410243d129e1d4e4256e21ac088d70d78f62f9b28cf83f298ec7ab1a
+cd "$W"
+test ! -e "$O"
+test "$(cat runtime/ndp06_env_setup.exit)" = 0
+printf '%s  %s\n' "$CK" "$C" '032e2341a893c93b01fc4a9d9ae27f2b614c8b9cd068fb02db32d40ba95ce69b' "$N/training_config.json" "$AD" entry/predict_ledger_243_ndpnet.py "$AC" entry/shared_actions.py '220140f68e0d6c9dc9618ba8f63e5de3ba405df27945fce26118634e37b6a04a' entry/registered_pool.py '7ebad77db0aa01e62e54ea1ddfd7ac60b07f1ac62f667f02bea2df6a30daff90' native_v1/windows.jsonl 'd36b6404b861e8633e5b87f4d5eda4a11cea2f8766ca4940c7d2aa325aedf293' entry/readback_ledger.py | sha256sum -c -
+nvidia-smi --query-gpu=name,uuid,memory.free --format=csv,noheader
+test "$(nvidia-smi --query-gpu=uuid --format=csv,noheader)" = "$GPU"
+test -z "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)" || { echo GPU_BUSY; exit 2; }
+df -B1 --output=avail "$W"
+export CUDA_VISIBLE_DEVICES="$GPU" PYTHONDONTWRITEBYTECODE=1 TMPDIR="$W/runtime" XDG_CACHE_HOME="$W/runtime" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+echo "NDP06_FORMAL_START $(date --iso-8601=seconds) batch_size=1"
+"$W/venv/bin/python" -B entry/predict_ledger_243_ndpnet.py --model ndpnet --seed 20261006 --checkpoint "$C" --inputs "$W/native_v1" --output "$O" --device cuda:0
+CUDA_VISIBLE_DEVICES= "$W/venv/bin/python" -B entry/readback_ledger.py --ledger "$O" --index "$W/native_v1/windows.jsonl" --model ndpnet --seed 20261006 --checkpoint-sha "$CK" --adapter-sha "$AD" --actions-sha "$AC"
+echo "NDP06_FORMAL_READBACK_COMPLETE $(date --iso-8601=seconds)"
+
+@@@@ END
+@@@@ FILE /mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/ledger_ndpnet_20261006/receipt.json c40360c86bda6c5d31efcc179f14af00b241176af9c2725c90bd0362ec265dd9
+{
+  "model": "ndpnet",
+  "seed": 20261006,
+  "checkpoint": "/home/thsxw/labdrive_home/ndpnet_densetnt_evalprep_20261203/private_ndpnet_s06_20261209/epoch32.ckpt",
+  "checkpoint_sha256": "acf535295ab8535c826174e8bffb4393de57e02eaf60b7c045c273d4f0ef534b",
+  "rehearsal": false,
+  "frame": "WOMD world xy metres",
+  "xy_dtype": "<f8",
+  "xy_shape": [
+    6,
+    60,
+    2
+  ],
+  "scores_dtype": "<f8",
+  "mode_order": "native unchanged; zero-based; top_index=argmax(scores)",
+  "comparison": "xy60[:, :30, :]",
+  "action_table_sha256": "7ebad77db0aa01e62e54ea1ddfd7ac60b07f1ac62f667f02bea2df6a30daff90",
+  "adapter_sha256": "0c6702b56b373afb6a42fcba80d0589b51cd4a829e26aabb23ca614fcd6966d9",
+  "action_code_sha256": "36419fc0410243d129e1d4e4256e21ac088d70d78f62f9b28cf83f298ec7ab1a",
+  "predictions": 3299254,
+  "sqlite_bytes": 28961202176,
+  "prediction_sha256": "abdb9e425b77682d5fcfed01ad30d5f7426075aef23a2200b6b4615d997e72a6"
+}
+@@@@ END
+@@@@ FILE /mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203_s08_20261211/ledger_ndpnet_20261008/receipt.json 3a19ff0f93e96840f3e074bbba69da40d1b88de57adfc728c8cfe50dca4d1dfb
+{
+  "model": "ndpnet",
+  "seed": 20261008,
+  "checkpoint": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203_s08_20261211/weights/epoch32.ckpt",
+  "checkpoint_sha256": "91260117e385fa9890dec66427989df4972b29407c3b026cec5db7ed03477d17",
+  "rehearsal": false,
+  "frame": "WOMD world xy metres",
+  "xy_dtype": "<f8",
+  "xy_shape": [
+    6,
+    60,
+    2
+  ],
+  "scores_dtype": "<f8",
+  "mode_order": "native unchanged; zero-based; top_index=argmax(scores)",
+  "comparison": "xy60[:, :30, :]",
+  "action_table_sha256": "7ebad77db0aa01e62e54ea1ddfd7ac60b07f1ac62f667f02bea2df6a30daff90",
+  "adapter_sha256": "c223049d6e3d4b65e7d7f80e6c7ef39296cc2f45853df21f36a3022c085cddf2",
+  "action_code_sha256": "36419fc0410243d129e1d4e4256e21ac088d70d78f62f9b28cf83f298ec7ab1a",
+  "predictions": 3299254,
+  "sqlite_bytes": 28961202176,
+  "prediction_sha256": "b8e81e216438d39ce81099f4890da544ddf6dcbd2e119fd6d49fda49a012047c"
+}
+@@@@ END
+@@@@ FILE /mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203_s08_20261211/exit.txt d4e49dd8b59469b9ec9b4026c9796f2e272e46b3e0dfe7486db13f05630cfbf9
+EXIT 0
+
+@@@@ END
+@@@@ head of production.log
+4191040, 5104 MiB
+        Avail
+3002666139648
+/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203_s08_20261211/weights/epoch32.ckpt: OK
+/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203_s08_20261211/weights/training_config.json: OK
+LEDGER_RESULT {"model": "ndpnet", "seed": 20261008, "checkpoint": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203_s08_20261211/weights/epoch32.ckpt", "checkpoint_sha256": "91260117e385fa9890dec66427989df4972b29407c3b026cec5db7ed03477d17", "rehearsal": false, "frame": "WOMD world xy metres", "xy_dtype": "<f8", "xy_shape": [6, 60, 2], "scores_dtype": "<f8", "mode_order": "native unchanged; zero-based; top_index=argmax(scores)", "comparison": "xy60[:, :30, :]", "action_table_sha256": "7ebad77db0aa01e62e54ea1ddfd7ac60b07f1ac62f667f02bea2df6a30daff90", "adapter_sha256": "c223049d6e3d4b65e7d7f80e6c7ef39296cc2f45853df21f36a3022c085cddf2", "action_code_sha256": "36419fc0410243d129e1d4e4256e21ac088d70d78f62f9b28cf83f298ec7ab1a", "predictions": 3299254, "sqlite_bytes": 28961202176, "prediction_sha256": "b8e81e216438d39ce81099f4890da544ddf6dcbd2e119fd6d49fda49a012047c"}
+{"result": "PASS", "model": "ndpnet", "seed": 20261008, "checkpoint_sha256": "91260117e385fa9890dec66427989df4972b29407c3b026cec5db7ed03477d17", "sample": false, "windows": 5858, "without_outside": 2611, "counts": {"D": 148468, "O": 148468, "R": 2996460, "S0": 5858}, "predictions": 3299254, "sqlite_bytes": 28961202176, "sqlite_sha256": "b8e81e216438d39ce81099f4890da544ddf6dcbd2e119fd6d49fda49a012047c", "index_sha256": "7ebad77db0aa01e62e54ea1ddfd7ac60b07f1ac62f667f02bea2df6a30daff90"}
+NDP08_FORMAL_READBACK_COMPLETE
+@@@@ formal 06 job folder
+total 20
+drwx------ 2 thsxw users 4096 Dec 11 16:10 .
+drwx------ 4 thsxw users 4096 Dec 11 15:26 ..
+-rw------- 1 thsxw users    2 Dec 11 16:10 exit.txt
+-rw------- 1 thsxw users    8 Dec  9 17:26 pid
+-rw------- 1 thsxw users 1973 Dec 11 16:10 production.log
+@@@@ FILE /mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/runtime/ndp06_formal_20261209/exit.txt 9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa
+0
+
+@@@@ END
+@@@@ FILE /mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/runtime/ndp06_formal_20261209/pid 7ee2e2ded67d92f01b486b894dfc801cd345baa7844615dba362417fc4f2b07c
+2165937
+
+@@@@ END
+@@@@ FILE /mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/runtime/ndp06_formal_20261209/production.log 1c1c369ffba94070789bbc2fb3b3d2cb521ab070b4b14eb8f9e534d4685ae97e
+/home/thsxw/labdrive_home/ndpnet_densetnt_evalprep_20261203/private_ndpnet_s06_20261209/epoch32.ckpt: OK
+/home/thsxw/labdrive_home/ndpnet_densetnt_evalprep_20261203/private_ndpnet_s06_20261209/training_config.json: OK
+entry/predict_ledger_243_ndpnet.py: OK
+entry/shared_actions.py: OK
+entry/registered_pool.py: OK
+native_v1/windows.jsonl: OK
+entry/readback_ledger.py: OK
+NVIDIA GeForce RTX 5090, GPU-504f0769-b94e-4232-054b-4e32ae1ebbbb, 32085 MiB
+        Avail
+3036187217920
+NDP06_FORMAL_START 2026-12-09T17:26:36+08:00 batch_size=1
+LEDGER_RESULT {"model": "ndpnet", "seed": 20261006, "checkpoint": "/home/thsxw/labdrive_home/ndpnet_densetnt_evalprep_20261203/private_ndpnet_s06_20261209/epoch32.ckpt", "checkpoint_sha256": "acf535295ab8535c826174e8bffb4393de57e02eaf60b7c045c273d4f0ef534b", "rehearsal": false, "frame": "WOMD world xy metres", "xy_dtype": "<f8", "xy_shape": [6, 60, 2], "scores_dtype": "<f8", "mode_order": "native unchanged; zero-based; top_index=argmax(scores)", "comparison": "xy60[:, :30, :]", "action_table_sha256": "7ebad77db0aa01e62e54ea1ddfd7ac60b07f1ac62f667f02bea2df6a30daff90", "adapter_sha256": "0c6702b56b373afb6a42fcba80d0589b51cd4a829e26aabb23ca614fcd6966d9", "action_code_sha256": "36419fc0410243d129e1d4e4256e21ac088d70d78f62f9b28cf83f298ec7ab1a", "predictions": 3299254, "sqlite_bytes": 28961202176, "prediction_sha256": "abdb9e425b77682d5fcfed01ad30d5f7426075aef23a2200b6b4615d997e72a6"}
+{"result": "PASS", "model": "ndpnet", "seed": 20261006, "checkpoint_sha256": "acf535295ab8535c826174e8bffb4393de57e02eaf60b7c045c273d4f0ef534b", "sample": false, "windows": 5858, "without_outside": 2611, "counts": {"D": 148468, "O": 148468, "R": 2996460, "S0": 5858}, "predictions": 3299254, "sqlite_bytes": 28961202176, "sqlite_sha256": "abdb9e425b77682d5fcfed01ad30d5f7426075aef23a2200b6b4615d997e72a6", "index_sha256": "7ebad77db0aa01e62e54ea1ddfd7ac60b07f1ac62f667f02bea2df6a30daff90"}
+NDP06_FORMAL_READBACK_COMPLETE 2026-12-11T16:10:04+08:00
+
+@@@@ END
+@@@@ FILE /mnt/disk1/thsxw/cl1180_ndpnet_n1zero243/code/config_N1_02.json 17e7cb3053b2e4925d9e23a62ebf91b623411d780c5392416ff40a55860ec457
+{
+ "job": "/mnt/disk1/thsxw/cl1180_ndpnet_n1zero243",
+ "model": "ndpnet",
+ "gpu": "GPU-504f0769-b94e-4232-054b-4e32ae1ebbbb",
+ "smi": "nvidia-smi",
+ "python": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/venv/bin/python",
+ "inputs": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/native_v1",
+ "device": "cuda:0",
+ "entry_sha256": "f45a3def497181f2259ee707661d1ae6ce7912550c324bc628a3e19101a9636a",
+ "env": {
+  "N0_MAIN_ENTRY": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/entry",
+  "N0_SOURCES": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/sources",
+  "PYTHONDONTWRITEBYTECODE": "1",
+  "OMP_NUM_THREADS": "1",
+  "OPENBLAS_NUM_THREADS": "1",
+  "MKL_NUM_THREADS": "1"
+ },
+ "need_mib": 8000,
+ "space": 100000000000,
+ "space_path": "/mnt/disk1",
+ "other_starter": "CL1185_waits_for_no_other_starter",
+ "trial": [
+  1,
+  2,
+  3
+ ],
+ "trial_minutes": 30,
+ "gain": 1.05,
+ "poll_s": 10,
+ "limit_s": 21600,
+ "oom_pause_s": 600,
+ "order": [
+  20261006,
+  20261007,
+  20261008
+ ],
+ "seeds": {
+  "20261006": {
+   "weight": "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/weights/20261006/epoch32.ckpt",
+   "weight_sha256": "acf535295ab8535c826174e8bffb4393de57e02eaf60b7c045c273d4f0ef534b",
+   "s0_file": "/mnt/disk1/thsxw/cl1180_ndpnet_n1zero243/s0/formal_s0_20261006.npz",
+   "formal": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/ledger_ndpnet_20261006"
+  },
+  "20261007": {
+   "weight": "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/weights/20261007/epoch32.ckpt",
+   "weight_sha256": "6bfadb0329ab2de0f7bb7417088b9bb65935e6c862760f9ae531cf6b12e33f8e",
+   "s0_file": "/mnt/disk1/thsxw/cl1180_ndpnet_n1zero243/s0/formal_s0_20261007.npz",
+   "formal": "/home/thsxw/ndpnet_densetnt_evalprep_20261203_s07_20261210/ledger_ndpnet_20261007"
+  },
+  "20261008": {
+   "weight": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203_s08_20261211/weights/epoch32.ckpt",
+   "weight_sha256": "91260117e385fa9890dec66427989df4972b29407c3b026cec5db7ed03477d17",
+   "s0_file": "/mnt/disk1/thsxw/cl1180_ndpnet_n1zero243/s0/formal_s0_20261008.npz",
+   "formal": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203_s08_20261211/ledger_ndpnet_20261008"
+  }
+ },
+ "product": "N1",
+ "expected_rows": 2996460,
+ "repeat_log": "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/job.log",
+ "repeat_checks": [
+  "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/checks/a_20261006.json",
+  "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/checks/a_20261007.json",
+  "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/checks/a_20261008.json",
+  "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/checks/formal_20261006_p1.json",
+  "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/checks/formal_20261006_p2.json",
+  "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/checks/formal_20261008_p1.json",
+  "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/checks/formal_20261008_p2.json"
+ ]
+}
+
+@@@@ END
+@@@@ FILE /mnt/disk1/thsxw/cl1180_ndpnet_n1zero243/switch_n2_06/config_N2_06.json 90931def7626e7acc7b8e16e4da51a538d27f113c6f231b22058b61ee76edc74
+{
+ "job": "/mnt/disk1/thsxw/cl1180_ndpnet_n1zero243",
+ "model": "ndpnet",
+ "gpu": "GPU-504f0769-b94e-4232-054b-4e32ae1ebbbb",
+ "smi": "nvidia-smi",
+ "python": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/venv/bin/python",
+ "inputs": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/native_v1",
+ "device": "cuda:0",
+ "entry_sha256": "f45a3def497181f2259ee707661d1ae6ce7912550c324bc628a3e19101a9636a",
+ "env": {
+  "N0_MAIN_ENTRY": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/entry",
+  "N0_SOURCES": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/sources",
+  "PYTHONDONTWRITEBYTECODE": "1",
+  "OMP_NUM_THREADS": "1",
+  "OPENBLAS_NUM_THREADS": "1",
+  "MKL_NUM_THREADS": "1"
+ },
+ "need_mib": 8000,
+ "space": 100000000000,
+ "space_path": "/mnt/disk1",
+ "other_starter": "CL1185_waits_for_no_other_starter",
+ "trial": [
+  1
+ ],
+ "trial_minutes": 30,
+ "gain": 1.05,
+ "poll_s": 10,
+ "limit_s": 21600,
+ "oom_pause_s": 600,
+ "order": [
+  20261006
+ ],
+ "seeds": {
+  "20261006": {
+   "weight": "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/weights/20261006/epoch32.ckpt",
+   "weight_sha256": "acf535295ab8535c826174e8bffb4393de57e02eaf60b7c045c273d4f0ef534b",
+   "s0_file": "/mnt/disk1/thsxw/cl1180_ndpnet_n1zero243/s0/formal_s0_20261006.npz",
+   "formal": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203/ledger_ndpnet_20261006"
+  },
+  "20261007": {
+   "weight": "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/weights/20261007/epoch32.ckpt",
+   "weight_sha256": "6bfadb0329ab2de0f7bb7417088b9bb65935e6c862760f9ae531cf6b12e33f8e",
+   "s0_file": "/mnt/disk1/thsxw/cl1180_ndpnet_n1zero243/s0/formal_s0_20261007.npz",
+   "formal": "/home/thsxw/ndpnet_densetnt_evalprep_20261203_s07_20261210/ledger_ndpnet_20261007"
+  },
+  "20261008": {
+   "weight": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203_s08_20261211/weights/epoch32.ckpt",
+   "weight_sha256": "91260117e385fa9890dec66427989df4972b29407c3b026cec5db7ed03477d17",
+   "s0_file": "/mnt/disk1/thsxw/cl1180_ndpnet_n1zero243/s0/formal_s0_20261008.npz",
+   "formal": "/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203_s08_20261211/ledger_ndpnet_20261008"
+  }
+ },
+ "product": "N2",
+ "expected_rows": 3150786,
+ "repeat_log": "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/job.log",
+ "repeat_checks": [
+  "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/checks/a_20261006.json",
+  "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/checks/a_20261007.json",
+  "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/checks/a_20261008.json",
+  "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/checks/formal_20261006_p1.json",
+  "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/checks/formal_20261006_p2.json",
+  "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/checks/formal_20261008_p1.json",
+  "/mnt/disk1/thsxw/cl1167_ndpnet_repeat243/checks/formal_20261008_p2.json"
+ ]
+}
+
+@@@@ END
+@@@@ native_v1 of 08
+total 3576
+drwx------ 3 thsxw users    4096 Dec 11 20:41 .
+drwx------ 6 thsxw users    4096 Dec 14 05:05 ..
+drwx------ 2 thsxw users  274432 Dec 11 20:41 payloads
+-rw------- 1 thsxw users 3375408 Dec 11 20:41 windows.jsonl
+/mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203_s08_20261211/native_v1
+7ebad77db0aa01e62e54ea1ddfd7ac60b07f1ac62f667f02bea2df6a30daff90  /mnt/disk1/thsxw/ndpnet_densetnt_evalprep_20261203_s08_20261211/native_v1/windows.jsonl
+2026-12-19T23:17:33+08:00

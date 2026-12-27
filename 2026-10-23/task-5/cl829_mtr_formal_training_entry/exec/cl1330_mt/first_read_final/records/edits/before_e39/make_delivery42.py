@@ -1,0 +1,66 @@
+"""Puts the file table and the claims block into the two texts. Line numbers are looked up, digests are computed here; a tag that is cited and has no row, or a row that is not cited, stops.
+Usage: make_delivery42.py <draft.md> <new file.md> delivery|watch [<a tag that may be missing so far> ...]"""
+import re
+import sys
+from hashlib import sha256
+from pathlib import Path
+
+R = Path(__file__).resolve().parent
+T5 = R.parents[3]
+H = lambda p: sha256(p.read_bytes()).hexdigest()
+IN, OUT, what, later = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], set(sys.argv[4:])
+f32 = lambda k, text: ('line', R / 'records/final32' / (k + '.txt'), text)
+D, S = T5 / 'cl1341_mtr_first_read_prep/DISPATCH_MTR_FIRST_READ_PREP_20261223.md', T5 / 'cl1341_mtr_first_read_prep/SUPP01_MTR_FIRST_READ_PREP_20261223.md'
+RUL, SITE, C = R / 'records/RULING_20261224_0108.txt', R / 'records/site241', R.parent / 'c_drive'
+rows = dict(
+    delivery=dict(
+        C01=('sha', D), C02=('sha', S), C03=('line', SITE / 'b05_b06.txt', 'all: windows 5858 | same 5858 different 0'), C04=('sha', R / 'RELEASE_DRAFT_OPEN_FIELDS_20261224.txt'),
+        C10=f32('run41_C_again', 'checks=26 failed=0'), C11=f32('run41_C_moved', 'checks=24 failed=0'), C12=f32('run41_F_again', 'checks=24 failed=0'), C13=f32('decision_try42', 'checks=50 failed=0'),
+        C14=f32('labels_try42', 'wrong: 0'), C15=('line', R / 'records/edits/labels_try42_e36_old_program.txt', 'wrong: 7'), C16=('line', R / 'records/edits/old_program_on_F_again.txt', "KeyError: ('unexpected', None)"),
+        C20=('sha', R / 'WATCH_MTR_WOMD_FIRST_READ_20261224.md'), C21=f32('test_watch41', 'failed=0'), C22=f32('second_fit_check41', 'ALL HOLDS'),
+        C31=('sha', R / 'ACCEPTANCE_PLAN_r2.md'), C32=('line', R / 'records/PLAN_DIGEST_r2.txt', 'before the first run of the second version'),
+        C33=('line', SITE / 'reading_idle_0042.txt', 'mean without 85.5, reading 66.0'), C34=('line', SITE / 'past_times_0017.txt', 'largest 289.720'),
+        C35=('line', T5 / 'cl1315_wf_first/native_provider.py', "need(int(round(float(scene['metadata']['ts'][20])*1e6))==row['anchor_us'])"), C36=('line', SITE / 'reading_0028.txt', 'disk read MB/s 102'), C37=('line', SITE / 'b04.txt', 'bindings and past accepted for windows 5858 of 5858'),
+        C38=('line', SITE / 'b04.txt', 'its last step from 0.1 s, ms: largest 100.0'), C40=('line', SITE / 'w19.txt', '60 windows: 31 cases with rc 0, none without'), C41=('line', RUL, '算同一次访问'),
+        C50=('sha', C / 'delete_c_1224.py'), C51=('sha', T5 / 'cl1343_c_drive_20261224/LEFT_MTR-WOMD-241_20261224_r2.md'), C52=('line', C / 'MADE_delete_c_1224.txt', 'entries 154 files 365840'),
+        C53=('sha', R.parent / 'from_c_1224/MANIFEST.tsv'), C54=('sha', R.parent / 'from_c_1224_b/MANIFEST.tsv'), C55=('line', C / 'TRY_delete_c_1224.txt', 'cases wrong 0'),
+        N01=('nocode', '分级与范围说明'), N02=('nocode', '本会话内另开的会话做的核对，回报在 records/reviews_1224 和 from_c_1224')),
+    watch=dict(
+        C01=('sha', D), C02=('sha', S), C03=('line', S, '第一次不许直接给'), C04=('line', R / 'code/ledger41.py', 'FIRST_READ_PACE'), C05=('sha', R / 'watch/look41.py'),
+        C06=('line', S, '退出码 0 不等于过了可用性检查'), C07=('sha', R / 'watch/answer41.py'), C08=('line', D, '由你的会话写，不由程序写'), C09=('line', RUL, '算同一次访问'), N01=('nocode', '分级说明')))[what]
+FILES = (('code\\parent41.py', '入口'), ('code\\seed41.py', '一颗的读取'), ('code\\labels41.py', '标签源'), ('code\\release41.py', '放行检查'), ('code\\prelabel41.py', '免标签那一遍'), ('code\\check_records42.py', '验收'),
+         ('code\\check_extra42.py', '验收，另一份'), ('watch\\look41.py', '查看脚本'), ('watch\\answer41.py', '回话脚本'), ('RELEASE_DRAFT_MTR_WOMD_20261224.json', '放行草稿第二版，不能用来起跑'),
+         ('RELEASE_DRAFT_OPEN_FIELDS_20261224.txt', '草稿里还空着的格子'), ('WATCH_MTR_WOMD_FIRST_READ_20261224.md', '看守说明'), ('INTERFACE_r2.md', '接口说明'), ('ACCEPTANCE_PLAN_r2.md', '验收计划第二版'))
+t = IN.read_text('utf-8').split('\n```claims')[0].rstrip('\n') + '\n'
+if '{{FILES}}' in t:
+    table = ['|文件|SHA-256|', '|---|---|']
+    for i, (n, say) in enumerate(FILES):
+        p, tag = R / n.replace('\\', '/'), 'C%d' % (60 + i)
+        if not p.exists() and tag in later:
+            continue
+        rows[tag] = ('sha', p)
+        table.append('|`%s` %s|`%s` [%s]|' % (n, say, H(p), tag))
+    t = t.replace('{{FILES}}', '\n'.join(table))
+cited = set(re.findall(r'\[([CN]\d+)\]', t))
+lost, idle = sorted(cited - set(rows)), sorted(set(rows) - cited)
+if lost or idle:
+    sys.exit('cited without a row %s, rows not cited %s' % (lost, idle))
+out = []
+for k in sorted(rows):
+    r = rows[k]
+    if r[0] == 'nocode':
+        out.append('%s | nocode | %s' % (k, r[1])); continue
+    if k in later and not r[1].exists():
+        continue
+    at = 'T5\\' + str(r[1].relative_to(T5)).replace('/', '\\')
+    if r[0] == 'sha':
+        out.append('%s | sha | %s | %s' % (k, at, H(r[1]))); continue
+    lines = [i for i, x in enumerate(r[1].read_text('utf-8', 'replace').splitlines(), 1) if r[2] in x]
+    if not lines:
+        sys.exit('%s: not there: %s in %s' % (k, r[2], at))
+    out.append('%s | line | %s | %d | contains "%s"' % (k, at, lines[-1], r[2].replace('|', '\\|')))
+left = re.findall(r'\{\{[A-Z_0-9]+\}\}', t)
+print('claims', len(out), 'places still open', left)
+with open(OUT, 'x', encoding='utf-8', newline='\n') as f:
+    f.write(t + '\n```claims\n' + '\n'.join(out) + '\n```\n')
+print(OUT, H(OUT))

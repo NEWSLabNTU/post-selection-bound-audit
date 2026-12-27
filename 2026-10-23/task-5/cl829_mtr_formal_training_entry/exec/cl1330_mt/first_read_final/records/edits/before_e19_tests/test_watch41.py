@@ -1,0 +1,114 @@
+"""look41.py and answer41.py against the folders admin/ and orders/ of made-up runs, copied and cut back to a moment of the run. Every expected value is
+written here before the run. Usage: test_watch41.py <run41 base> <new folder>"""
+import json
+import shutil
+import subprocess
+import sys
+from hashlib import sha256
+from pathlib import Path
+
+HERE, BASE, OUT, bad = Path(__file__).resolve().parent, Path(sys.argv[1]), Path(sys.argv[2]), 0
+OUT.mkdir()
+
+
+def run(tool, *a):
+    r = subprocess.run([sys.executable, '-B', '-s', '-X', 'utf8', str(HERE / tool), *map(str, a)], capture_output=True, text=True, encoding='utf-8')
+    return r.returncode, r.stdout, r.stderr
+
+
+def check(what, observed, expected):
+    global bad
+    bad += observed != expected
+    print('ok  ' if observed == expected else 'FAIL', what, '\n       observed', observed, '\n       expected', expected)
+
+
+def cut(case, name, drop=()):
+    """A copy of admin/ and orders/ without the files named by their beginnings."""
+    src = max(BASE.glob(case + '_[0-9]*'), key=lambda p: int(p.name.rsplit('_', 1)[1])) / 'root'
+    new = OUT / name
+    for k in ('admin', 'orders'):
+        shutil.copytree(src / k, new / k, ignore=lambda d, names: [n for n in names if n.startswith(tuple(drop))] if drop else [])
+    return new
+
+
+def says(text, word):
+    return any(word in x for x in text.splitlines())
+
+
+later = ('START_20261007', 'EXIT_20261007', 'ACCESS_20261007', 'STORE_20261007', 'STATE_20261007', 'HOLD_20261007', 'CHECK_20261007', 'HANDED_20261007', 'START_20261008', 'EXIT_20261008',
+         'ACCESS_20261008', 'STORE_20261008', 'STATE_20261008', 'HOLD_20261008', 'CHECK_20261008', 'HANDED_20261008', 'START_joint', 'EXIT_joint', 'JOINT')
+over = ('EXIT_20261006', 'HANDED_20261006', 'CHECK_20261006')
+r = cut('plain', 'whole')
+rc, out, err = run('look41.py', r)
+check('a run that is over and well', (rc, sum('the next seed may start' in x for x in out.splitlines()), says(out, 'EVENT')), (0, 3, False))
+r = cut('plain', 'after06', later)
+rc, out, err = run('look41.py', r)
+check('06 over, nothing else: the four points', (rc, says(out, 'seed 20261006: EXIT rc 0 yes; gate passed yes; F ACCEPTED, C accepted yes; HANDED acceptance 0, judged none, open empty yes -> the next seed may start')), (0, True))
+
+p = r / 'admin/HANDED_20261006.json'
+whole = json.loads(p.read_bytes())
+for what, change in (('judged by a person', dict(judged='a' * 64)), ('acceptance 3', dict(acceptance=3)), ('something open', dict(open=['C']))):
+    p.write_bytes(json.dumps(dict(whole, **change)).encode())
+    rc, out, _ = run('look41.py', r)
+    check('06 handed over, ' + what, (rc, says(out, 'STOP, REPORT TO THE OWNER')), (7, True))
+p.write_bytes(json.dumps(whole).encode())
+k = r / 'admin/CHECK_20261006_01.json'
+seen = json.loads(k.read_bytes())
+for what, old, new in (('the gate failed', 'gate passed', 'gate failed'), ('C was not due', 'F ACCEPTED, C accepted', 'F ACCEPTED, C accepted or not due (gate failed)')):
+    assert old in seen['out']
+    k.write_bytes(json.dumps(dict(seen, out=seen['out'].replace(old, new))).encode())
+    rc, out, _ = run('look41.py', r)
+    check('06 handed over, ' + what, (rc, says(out, 'STOP, REPORT TO THE OWNER')), (7, True))
+
+r = cut('C_again', 'holds', later + over + ('STATE_20261006_02', 'STATE_20261006_03'))
+order = json.loads((r / 'orders/ORDER_20261006_01.json').read_bytes())
+(r / 'orders/ORDER_20261006_01.json').unlink()
+rc, out, err = run('look41.py', r)
+check('waits for a person', (rc, says(out, 'HOLD_20261006_01.json sha256 ' + order['hold']), says(out, 'stage: this session, at once, only once'), says(out, 'accept: ONLY THE OWNER')), (3, True, True, True))
+rc, out, err = run('look41.py', r, 30)
+check('with time given it comes back at once', rc, 3)
+words = OUT / 'words.txt'
+words.write_text('made up: 20261006 accept', 'utf-8')
+rc, out, err = run('answer41.py', r, 'HOLD_20261006_01.json', 'accept', 'session')
+check('accept by the session', (rc, says(err, 'only_the_owner'), (r / 'orders/ORDER_20261006_01.json').exists()), (1, True, False))
+rc, out, err = run('answer41.py', r, 'HOLD_20261006_01.json', 'end', 'owner', words)
+check('a word the HOLD does not allow', (rc, says(err, 'word_not_allowed')), (1, True))
+other = OUT / 'other.txt'
+other.write_text('made up: 20261007 accept', 'utf-8')
+rc, out, err = run('answer41.py', r, 'HOLD_20261006_01.json', 'accept', 'owner', other)
+check("the owner's words are about another seed", (rc, says(err, 'the_words_name_neither_seed_nor_word')), (1, True))
+rc, out, err = run('answer41.py', r, 'HOLD_20261006_01.json', 'stage', 'session')
+new = json.loads((r / 'orders/ORDER_20261006_01.json').read_bytes())
+check('stage by the session: what the program takes', (rc, {k: new[k] for k in ('seed', 'hold', 'action')}, bool(new['by'])), (0, {k: order[k] for k in ('seed', 'hold', 'action')}, True))
+rc, out, err = run('look41.py', r)
+check('answered', (rc, says(out, 'HOLD_')), (0, False))
+h = json.loads((r / 'admin/HOLD_20261006_01.json').read_bytes())
+(r / 'admin/HOLD_20261006_02.json').write_bytes(json.dumps(dict(h, at='later')).encode())
+rc, out, err = run('answer41.py', r, 'HOLD_20261006_02.json', 'stage', 'session')
+check('stage a second time at the same place', (rc, says(err, 'second_time_at_the_same_place_ask_the_owner')), (1, True))
+rc, out, err = run('answer41.py', r, 'HOLD_20261006_02.json', 'accept', 'owner', words)
+new = json.loads((r / 'orders/ORDER_20261006_02.json').read_bytes())
+check('accept with the words of the owner', (rc, new['action'], sha256(words.read_bytes()).hexdigest() in new['by']), (0, 'accept', True))
+
+r = cut('plain', 'open', later + over + ('STATE_20261006',))
+(r / 'admin/STORE_20261006.jsonl').write_bytes((r / 'admin/STORE_20261006.jsonl').read_bytes().split(b'\n')[0] + b'\n{"arm":"F_pro')
+rc, out, err = run('look41.py', r)
+check('label open, F_product not sealed; a line on its way', (rc, says(out, 'sealed: F   <- WATCH WITHOUT A BREAK')), (0, True))
+r = cut('plain', 'failed', later)
+e = json.loads((r / 'admin/EXIT_20261006_01.json').read_bytes())
+(r / 'admin/EXIT_20261006_01.json').write_bytes(json.dumps(dict(e, rc=20)).encode())
+rc, out, err = run('look41.py', r)
+check('a step ended with 20', rc, 4)
+(r / 'admin/EXIT_20261006_01.json').write_bytes(b'{')
+rc, out, err = run('look41.py', r)
+check('a file it cannot read: not taken for quiet', rc not in (0,), True)
+
+r = cut('waits', 'close', ('HANDED_20261006',))
+last = max((r / 'admin').glob('STATE_20261006_*.json'), key=lambda p: int(p.stem.split('_')[2]))
+for q in (r / 'orders').glob('ORDER_20261006_close.json'):
+    q.rename(OUT / 'close_of_the_run.json')
+rc, out, err = run('answer41.py', r, last.name, 'accept', 'owner', words)
+new, was = json.loads((r / 'orders/ORDER_20261006_close.json').read_bytes()), json.loads((OUT / 'close_of_the_run.json').read_bytes())
+check('the hand-over after a death: the same order the program took', (rc, new['hold'], new['action']), (0, was['hold'], was['action']))
+print('failed=%d' % bad)
+sys.exit(bool(bad))

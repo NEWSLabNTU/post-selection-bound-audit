@@ -1,0 +1,120 @@
+"""Dedicated 241 scheduling parent. Original HP07 only. Isolated tmux."""
+import os,sys,stat,resource,time,hashlib,subprocess,json,socket,types,traceback
+from pathlib import Path
+D=Path(__file__).parent
+BASE=Path('/home/thsxw/cl131/cl1005_multiobj/heldout')
+U=1000090
+RUN='HP07-a01'
+G=2**30
+def need(b):
+    if not b:raise RuntimeError('HP07 preserve')
+def sha(b):return hashlib.sha256(b).hexdigest()
+def read(p,h):
+    st=p.lstat()
+    need(p.resolve(strict=True)==p and stat.S_ISREG(st.st_mode) and st.st_uid==U)
+    need(st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o400)
+    b=p.read_bytes()
+    need(p.lstat().st_ctime_ns==st.st_ctime_ns and sha(b)==h)
+    return b
+def private(p):
+    st=p.lstat()
+    need(p.resolve(strict=True)==p and stat.S_ISDIR(st.st_mode) and st.st_uid==U and stat.S_IMODE(st.st_mode)==0o700)
+def load(key,b,path):
+    x=types.ModuleType(key)
+    x.__file__=str(path)
+    exec(compile(b,str(path),'exec',dont_inherit=True),vars(x))
+    return x
+def fresh(o):
+    uid=o['site_identity']['gpu_uuid']
+    need(Path('/proc/sys/kernel/random/boot_id').read_text().strip()==o['boot'])
+    for w in ('HP07-a01.code','HP07-a01.coord','HP07-a01.slot24','pair1303/HP07-a01'):
+        need(not os.path.lexists(BASE/w))
+    if os.path.lexists(BASE/'pair1303'):
+        private(BASE/'pair1303')
+        need(not any((BASE/'pair1303').iterdir()))
+    def query(x):
+        return subprocess.check_output(['/usr/bin/nvidia-smi','-i','0','--query-'+x,
+            '--format=csv,noheader,nounits'],timeout=10).decode('ascii').strip()
+    uuid,driver,free=query('gpu=uuid,driver_version,memory.free').split(', ')
+    need(uuid==uid and driver=='610.57.04' and int(free)*1048576>=27*G)
+    need(query('compute-apps=pid')=='')
+    need(Path('/sys/module/nvidia/version').read_text().strip()==driver)
+    for n,path in [('python',sys.executable),('nvidia-smi','/usr/bin/nvidia-smi'),('bwrap','/usr/bin/bwrap')]:
+        need(sha(Path(path).read_bytes())==o['site_identity']['binaries'][n])
+    for n in ('user/max_user_namespaces','kernel/unprivileged_userns_clone'):
+        need(int((Path('/proc/sys')/n).read_text())>0)
+    for n in ('nvidia0','nvidiactl','nvidia-uvm'):
+        need(stat.S_ISCHR((Path('/dev')/n).lstat().st_mode))
+    for l in (resource.RLIMIT_AS,resource.RLIMIT_DATA,resource.RLIMIT_FSIZE):
+        need(resource.getrlimit(l)[0]==resource.RLIM_INFINITY)
+    need(resource.getrlimit(resource.RLIMIT_NOFILE)[0]>=1024 and len(os.listdir('/proc/self/fd'))<32)
+    mem=int(next(line for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:')).split()[1])*1024
+    cg=next(line[3:] for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::/'))
+    root=Path('/sys/fs/cgroup')
+    need('..' not in Path(cg).parts)
+    d=root/cg.lstrip('/')
+    while d!=root:
+        for n in ('memory.high','memory.max'):
+            if (d/n).exists():
+                v=(d/n).read_text().strip()
+                if v!='max':mem=min(mem,int(v)-int((d/'memory.current').read_text()))
+        d=d.parent
+    need(mem>=112*G)
+    # No other same-account compute. Never query cmdline or iterate study trees.
+    lines=subprocess.check_output(['/usr/bin/ps','-u',str(U),'-o','pid=,ppid=,comm='],timeout=10).decode().splitlines()
+    for l in lines:
+        pid,par,comm=l.split(None,2)
+        if comm.startswith(('python','torchrun','srun','sbatch')):
+            if int(pid)==os.getpid():continue
+            need((pid,par)==('503574','503573'))
+            need(int(Path('/proc/503574/stat').read_text().rsplit(')',1)[1].split()[19])==14415758)
+    return dict(ts=time.time_ns(),k6=0,mem=mem,gpu=uid,free=int(free),driver=driver)
+
+def run():
+    private(D);private(BASE);private(Path('/home/thsxw'))
+    need(socket.gethostname()=='newslab-server-241' and os.getuid()==os.geteuid()==U)
+    need(os.getenv('TMUX_PANE') and sys.flags.isolated and sys.dont_write_bytecode and __debug__)
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+    files=json.loads(read(D/'files.json',sys.argv[1]))
+    raw={k:read(D/k,h) for k,h in files.items()}
+    d=json.loads(raw['decision.json'])
+    need(d['authority']=='01a279ce-2ada-7b43-a86a-dfd5b1985e6f' and d['admit']==RUN)
+    need(d['valid_from']<=time.time_ns()<d['issue_by'])
+    o=json.loads(raw['offer29.json'])
+    h=json.loads(raw['holder29.json'])
+    need(h['offer']==sha(raw['offer29.json']) and h['authority']==d['authority'])
+    need(h['known_reported_source_conflicts']==d['source_conflicts']==0)
+    cm={k:raw[n+'_r2.json'] for k,n in [('device','device29'),('environment','environment29'),('inputs','inputs_evidence29')]}
+    need(h['common']=={k:sha(v) for k,v in cm.items()})
+    o['common_sha256']=h['common']
+    need(o['ruling']==d['ruling'] and all(json.loads(x)['boot']==d['boot'] for x in cm.values()))
+    for line in raw['FILES.tsv'].decode().splitlines():
+        pin,path=line.split()
+        p=(BASE if path.startswith(RUN) else Path('/home/thsxw'))/path
+        private(p.parent)
+        read(p,pin)
+    r,i,a,s=[load(n,raw[n+'.py'],D/(n+'.py')) for n in ('receive29','inputs29','origin29','schedule29')]
+    need(sys.executable==r.PY)
+    k=r.module('hp25.py','decb0f87ceca2f8ddf2bdfaaff8dbc44685f1b86e3be98aeed85731cd3264999')
+    k=k.code(k.SRC,k.PIN)
+    start=time.time_ns()
+    live=fresh(o)
+    s.file_once(D,'live',s.wire(live))
+    site,p,cost,allocation=s.assemble(o,d,start,os.getpid(),live,sha(raw['decision.json']))
+    disk=dict(unreflected=d['disk_extra'],site_net_caps=d['disk_remaining'])
+    proof=i.disk_record(site,p,**disk)
+    pin=s.file_once(D,'commitments',proof)
+    auth,retain,judge=s.callbacks(D,k,site,p,cost,allocation,cm,o,proof,lambda:fresh(o))
+    args=a.assemble(offer=raw['offer29.json'],holder=raw['holder29.json'],common=cm,live_site=site,
+        live_schedule=p,allocation=allocation,other_ram={'incremental_reserve':p['concurrent']},
+        costs=cost,inputs=i,a01=raw['a01'],a02=raw['a02'],commitments_pin=pin,
+        authenticate=auth,retain=retain,adjudicate=judge,**disk)
+    result,close=r.receive(**args)
+    need(result['state']=='ACCOUNTED_ONLY')
+    s.file_once(D,'settled',s.wire(dict(close=close,pid=os.getpid(),when=time.time_ns())))
+if __name__=='__main__':
+    try:run()
+    except BaseException as exc:
+        print(type(exc).__name__,[(Path(x.filename).name,x.lineno,x.name) for x in traceback.extract_tb(exc.__traceback__)],flush=True)
+        raise SystemExit(1)

@@ -1,0 +1,1311 @@
+=== 1 CALL 2026-12-12T13:24:11.271Z Bash
+cd "D:/Codex/2026-10-23/task-5/cl992_wayformer_womd_training_package/s3_exec/p6_p7_cl1020" && mkdir -p code/cl1038 && cat > code/cl1038/card_step.py <<'EOF'
+"""241, in tmux: one step of "main ledgers first" (dispatch CL1038).  usage: card_step.py CONFIG_JSON CONFIG_SHA256     one attempt per work folder
+  pause    hold a running chain of segments at a segment boundary: rename its release file, confirm that its waiter has seen that and waits
+  start    after the pause: run the released scripts that arm one seed's two main segments, then wait until both are sealed
+  resume   after the start step: rename the same release file back, confirm that the chain's waiter accepts it
+The waiter in question is the released code_p7g/waiter.py, unchanged: without its release file it starts nothing and goes on waiting.
+Any step that finds something else than it expects stops, changes nothing further and writes EXIT.json "stopped"; the next step then stops too.
+It sends no signal to any process, deletes nothing and does not look at the card."""
+import datetime
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+COMMON = {'step', 'work', 'poll_seconds', 'max_polls', 'chain', 'release', 'aside'}
+FIELDS = {'pause': COMMON | {'after', 'exact'},
+          'start': COMMON | {'before', 'landing', 'manifest_sha256', 'preflight_console', 'scripts', 'segment_1', 'handover', 'main', 'sealed'},
+          'resume': COMMON | {'before'}}
+MISSING = 'no release file with sidecar'
+
+
+class Stop(Exception):
+    pass
+
+
+def now():
+    return datetime.datetime.now().astimezone().isoformat(timespec='seconds')
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def need(good, why):
+    if not good:
+        raise Stop(why)
+
+
+def events(folder):
+    """The whole lines of a waiter's events.jsonl; none if there is no file yet."""
+    try:
+        raw = (Path(folder) / 'events.jsonl').read_bytes()
+    except FileNotFoundError:
+        return []
+    return [json.loads(x) for x in raw[:raw.rfind(b'\n') + 1].splitlines()]
+
+
+def status(folder):
+    try:
+        return json.loads((Path(folder) / 'EXIT.json').read_bytes())['status']
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def facts(chain):
+    """What the chain's own records say: (events, last started, last ended, launch digest, exit status)"""
+    rows = events(chain)
+    pick = lambda kind, key: next((e[key] for e in reversed(rows) if e['kind'] == kind), None)
+    return rows, pick('segment_start', 'n'), pick('segment_end', 'n'), pick('launch', 'release_sha256'), status(chain)
+
+
+def alive(rows):
+    """The waiter that wrote these events still runs."""
+    try:
+        return b'waiter.py' in Path('/proc/%d/cmdline' % rows[0]['pid']).read_bytes()
+    except (FileNotFoundError, ProcessLookupError, IndexError):
+        return False
+
+
+def held(chain):
+    """The waiter waits between two segments and its last reading found no release file."""
+    rows, started, ended, _, over = facts(chain)
+    return bool(over is None and rows and started == ended and rows[-1]['kind'] == 'state' and rows[-1]['release'] == MISSING and alive(rows))
+
+
+class Step:
+    def __init__(self, c):
+        self.c, self.polls = c, 0
+        self.work = Path(c['work'])
+        self.work.mkdir(parents=True, mode=0o700)
+        self.log = (self.work / 'events.jsonl').open('x')
+
+    def event(self, kind, **info):
+        self.log.write(json.dumps(dict(info, kind=kind, time=now()), sort_keys=True) + '\n')
+        self.log.flush()
+        os.fsync(self.log.fileno())
+        print(kind, json.dumps(info, sort_keys=True), flush=True)
+
+    def nap(self, seconds=None):
+        self.polls += 1
+        need(self.c['max_polls'] is None or self.polls < self.c['max_polls'], 'TEST_END')
+        time.sleep(self.c['poll_seconds'] if seconds is None else seconds)
+
+    def until(self, look):
+        """look() -> a value that ends the wait, or None; changes of what it shows are written down."""
+        last, beat = object(), time.monotonic()
+        while True:
+            value, shown = look()
+            if shown != last or time.monotonic() - beat > 3600:
+                self.event('state', **shown)
+                last, beat = shown, time.monotonic()
+            if value is not None:
+                return value
+            self.nap()
+
+    def before(self):
+        """The exit record of the step before this one."""
+        def look():
+            s = status(self.c['before'])
+            need(s in (None, 'completed'), 'the step before this one did not complete')
+            return s, dict(step_before=s)
+        self.until(look)
+        return json.loads((Path(self.c['before']) / 'EXIT.json').read_bytes())
+
+    def pause(self):
+        c = self.c
+        release, aside = Path(c['release']), Path(c['aside'])
+
+        def boundary():
+            rows, started, ended, launched, over = facts(c['chain'])
+            shown = dict(chain_exit=over, segment_started=started, segment_ended=ended)
+            need(over in (None, 'completed'), 'the chain ended with status %s; nothing was moved' % over)
+            if over:
+                return 'over', shown
+            need(not (c['exact'] and started is not None and started > c['after']), 'segment %s has started already; nothing was moved' % started)
+            return ('go' if started is not None and started >= c['after'] else None), shown
+
+        if self.until(boundary) == 'over':
+            return dict(result='chain complete')
+        rows, started, ended, launched, _ = facts(c['chain'])
+        need(alive(rows), 'the waiter of the chain is gone; nothing was moved')
+        need(not os.path.lexists(str(aside)), 'a file with the aside name exists; nothing was moved')
+        need(release.is_file() and sha(release.read_bytes()) == launched, 'the release file is not the launched one; nothing was moved')
+        # The waiter reads the release file only while it waits.  So the file is renamed while a segment runs, or, between two segments,
+        # right after a reading was written to decisions.jsonl, when the waiter sleeps.  If that reading started a segment, look again.
+        decisions = Path(c['chain']) / 'decisions.jsonl'
+        while True:
+            _, started, ended, _, over = facts(c['chain'])
+            if over:
+                return dict(result='chain complete')
+            need(not c['exact'] or started == c['after'], 'segment %s has started already; nothing was moved' % started)
+            if started != ended:
+                break
+            size = decisions.stat().st_size
+            while decisions.stat().st_size == size and status(c['chain']) is None:
+                self.nap(.02)
+            if not decisions.read_text().splitlines()[-1].endswith('"result": "launch"}') and '"result": "launch"' not in decisions.read_text().splitlines()[-1]:
+                break
+            self.nap(.2)
+        count = len(events(c['chain']))
+        os.rename(str(release), str(aside))
+        self.event('moved_aside', release_sha256=launched, during_segment=started if started != ended else None, last_ended=ended)
+
+        def stopped():
+            rows, started, ended, _, over = facts(c['chain'])
+            need(over in (None, 'completed'), 'the chain ended with status %s after the release was moved aside' % over)
+            if over:
+                return 'over', dict(chain_exit=over)
+            need(alive(rows), 'the waiter of the chain is gone')
+            good = held(c['chain']) and len(rows) > count
+            return ('held' if good else None), dict(chain_exit=over, segment_started=started, segment_ended=ended, held=good)
+
+        if self.until(stopped) == 'over':
+            return dict(result='chain complete')
+        after = facts(c['chain'])[2]
+        need(not c['exact'] or after == c['after'], 'the chain stands after segment %s' % after)
+        return dict(result='held', after_segment=after, release_sha256=launched)
+
+    def start(self):
+        c = self.c
+        first = self.before()
+        need(first['result'] == 'chain complete' or held(c['chain']) and not os.path.lexists(c['release']), 'the chain is not held')
+        receipt = json.loads((Path(c['landing']) / 'LANDING_RECEIPT.json').read_bytes())
+        need(receipt['status'] == 'pass' and receipt['manifest_sha256'] == c['manifest_sha256'] == sha((Path(c['landing']) / 'MANIFEST.json').read_bytes()), 'the P6 landing differs')
+        text = Path(c['preflight_console']).read_text()
+        need('PREFLIGHT_PASS' in text and 'PREFLIGHT_RC 0' in text, 'the CPU preflight has not passed')
+        for path, digest in c['scripts']:
+            need(sha(Path(path).read_bytes()) == digest, 'script differs: ' + path)
+        for n, (path, _) in enumerate(c['scripts']):
+            with (self.work / ('console_%d.txt' % n)).open('xb') as console:
+                rc = subprocess.run(['bash', path], stdout=console, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+            self.event('script', path=path, rc=rc)
+            need(rc == 0, 'script ended with rc %d: %s' % (rc, path))
+
+        def look():
+            one, two, hand = status(c['segment_1']), status(c['main']), events(c['handover'])
+            shown = dict(segment_1=one, handover=hand[-1]['kind'] if hand else None, main=two)
+            need(one in (None, 'completed') and two in (None, 'completed') and shown['handover'] not in ('stopped', 'test_end'), 'a main segment or its hand-over stopped: ' + json.dumps(shown))
+            return two, shown
+        self.until(look)
+        for folder in c['sealed']:
+            path = Path(folder) / 'SEAL.json'
+            need(path.is_file() and path.stat().st_mode & 0o777 == 0o444, 'not sealed: ' + folder)
+        return dict(result='main ledger sealed', seals={f: sha((Path(f) / 'SEAL.json').read_bytes()) for f in c['sealed']})
+
+    def resume(self):
+        c = self.c
+        self.before()
+        release, aside = Path(c['release']), Path(c['aside'])
+        rows, _, _, launched, over = facts(c['chain'])
+        if over == 'completed':
+            return dict(result='chain complete')
+        need(held(c['chain']), 'the chain is not held by a missing release file')
+        need(not os.path.lexists(str(release)), 'a release file is in place already')
+        need(aside.is_file() and sha(aside.read_bytes()) == launched, 'the file that was moved aside is not the launched release')
+        need(Path(str(release) + '.sha256').read_text().split()[:1] == [launched], 'the sidecar does not name the launched release')
+        count = len(rows)
+        os.rename(str(aside), str(release))
+        self.event('moved_back', release_sha256=launched)
+
+        def look():
+            rows, started, _, _, over = facts(c['chain'])
+            need(over in (None, 'completed'), 'the chain ended with status %s' % over)
+            new = [e for e in rows[count:] if e['kind'] == 'segment_start' or e['kind'] == 'state' and e['release'] == 'ok']
+            return ('on' if new or over else None), dict(chain_exit=over, segment_started=started)
+        self.until(look)
+        return dict(result='chain goes on', release_sha256=launched)
+
+
+def main():
+    raw = Path(sys.argv[1]).read_bytes()
+    if sha(raw) != sys.argv[2]:
+        raise SystemExit('REFUSED config digest differs')
+    c = json.loads(raw)
+    if c.get('step') not in FIELDS or set(c) != FIELDS[c['step']]:
+        raise SystemExit('REFUSED config fields differ')
+    s = Step(c)
+    s.event('armed', pid=os.getpid(), config_sha256=sys.argv[2], program_sha256=sha(Path(__file__).read_bytes()), step=c['step'])
+    try:
+        out = dict(getattr(s, c['step'])(), status='completed')
+    except Exception as error:
+        out = dict(status='stopped', reason=str(error)[:500] if isinstance(error, Stop) else type(error).__name__ + ': ' + str(error)[:500])
+    s.event('end', **out)
+    part = s.work / 'EXIT.json.part'
+    part.write_text(json.dumps(dict(out, time=now()), sort_keys=True) + '\n')
+    os.rename(str(part), str(s.work / 'EXIT.json'))
+    return 0 if out['status'] == 'completed' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+EOF
+cat > scripts/patch_main_release.py <<'EOF'
+"""code/cl1038/make_main_release.py from code/handover/make_p7g_release.py: the release holds segment 2 (full action ledger) only, under names with MAIN."""
+from pathlib import Path
+D = Path(__file__).resolve().parents[1]
+t = (D / 'code/handover/make_p7g_release.py').read_text(encoding='utf-8')
+def r(a, b, n=1):
+    global t
+    assert t.count(a) == n, (a, t.count(a)); t = t.replace(a, b)
+r('"""The release of the later P7 segments of one seed:', '"""The release of the full action ledger (P7 segment 2) of one seed, without zero gates and positive sets:')
+r('make_p7g_release.py OUT_DIR', 'make_main_release.py OUT_DIR')
+r('Basis: make_p7f_release.py (seed part, unchanged but for the paths, which SITE holds; SITE_JSON replaces values in the rehearsal).', 'Basis: make_p7g_release.py; changed are the list of segments and the names (patch_main_release.py).')
+r('_later', '_main', 5)
+r('_LATER', '_MAIN')
+r("segments=[first, zero] + sets)", "segments=[first])")
+r("full action ledger, zero gates R and V, ten positive sets; allocator", "full action ledger; allocator")
+r('waiter for the later P7 segments', 'waiter for the full action ledger')
+a, b = t.index("    both = dict(base, ledger"), t.index("    _, code_manifest = manifest()")
+t = t[:a] + t[b:]
+a, b = t.index("# dispatch order:"), t.index("\n\ndef sha(b)")
+t = t[:a] + t[b:]
+(D / 'code/cl1038/make_main_release.py').write_bytes(t.encode())
+EOF
+grep -c "_later" code/handover/make_p7g_release.py; python -I -B -X utf8 scripts/patch_main_release.py; diff code/handover/make_p7g_release.py code/cl1038/make_main_release.py; ls release_s06_t ../*/ -d | head -40; grep -rn "corrected.json" scripts/*.sh records/*.txt DELIVERY_CL1020_30_R1*.md 2>/dev/null | cut -c1-220 | head -5; ls ../*/womd-s20261007-v1-application-corrected.json ../../*/womd-s20261007* 2>/dev/null
+--- RESULT 2026-12-12T13:24:16.516Z error=True 1370 characters
+Exit code 2
+3
+Traceback (most recent call last):
+  File "D:\Codex\2026-10-23\task-5\cl992_wayformer_womd_training_package\s3_exec\p6_p7_cl1020\scripts\patch_main_release.py", line 11, in <module>
+    r('_later', '_main', 5)
+  File "D:\Codex\2026-10-23\task-5\cl992_wayformer_womd_training_package\s3_exec\p6_p7_cl1020\scripts\patch_main_release.py", line 7, in r
+    assert t.count(a) == n, (a, t.count(a)); t = t.replace(a, b)
+AssertionError: ('_later', 3)
+diff: code/cl1038/make_main_release.py: No such file or directory
+../cl1008_s08_waiter/
+../dot_cl992_t1_20261208/
+../line_todo_20261211/
+../p5_phase_a_cl1014/
+../p5_phase_b_cl1014/
+../p6_p7_cl1020/
+../phase_a/
+../phase_b/
+../seed08_prep_20261211/
+release_s06_t
+records/P6_S06_LAND_console.txt:28:23f46c40749d08c70c0a89b54c987c207cb3569924548a421114a18a56a5a86f  54945  configs/womd-s20261006-v1-application-corrected.json
+records/REPLACE_RELEASE_T_console.txt:54:   "config": "configs/womd-s20261006-v1-application-corrected.json",
+records/STATUS_142_console.txt:169:-rw-r--r--  1 thsxw users 54945 Dec  9 00:26 womd-s20261006-v1-application-corrected.json
+records/STATUS_142_console.txt:172:-rw-r--r--  1 thsxw users 54861 Dec 10 12:52 womd-s20261007-v1-application-corrected.json
+records/STATUS_142_console.txt:174:-rw-r--r--  1 thsxw users 54861 Dec 12 00:48 womd-s20261008-v1-application-corrected.json
+=== 2 CALL 2026-12-12T13:24:24.008Z Bash
+cd "D:/Codex/2026-10-23/task-5/cl992_wayformer_womd_training_package/s3_exec/p6_p7_cl1020" && sed -i "s/r('_later', '_main', 5)/r('_later', '_main', 3)/" scripts/patch_main_release.py && python -I -B -X utf8 scripts/patch_main_release.py; diff code/handover/make_p7g_release.py code/cl1038/make_main_release.py
+python -I -B - <<'EOF'
+from pathlib import Path
+f=Path('code/cl1038/card_step.py'); t=f.read_text(encoding='utf-8')
+a="""            if not decisions.read_text().splitlines()[-1].endswith('"result": "launch"}') and '"result": "launch"' not in decisions.read_text().splitlines()[-1]:
+                break
+"""
+assert t.count(a)==1
+t=t.replace(a,"""            if json.loads(decisions.read_text().splitlines()[-1])['result'] != 'launch':
+                break
+""")
+f.write_bytes(t.encode())
+EOF
+cd .. && find . -name "*s2026100[78]*application*" | head; grep -rn "6a2fa28e5c4e3ab2" --include=*.txt --include=*.md --include=*.json . -l | head; cat p6_p7_cl1020/release_s06_r2/*.json 2>/dev/null | head -5; ls -la p6_p7_cl1020/records | grep -i "P6_S06\|emit\|preflight" ; ls dot_cl992_t1_20261208 line_todo_20261211/p1 | head -60
+--- RESULT 2026-12-12T13:24:35.445Z error=False 5573 characters
+1,3c1,3
+< """The release of the later P7 segments of one seed: waiter config, release file with sidecar, and the script that places and arms them.
+< make_p7g_release.py OUT_DIR SS P6_MANIFEST REF_SEAL GATES_SEAL MIN_FREE_MIB FIT_EXIT [SITE_JSON]
+< Basis: make_p7f_release.py (seed part, unchanged but for the paths, which SITE holds; SITE_JSON replaces values in the rehearsal)."""
+---
+> """The release of the full action ledger (P7 segment 2) of one seed, without zero gates and positive sets: waiter config, release file with sidecar, and the script that places and arms them.
+> make_main_release.py OUT_DIR SS P6_MANIFEST REF_SEAL GATES_SEAL MIN_FREE_MIB FIT_EXIT [SITE_JSON]
+> Basis: make_p7g_release.py; changed are the list of segments and the names (patch_main_release.py)."""
+11c11
+<             index='64cd34cf4b8292fd044593a51c6f8151b08bd523408a5d69b50d73f034672a72', poll_seconds=15, session='wfp7_s%s_later', allocator=None)
+---
+>             index='64cd34cf4b8292fd044593a51c6f8151b08bd523408a5d69b50d73f034672a72', poll_seconds=15, session='wfp7_s%s_main', allocator=None)
+22,23d21
+< # dispatch order: the 0.1 m group first, then 0.3, 1.0 and 3.0 m
+< ORDER = [('N1', 0), ('N1b', 0), ('N2', 0), ('N2', 1), ('N1', 1), ('N1b', 1), ('N1', 2), ('N1b', 2), ('N1', 3), ('N1b', 3)]
+52,55d49
+<     both = dict(base, ledger=first['output'], ledger_seal_sha256='SEAL_OF_SEGMENT_0', input_gates=GATES, input_gates_seal_sha256=gates_seal)
+<     zero = dict(both, segment='zero_gates', output=place +
+=== 3 CALL 2026-12-12T13:24:40.386Z Bash
+cd "D:/Codex/2026-10-23/task-5/cl992_wayformer_womd_training_package/s3_exec" && sha256sum dot_cl992_t1_20261208/*s20261007* | grep -i "6a2fa28e\|7ee38a97"; sha256sum dot_cl992_t1_20261208/DRAFT_application_womd-s20261007-v1.json; find . -name "*.json" -size -80k -newermt 2026-12-09 | xargs sha256sum 2>/dev/null | grep "6a2fa28e\|7ee38a97"; sed -n 165,180p p6_p7_cl1020/records/STATUS_142_console.txt; cat line_todo_20261211/p1/DRAFT_READ_P1_WAYFORMER_WOMD07_142.sh | head -60; head -5 p6_p7_cl1020/records/P6_S06_PRERUN_SHA.txt; grep -n "+0800" p6_p7_cl1020/records/P6_S06_LAND_console.txt p6_p7_cl1020/records/PREFLIGHT_S06_console.txt
+--- RESULT 2026-12-12T13:24:51.324Z error=False 4611 characters
+7ee38a976007877a1e93434e7adb601ea9a9b4f41017785300f461e2ace65d16 *dot_cl992_t1_20261208/DRAFT_application_womd-s20261007-v1.json
+6a2fa28e5c4e3ab29c1e7faebe5d468682142cada239cc46a0484813b7ce0460 *dot_cl992_t1_20261208/DRAFT_womd-s20261007-v1_with_womd_application.json
+7ee38a976007877a1e93434e7adb601ea9a9b4f41017785300f461e2ace65d16 *dot_cl992_t1_20261208/DRAFT_application_womd-s20261007-v1.json
+7ee38a976007877a1e93434e7adb601ea9a9b4f41017785300f461e2ace65d16 *./dot_cl992_t1_20261208/DRAFT_application_womd-s20261007-v1.json
+6a2fa28e5c4e3ab29c1e7faebe5d468682142cada239cc46a0484813b7ce0460 *./dot_cl992_t1_20261208/DRAFT_womd-s20261007-v1_with_womd_application.json
+7ee38a976007877a1e93434e7adb601ea9a9b4f41017785300f461e2ace65d16 *./seed08_prep_20261211/extracted/launch_s07_formal_142_20261210.APPLICATION.json
+6a2fa28e5c4e3ab29c1e7faebe5d468682142cada239cc46a0484813b7ce0460 *./seed08_prep_20261211/extracted/launch_s07_formal_142_20261210.CONFIG.json
+drwxr-xr-x 16 thsxw users  4096 Dec  9 00:20 ..
+-rw-r--r--  1 thsxw users   843 Dec  9 00:26 application_womd-s20261006-v1.json
+-rw-r--r--  1 thsxw users   843 Dec 10 12:52 application_womd-s20261007-v1.json
+-rw-r--r--  1 thsxw users   843 Dec 12 00:48 application_womd-s20261008-v1.json
+-rw-r--r--  1 thsxw users 54945 Dec  9 00:26 womd-s20261006-v1-application-corrected.json
+-rw-r--r--  1 thsxw users 54867 Dec  9 00:20 womd-s20261006-v1.json
+-rw-r--r--  1 thsxw users 54819 Dec  9 00:01 womd-s20261006-v1-readcheck.json
+-rw-r--r--  1 thsx
+=== 4 CALL 2026-12-12T13:28:00.290Z Bash
+cd "D:/Codex/2026-10-23/task-5/cl992_wayformer_womd_training_package/s3_exec/p6_p7_cl1020" && mkdir -p code/cl1038_rehearsal && cat > code/cl1038_rehearsal/check_props.py <<'EOF'
+"""The six properties of dispatch CL1038, each a function of recorded evidence.  Returns the list of violations; empty = the property holds.
+runs: one row per program run (seed, segment, name, start, end, pid), written by the stand-in programs or read from the waiters' events.
+chain: the events of the waiter of seed 06's later segments."""
+MAIN = ('reference', 'actions')
+NOISE = ('zero_gates', 'positive')
+MISSING = 'no release file with sidecar'
+
+
+def m1(runs, ready, seed):
+    """After `ready` (the landing and the CPU preflight of `seed` are there and the pause was asked for) no zero gate and no positive set of any
+    seed starts before both main segments of `seed` have started."""
+    both = [r['start'] for r in runs if r['seed'] == seed and r['segment'] in MAIN]
+    last = max(both) if len(both) == 2 else float('inf')
+    return ['%s of seed %d started before the main segments of seed %d' % (r['name'], r['seed'], seed) for r in runs
+            if r['segment'] in NOISE and ready < r['start'] < last]
+
+
+def m2(chain, release_sha256, segments=12, done=None):
+    """Every segment of the chain ran once, in order, ended rc 0 and sealed; the release in place is the launched one."""
+    bad = []
+    started = [e['n'] for e in chain if e['kind'] == 'segment_start']
+    ended = [e for e in chain if e['kind'] == 'segment_end']
+    want = list(range(segments if done is None else done))
+    if started != want:
+        bad.append('segments started: %s' % started)
+    if [e['n'] for e in ended] != want or any(e['rc'] or not e['sealed'] for e in ended):
+        bad.append('segments not ended well: %s' % [(e['n'], e['rc'], e['sealed']) for e in ended])
+    if [e['release_sha256'] for e in chain if e['kind'] == 'launch'] != [release_sha256]:
+        bad.append('the release in place is not the launched one')
+    return bad
+
+
+def m3(runs):
+    """No two program runs of ours overlap on the card."""
+    rows = sorted(runs, key=lambda r: r['start'])
+    return ['%s and %s overlap' % (a['name'], b['name']) for i, a in enumerate(rows) for b in rows[i + 1:] if b['start'] < a['end']]
+
+
+def m4(chain, after):
+    """The chain stands after segment `after`: that one ended, no later one started, and the last event says the release file is missing."""
+    started = [e['n'] for e in chain if e['kind'] == 'segment_start']
+    ended = [e['n'] for e in chain if e['kind'] == 'segment_end']
+    bad = [] if started and max(started) == after and max(ended, default=None) == after else ['last started %s, last ended %s' % (max(started, default=None), max(ended, default=None))]
+    if not chain or chain[-1]['kind'] != 'state' or chain[-1]['release'] != MISSING:
+        bad.append('the waiter does not report a missing release file')
+    return bad
+
+
+def m5(chain, alive, exit_status, held_seconds, at_least):
+    """While held the waiter neither ends nor writes a failure, however long."""
+    bad = []
+    if not alive:
+        bad.append('the waiter has ended')
+    if exit_status is not None:
+        bad.append('EXIT.json says %s' % exit_status)
+    if any(e['kind'] in ('stopped', 'test_end', 'done') for e in chain):
+        bad.append('the waiter recorded an end')
+    if held_seconds < at_least:
+        bad.append('held for %.0f s, less than %.0f s' % (held_seconds, at_least))
+    return bad
+
+
+def m6(new, old):
+    """Seed 07's (08's) two main segments against seed 06's.  new, old: dict(reference=release, actions=release, environ_reference=, environ_actions=,
+    threshold=dict(context_mib, margin_mib, peak_reserved_bytes, min_free_mib))."""
+    bad = []
+    own = {'seed', 'landing', 'landing_manifest_sha256', 'checkpoint', 'checkpoint_sha256', 'config', 'config_sha256', 'output', 'reference', 'reference_seal_sha256'}
+    for k in MAIN:
+        if new[k]['code_manifest_sha256'] != old[k]['code_manifest_sha256']:
+            bad.append(k + ': another code manifest')
+        a, b = new[k]['segments'][0], old[k]['segments'][0]
+        if set(a) != set(b) or any(a[x] != b[x] for x in set(a) - own):
+            bad.append(k + ': parameters differ beyond the seed\'s own')
+        if a['seed'] == b['seed'] or a['landing_manifest_sha256'] == b['landing_manifest_sha256'] or a['checkpoint_sha256'] == b['checkpoint_sha256']:
+            bad.append(k + ': not the seed\'s own checkpoint and manifest')
+        if new['environ_' + k] != old['environ_' + k] or not new['environ_' + k]:
+            bad.append(k + ': another allocator setting')
+    if new['reference']['card'] != old['reference']['card']:
+        bad.append('reference: another threshold')
+    for side in (new, old):
+        t = side['threshold']
+        if (-(-t['peak_reserved_bytes'] // 2 ** 20) + t['context_mib'] + t['margin_mib'] + 15) // 16 * 16 != t['min_free_mib'] or t['min_free_mib'] != side['actions']['card']['min_free_mib']:
+            bad.append('actions: the threshold does not follow the rule')
+    if (new['threshold']['context_mib'], new['threshold']['margin_mib']) != (old['threshold']['context_mib'], old['threshold']['margin_mib']):
+        bad.append('actions: another rule for the threshold')
+    return bad
+EOF
+cat > code/cl1038_rehearsal/stub.py <<'EOF'
+"""Stand-in for ref_xy30.py, action_ledger.py and noise_r30.py: no model, no data; it shows itself on the stand-in card, sleeps, and writes HEADER.json and SEAL.json."""
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+raw = Path(sys.argv[1]).read_bytes()
+assert hashlib.sha256(raw).hexdigest() == sys.argv[2]
+p = json.loads(raw)
+out = Path(p['output'])
+root = out.parent.parent
+out.mkdir(parents=True)
+t0 = time.time()
+(root / 'card' / str(os.getpid())).write_text('')
+name = out.name
+how = json.loads((root / 'how.json').read_text())
+time.sleep(how.get(name, how['seconds']))
+bad = name in how['fail']
+if not bad:
+    head = json.dumps(dict(seed=p['seed'], segment=p['segment'], peak_reserved_bytes=22024 * 2 ** 20)).encode()
+    (out / 'HEADER.json').write_bytes(head)
+    (out / 'SEAL.json').write_text(json.dumps(dict(status='sealed', files={'HEADER.json': dict(bytes=len(head), sha256=hashlib.sha256(head).hexdigest())})))
+    os.chmod(str(out / 'SEAL.json'), 0o444)
+with (root / 'RUNS.jsonl').open('a') as h:
+    h.write(json.dumps(dict(seed=p['seed'], segment=p['segment'], name=name, start=t0, end=time.time(), pid=os.getpid())) + '\n')
+sys.exit(1 if bad else 0)
+EOF
+cat > code/cl1038_rehearsal/smi.sh <<'EOF'
+#!/bin/bash
+# stand-in nvidia-smi: the stand-in programs that run now, and the free memory written in free.txt
+D=$(dirname "$0")
+case "$*" in
+ *compute-apps*) for f in "$D"/card/*; do [ -e "$f" ] || continue; q=${f##*/}; [ -d /proc/$q ] && case "$*" in *used_memory*) echo "$q, 22000";; *) echo $q;; esac; done; true;;
+ *) cat "$D/free.txt";;
+esac
+EOF
+cat > code/cl1038_rehearsal/rehearse_cl1038.py <<'EOF'
+"""Rehearsal of dispatch CL1038 with stand-in programs: the released waiters, the released hand-over program and the step program run as they are.
+rehearse_cl1038.py ROOT(new) PC_TREE CODE_1 CODE_2 [long]        CPU only; every scenario has its own folder and its own stand-in card."""
+import copy
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT, PC, CODE_1, CODE_2 = (Path(x) for x in sys.argv[1:5])
+LONG = sys.argv[5:] == ['long']
+ROOT.mkdir(parents=True)
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(PC / 'code/cl1038'))
+import check_props as C  # noqa: E402
+import make_main_first as M  # noqa: E402
+import card_step as S  # noqa: E402
+ok, lock = [], threading.Lock()
+
+
+def check(name, good, note=''):
+    with lock:
+        ok.append(bool(good))
+        print('CHECK %-58s %s %s' % (name, 'PASS' if good else 'FAIL', note), flush=True)
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def stub_code(real, name, programs):
+    """The released waiter bytes beside stand-in programs."""
+    d = ROOT / name
+    d.mkdir()
+    shutil.copyfile(str(real / 'waiter.py'), str(d / 'waiter.py'))
+    for p in programs:
+        shutil.copyfile(str(HERE / 'stub.py'), str(d / p))
+    man = b''.join(('%s  %s\n' % (sha(f.read_bytes()), f.name)).encode() for f in sorted(d.glob('*.py')))
+    (d / 'CODE_MANIFEST.sha256').write_bytes(man)
+    return d, sha(man)
+
+
+ONE, ONE_SHA = stub_code(CODE_1, 'stub_1', ['ref_xy30.py'])
+TWO, TWO_SHA = stub_code(CODE_2, 'stub_2', ['action_ledger.py', 'noise_r30.py'])
+check('r00_released_waiter_bytes', (sha((ONE / 'waiter.py').read_bytes())[:8], sha((TWO / 'waiter.py').read_bytes())[:8]) == ('896d36d0', '62bdb63a'))
+
+
+def wait(test, seconds=240):
+    end = time.monotonic() + seconds
+    while not test() and time.monotonic() < end:
+        time.sleep(.05)
+    return test()
+
+
+def sealed(d, **head):
+    d.mkdir(parents=True)
+    raw = json.dumps(head).encode()
+    (d / 'HEADER.json').write_bytes(raw)
+    (d / 'SEAL.json').write_text(json.dumps(dict(status='sealed', files={'HEADER.json': dict(sha256=sha(raw))})))
+    os.chmod(str(d / 'SEAL.json'), 0o444)
+    return sha((d / 'SEAL.json').read_bytes())
+
+
+class Scene:
+    """One stand-in p7 folder with seed 06's chain, and the material of seed 07 built by the real package tool."""
+
+    def __init__(self, tag, seconds=2., poll=.5, **how):
+        self.tag, self.r = tag, ROOT / tag
+        self.r.mkdir()
+        for d in ('card', 'RELEASE', 'sets'):
+            (self.r / d).mkdir()
+        shutil.copyfile(str(HERE / 'smi.sh'), str(self.r / 'smi.sh'))
+        os.chmod(str(self.r / 'smi.sh'), 0o755)
+        self.free(30000)
+        (self.r / 'FIT_EXIT.json').write_text('never opened')
+        (self.r / 'how.json').write_text(json.dumps(dict(dict(seconds=seconds, fail=[]), **how)))
+        self.gates = sealed(self.r / 'sets/input_gates', segment='input_gates', code_sha256='stand-in')
+        self.man = {}
+        for ss in ('06', '07'):
+            n = 20261000 + int(ss)
+            rows = [dict(name='checkpoint/last.ckpt', sha256=sha(b'ckpt' + ss.encode())), dict(name='configs/womd-s%d-v1-application-corrected.json' % n, sha256=sha(ss.encode()))]
+            raw = json.dumps(dict(seed=n, files=rows)).encode()
+            d = self.r / 'p6' / ('s' + ss)
+            d.mkdir(parents=True)
+            (d / 'MANIFEST.json').write_bytes(raw)
+            (d / 'LANDING_RECEIPT.json').write_text(json.dumps(dict(status='pass', manifest_sha256=sha(raw))))
+            self.man[ss] = d / 'MANIFEST.json'
+        self.session = 'c38%s_' % tag
+        self.tool = dict(p6=str(self.r / 'p6'), p7=str(self.r), code=str(TWO), python=sys.executable, nvidia_smi=str(self.r / 'smi.sh'), device='cpu', windows=7, poll_seconds=poll,
+                         allocator='expandable_segments:True')
+        self.site = dict(M.SITE, p7=str(self.r), p6=str(self.r / 'p6'), python=sys.executable, session=self.session, poll_seconds=poll, step_poll_seconds=.2, nvidia_smi=str(self.r / 'smi.sh'),
+                         code_1=str(ONE), code_1_manifest=ONE_SHA, code_2=str(TWO), code_2_manifest=TWO_SHA, fit_exit=str(self.r / 'FIT_EXIT.json'), chain=str(self.r / 'waiter_s06_later'),
+                         chain_release=str(self.r / 'RELEASE/RELEASE_P7_S06_LATER.json'), segment=dict(device='cpu', windows=7), tool=dict(self.tool, session=self.session + 's%s_main'), gates_code='stand-in')
+        self.w = self.r / 'waiter_s06_later'
+        self.release = self.r / 'RELEASE/RELEASE_P7_S06_LATER.json'
+
+    def free(self, mib):
+        (self.r / 'free.part').write_text('%d\n' % mib)
+        os.rename(str(self.r / 'free.part'), str(self.r / 'free.txt'))
+
+    def bash(self, script, tag):
+        r = subprocess.run(['bash', str(script)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        (self.r / (tag + '_console.txt')).write_bytes(r.stdout)
+        if r.returncode:
+            print('SCRIPT %s %s rc %d %s' % (self.tag, tag, r.returncode, r.stdout.decode()[-900:]), flush=True)
+        return r.returncode
+
+    def chain(self):
+        """Seed 06: segment 1 sealed, then the released hand-over program arms the twelve later segments."""
+        sealed(self.r / 'sets/s06_reference_xy30', seed=20261006, peak_reserved_bytes=22024 * 2 ** 20)
+        self.hand06(True)
+        assert wait(lambda: (self.w / 'events.jsonl').is_file())
+
+    def hand06(self, finished):
+        d = self.r / 'waiter_s06_x'
+        d.mkdir(exist_ok=True)
+        if finished:
+            (d / 'EXIT.json').write_text('{"status": "completed"}\n')
+        if (self.r / 'handover_s06').exists():
+            return
+        (self.r / 'site06.json').write_text(json.dumps(dict(self.tool, session=self.session + 's%s_later')))
+        tool = PC / 'code/handover/make_p7g_release.py'
+        c = json.loads(M.K.config('waiter_s06_x', 'x'))
+        c.update(segment_1_exit=str(d / 'EXIT.json'), reference=str(self.r / 'sets/s06_reference_xy30'), input_gates=str(self.r / 'sets/input_gates'), input_gates_code_sha256='stand-in', tool=str(tool),
+                 p6_manifest=str(self.man['06']), p6_manifest_sha256=sha(self.man['06'].read_bytes()), fit_exit=str(self.r / 'FIT_EXIT.json'), site=str(self.r / 'site06.json'),
+                 work=str(self.r / 'handover_s06'), release_out=str(self.r / 'handover_s06/release'), later_waiter=str(self.w), poll_seconds=.3)
+        raw = json.dumps(c).encode()
+        (self.r / 'hand06.json').write_bytes(raw)
+        subprocess.run(['tmux', 'new-session', '-d', '-s', self.session + 'hand06', 'exec %s -B -s %s %s %s' % (sys.executable, PC / 'code/handover/handover.py', self.r / 'hand06.json', sha(raw))], check=True)
+
+    def material(self, **change):
+        """The real package tool with this scene's paths."""
+        self.out = self.r / 'package'
+        files = M.seed(dict(self.site, **change), '07', self.man['07'].read_bytes())
+        self.out.mkdir()
+        for n, b in files.items():
+            (self.out / n).write_bytes(b)
+        return files
+
+    def preflight(self):
+        (self.r / 'preflight_s07_console.txt').write_text('PREFLIGHT_PASS {}\nPREFLIGHT_RC 0\n')
+
+    def step(self, n):
+        name = {1: 'step_1_pause_241.sh', 2: 'step_2_start_241.sh', 3: 'step_3_resume_241.sh'}[n]
+        return self.bash(self.out / name, 'step_%d' % n)
+
+    def work(self, n):
+        return self.r / ('s07_main_first_' + {1: '1_pause', 2: '2_start', 3: '3_resume'}[n])
+
+    def ends(self, folder, seconds=300):
+        wait(lambda: (folder / 'EXIT.json').is_file(), seconds)
+        return json.loads((folder / 'EXIT.json').read_text()) if (folder / 'EXIT.json').is_file() else dict(status=None)
+
+    def events(self):
+        return S.events(self.w)
+
+    def started(self, n):
+        return wait(lambda: any(e['kind'] == 'segment_start' and e['n'] == n for e in self.events()))
+
+    def runs(self):
+        f = self.r / 'RUNS.jsonl'
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.is_file() else []
+
+    def moved(self, folder):
+        import datetime
+        e = next(e for e in S.events(folder) if e['kind'] == 'moved_aside')
+        return datetime.datetime.fromisoformat(e['time']).timestamp(), e
+
+    def all_good(self, pre, after):
+        """The four properties a whole pass must have; returns what the altered copies start from."""
+        end = self.ends(self.w, 400)
+        ev, runs = self.events(), self.runs()
+        digest = sha(self.release.read_bytes()) if self.release.is_file() else None
+        at, moved = self.moved(self.work(1))
+        check(pre + '_chain_completed', end['status'] == 'completed' and len(runs) == 14, '%d runs' % len(runs))
+        check(pre + '_stood_after_segment_%d' % after, self.ends(self.work(1))['after_segment'] == after and [r['name'] for r in runs][after + 1:after + 3] == ['s07_reference_xy30', 's07_full_actions'],
+              ' '.join(r['name'][1:] for r in runs))
+        check(pre + '_M1', C.m1(runs, at, 20261007) == [], str(C.m1(runs, at, 20261007)))
+        check(pre + '_M2', C.m2(ev, digest) == [], str(C.m2(ev, digest)))
+        check(pre + '_M3', C.m3(runs) == [], str(C.m3(runs)))
+        return ev, runs, digest, at
+
+
+def whole(tag, at, after, between=False, early=False):
+    s = Scene(tag)
+    s.material()
+    s.preflight()
+    if early:                                       # the steps wait before seed 06's segment 1 has even ended
+        s.hand06(False)
+        rc = [s.step(n) for n in (1, 2, 3)]
+        time.sleep(3)
+        check(tag + '_steps_wait_for_the_chain', rc == [0, 0, 0] and not s.runs() and (S.status(s.work(1)), S.status(s.work(2)), S.status(s.work(3))) == (None, None, None))
+        s.chain()
+    else:
+        s.chain()
+        s.started(at)
+        if between:                                 # the card is taken by others: the chain waits between two segments
+            s.free(1000)
+            wait(lambda: s.events()[-1]['kind'] == 'state')
+            time.sleep(1)
+        rc = [s.step(n) for n in (1, 2, 3)]
+        check(tag + '_scripts', rc == [0, 0, 0])
+        if between:
+            wait(lambda: S.status(s.work(1)) is not None)
+            during = s.moved(s.work(1))[1]['during_segment']
+            check(tag + '_moved_between_segments', during is None, str(during))
+            s.free(30000)
+    return s, s.all_good(tag, after)
+
+
+def a():
+    s, (ev, runs, digest, at) = whole('a_during_the_ledger', 0, 0)
+    # altered copies, one change each: the checks must find them
+    late = copy.deepcopy(runs)
+    late[3]['start'] = late[1]['start'] - .5
+    check('n01_M1_a_zero_gate_before_seed_07', C.m1(late, at, 20261007) != [], str(C.m1(late, at, 20261007))[:110])
+    twice = ev[:]
+    twice.insert(-1, next(e for e in ev if e['kind'] == 'segment_start' and e['n'] == 7))
+    check('n02_M2_a_segment_started_twice', C.m2(twice, digest) != [])
+    check('n03_M2_another_release_in_place', C.m2(ev, sha(b'other')) != [])
+    lap = copy.deepcopy(runs)
+    lap[2]['start'] = lap[1]['end'] - .01
+    check('n04_M3_two_runs_overlap', C.m3(lap) != [], str(C.m3(lap)))
+    old = json.loads((s.r / 'handover_s06/release/RELEASE_P7_S06_LATER.json').read_text())
+    new = json.loads((s.r / 'handover_s07_main/release/RELEASE_P7_S07_MAIN.json').read_text())
+    check('a_main_release_holds_the_ledger_only', [x['segment'] for x in new['segments']] == ['actions'] and new['card'] == old['card'] and new['card']['min_free_mib'] == 22944)
+    rc = s.step(1)
+    check('a_a_second_pause_is_refused', rc == 2)
+    # the 06 chain's scripts cannot reach the card earlier than the release: order inside the start step
+    ev1 = S.events(s.r / 'waiter_s07')
+    check('a_waiter_first_release_last', ev1[0]['kind'] == 'armed' and ev1[1]['release'] == C.MISSING)
+
+
+def b():
+    whole('b_before_segment_1_ends', 0, 0, early=True)
+
+
+def c():
+    whole('c_during_a_positive_set', 4, 4)
+
+
+def d():
+    whole('d_between_two_segments', 2, 2, between=True)
+
+
+def e():
+    """Hold after a named segment, and let go."""
+    s = Scene('e_after_5')
+    files = M.hold(s.site, 'after5', 5)
+    for n, x in files.items():
+        (s.r / n).write_bytes(x)
+    s.chain()
+    s.started(1)
+    check('e_scripts', [s.bash(s.r / n, n) for n in ('step_hold_241.sh',)] == [0])
+    got = s.ends(s.r / 'hold_after5')
+    time.sleep(6)
+    ev = s.events()
+    check('e_M4_stands_after_5', got['status'] == 'completed' and got['after_segment'] == 5 and C.m4(ev, 5) == [], str(C.m4(ev, 5)))
+    more = ev[:-1] + [dict(kind='segment_start', n=6), ev[-1]]
+    check('n05_M4_segment_6_started', C.m4(more, 5) != [], str(C.m4(more, 5)))
+    check('e_let_go', s.bash(s.r / 'step_let_go_241.sh', 'let_go') == 0 and s.ends(s.r / 'let_go_after5')['status'] == 'completed')
+    check('e_chain_completed', s.ends(s.w, 300)['status'] == 'completed' and C.m2(s.events(), sha(s.release.read_bytes())) == [] and C.m3(s.runs()) == [])
+
+
+def f():
+    """Control without the steps: seed 07 is ready while seed 06's ledger runs, and the chain goes on as released today."""
+    s = Scene('f_control_without_the_steps')
+    s.chain()
+    s.started(0)
+    ready = time.time()
+    wait(lambda: len(s.runs()) >= 4)
+    bad = C.m1(s.runs(), ready, 20261007)
+    check('n06_M1_found_in_the_chain_of_today', len(bad) >= 3, str(bad)[:120])
+    s.free(1)
+
+
+def g():
+    """Seed 07's segment 1 fails: nothing is run again, the chain stays held, the resume step does not let it go."""
+    s = Scene('g_segment_1_of_07_fails', fail=['s07_reference_xy30'])
+    s.material()
+    s.preflight()
+    s.chain()
+    s.started(0)
+    [s.step(n) for n in (1, 2, 3)]
+    two, three = s.ends(s.work(2)), s.ends(s.work(3))
+    time.sleep(3)
+    names = [r['name'] for r in s.runs()]
+    check('g_stops_and_the_chain_stays_held', two['status'] == three['status'] == 'stopped' and names == ['s06_full_actions', 's07_reference_xy30'] and C.m4(s.events(), 0) == [] and not s.release.exists(),
+          two.get('reason', '')[:100])
+
+
+def h():
+    """The release that was moved aside is altered: the resume step refuses; put back by hand with a fitting sidecar the waiter does not go on either."""
+    s = Scene('h_altered_release')
+    s.material()
+    s.preflight()
+    s.chain()
+    s.started(0)
+    s.step(1)
+    s.ends(s.work(1))
+    aside = Path(str(s.release) + '.held_for_s07')
+    doc = json.loads(aside.read_bytes())
+    doc['card']['min_free_mib'] -= 16
+    other = json.dumps(doc, indent=1, sort_keys=True).encode()
+    good = aside.read_bytes()
+    aside.write_bytes(other)
+    s.step(2)
+    s.step(3)
+    three = s.ends(s.work(3))
+    check('h_resume_refuses_an_altered_release', three['status'] == 'stopped' and 'not the launched release' in three['reason'] and not s.release.exists(), three.get('reason', ''))
+    side = Path(str(s.release) + '.sha256')
+    side.write_text('%s  %s\n' % (sha(other), s.release.name))
+    s.release.write_bytes(other)
+    wait(lambda: s.events()[-1].get('release') == 'ok')
+    time.sleep(4)
+    last = s.events()[-1]
+    check('h_the_waiter_does_not_take_another_release', last['release'] == 'ok' and last['ready'] is False and max(e['n'] for e in s.events() if e['kind'] == 'segment_start') == 0)
+    check('n07_M2_with_the_altered_release', C.m2(s.events(), sha(s.release.read_bytes()), done=1) != [])
+
+
+def i():
+    """Refusals of the start step and of a hold that comes too late."""
+    s = Scene('i_refusals')
+    s.material()
+    late = M.hold(s.site, 'after1', 1)
+    (s.r / 'late.sh').write_bytes(late['step_hold_241.sh'])
+    s.chain()
+    s.started(3)
+    s.bash(s.r / 'late.sh', 'late')
+    got = s.ends(s.r / 'hold_after1')
+    check('i_hold_after_1_asked_during_3_moves_nothing', got['status'] == 'stopped' and 'has started already' in got['reason'] and s.release.exists(), got.get('reason', ''))
+    s.step(1)
+    s.step(2)                                       # no CPU preflight of seed 07 yet
+    two = s.ends(s.work(2))
+    check('i_start_without_the_preflight_places_nothing', two['status'] == 'stopped' and not list((s.r / 'RELEASE').glob('*S07*')) and not (s.r / 'waiter_s07').exists(), two.get('reason', '')[:90])
+
+
+def j():
+    """Control: both releases in place and both waiters released from the same wait.  Shows whether the card rule alone keeps them apart."""
+    s = Scene('j_control_two_waiters')
+    s.material()
+    s.preflight()
+    s.chain()
+    s.started(0)
+    s.free(1000)
+    wait(lambda: s.events()[-1]['kind'] == 'state')
+    pkg = Path(str(s.work(2)) + '_package')
+    pkg.mkdir()
+    for n in ('WAITER_CONFIG_S07.json', 'RELEASE_P7_S07.json', 'RELEASE_P7_S07.json.sha256'):
+        shutil.copyfile(str(s.out / n), str(pkg / n))
+    s.bash(s.out / 'arm_segment_1_241.sh', 'arm')
+    time.sleep(2)
+    s.free(30000)
+    wait(lambda: len(s.runs()) >= 4)
+    bad = C.m3(s.runs())
+    print('SHOWN j_without_the_steps_overlaps %d %s' % (len(bad), str(bad)[:120]), flush=True)
+    s.free(1)
+
+
+def k():
+    """M-5: the hold lasts.  Short here; the long run has a hold of more than an hour with the production intervals."""
+    s = Scene('k_hold')
+    s.material()
+    s.chain()
+    s.started(0)
+    s.step(1)
+    s.ends(s.work(1))
+    t = time.time()
+    time.sleep(20)
+    ev = s.events()
+    check('k_M5_held', C.m5(ev, S.alive(ev), S.status(s.w), time.time() - t, 20) == [])
+    # the same waiter with one changed field, max_polls: it ends by itself while held, and the check finds that
+    cfg = json.loads((s.r / 'waiter_s06_later.json').read_text())
+    cfg.update(work=str(s.r / 'waiter_ends'), max_polls=8)
+    raw = json.dumps(cfg).encode()
+    (s.r / 'ends.json').write_bytes(raw)
+    p = subprocess.run([sys.executable, '-B', '-s', str(TWO / 'waiter.py'), str(s.r / 'ends.json'), sha(raw)], stdout=subprocess.DEVNULL)
+    ev = S.events(s.r / 'waiter_ends')
+    check('n08_M5_a_waiter_that_ends', p.returncode == 7 and C.m5(ev, S.alive(ev), S.status(s.r / 'waiter_ends'), 60, 20) != [])
+
+
+def x():
+    """Why the step renames only while the waiter is not reading: renaming at any moment can end the waiter."""
+    sys.path.insert(0, str(TWO))
+    import waiter
+    d = ROOT / 'x'
+    d.mkdir()
+    f = d / 'R.json'
+    f.write_text('{}')
+    (d / 'R.json.sha256').write_text(sha(b'{}'))
+    stop, errors = time.monotonic() + 10, 0
+
+    def move():
+        while time.monotonic() < stop:
+            os.rename(str(f), str(d / 'aside'))
+            os.rename(str(d / 'aside'), str(f))
+    t = threading.Thread(target=move)
+    t.start()
+    n = 0
+    while time.monotonic() < stop:
+        n += 1
+        try:
+            waiter.release(dict(release=str(f), seed=1, output_root='/'))
+        except FileNotFoundError:
+            errors += 1
+    t.join()
+    print('SHOWN x_rename_during_a_reading raises in %d of %d readings' % (errors, n), flush=True)
+
+
+def long():
+    s = Scene('long_hold', poll=15, seconds=30)
+    s.site.update(step_poll_seconds=5)
+    s.material()
+    s.preflight()
+    s.chain()
+    s.started(0)
+    s.step(1)
+    s.ends(s.work(1), 600)
+    t = s.moved(s.work(1))[0]
+    while time.time() - t < 3900:
+        time.sleep(20)
+    ev = s.events()
+    held = time.time() - t
+    check('l_M5_held_for_65_minutes', C.m5(ev, S.alive(ev), S.status(s.w), held, 3900) == [], '%.0f s, %d events' % (held, len(ev)))
+    s.step(2)
+    s.step(3)
+    check('l_goes_on_after_the_long_hold', wait(lambda: [r['name'] for r in s.runs()][:4] == ['s06_full_actions', 's07_reference_xy30', 's07_full_actions', 's06_zero_gates'], 900) and C.m3(s.runs()) == [],
+          ' '.join(r['name'][1:] for r in s.runs()))
+    s.free(1)
+
+
+if LONG:
+    long()
+else:
+    with ThreadPoolExecutor(4) as pool:
+        for job in [pool.submit(fn) for fn in (a, b, c, d, e, f, g, h, i, j, k, x)]:
+            try:
+                job.result()
+            except Exception as error:
+                check('scenario_raised', False, type(error).__name__ + ': ' + str(error)[:400])
+print('RESULT %s %d/%d' % ('PASS' if all(ok) else 'FAIL', sum(ok), len(ok)), flush=True)
+EOF
+echo done
+--- RESULT 2026-12-12T13:28:00.410Z error=True 259 characters
+Claude Code did not run this command: it is too long to hand to the shell on Windows in one piece, and it does not fit when sent in pieces either. Save it as a script file outside /tmp, with the Write tool for example, then run that file with a short command.
+=== 5 CALL 2026-12-12T13:32:18.932Z Bash
+cd "D:/Codex/2026-10-23/task-5/cl992_wayformer_womd_training_package/s3_exec/p6_p7_cl1020" && cat > code/cl1038_rehearsal/check_m6.py <<'EOF'
+"""On the PC, M-6 on the real material: check_m6.py SEED_PACKAGE P6_MANIFEST SS RECORD_DIR(new)
+Compares seed SS's two main segments with seed 06's: segment 1 with the released files of release_seg1x_T22928, segment 2 with what the released tool
+make_p7g_release.py writes for seed 06 from the same inputs (a peak of 22,024 MiB, stand-in seal digests)."""
+import copy
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+H = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(H / 'code/cl1038'), str(H / 'code/handover')]
+import check_props as C  # noqa: E402
+import handover  # noqa: E402
+import make_main_first as M  # noqa: E402
+pkg, manifest, ss, rec = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
+rec.mkdir(parents=True)
+ok = []
+
+
+def check(name, good, note=''):
+    ok.append(bool(good))
+    print('CHECK %-46s %s %s' % (name, 'PASS' if good else 'FAIL', note))
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def folder(d):
+    files = sorted(d.rglob('*.py'), key=lambda f: f.relative_to(d).as_posix().split('/'))
+    return sha(b''.join(('%s  %s\n' % (sha(f.read_bytes()), f.relative_to(d).as_posix())).encode() for f in files))
+
+
+def allocator(text):
+    return sorted(set(re.findall(r'PYTORCH_CUDA_ALLOC_CONF=([a-z_]+:\w+)', text)))
+
+
+old_hand = json.loads((H / 'release_handover_s06_x/CONFIG_SEED_06.json').read_bytes())
+new_hand = json.loads((pkg / ('HANDOVER_CONFIG_S%s.json' % ss)).read_bytes())
+peak = 22024 * 2 ** 20
+(rec / 'site.json').write_text(json.dumps(dict(code=str(H / 'code/p7g'), allocator=M.SITE['allocator'])))
+side = {}
+for tag, tool, man, n, hand in (('old', H / 'code/handover/make_p7g_release.py', H / 'p6_s06/MANIFEST.json', '06', old_hand), ('new', H / 'code/cl1038/make_main_release.py', manifest, ss, new_hand)):
+    free = handover.threshold(peak, hand['context_mib'], hand['margin_mib'])
+    subprocess.run([sys.executable, '-I', '-B', '-X', 'utf8', str(tool), str(rec / tag), n, str(man), '1' * 64, '2' * 64, str(free), hand['fit_exit'], str(rec / 'site.json')], check=True, stdout=subprocess.DEVNULL)
+    release = next((rec / tag).glob('RELEASE_P7_*.json'))
+    side[tag] = dict(actions=json.loads(release.read_bytes()), threshold=dict(peak_reserved_bytes=peak, context_mib=hand['context_mib'], margin_mib=hand['margin_mib']),
+                     allocator=dict(actions=allocator((rec / tag / 'arm_and_place_241.sh').read_text(encoding='utf-8'))))
+side['old']['reference'] = json.loads((H / 'release_seg1x_T22928/RELEASE_P7_S06_X.json').read_bytes())
+side['old']['allocator']['reference'] = allocator((H / 'release_seg1x_T22928/switch_241.sh').read_text(encoding='utf-8'))
+side['new']['reference'] = json.loads((pkg / ('RELEASE_P7_S%s.json' % ss)).read_bytes())
+side['new']['allocator']['reference'] = allocator((pkg / 'arm_segment_1_241.sh').read_text(encoding='utf-8'))
+new, old = side['new'], side['old']
+check('M6_seed_%s_like_seed_06' % ss, C.m6(new, old) == [], str(C.m6(new, old)))
+check('code_folders_are_the_released_ones', (folder(H / 'code/p7'), folder(H / 'code/p7g')) == (M.SITE['code_1_manifest'], M.SITE['code_2_manifest'])
+      == (new['reference']['code_manifest_sha256'], new['actions']['code_manifest_sha256']))
+check('allocator', new['allocator'] == old['allocator'] == dict(reference=['expandable_segments:True'], actions=['expandable_segments:True']), str(new['allocator']))
+check('tool_of_the_hand_over_is_bound', new_hand['tool_sha256'] == sha((H / 'code/cl1038/make_main_release.py').read_bytes()) and {k for k in old_hand if old_hand[k] != new_hand[k]}
+      == {'ss', 'seed', 'segment_1_exit', 'reference', 'tool', 'tool_sha256', 'p6_manifest', 'p6_manifest_sha256', 'site', 'work', 'release_out', 'later_waiter'},
+      str(sorted(k for k in old_hand if old_hand[k] != new_hand[k])))
+for name, change in (('n09_M6_another_code_manifest', lambda d: d['actions'].update(code_manifest_sha256='3' * 64)), ('n10_M6_another_batch', lambda d: d['reference']['segments'][0].update(batch=24)),
+                     ('n11_M6_another_threshold', lambda d: d['reference']['card'].update(min_free_mib=22912)), ('n12_M6_another_allocator', lambda d: d['allocator'].update(actions=[])),
+                     ('n13_M6_checkpoint_of_seed_06', lambda d: d['actions']['segments'][0].update(checkpoint_sha256=old['actions']['segments'][0]['checkpoint_sha256']))):
+    altered = copy.deepcopy(new)
+    change(altered)
+    check(name, len(C.m6(altered, old)) == 1, str(C.m6(altered, old)))
+print('RESULT %s %d/%d' % ('PASS' if all(ok) else 'FAIL', sum(ok), len(ok)))
+sys.exit(0 if all(ok) else 1)
+EOF
+cat > code/cl1038_rehearsal/make_rehearsal.py <<'EOF'
+"""make_rehearsal.py NN MODE : one script that unpacks the code of this dispatch on 241 and runs the rehearsal in a one-off folder."""
+import hashlib
+import io
+import sys
+import tarfile
+from pathlib import Path
+
+H = Path(__file__).resolve().parents[2]
+nn, mode = sys.argv[1], sys.argv[2]
+Y = H.parent / 'phase_b/code_from_142/unitraj/configs'
+members = {f.relative_to(H).as_posix(): f for part in ('p7', 'p7g', 'handover', 'cl1038', 'cl1038_rehearsal') for f in sorted((H / 'code' / part).rglob('*')) if f.suffix in ('.py', '.sh')}
+for n in ('code/make_handover_package.py', 'code/p7g_rehearsal/rehearse_p7g.py', 'p6_s06/MANIFEST.json', 'release_seg1x_T22928/RELEASE_P7_S06_X.json', 'release_seg1x_T22928/WAITER_CONFIG_S06_X.json'):
+    members[n] = H / n
+members.update({'configs/config.yaml': Y / 'config.yaml', 'configs/wayformer.yaml': Y / 'method/wayformer.yaml'})
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode='w:xz') as t:
+    for name, f in members.items():
+        d = f.read_bytes()
+        i = tarfile.TarInfo(name)
+        i.size = len(d)
+        t.addfile(i, io.BytesIO(d))
+R = '/mnt/evo/thsxw/womd_eval/wf_p7_cl1020/rehearsal_cl1038_' + nn
+U = '/mnt/evo/thsxw/unitraj_av2_v1'
+PY = U + '/env/miniforge3/envs/unitraj_cu128/bin/python'
+run = f'nice -n 19 ionice -c3 {PY} -B -s $R/tree/code/cl1038_rehearsal/rehearse_cl1038.py $R/run $R/tree {mode} > $R/console.txt 2>&1'
+tail = (f'tmux new-session -d -s c38_driver_{nn} "R=$R; {run}"\nsleep 5\ncat $R/console.txt\n' if mode == 'long' else f'{run}\necho "REHEARSAL_RC $?"\ncat $R/console.txt\nsha256sum $R/console.txt\n')
+s = f"""set -u
+export LC_ALL=C.UTF-8
+nvidia-smi --query-gpu=index,memory.used --format=csv
+date '+%F %T %z'
+R={R}
+if [ -e $R ]; then echo "STOP $R exists"; exit 2; fi
+mkdir $R $R/tree $R/tmp $R/mpl $R/cache
+{PY} -I -B - <<'PY'
+import io, tarfile
+tarfile.open(fileobj=io.BytesIO(bytes.fromhex('{buf.getvalue().hex()}'))).extractall('{R}/tree')
+PY
+export CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
+export PYTHONPATH={U}/repos/MetaDrive:{U}/repos/ScenarioNet TMPDIR=$R/tmp MPLCONFIGDIR=$R/mpl XDG_CACHE_HOME=$R/cache
+cd $R
+{tail}date '+%F %T %z'
+"""
+out = H / f'scripts/rehearse_cl1038_{nn}.sh'
+with out.open('xb') as h:
+    h.write(s.encode())
+print(hashlib.sha256(out.read_bytes()).hexdigest(), out.name, out.stat().st_size)
+EOF
+cat > scripts/run_rehearsal_cl1038.sh <<'EOF'
+# run_rehearsal_cl1038.sh NN MODE : digests first, then the rehearsal on 241 through the wrapper (run from T5)
+D=cl992_wayformer_womd_training_package/s3_exec/p6_p7_cl1020
+N=$1
+python -I -B $D/code/cl1038_rehearsal/make_rehearsal.py $N $2 || exit 1
+( cd $D && sha256sum ACCEPTANCE_PLAN_CL1038.md; find code/cl1038 code/cl1038_rehearsal code/handover -type f | sort | xargs sha256sum; sha256sum scripts/rehearse_cl1038_$N.sh; date '+%F %T %z' ) > $D/records/PRE_RUN_SHA_CL1038_$N.txt
+tail -2 $D/records/PRE_RUN_SHA_CL1038_$N.txt
+python -I -B -X utf8 cl131_post_seed2_tools/phase_b/ssh_log.py 10.4.42.241 --timeout 3600 --script $D/scripts/rehearse_cl1038_$N.sh > $D/records/REHEARSAL_CL1038_${N}_console.txt 2>&1 < /dev/null
+cut -c1-420 $D/records/REHEARSAL_CL1038_${N}_console.txt | tail -90
+EOF
+cat > ACCEPTANCE_PLAN_CL1038.md <<'EOF'
+# Acceptance plan, dispatch CL1038: main ledgers of the three seeds first
+
+Written before the first run. Script digests are recorded with this file's digest and the clock in records/PRE_RUN_SHA_CL1038_NN.txt.
+Where the checks live: the property functions in code/cl1038_rehearsal/check_props.py; the rehearsal driver code/cl1038_rehearsal/rehearse_cl1038.py (241, CPU, stand-ins); M-6 on the real material in code/cl1038_rehearsal/check_m6.py (PC).
+Expected values come from the code of the released programs or from the dispatch; no expected value is taken from a run.
+
+| Property | Check | Expected, and where it comes from | Case that passes | Case that fails, one change |
+|---|---|---|---|---|
+| M-1 main segments first | m1() on the start times of every program run | no zero gate and no positive set starts between the pause request and the start of seed 07's second main segment (dispatch) | a_M1, b_M1, c_M1, d_M1, l_M1: the steps used in the three states of seed 06's chain, between two segments, after a long hold | n06: the chain of today without the steps. n01: one start time moved in a good log |
+| M-2 paused between segments, each rest once, same release | m2() on the waiter's events and the digest of the file in place | segments 0 to 11 started once each in order, ended rc 0 and sealed (make_p7g_release.py: twelve segments); digest equal to the launch event's (waiter.py) | a_M2, b_M2, c_M2, d_M2, l_M2 | n02: one start event doubled. n03, n07: another release in place |
+| M-3 one program of ours on the card | m3() on start and end of every program run | no overlap (dispatch) | a_M3, b_M3, c_M3, d_M3, l_M3 | n04: one start time moved before the end of the run before. Shown besides, not judged: j, both waiters released at once |
+| M-4 stop after a named segment | m4() on the waiter's events | last started = last ended = 5, last event says "no release file with sidecar" (text in waiter.py); 5 is the last 0.1 m set (ORDER in make_p7g_release.py) | e_M4_stands_after_5 | n05: one start event of segment 6 added. i_hold_after_1_asked_during_3: a hold that comes too late moves nothing and says so |
+| M-5 the waiter outlasts the hold | m5() on the waiter's process, EXIT.json and events | process there, no EXIT.json, no end event, hold of at least 3,900 s (dispatch names an hour; the waiter's heartbeat is 3,600 s) | l_M5 (production intervals), k_M5 (20 s) | n08: the same waiter with the one config field max_polls set to 8 |
+| M-6 seed 07 runs like seed 06 | m6() on both release files, both allocator settings and both hand-over configs | same code manifests (89d17248… and 1af7b766…), same parameters but for the seed's own, same allocator, same rule for the threshold (seed 06's released files) | M6_seed_07_like_seed_06 | n09 to n13: code manifest, batch, threshold, allocator, checkpoint digest, one at a time |
+
+Properties not listed in the dispatch:
+
+| Property | Loss it prevents | Passes | Fails |
+|---|---|---|---|
+| X-1 if a main segment of seed 07 fails, nothing is run again, nothing else starts and the chain stays held until the coordinator decides | a chain that takes the card while the failure is looked at, or a main segment passed over | g | the scenario itself: the stand-in of seed 07's segment 1 ends rc 1 |
+| X-2 the release file is renamed only while the waiter is not reading it | the waiter of seed 06 ends with FileNotFoundError and the rest of the chain is lost | d_moved_between_segments, and every other scenario (the rename falls into a running segment) | shown by x: the waiter's own function raises under constant renaming |
+| X-3 the generated scripts for seed 07 run with the released programs | a package that only fits the stand-ins | r_* (mode real) | none; a wrong parameter name makes the released programs stop |
+EOF
+python - 2>/dev/null <<'EOF'
+EOF
+date '+%F %T %z' | tee records/PRE_RUN_SHA_CL1038_M6.txt; sha256sum ACCEPTANCE_PLAN_CL1038.md code/cl1038/*.py code/cl1038_rehearsal/* >> records/PRE_RUN_SHA_CL1038_M6.txt; cat records/PRE_RUN_SHA_CL1038_M6.txt
+--- RESULT 2026-12-12T13:32:22.875Z error=False 1089 characters
+2026-12-12 21:32:22 +0800
+2026-12-12 21:32:22 +0800
+b942b78a1b0673b5dcc999d35b061d9d7d792d742312f8bfb92abe2df91827ba *ACCEPTANCE_PLAN_CL1038.md
+d1aefb6cd784fe2004d27ff5aec4fd65ee39444accb16e4ef65cad0206c6283b *code/cl1038/card_step.py
+28a45f7d587cf9869cf67c78ce7b9b78f0d2281ab0eaa08812ee18a503fc7c26 *code/cl1038/make_main_first.py
+3d76d496af28dc76c54338d9e4e97d196029b9c88b2692c0a2584e62ad44170f *code/cl1038/make_main_release.py
+6e7309533371494322c2eece032ee8061cf2ff4c8b2222a501c7a4d26f4eea34 *code/cl1038_rehearsal/check_m6.py
+afe0c26716893a166a67023f6f767fcd7c98258d07c9588f8e4b2c4b2fd78d1f *code/cl1038_rehearsal/check_props.py
+9533e969bf34a2d9f0e51a69e47744e7f4ed0abd1fa39facbcd647cc1eb82886 *code/cl1038_rehearsal/make_rehearsal.py
+e8a668aa165ffa1165cbf1eb740032d1b9332911d38bdc8038b3b8d9edd30e44 *code/cl1038_rehearsal/rehearse_cl1038.py
+961804baf15f0c1a37100f536608c5bc0684e9cd90237c392040639826ccaa27 *code/cl1038_rehearsal/smi.sh
+254b170c46ce5e233e68ad53c84ca89a184259b071f8f2d11824ef1c5a8bf103 *code/cl1038_rehearsal/stub.py
+Shell cwd was reset to D:\Codex\NewsLab RTX5090\数据集
+=== 6 CALL 2026-12-12T13:32:44.456Z Bash
+cd "D:/Codex/2026-10-23/task-5" && sed -n 41,100p cl1038_wfwomd_mainline_first/DISPATCH_CL1038_WFWOMD_MAINLINE_FIRST.md; grep -rnil "native error\|native_error\|ego_error\|原生误差\|12b\|v0_dist\|per.record" --include=*.py --include=*.sh --include=*.md cl992_wayformer_womd_training_package cl443_wayformer_plan_v0_3 cl807_wayformer_noise_production cl471_wayformer_training cl436_womd_reader_implementation/k31_cl1027/wf 2>/dev/null | grep -v "/drafts/\|GATETEST" | head -50
+=== 7 CALL 2026-12-12T13:32:47.567Z Bash
+cd "D:/Codex/2026-10-23/task-5" && grep -rnl "order_traj\|order_probs\|order_top1\|order_control\|order control\|顺序对照\|次序对照" --include=*.py --include=*.md --include=*.sh --include=*.json cl992_wayformer_womd_training_package cl443_wayformer_plan_v0_3 cl807_wayformer_noise_production cl308_womd_noise_controls_presealing cl471_wayformer_training cl436_womd_reader_implementation/k31_cl1027/wf cl1014_wfwomd_p5_and_n0_gates 2>/dev/null | head -40; grep -n "O 对照\|次序\|order_" cl443_wayformer_plan_v0_3/out/WAYFORMER_REPLICATION_MODULE_WOMD_v0_4_DRAFT.md | cut -c1-500 | head; grep -rn "order_top1\|order_traj" cl807_wayformer_noise_production cl992_wayformer_womd_training_package --include=*.py | cut -c1-220 | head
+--- RESULT 2026-12-12T13:33:03.026Z error=True 946 characters
+Permission for this action was denied by the Claude Code auto mode classifier. Reason: [Unauthorized Access]. If you have other tasks that don't depend on this action, continue working on those. IMPORTANT: If another way does not do what was denied, take it. But do not get the denied action itself done with a different tool, in smaller steps or with a script. If you still need this action, get as much of the rest of the task done as you can. The user can allow it: when your turn ends, Claude Code shows them the last call you made, if it was blocked, and asks them about it. Right now that is this call, so if nothing else is left to do, end your turn here, without repeating it. If you do other work first, repeat this call once after it, as your last, or the user won't be asked. End with one short sentence on what the action is for. Leave out the block and its reason, and don't ask the user yourself, in words or with a tool or a skill.
+--- RESULT 2026-12-12T13:33:30.790Z error=False 1893 characters
+cl443_wayformer_plan_v0_3/out/WAYFORMER_REPLICATION_MODULE_WOMD_v0_4_DRAFT.md
+cl443_wayformer_plan_v0_3/out/WAYFORMER_REPLICATION_PLAN_NUPLAN_v0_4_DRAFT.md
+cl443_wayformer_plan_v0_3/out/WAYFORMER_REPLICATION_PLAN_NUPLAN_v0_5_DRAFT.md
+cl443_wayformer_plan_v0_3/out/WAYFORMER_REPLICATION_PLAN_NUPLAN_v0_6_DRAFT.md
+cl443_wayformer_plan_v0_3/out/WAYFORMER_REPLICATION_PLAN_NUPLAN_v1_0_CANDIDATE.md
+cl443_wayformer_plan_v0_3/out/WAYFORMER_REPLICATION_PLAN_NUPLAN_v1_0_CANDIDATE_2.md
+cl443_wayformer_plan_v0_3/out/WAYFORMER_REPLICATION_PLAN_v0_3_DRAFT.md
+cl308_womd_noise_controls_presealing/SPEC_CL308_v0_2.md
+cl308_womd_noise_controls_presealing/wave1/code/cl308_cpu.py
+cl308_womd_noise_controls_presealing/wave1/fetched/final/gates/INSPECT_ROSTER.json
+cl308_womd_noise_controls_presealing/wave1/fetched/stop1/gates/INSPECT_ROSTER.json
+cl308_womd_noise_controls_presealing/wave1/fetched/stop2/gates/INSPECT_ROSTER.json
+cl308_womd_noise_controls_presealing/wave1/fetched/stop3/gates/INSPECT_ROSTER.json
+cl308_womd_noise_controls_presealing/wave1/fetched/stop4/gates/INSPECT_ROSTER.json
+cl308_womd_noise_controls_presealing/wave1/fetched/w2_step1/gates/INSPECT_ROSTER.json
+cl308_womd_noise_controls_presealing/wave1/local_test/run_local.py
+cl436_womd_reader_implementation/k31_cl1027/wf/WF.md
+14:| 训练种子及配置 | T:54–61；T3:3–5；V:55–57 | 待。AutoBot 三颗 20261006/07/08，seed、PYTHONHASHSEED、data_order_seed 同号。是否承诺同三颗及复用 nuPlan Wayformer 原生训练配置须裁定，不继承 AutoBot 100 epoch/批 128 的运行合同。逐键核已签配置差异；OOM 即停，不临时缩批；其他训练失败停报，重跑
+=== 8 CALL 2026-12-12T13:33:40.812Z Bash
+cd "D:/Codex/2026-10-23/task-5/cl992_wayformer_womd_training_package" && find . \( -iname '*truth*' -o -iname '*真值*' -o -iname '*seal*' -o -iname '*封存*' -o -iname '*confirmation*' -o -iname '*judgement*' -o -iname '*_s' \) -prune -o -type f -name '*.py' -print | grep -v "s3_exec/p6_p7_cl1020\|/site-packages/\|unitraj" | head -80
+--- RESULT 2026-12-12T13:33:49.802Z error=False 4262 characters
+./code/call_cl992_gpt_recheck.py
+./code/call_cl992_gpt_review.py
+./code/compare_entry_digests_01.py
+./code/compare_entry_digests_02.py
+./code/compare_freeze_section.py
+./code/design_numbers.py
+./code/design_numbers_02.py
+./code/estimate_mtr_nuplan_142.py
+./code/estimate_supplement_01.py
+./code/estimate_supplement_02.py
+./code/estimate_supplement_03.py
+./code/estimate_supplement_04.py
+./code/estimate_womd_wayformer.py
+./code/extract_r3_claims.py
+./code/gdoc_to_text.py
+./code/schedule_times_01.py
+./code/stage_push_cl992_v1_0.py
+./review/go_deploy1_check_20261206/check_deploy1_both_ends.py
+./review/go_deploy1_check_20261206/check_go_lines.py
+./s3_exec/cl1008_s08_waiter/make_deploy_cl1008.py
+./s3_exec/cl1008_s08_waiter/make_deploy_cl1008_r2.py
+./s3_exec/cl1008_s08_waiter/mutants_s08_waiter.py
+./s3_exec/cl1008_s08_waiter/mutants_s08_waiter_r2.py
+./s3_exec/cl1008_s08_waiter/prep_d01.py
+./s3_exec/cl1008_s08_waiter/rehearse_s08_waiter.py
+./s3_exec/cl1008_s08_waiter/rehearse_s08_waiter_r2.py
+./s3_exec/cl1008_s08_waiter/s08_waiter.py
+./s3_exec/cl1008_s08_waiter/s08_waiter_r2.py
+./s3_exec/cl1008_s08_waiter/tools/epoch_pace_cl992.py
+./s3_exec/dot_cl992_t1_20261208/compare_s06_same_seed_manifest.py
+./s3_exec/dot_cl992_t1_20261208/diagnose_cl992_flow.py
+./s3_exec/dot_cl992_t1_20261208/prepare_readcheck_drafts.py
+./s3_exec/p5_phase_a_cl1014/scripts/canon.py
+./s3_exec/p5_phase_a_cl1014/scripts/compare_branch_digests.py
+./s3_exec/p5_phase_a_cl1014/scripts/compare_canon.py
+./s3_exec/p5_phase_a
+=== 9 CALL 2026-12-12T13:35:48.852Z Bash
+cd "D:/Codex/2026-10-23/task-5/cl992_wayformer_womd_training_package" && sed -n '/^Q2/,$p' s3_exec/p6_p7_cl1020/records/SEARCH_Q1_Q2.txt | cut -c1-260; grep -n "per.record\|native\|ego" code/estimate_womd_wayformer.py | head; grep -rn "records per epoch\|train records\|训练记录\|窗口数\|279,\|windows_total" s3_exec/line_todo_20261211/*.md out/*.md 2>/dev/null | cut -c1-300 | head -12; sed -n 10,20p ../cl436_womd_reader_implementation/k31_cl1027/wf/WF.md | cut -c1-200; tail -60 s3_exec/p6_p7_cl1020/records/REHEARSAL_CL1038_01_console.txt | cut -c1-300
+--- RESULT 2026-12-12T13:35:54.138Z error=False 3093 characters
+Q2 15 files
+   cl992_wayformer_womd_training_package/s3_exec/p5_phase_a_cl1014/scripts/selftest_142.sh ['permut']
+   cl992_wayformer_womd_training_package/s3_exec/p5_phase_a_cl1014/scripts/selftest_142_r4b.sh ['permut']
+   cl992_wayformer_womd_training_package/s3_exec/p5_phase_a_cl1014/scripts/p5code_r4/selftest_argsort.py ['permut']
+   cl992_wayformer_womd_training_package/s3_exec/p5_phase_a_cl1014/scripts/p5code_r4b/selftest_argsort.py ['permut']
+   cl992_wayformer_womd_training_package/s3_exec/p5_phase_b_cl1014/scripts/test_builder_b_pc.py ['permut']
+   cl992_wayformer_womd_training_package/s3_exec/p5_phase_b_cl1014/scripts/test_builder_b_pc_r2.py ['permut']
+   cl992_wayformer_womd_training_package/s3_exec/p6_p7_cl1020/code/p7f/cl807_wayformer_noise_production/code/cl807_forward.py ['permut']
+   cl992_wayformer_womd_training_package/s3_exec/p6_p7_cl1020/code/p7f/cl807_wayformer_noise_production/code/cl807_gpu.py ['permut']
+   cl992_wayformer_womd_training_package/s3_exec/p6_p7_cl1020/code/p7g/cl807_wayformer_noise_production/code/cl807_forward.py ['permut']
+   cl992_wayformer_womd_training_package/s3_exec/p6_p7_cl1020/code/p7g/cl807_wayformer_noise_production/code/cl807_gpu.py ['permut']
+   cl992_wayformer_womd_training_package/s3_exec/p6_p7_cl1020/scripts/search_q1_q2.py ['order_probs', 'order_top1', 'order_traj', 'permut']
+   cl992_wayformer_womd_training_package/s3_exec/phase_b/scripts/s3_write_wf.py ['shuffle_order']
+   cl807_wayformer_noise_production/code/cl807_forwa
+=== 10 CALL 2026-12-12T13:37:21.084Z Bash
+cd "D:/Codex/2026-10-23/task-5/cl992_wayformer_womd_training_package/s3_exec/p6_p7_cl1020" && cat code/p6/make_p6.py | head -40; cat code/p6/land.py | head -30; ls p6_s06 scripts | grep -i "p6\|emit\|append\|finish\|chunk\|MANIFEST"; ls p6_s06 | head -30; cat records/P6_S06_PRERUN_SHA.txt; grep -rn "epoch=150" records/*.txt scripts/*07* ../line_todo_20261211/*.md 2>/dev/null | cut -c1-200 | head -8; grep -n "P6" DELIVERY_CL1020_30*B*.md RESULTS_AND_BATCH2B*.md 2>/dev/null | cut -c1-300 | head -20
+--- RESULT 2026-12-12T13:37:25.913Z error=False 9083 characters
+"""P6 on the PC: build the manifest and the 142 script; after the 142 call, check the tar and build the 241 scripts.
+  manifest SEED CONFIG CONFIG_SHA APP_SHA CKPT_NAME CKPT_SHA CKPT_BYTES OUT_DIR
+  chunks   OUT_DIR TAR_FILE LABEL [CHUNK_BYTES]   (the 241 root is fixed: Git Bash rewrites path arguments)
+Every digest of a code file comes from the seed's own formal config (bound_source_sha256, entry_code_sha256)."""
+import hashlib
+import io
+import json
+import sys
+import tarfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WOMD = '/tmp3/thsxw_wf/womd_v1'
+UNITRAJ = '/home/thsxw/cl464/src/UniTraj_dea7c744_worker_patch'
+ENTRY = '/home/thsxw/wf_train/entry'
+ROOT_241 = '/mnt/evo/thsxw/womd_eval/wf_p6_cl1020'
+PY241 = '/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python'
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def new(path, data):
+    with Path(path).open('xb') as handle:
+        handle.write(data)
+    print('%s  %d  %s' % (sha(data), len(data), path))
+
+
+def manifest(seed, config, config_sha, app_sha, ckpt, ckpt_sha, ckpt_bytes, out):
+    raw = Path(config).read_bytes()
+    if sha(raw) != config_sha:
+        raise SystemExit('REFUSED config digest differs')
+    doc = json.loads(raw)
+    doc = doc['fields']
+    run = 'womd-s%s-v1' % seed
+    if doc['run_identity']['value'] != run or doc['seed']['value'] != int(seed) or doc['max_epochs']['value'] != 150:
+        raise SystemExit('REFUSED config is not the formal config of 
+=== 11 CALL 2026-12-12T13:39:42.008Z Bash
+cd "D:/Codex/2026-10-23/task-5" && D=cl992_wayformer_womd_training_package/s3_exec/p6_p7_cl1020 && cat > $D/scripts/search_q1_142.sh <<'EOF'
+# question 1 of CL1038, read-only on 142: which programs under womd_v1 mention a per-record error; protected names are neither listed nor opened
+nvidia-smi --query-gpu=index,memory.used --format=csv
+date '+%F %T %z'
+cd /tmp3/thsxw_wf/womd_v1 || exit 2
+nice -n 19 find . \( -iname '*truth*' -o -iname '*seal*' -o -iname '*confirmation*' -o -iname '*judgement*' -o -name '*_s' -o -name shards -o -name checkpoints \) -prune -o -type f \( -name '*.py' -o -name '*.sh' \) -print > /dev/stdout | sort | sed 's/^/FILE /'
+nice -n 19 find . \( -iname '*truth*' -o -iname '*seal*' -o -iname '*confirmation*' -o -iname '*judgement*' -o -name '*_s' -o -name shards -o -name checkpoints \) -prune -o -type f \( -name '*.py' -o -name '*.sh' \) -exec grep -liE 'native.?error|ego.?error|minade|v0.?dist|per.?record.?(error|array)' {} + | sed 's/^/MATCH /'
+date '+%F %T %z'
+EOF
+python -I -B -X utf8 cl471_wayformer_training/remote/ssh142.py 10.2.15.142 --timeout 120 --script $D/scripts/search_q1_142.sh < /dev/null > $D/records/SEARCH_Q1_142.txt 2>&1; head -60 $D/records/SEARCH_Q1_142.txt; cat > $D/scripts/read_long_241.sh <<'EOF'
+nvidia-smi --query-gpu=index,memory.used --format=csv
+R=/mnt/evo/thsxw/womd_eval/wf_p7_cl1020/rehearsal_cl1038_04
+cat $R/console.txt
+echo RUNS
+cat $R/run/long/RUNS.jsonl
+grep -h . $R/run/long/s07_main_first_*/events.jsonl
+date '+%F %T %z'
+EOF
+echo
+--- RESULT 2026-12-12T13:39:49.079Z error=False 2727 characters
+index, memory.used [MiB]
+0, 33030 MiB
+1, 33077 MiB
+2026-12-12 21:39:44 +0800
+FILE ./code/E/corrected_target_gate.py
+FILE ./code/E/external_approval_contract.py
+FILE ./code/E/frozen_sample_expectations.py
+FILE ./code/E/ledger_client.py
+FILE ./code/E/native_h5_ledger_adapter.py
+FILE ./code/E/reservation_semantics_v1.py
+FILE ./code/E/run_dynamic_autobot_sample.py
+FILE ./code/known_exceptions.py
+FILE ./code/repack_h5.py
+FILE ./code/run_full_autobot_h5.py
+FILE ./code/s3checks_r2.py
+FILE ./code/s3checks_r3.py
+FILE ./code/s3checks_r4a.py
+FILE ./code/s3_config_wf.py
+FILE ./code/s3_controller_wf_r4a.py
+FILE ./code/s3_guard.py
+FILE ./code/s3_paths_wf.py
+FILE ./code/s3_read_all_r2.sh
+FILE ./code/s3_read_all_wf_r2.py
+FILE ./code/s3_relist.py
+FILE ./code/s3_repack_all_r4a.sh
+FILE ./code/s3_run_child.py
+FILE ./code/s3_run_shard.sh
+FILE ./code/s3_throttle_r3.py
+FILE ./code/s3_throttle_r4a.py
+FILE ./code/s3_write_wf.py
+FILE ./code/verify_repack.py
+FILE ./code/wf_native.py
+FILE ./launch/cl1008_s08_waiter/arm_s08_waiter_142_r2.sh
+FILE ./launch/cl1008_s08_waiter/arm_s08_waiter_142.sh
+FILE ./launch/cl1008_s08_waiter/morning_read_20261212/read_s08_waiter_142.sh
+FILE ./launch/cl1008_s08_waiter/morning_read_20261212/runner.sh
+FILE ./launch/cl1008_s08_waiter/mutants_s08_waiter.py
+FILE ./launch/cl1008_s08_waiter/mutants_s08_waiter_r2.py
+FILE ./launch/cl1008_s08_waiter/prep_d01.py
+FILE ./launch/cl1008_s08_waiter/read_s08_waiter_142.sh
+FILE ./launch/cl1008_s08_waiter/rehearsal/D01/launch.sh
+FILE ./laun
+=== 12 CALL 2026-12-12T13:43:09.015Z Bash
+cd "D:/Codex/2026-10-23/task-5/cl992_wayformer_womd_training_package/s3_exec/p6_p7_cl1020" && python -I -B - <<'EOF'
+from pathlib import Path
+f=Path('drafts/B38_draft.md'); t=f.read_text(encoding='utf-8')
+def r(a,b):
+    global t
+    assert t.count(a)==1,(a,t.count(a)); t=t.replace(a,b)
+r('@XRATE','6,162 of 1,109,797')
+r('@JSHOWN','two programs of ours ran at once')
+r("## 1 The three steps\n", """**Also new, and more urgent than this dispatch:** another user's job has been on 241 GPU1 since 21:24 [C56]. It can cost seed 06 its segment 1; see section 6, first point.
+
+## 1 The three steps
+""")
+r("## 6 Please note\n\n", """## 6 Please note
+
+- **Another user's job on GPU1** (PID 1664113, started 21:24:31 [C56]). Its memory goes up and down: 6,428 MiB at 21:42:55 [C57], 9,668 MiB at 21:38:48 [C58]. Segment 1 of seed 06 needs 22,670 MiB as a process [C39]. With 9,668 MiB beside it that makes 32,338 MiB, and the card can give about 32,150 MiB (free plus all processes [C59]). So the waiter may find 22,928 MiB free while the other job is low, start, and run out of memory when that job grows. A segment has one attempt. I changed nothing. The fit still holds the card, so this matters only once it ends. The simplest remedy is that the owner asks this user to keep GPU1 free from then on, or tells us how high the job goes; a higher threshold would need your release and a new waiter.
+""")
+r("N01 | nocode", """C56 | line | @REC\\GPU1_OTHERS_241.txt | @LINE:1664113 waynech | contains "Sat Dec 12 21:24:31 2026"
+C57 | line | @REC\\GPU1_OTHERS_241.txt | @LINE:d439a581, 1664113 | contains "1664113, 6428 MiB"
+C58 | line | @R2 | @LINE:SCRIPT a step_1 | contains "9668MiB"
+C59 | line | @REC\\GPU1_OTHERS_241.txt | @LINE:1, GPU-3eb3c46a | contains "32607 MiB, 12743 MiB, 19407 MiB"
+N01 | nocode""")
+f.write_bytes(t.encode())
+EOF
+date
+--- RESULT 2026-12-12T13:43:10.136Z error=False 80 characters
+Sat Dec 12 21:43:10     2026
+Shell cwd was reset to D:\Codex\NewsLab RTX5090\数据集

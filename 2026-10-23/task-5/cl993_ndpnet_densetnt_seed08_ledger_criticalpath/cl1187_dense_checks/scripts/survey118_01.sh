@@ -1,0 +1,3 @@
+nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader
+# CL1187 section 2 item 2 on 118, read only: what the all-window P T U K D checks can use
+echo "NOW $(date -Is)"; nproc; uptime; free -g | head -2; df -B1 --output=avail,target / /mnt/renegade /dev/shm | tail -3; Z=/home/thsxw/dense_n1zero118_20261213; S=/home/thsxw/dense_s0pre118_20261213; ls -la $S $S/checks $S/code 2>/dev/null | cut -c1-140 | head -50; ls -la $Z/entry $Z/sources | cut -c1-120; wc -l $Z/shards/*; ps -eo user:12,pcpu,ni,etime,args --sort=-pcpu | head -16 | cut -c1-150 | sed 's/[^ ]*@[^ ]*/(account)/g'; ls /home/thsxw/dense_checks118_20261214 2>&1 | head -2

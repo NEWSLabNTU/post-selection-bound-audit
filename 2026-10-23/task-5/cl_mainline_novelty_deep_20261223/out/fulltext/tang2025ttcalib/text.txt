@@ -1,0 +1,1899 @@
+[[PAGE 1]]
+Test-Time Calibration for Parallel Sampling in LLM Reasoning
+Yung-Chen Tang1,2, Pin-Yu Chen3, Andrea Cavallaro2∗
+1Idiap Research Institute
+2EPFL
+3IBM Research
+yung-chen.tang@epfl.ch, pin-yu.chen@ibm.com, andrea.cavallaro@epfl.ch
+Abstract
+Allocating more computation during inference time (test-time
+scaling) improves language model accuracy, especially for rea-
+soning tasks. However, test-time scaling methods often show
+diminishing returns as the inference budget increases. In par-
+allel sampling with a verifier, the resulting feedback is typ-
+ically used only to select among completed candidates. To
+improve rollout efficiency, we introduce a general Test-Time
+Calibration framework (TTC) that uses scored exploratory
+samples to fit an input-specific logit transformation for sub-
+sequent generation while keeping the LLM weights frozen.
+Within this framework, CarBoN (Calibrated Best-of-N) uses
+the same verifier, N generator rollouts, and N verifier evalu-
+ations as Best-of-N, while additionally optimizing an input-
+specific temperature and shift vector on cached logits. We
+provide an analysis connecting verifier enrichment and suffi-
+cient calibration to higher per-rollout correctness and reduced
+rollout sample complexity. Experiments on MATH-500 and
+AIME-2024 show that CarBoN improves rollout efficiency,
+with up to 4× fewer rollouts to reach the same accuracy,
+while often achieving higher accuracy under fixed budgets.
+We also analyze the complementary roles of the temperature
+parameter and the shift vector in balancing output diversity
+and correctness, and demonstrate TTC on a representative
+step-wise decoding method, beam search.
+1
+Introduction
+Large Language Models (LLMs) have demonstrated capa-
+bilities across mathematical reasoning, coding, and gen-
+eral language tasks (OpenAI 2022; OpenAI et al. 2023;
+Chowdhery et al. 2023; Touvron et al. 2023; Gemini Team
+et al. 2024; Grattafiori et al. 2024). While scaling laws have
+driven performance improvements through larger training
+compute (Kaplan et al. 2020; Hoffmann et al. 2022), relying
+solely on increasing training scale faces diminishing returns
+and heavy computational costs (Thompson et al. 2020), mo-
+tivating a shift toward optimizing computation during infer-
+ence (Snell et al. 2025; Liu et al. 2025; Brown et al. 2024).
+Test-time scaling (TTS) enables models to “think longer” at
+inference and allows smaller LLMs to match or even outper-
+form larger ones, providing a more cost-efficient and flexible
+inference strategy (Liu et al. 2025).
+∗Corresponding author.
+TTS approaches that allocate additional computation to
+generating, refining, or selecting reasoning traces can be cat-
+egorized into three groups: long-trace reasoning (Wei et al.
+2022; Zhou et al. 2023; OpenAI 2024; Guo et al. 2025), iter-
+ative refinement (Qu et al. 2024; Shinn et al. 2023; Madaan
+et al. 2023), and multi-trace parallel sampling (Snell et al.
+2025; Brown et al. 2024; Beeching, Tunstall, and Rush 2024;
+Puri et al. 2025; Cobbe et al. 2021). Multi-trace parallel sam-
+pling generates multiple independent candidates to maximize
+diversity and is attractive due to its low latency and imple-
+mentation simplicity, with Best-of-N (BoN) as a representa-
+tive approach (Snell et al. 2025; Brown et al. 2024). Despite
+these benefits, simply increasing test-time compute does not
+guarantee optimal performance. Often, these methods exhibit
+diminishing returns as the sample budget increases (Brown
+et al. 2024). Recent work further highlights that inference
+without effective guidance signal is sub-optimal, as models
+may spend additional computation on low-quality reasoning
+paths (Setlur et al. 2025). We focus on parallel sampling with
+a verifier, especially BoN.
+As parallel sampling typically generates diverse candidate
+completions, of which only the highest-scoring is selected
+while the rest are discarded, we hypothesize that the dis-
+carded completions contain useful information that, if reused,
+can better calibrate the model’s output and improve answer
+quality. Consequently, the verifier signal is used only for
+post-hoc selection and is not fed back into the generation
+distribution.
+This raises a natural question: how can verifier feedback
+collected during test-time exploration be used to update the
+generation distribution for subsequent samples, rather than
+only selecting among completed candidates? Building on
+this idea, we reuse the sampled completions and their verifier
+scores to perform calibration.
+We leverage post-hoc logits adjustment (Guo et al. 2017;
+Tang, Chen, and Ho 2024) on a frozen LLM, but change
+the objective from aligning with correctness to guiding TTS
+parallel sampling via logit calibration. Our method thereby
+shifts the output distribution toward verifier-preferred re-
+gions, while keeping the LLM weights frozen. The ex-
+ploratory rollouts are empirical samples from the base se-
+quence distribution, and their verifier-selected subset forms
+an empirical target over multiple reasoning trajectories rather
+than a single pseudo-label answer.
+arXiv:2510.15674v2  [cs.LG]  2 Dec 2026
+
+[[PAGE 2]]
+In this paper, we propose a Test-Time Calibration frame-
+work for parallel sampling that redistributes the inference
+budget by leveraging scoring signals from a verifier dur-
+ing inference (see Fig. 1 for the overall pipeline). CarBoN
+instantiates TTC with Best-of-N (BoN): a fixed budget
+N = N1 + N2 is split into exploration and calibrated ex-
+ploitation. CarBoN and BoN use the same verifier, N gener-
+ator rollouts, and N verifier evaluations. Only the input-
+specific (δ, T) are optimized on cached logits; the LLM
+weights remain frozen. Mechanistically, this is lightweight
+test-time adaptation restricted to logit space.
+We characterize when verifier feedback improves subse-
+quent sampling: the verifier-selected distribution must be
+enriched with correct trajectories, and calibration must move
+the generation distribution sufficiently close to this target.
+Under this condition, the per-rollout correctness probability
+increases, reducing the rollout sample complexity required to
+obtain a correct candidate. We validate the proposed frame-
+work across models and benchmarks, including MATH-500
+and AIME-2024, showing higher or comparable accuracy
+with fewer rollouts than uncalibrated models. We further an-
+alyze the calibration parameters and demonstrate TTC on
+beam search.
+Our main contributions are:
+• We introduce Test-Time Calibration (TTC), a framework
+that uses verifier feedback collected during test-time explo-
+ration to adapt the input-specific generation distribution for
+subsequent parallel samples.
+• We instantiate TTC with Best-of-N as CarBoN. CarBoN
+uses the same verifier, N generator rollouts, and N veri-
+fier evaluations as BoN while keeping the LLM weights
+frozen and optimizing only an input-specific logit shift and
+temperature. We further demonstrate TTC on beam search
+as a representative step-wise decoding method.
+• We provide a conditional analysis connecting verifier
+enrichment, calibration toward the selected distribution,
+single-rollout correctness, and rollout sample complexity,
+supported by empirical evidence across models and prob-
+lem difficulties.
+2
+Related Work
+In this section, we first review verifier-assisted parallel sam-
+pling and step-wise verifier-guided decoding, and then dis-
+cuss test-time adaptation and calibration.
+Verifier-assisted parallel sampling.
+Multi-trace parallel
+sampling scales the number of samples (N) and can improve
+reasoning performance by generating diverse candidate solu-
+tions (Brown et al. 2024; Cobbe et al. 2021). Trajectory-level
+approaches generate complete candidate answers without in-
+termediate evaluation. Self-consistency aggregates answers
+across independent trajectories, whereas Best-of-N (BoN)
+scores each completed trajectory with a verifier (Uesato et al.
+2022) and selects the highest-scoring candidate (Wang et al.
+2023; Brown et al. 2024; Snell et al. 2025). BoN is attractive
+due to its simplicity and parallelism, but its verifier signal
+is primarily used for post-hoc selection after candidate gen-
+eration. CarBoN instead reuses verifier-scored exploratory
+trajectories to calibrate the generation distribution for subse-
+quent samples.
+Step-wise
+verifier-guided
+decoding.
+Step-wise
+ap-
+proaches evaluate partial trajectories during generation to
+provide finer-grained search control. Representative meth-
+ods include Beam Search (Snell et al. 2025), Diverse Verifier
+Tree Search (DVTS) (Beeching, Tunstall, and Rush 2024),
+and Particle Filtering (Puri et al. 2025). These methods share
+a common iterative generate–score–select framework and
+differ primarily in how verifier scores are used to manage
+candidates. Beam Search globally retains the highest-scoring
+candidates, DVTS maintains independent search trees to pre-
+serve diversity, and Particle Filtering converts verifier scores
+into resampling probabilities. Because these methods differ
+in candidate-selection or resampling rules, rather than adapt-
+ing the LLM itself, we use Beam Search as a representative
+step-wise decoding method on which to instantiate TTC.
+Test-time adaptation and logit calibration.
+Test-time
+adaptation (TTA) modifies a deployed model using signals
+available at inference time, while test-time training (TTT)
+performs temporary gradient-based updates using a test-
+derived objective (Sun et al. 2020; Wang et al. 2021). For
+language models, TTT has adapted model parameters us-
+ing retrieved neighbors or in-context examples for language
+modeling and reasoning (Hardt and Sun 2024; Akyürek et al.
+2025). CarBoN follows an inference-time adaptation per-
+spective, but keeps the LLM frozen and optimizes a low-
+dimensional, input-specific logit transformation on cached
+logits.
+Classical post-hoc calibration adjusts output distributions
+to align predictive confidence with empirical correctness
+through temperature scaling or richer constrained transfor-
+mations (Guo et al. 2017; Kull et al. 2019; Hsiung et al.
+2023; Tang, Chen, and Ho 2024); contextual calibration ap-
+plies related corrections to prompted language models (Zhao
+et al. 2021). Our use of “calibration” differs from confidence
+calibration. In parallel sampling, verifier-selected trajecto-
+ries define an input-specific empirical target, allowing the
+learned logit transformation to steer subsequent generation
+toward verifier-preferred regions.
+Table 1 summarizes how representative verifier-assisted
+sampling methods use verifier feedback and whether they
+adapt the generation distribution through input-specific logit
+calibration.
+3
+Method: Test-Time Calibration
+In this section, we present Test-Time Calibration for parallel
+sampling with a verifier. We first introduce the problem set-
+ting and then describe its exploration, logit calibration, and
+calibrated exploitation stages.
+3.1
+Problem Setting
+We study parallel sampling with a verifier, where candidate
+trajectories are generated and scored at test time. Our goal is
+to use the resulting verifier signal not only for final selection,
+but also to adapt the input-specific generation distribution
+during inference.
+
+[[PAGE 3]]
+Multi-trace strategies:
+Best-of-𝑁, Beam Search, etc.
+𝑦!
+⋮
+s(𝑦!)
+𝑠(𝑦")
+s(𝑦#!)
+⋮
+𝒴"!
+𝑦#
+𝑦"!
+Verifier
+LLM
+Generate with calibration 
+parameters 𝛿and 𝑇
+𝑦!
+$
+⋮
+𝑠(𝑦!
+$)
+𝑠(𝑦"
+$)
+𝑠(𝑦#"
+$ )
+⋮
+𝒴""
+𝑦#
+$
+𝑦""
+$
+Verifier
+LLM
+Calibration
+to high-scoring regions
+𝒟c 𝑥
+logits + 𝑊!"𝜹
+𝑻
+Learn input-specific calibration
+Fixed LM Head W!" ∈ℝ#×%
+Calibration Parameters:
+δ ∈ℝ%, T ∈ℝ&'
+𝛿, 𝑇 ←arg min
+(,* ℒ(𝒟c 𝑥)
+Exploration
+𝑁! samples
+Exploitation
+𝑁" samples
+Problem
+𝑥
+How many 
+positive whole-
+number divisors 
+does 196 have?
+There are 9 
+divisors of 196.
+Answer
+𝑦∗
+Identify final answer
+from all candidates
+𝒴#! ∪𝒴#"
+Reuse all 𝒴!! candidates
+Select high-scoring
+responses from 𝒴#!
+Calibration
+dataset
+Figure 1: Test-Time Calibration (TTC). TTC uses verifier feedback from N1 exploratory samples to fit an input-specific
+logit transformation for N2 subsequent samples. CarBoN instantiates TTC with Best-of-N (BoN), using the same verifier,
+N = N1 + N2 generator rollouts, and N verifier evaluations as BoN; the LLM is frozen and all candidates are retained. TTC
+also extends to step-wise decoding.
+Method
+Gran.
+Verifier Use
+Logit Adapt.
+Best-of-N
+Traj.
+Final selection
+✗
+Beam Search
+Step
+Global pruning
+✗
+DVTS
+Step
+Local pruning
+✗
+Particle Filtering
+Step
+Score-based
+resampling
+✗
+Ours (TTC)
+Traj./Step
+Calibrates later
+samples
+✓
+Table 1: Comparison of verifier-assisted sampling methods.
+Existing methods use verifier feedback to select, prune, or
+resample candidates, whereas TTC additionally learns an
+input-specific logit transformation for subsequent generation.
+Let x be the input problem, y = (y1, . . . , yL) a generated
+answer sequence of length L, and θ the fixed LLM param-
+eters. We denote the frozen base generation distribution by
+p0(y | x), the scalar verifier score by Score(y), and the total
+rollout budget by N = N1 + N2.
+3.2
+Exploration
+As shown in Fig. 1, we use a two-phase test-time optimization
+framework that splits the inference (rollout) budget as N =
+N1+N2, where N1 candidates are used to explore the output
+space and identify a high-scoring distribution, whereas the
+remaining N2 candidates are generated after calibrating the
+model’s logits toward this distribution.
+During exploration, we use the uncalibrated setting δ = 0
+and the baseline sampling temperature Tb, such that p0(y |
+x) ≡pθ(y | x; δ = 0, Tb). The base distribution gener-
+ates N1 candidate answers, each of which is assigned a
+scalar verifier score Score(y). The top-k completions ac-
+cording to Score(y) are selected as the calibration dataset
+Dc(x) = {y(i)}k
+i=1. The N1 exploratory trajectories are
+treated as empirical samples from the base sequence distribu-
+tion. Their verifier-selected top-k subset defines an empirical
+target over multiple reasoning trajectories rather than a single
+target answer.
+3.3
+Logit Calibration
+Parallel sampling provides empirical samples from the
+model’s sequence distribution, while the verifier-selected tra-
+jectories define an empirical target over preferred reasoning
+paths. TTC therefore aims to redistribute probability mass
+toward this target without updating the knowledge encoded
+in the LLM parameters. We achieve this distribution-level
+adjustment through an input-specific logit transformation.
+Let T > 0 be a temperature parameter and δ ∈Rd a
+learnable latent shift, where d denotes the dimension of the
+model’s last hidden state. Both parameters are learned sepa-
+rately for each input while the LLM parameters remain fixed.
+The calibrated next-token distribution is defined as
+pθ(yt | y<t, x; δ, T) = softmax
+fθ(x, y<t) + WLMδ
+T
+
+,
+(1)
+where V denotes the vocabulary, fθ(x, y<t) ∈R|V| denotes
+the base logits, and WLM ∈R|V|×d is the fixed language-
+model head. The term WLMδ provides a token-specific logit
+shift, while T controls the sharpness of the distribution. Ap-
+plying this transformation autoregressively reshapes the re-
+sulting sequence distribution.
+To reduce dimensionality and avoid overfitting, we opti-
+mize δ in the last-hidden-state space and project it to the vo-
+cabulary through WLM. Rather than repeatedly forwarding
+the selected trajectories through the transformer, we cache
+their base logits and optimize (δ, T) directly:
+(δ⋆, T ⋆) = arg
+min
+δ∈Rd, T >0 Ey∼Dc(x) [−log pθ(y | x; δ, T)]
++ λδ∥δ∥2
+2.
+(2)
+Here, λδ is a regularization coefficient, and
+pθ(y | x; δ, T) =
+L
+Y
+t=1
+pθ(yt | y<t, x; δ, T)
+(3)
+factorizes the calibrated sequence probability over tokens.
+Only (δ, T) are optimized on cached logits, so calibration
+
+[[PAGE 4]]
+Quantity
+BoN
+CarBoN
+Generator rollouts
+N
+N1 + N2 = N
+Verifier evaluations
+N
+N
+LLM weight updates
+0
+0
+Additional optimization
+0
+cached-logit (δ, T)
+Table 2: Resource accounting for BoN and CarBoN. Both
+methods use the same verifier, rollout budget, and verifier-
+evaluation budget; CarBoN additionally optimizes input-
+specific calibration parameters on cached logits.
+requires no backpropagation through the transformer. Ap-
+pendix A.1 shows that this cached-logit objective admits a
+local descent update whenever its gradient at the base setting
+is non-zero.
+3.4
+Calibrated Exploitation and Final Selection
+Using the learned calibration parameters δ⋆and T ⋆, the
+model generates N2 candidates from the calibrated distribu-
+tion, which has been fit toward the verifier-selected regions
+identified during exploration. The final answer is selected
+using the same verifier from the union of all N = N1 + N2
+exploration and calibrated candidates. Retaining the explo-
+ration candidates preserves their original coverage and diver-
+sity while allowing the second-stage samples to benefit from
+calibration.
+4
+Theoretical Analysis
+In this section, we analyze how verifier-guided calibration
+improves rollout efficiency. We first assume that the verifier-
+selected distribution is enriched with correct trajectories,
+then show that sufficiently accurate calibration transfers this
+advantage to the generation distribution, and finally derive
+the resulting reduction in rollout sample complexity.
+4.1
+Verifier-Enriched Calibration Target
+For a fixed input x, let p0(· | x) denote the base sequence
+distribution and let Cx denote the set of correct reasoning
+trajectories. We use qx(· | x) to denote the verifier-selected
+high-scoring distribution, which is empirically approximated
+by the top-k calibration set Dc(x).
+Assumption 1 (Verifier Enrichment). The verifier-selected
+distribution has a higher probability of correct trajectories
+than the base distribution:
+qx(Cx) > p0(Cx).
+This assumption requires the verifier ranking to be posi-
+tively informative, rather than perfect, since verifier scores
+are imperfect proxies for ground-truth correctness (Gao,
+Schulman, and Hilton 2023). Figure 2 provides empirical ev-
+idence supporting this condition by comparing the correct-
+trajectory rates of the verifier-selected calibration sets and
+the original exploration pools. Section 5.3 further stress-tests
+Assumption 1: calibration-set enrichment remains above one
+under partial verifier corruption and approaches one as the
+ranking becomes random.
+4.2
+Correctness Transfer
+Lemma 1 (Correctness Transfer). Let pc(· | x) denote the
+calibrated generation distribution. Under Assumption 1,
+pc(Cx) −p0(Cx) ≥qx(Cx) −p0(Cx) −DTV(pc, qx),
+where DTV denotes total variation distance. Consequently,
+pc(Cx) > p0(Cx) whenever DTV(pc, qx) < qx(Cx)−p0(Cx).
+The proof uses the defining property of total variation
+distance, which bounds the probability difference that two
+distributions assign to any event, including the event Cx of
+generating a correct trajectory. Thus, calibration transfers the
+verifier-selected distribution’s correctness advantage when-
+ever the remaining distributional mismatch is smaller than its
+enrichment over the base distribution. The complete proof is
+provided in Appendix A.2.
+4.3
+Rollout Sample Complexity Reduction
+Theorem 1 (Rollout Sample-Complexity Reduction). Let
+p0 = p0(Cx) and pc = pc(Cx) denote the single-rollout
+correctness probabilities of the base and calibrated gener-
+ation distributions, respectively, and suppose that pc > p0.
+Under independent sampling, a baseline Best-of-N sampler
+using N rollouts has failure probability (1 −p0)N. In the
+continuous-budget analysis, a two-stage sampler using N1
+base exploration rollouts and
+N ⋆
+2 = (N −N1)log(1 −p0)
+log(1 −pc)
+calibrated exploitation rollouts achieves the same probability
+of obtaining at least one correct candidate. Since pc > p0, we
+have N ⋆
+2 < N −N1 and hence N1 + N ⋆
+2 < N. Defining the
+calibration gain as τ = pc/p0, for hard tasks with p0, pc ≪
+1,
+N ⋆
+2 ≈1
+τ (N −N1).
+Lemma 1 provides a sufficient condition for pc > p0,
+connecting verifier enrichment and successful calibration to
+the rollout reduction in Theorem 1. The complete proof is
+provided in Appendix A.3. This result concerns candidate
+coverage; final accuracy also depends on verifier selection.
+Section 5.3 empirically estimates the calibration gain
+τ = pc/p0 from the candidate-level correctness rates of the
+exploration and calibrated exploitation pools.
+5
+Experiments
+5.1
+Experimental Setup
+Models. We evaluate Llama-3.2-1B/3B-Instruct (Meta AI
+2024), Qwen2.5-1.5B-Instruct, and Qwen2.5-Math-1.5B/
+7B-Instruct (Qwen Team 2024; Yang et al. 2024), all in
+bf16. These include general-purpose (Llama, Qwen2.5)
+and math-specialized (Qwen2.5-Math) models, providing di-
+verse capabilities for calibration evaluation.
+Dataset. We evaluate on the widely used MATH-500 test
+split (Hendrycks et al. 2021; Lightman et al. 2024), which
+covers high-school competition problems across diverse top-
+ics and difficulty levels. We additionally evaluate Qwen2.5-
+Math 1.5B and 7B on the more challenging AIME-2024 (30
+problems) benchmark (HuggingFaceH4 2024).
+
+[[PAGE 5]]
+Evaluation Metric. Accuracy is the proportion of prob-
+lems for which the selected final answer exactly matches
+the ground truth. For vanilla selection, the highest-scoring
+completion among N candidates is selected. For weighted
+selection, verifier scores for candidates sharing the same fi-
+nal answer are summed, and the answer with the highest
+aggregated score is selected. All comparisons are made with
+the same rollout (inference) budget N.
+Verifier. We use Qwen2.5-Math-PRM-7B (Zhang et al.
+2025) as the verifier for both BoN and CarBoN. The process
+reward model (PRM) assigns step-level scores to a reason-
+ing trace; we use the final-step score as the scalar trajectory
+score Score(y) because it is conditioned on the preceding
+trace. Appendix B.1 (Fig. 4) gives a concrete example. For
+the same rollout budget N, both methods perform N verifier
+evaluations, as summarized in Table 2.
+Baseline Setup. We select the baseline sampling temperature
+via a grid search over T ∈[0.1, 1.6] with a step size of 0.1 on
+MATH training set. Appendix B.4 (Fig. 7) shows the perfor-
+mance of Llama-3.2-1B-Instruct and Qwen2.5-1.5B-Instruct
+under vanilla and weighted selection. The results highlight
+a trade-off: lower temperatures focus generation on high-
+quality answers but show diminishing returns with increas-
+ing N due to lack of diversity. Excessive concentration limits
+the exploration benefit of Best-of-N. Conversely, higher tem-
+peratures increase diversity but significantly reduce accuracy
+for mathematical problems; at extremely high temperatures
+(e.g., T = 1.6), the model struggles to solve tasks, caus-
+ing accuracy to drop sharply. Prior work also reported that
+sampling at T = 1.0 can lead to instability (e.g., generating
+irrelevant characters) (Beeching, Tunstall, and Rush 2024).
+Balancing accuracy and exploration, we adopt T = 0.8 for
+all experiments, consistent with prior work (Snell et al. 2025)
+and supported by our grid-search results.
+Calibration Optimization. For each evaluation budget N,
+we split the inference process evenly into an exploration
+phase (N1 = N/2) and an exploitation phase (N2 = N/2).
+In the first stage, we generate N1 completions using the base-
+line temperature (T = 0.8) and select the top-k highest-
+scoring candidates (k = N1/4) to form the calibration
+dataset. The calibration parameters (δ, T) are initialized as
+δ = 0 and T = 0.8, and are optimized directly on the cached
+logits of these top-k candidates to minimize the negative log-
+likelihood. We employ the AdamW optimizer in a full-batch
+setting for 100 steps per problem, using a constant learn-
+ing rate of 0.001 and a weight decay of 10−2 applied only
+to δ. Finally, the remaining N2 completions are generated
+using the learned parameters. Calibration requires no addi-
+tional transformer forward passes or LLM weight updates,
+but incurs additional on-the-fly cached-logit optimization.
+Computational Environment. Experiments used two node
+configurations: (i) two nodes with 4 × NVIDIA H100 80GB
+GPUs, 96 CPU cores, and 1 TB RAM; and (ii) two nodes
+with 8 × NVIDIA RTX 3090 24GB GPUs, up to 44 CPU
+cores, and 768 GB RAM.
+System Prompt. Following prior work (Snell et al. 2025),
+we use the same system prompt across models; the prompt
+is provided in Appendix B.5.
+5.2
+CarBoN: Calibrated Best-of-N Results
+We evaluate CarBoN, which applies Test-Time Calibration to
+the Best-of-N (BoN), across LLMs on MATH-500. Table 3
+reports the results of the weighted variant. The vanilla vari-
+ant follows the same qualitative trend; its complete results
+and paired significance tests are provided in Appendix B.6
+(Tables 9–10). Overall, CarBoN demonstrates consistent per-
+formance across models and various N budgets.
+For large rollout budgets (N = 64, 128, 256), uncal-
+ibrated BoN largely plateaus. Qwen2.5-1.5B-Instruct im-
+proves only 0.52 pp from N = 64 to 128 and drops slightly
+at N = 256, while Qwen2.5-Math-1.5B-Instruct rises from
+75.92% to 76.56% (0.64 pp) before falling to 76.20% at
+N = 256. In contrast, CarBoN continues to improve. At
+N = 64, CarBoN exceeds the N = 256 BoN result for three
+of four models and nearly matches the fourth (62.24% vs.
+62.36%), using only 25% of the rollout budget. At this ap-
+proximately matched-accuracy operating point, CarBoN also
+achieves lower end-to-end latency on three of the four mod-
+els, even when TTC optimization time is included (Table 11).
+This rollout-efficiency gain is consistent with the conditional
+sample-complexity result in Theorem 1. At N = 256, Car-
+BoN improves accuracy by over one point across all models
+under both selection strategies. CarBoN thus improves ac-
+curacy while reducing the rollout budget required to reach
+a target accuracy. Appendix B.2 visualizes how calibration
+shifts verifier-score mass toward high-reward regions.
+We further experiment with math-specialized models on
+the more challenging AIME-2024 benchmark. Table 4 re-
+ports the weighted accuracy of Qwen2.5-Math-1.5B/7B-
+Instruct across different rollout budgets N. Even on this small
+yet difficult dataset, CarBoN improves over the uncalibrated
+Best-of-N, showing that Test-Time Calibration boosts per-
+formance for harder problems while requiring fewer rollouts.
+Overall, these results show that CarBoN, a concrete in-
+stance of Test-Time Calibration, consistently improves rea-
+soning performance and enhances the quality of selected
+outputs without modifying the decoding strategy.
+5.3
+Empirical Analysis of Verifier Enrichment
+and Calibration
+Verifier Enrichment
+To assess verifier enrichment, Fig. 2
+compares the candidate-level correctness rates of the N1 ex-
+ploration pool Y1 and the verifier-selected top-k calibration
+set Dc. We report the enrichment ratio
+Acc(Dc)
+Acc(Y1) .
+The ratio exceeds one across the evaluated settings and gen-
+erally increases with problem difficulty, providing empirical
+evidence for Assumption 1.
+Exploitation Correctness Gain
+We examine whether the
+calibration process transfers the selected signal to the model’s
+generative distribution. Table 5 reports the empirical ex-
+ploitation correctness gain
+τ = Acc(Y2)
+Acc(Y1) = pc
+p0
+,
+
+[[PAGE 6]]
+Model
+Method
+N
+8
+16
+32
+64
+128
+256
+Llama-3.2-1B-Instruct
+Best-of-N 41.44 ± 0.84 44.00 ± 0.89 47.08 ± 0.58 48.40 ± 0.40 49.88 ± 0.50 50.24 ± 0.36
+CarBoN
+42.44 ± 0.77 45.40 ± 0.94 48.36 ± 0.33 51.12 ± 0.30 51.40 ± 0.32 51.72 ± 0.11
+Llama-3.2-3B-Instruct
+Best-of-N 55.44 ± 1.13 58.56 ± 0.36 60.44 ± 0.89 61.32 ± 0.46 61.88 ± 1.03 62.36 ± 0.26
+CarBoN
+56.64 ± 0.77 59.76 ± 0.73 61.76 ± 0.68 62.24 ± 0.38 62.72 ± 0.76 63.40 ± 0.14
+Qwen2.5-1.5B-Instruct
+Best-of-N 57.20 ± 1.39 59.72 ± 1.35 62.72 ± 1.10 63.20 ± 0.95 63.72 ± 0.88 63.52 ± 0.89
+CarBoN
+57.16 ± 1.75 61.20 ± 1.16 63.20 ± 1.06 63.92 ± 0.94 64.60 ± 0.66 64.88 ± 1.05
+Qwen2.5-Math-1.5B-Instruct Best-of-N 73.96 ± 0.43 75.24 ± 0.62 76.04 ± 0.43 75.92 ± 0.23 76.56 ± 0.26 76.20 ± 0.42
+CarBoN
+74.80 ± 0.51 76.12 ± 0.50 76.60 ± 0.28 76.92 ± 0.33 77.12 ± 0.33 77.32 ± 0.30
+Table 3: Accuracy (%) of four models on MATH-500, comparing Weighted Best-of-N methods before and after calibration. At
+N = 64, CarBoN exceeds the N = 256 Best-of-N result for three of four models and nearly matches the fourth, corresponding
+to up to 4× fewer rollouts at matched accuracy. Bold indicates better accuracy for each rollout budget N. Results are reported
+as the mean ± standard deviation over five independent runs.
+Model
+Method
+N
+16
+32
+64
+128
+256
+Qwen2.5-Math-1.5B-Instruct Best-of-N 14.00 ± 1.49 16.00 ± 1.49 17.33 ± 1.49 17.33 ± 1.49 18.00 ± 1.83
+CarBoN
+14.67 ± 1.83 17.33 ± 1.49 18.67 ± 1.83 20.00 ± 2.36 21.33 ± 1.83
+Qwen2.5-Math-7B-Instruct
+Best-of-N 14.00 ± 1.49 15.33 ± 1.83 18.00 ± 1.83 18.00 ± 1.83 18.00 ± 1.83
+CarBoN
+14.67 ± 1.83 17.33 ± 1.49 18.67 ± 1.83 20.67 ± 1.49 23.33 ± 0.00
+Table 4: Accuracy (%) on the AIME-2024 benchmark for two math-specialized models, comparing Best-of-N and CarBoN
+across different rollout budgets. Bold numbers indicate the higher accuracy for each rollout budget N. Results are reported as
+the mean ± standard deviation over five independent runs.
+where Y2 is the calibrated exploitation pool. Across the eval-
+uated model and difficulty aggregates, τ > 1, providing
+evidence that the verifier-selected calibration signal is trans-
+ferred to subsequent generation. The gain generally increases
+with problem difficulty and reaches approximately 1.18× for
+Llama-3.2-1B-Instruct at Level 5.
+Robustness to Verifier Noise
+We evaluate robustness by
+randomly permuting a fraction r of verifier scores within
+each problem, preserving the score distribution while pro-
+gressively removing ranking information. As r increases, the
+selected calibration set approaches the quality of the original
+exploration pool. Figure 3 shows that CarBoN retains positive
+mean gains over BoN for both models and all three rollout
+budgets, although the gains generally narrow as the ranking
+approaches random. These results show that CarBoN can ex-
+ploit imperfect verifier guidance and degrades gracefully as
+that guidance is removed. Full ranking-quality, enrichment,
+and accuracy results are provided in Appendix B.7.
+5.4
+Calibration Parameter Analysis
+We ablate the additive shift δ and temperature T on a
+general-purpose model (Llama-3.2-1B-Instruct) and a math-
+specialist model (Qwen2.5-Math-1.5B-Instruct). For each
+experiment, we retrain calibration with only one parameter
+enabled, isolating the effect of δ or T. Table 6 summarizes
+the weighted accuracy at two representative rollout budgets,
+while the full results across all budgets and selection strate-
+Model
+Difficulty level
+1
+2
+3
+4
+5
+Llama-3.2-1B-Instruct
+1.112 1.107 1.128 1.146 1.175
+Llama-3.2-3B-Instruct
+1.030 1.067 1.073 1.065 1.095
+Qwen2.5-1.5B-Instruct
+1.027 1.037 1.052 1.054 1.117
+Qwen2.5-Math-1.5B-Instruct 1.022 1.015 1.028 1.050 1.058
+Table 5: Empirical calibration gain τ
+= pc/p0 across
+MATH-500 difficulty levels. We estimate p0 and pc using the
+candidate-level correctness rates of the exploration and cali-
+brated exploitation pools, respectively. Values above one pro-
+vide empirical evidence that calibration improves the single-
+rollout correctness probability.
+gies are provided in Appendix B.12 (Table 15).
+The results show that either parameter can improve the
+uncalibrated baseline in several settings, while their joint
+calibration provides the strongest and most consistent perfor-
+mance. We find that calibration temperature strongly corre-
+lates with problem difficulty. Harder questions have higher
+temperatures, since greater diversity improves the chance of
+reaching correct answers. To explain this, we analyze the
+entropy of the top-k high-scoring completions used for cali-
+bration. The entropy rises with difficulty, meaning the model
+produces more diverse outputs when less confident. The
+two parameters play complementary roles: T controls global
+
+[[PAGE 7]]
+Figure 2: Empirical evidence supporting Assumption 1 on MATH-500 (N = 256, N1 = 128, k = 32). Bars show candidate-
+level correctness for the exploration pool and verifier-selected top-k set; the line shows their ratio. The ratio exceeds one in all
+settings and generally increases with problem difficulty, indicating stronger verifier enrichment on harder problems.
+Figure 3: Accuracy gain of CarBoN over BoN under con-
+trolled verifier-score corruption on MATH-500. We ran-
+domly permute a fraction r of scores within each problem;
+r = 1 gives a random ranking. Across both models and
+N ∈{64, 128, 256}, CarBoN retains positive mean gains at
+all corruption levels. Full pairwise AUC, calibration-set en-
+richment, and raw accuracies are reported in Appendix B.7.
+sharpness and diversity, whereas δ induces token-specific
+shifts. Detailed temperature analyses are provided in Appen-
+dices B.8, B.9, and B.11; Appendices B.3 and B.10 analyze
+the distributional and token-level effects of δ, respectively.
+5.5
+TTC Beyond Best-of-N
+We further instantiate TTC with beam search as a representa-
+tive step-wise method. Unlike Best-of-N, beam search scores
+partial trajectories during generation for finer search control.
+We apply TTC under the same candidate-generation bud-
+get. Following prior work (Snell et al. 2025), standard beam
+search maintains M = 4 active beams, uses a maximum
+reasoning depth of 40, and generates a total of N candi-
+dates at each step with sampling temperature T = 0.8. Cali-
+brated beam search uses two sequential runs: an exploration
+run with budget N/2 estimates (δ, T) from verifier-selected
+completed trajectories, and an exploitation run applies the
+learned calibration using the remaining N/2 budget. Com-
+plete search details and paired significance tests are provided
+in Appendix B.13 (Table 17).
+Table 7 reports compact results at two representative roll-
+out budgets; the full results across all budgets are provided
+in Appendix B.13. Calibrated beam search improves over
+the standard baseline in most settings for both models. For
+Llama-3.2-1B-Instruct, calibrated beam search at N = 32
+outperforms standard beam search at N = 64. For Qwen2.5-
+Math-1.5B-Instruct, its N = 32 result approaches the stan-
+Model
+Calibration
+N = 64 N = 256
+Llama-3.2-1B-Instruct
+None
+48.40
+50.24
+δ
+48.96
+50.60
+T
+49.08
+50.36
+CarBoN (δ, T)
+51.12
+51.72
+Qwen2.5-Math-1.5B-Instruct None
+75.92
+76.20
+δ
+76.64
+76.84
+T
+76.04
+76.08
+CarBoN (δ, T)
+76.92
+77.32
+Table 6: Weighted accuracy (%) for the calibration-parameter
+ablation at two representative rollout budgets. Full results
+with standard deviations and all rollout budgets are provided
+in Appendix B.12.
+Model
+Method
+N = 32
+N = 64
+Llama-3.2-1B
+Beam
+61.76 ± 1.82 62.16 ± 1.40
+Calibrated 63.32 ± 1.22 64.44 ± 0.74
+Qwen2.5-Math-1.5B Beam
+79.36 ± 0.55 80.44 ± 0.74
+Calibrated 80.08 ± 0.73 81.44 ± 1.09
+Table 7: Beam search accuracy (%) on MATH-500 at two
+rollout budgets. Full results appear in Appendix B.13.
+dard N = 64 result. These results show that TTC extends
+beyond Best-of-N to step-wise decoding.
+6
+Conclusion
+We introduced Test-Time Calibration, a framework that uses
+test-time verifier feedback to update the generation distri-
+bution for subsequent samples via additive logits shifts and
+adaptive temperature scaling, resulting in a calibrated Best-
+of-N method (CarBoN). The LLM weights remain frozen,
+while CarBoN adds per-input optimization on cached log-
+its. Our theoretical analysis gives a conditional connection
+from verifier enrichment and sufficient calibration to higher
+per-rollout correctness and reduced rollout sample complex-
+ity. Empirically, CarBoN consistently improves performance
+across MATH-500 and AIME-2024, rollout budgets, and a
+beam-search extension, together with calibration-parameter
+and distributional analyses. CarBoN improves rollout effi-
+ciency and its theoretical benefit is conditional on verifier
+enrichment and adequate calibration.
+
+[[PAGE 8]]
+Acknowledgments
+This research was carried out as part of the Horizon Europe
+alignAI project (grant agreement ID: 101169473) and funded
+by the Swiss State Secretariat for Education, Research and
+Innovation (contract number: 25.00046).
+References
+Akyürek, E.; Damani, M.; Zweiger, A.; Qiu, L.; Guo, H.;
+Pari, J.; Kim, Y.; and Andreas, J. 2025. The Surprising Ef-
+fectiveness of Test-Time Training for Few-Shot Learning. In
+Forty-second International Conference on Machine Learn-
+ing.
+Beeching, E.; Tunstall, L.; and Rush, S. 2024. Scaling test-
+time compute with open models.
+Brown, B.; Juravsky, J.; Ehrlich, R.; Clark, R.; Le, Q. V.;
+Ré, C.; and Mirhoseini, A. 2024. Large language monkeys:
+Scaling inference compute with repeated sampling. arXiv
+preprint arXiv:2407.21787.
+Chowdhery, A.; Narang, S.; Devlin, J.; Bosma, M.; Mishra,
+G.; Roberts, A.; Barham, P.; Chung, H. W.; Sutton, C.;
+Gehrmann, S.; et al. 2023. PaLM: Scaling Language Model-
+ing with Pathways. Journal of Machine Learning Research,
+24(240): 1–113.
+Cobbe, K.; Kosaraju, V.; Bavarian, M.; Chen, M.; Jun, H.;
+Kaiser, L.; Plappert, M.; Tworek, J.; Hilton, J.; Nakano, R.;
+et al. 2021. Training verifiers to solve math word problems.
+arXiv preprint arXiv:2110.14168.
+Gao, L.; Schulman, J.; and Hilton, J. 2023. Scaling laws for
+reward model overoptimization. In International Conference
+on Machine Learning, 10835–10866. PMLR.
+Gemini Team; Georgiev, P.; Lei, V. I.; Burnell, R.; Bai,
+L.; Gulati, A.; Tanzer, G.; Vincent, D.; Pan, Z.; Wang, S.;
+et al. 2024. Gemini 1.5: Unlocking multimodal understand-
+ing across millions of tokens of context.
+arXiv preprint
+arXiv:2403.05530.
+Grattafiori, A.; Dubey, A.; Jauhri, A.; Pandey, A.; Kadian,
+A.; Al-Dahle, A.; Letman, A.; Mathur, A.; Schelten, A.;
+Vaughan, A.; et al. 2024. The Llama 3 Herd of Models.
+arXiv preprint arXiv:2407.21783.
+Guo, C.; Pleiss, G.; Sun, Y.; and Weinberger, K. Q. 2017. On
+Calibration of Modern Neural Networks. In International
+conference on machine learning, 1321–1330. PMLR.
+Guo, D.; Yang, D.; Zhang, H.; Song, J.; Wang, P.; Zhu, Q.;
+Xu, R.; Zhang, R.; Ma, S.; Bi, X.; et al. 2025. DeepSeek-
+R1 incentivizes reasoning in LLMs through reinforcement
+learning. Nature, 645(8081): 633–638.
+Hardt, M.; and Sun, Y. 2024. Test-Time Training on Near-
+est Neighbors for Large Language Models. In The Twelfth
+International Conference on Learning Representations.
+Hendrycks, D.; Burns, C.; Kadavath, S.; Arora, A.; Basart,
+S.; Tang, E.; Song, D.; and Steinhardt, J. 2021. Measuring
+Mathematical Problem Solving With the MATH Dataset. In
+Thirty-fifth Conference on Neural Information Processing
+Systems Datasets and Benchmarks Track (Round 2).
+Hoffmann, J.; Borgeaud, S.; Mensch, A.; Buchatskaya, E.;
+Cai, T.; Rutherford, E.; de Las Casas, D.; Hendricks, L. A.;
+Welbl, J.; Clark, A.; et al. 2022. Training Compute-Optimal
+Large Language Models.
+In Proceedings of the 36th In-
+ternational Conference on Neural Information Processing
+Systems, 30016–30030.
+Hsiung, L.; Tang, Y.-C.; Chen, P.-Y.; and Ho, T.-Y. 2023.
+NCTV: Neural Clamping Toolkit and Visualization for Neu-
+ral Network Calibration. In Proceedings of the AAAI Con-
+ference on Artificial Intelligence, volume 37, 16446–16448.
+HuggingFaceH4. 2024. HuggingFaceH4/aime_2024. https:
+//huggingface.co/datasets/HuggingFaceH4/aime_2024.
+A
+dataset consisting of 30 problems from AIME I and II 2024.
+Kaplan, J.; McCandlish, S.; Henighan, T.; Brown, T. B.;
+Chess, B.; Child, R.; Gray, S.; Radford, A.; Wu, J.; and
+Amodei, D. 2020. Scaling Laws for Neural Language Mod-
+els. arXiv preprint arXiv:2001.08361.
+Kull, M.; Perello Nieto, M.; Kängsepp, M.; Silva Filho, T.;
+Song, H.; and Flach, P. 2019.
+Beyond temperature scal-
+ing: Obtaining well-calibrated multiclass probabilities with
+Dirichlet calibration. Advances in neural information pro-
+cessing systems, 32.
+Lightman, H.; Kosaraju, V.; Burda, Y.; Edwards, H.; Baker,
+B.; Lee, T.; Leike, J.; Schulman, J.; Sutskever, I.; and Cobbe,
+K. 2024. Let’s verify step by step. In International Con-
+ference on Learning Representations, volume 2024, 39578–
+39601.
+Liu, R.; Gao, J.; Zhao, J.; Zhang, K.; Li, X.; Qi, B.; Ouyang,
+W.; and Zhou, B. 2025. Can 1B LLM Surpass 405B LLM?
+Rethinking Compute-Optimal Test-Time Scaling.
+arXiv
+preprint arXiv:2502.06703.
+Madaan, A.; Tandon, N.; Gupta, P.; Hallinan, S.; Gao, L.;
+Wiegreffe, S.; Alon, U.; Dziri, N.; Prabhumoye, S.; Yang,
+Y.; Gupta, S.; Majumder, B. P.; Hermann, K.; Welleck, S.;
+Yazdanbakhsh, A.; and Clark, P. 2023. Self-Refine: Iterative
+Refinement with Self-Feedback. In Thirty-seventh Confer-
+ence on Neural Information Processing Systems.
+Meta AI. 2024. Llama 3.2: Revolutionizing Edge AI and
+Vision with Open, Customizable Models. Accessed: Aug. 6,
+2025.
+OpenAI. 2022. Introducing ChatGPT. Accessed: Dec. 14,
+2025.
+OpenAI. 2024. Learning to reason with LLMs. Accessed:
+2025-08-06.
+OpenAI; Achiam, J.; Adler, S.; Agarwal, S.; Ahmad, L.;
+Akkaya, I.; Aleman, F. L.; Almeida, D.; Altenschmidt, J.;
+Altman, S.; Anadkat, S.; et al. 2023. GPT-4 Technical Report.
+arXiv preprint arXiv:2303.08774.
+Puri, I.; Sudalairaj, S.; Xu, G.; Bhandwaldar, A.; Xu, K.; and
+Srivastava, A. 2025. Rollout Roulette: A Probabilistic In-
+ference Approach to Inference-Time Scaling of LLMs using
+Particle-Based Monte Carlo Methods. In The Thirty-ninth
+Annual Conference on Neural Information Processing Sys-
+tems.
+Qu, Y.; Zhang, T.; Garg, N.; and Kumar, A. 2024. Recur-
+sive Introspection: Teaching Language Model Agents How
+
+[[PAGE 9]]
+to Self-Improve. Advances in Neural Information Processing
+Systems, 37: 55249–55285.
+Qwen Team. 2024. Qwen2.5: A Party of Foundation Models.
+Setlur, A.; Rajaraman, N.; Levine, S.; and Kumar, A. 2025.
+Scaling Test-Time Compute Without Verification or RL is
+Suboptimal. In Forty-second International Conference on
+Machine Learning.
+Shinn, N.; Cassano, F.; Gopinath, A.; Narasimhan, K.; and
+Yao, S. 2023. Reflexion: Language agents with verbal re-
+inforcement learning. Advances in Neural Information Pro-
+cessing Systems, 36: 8634–8652.
+Snell, C. V.; Lee, J.; Xu, K.; and Kumar, A. 2025. Scaling
+LLM Test-Time Compute Optimally Can be More Effective
+than Scaling Parameters for Reasoning. In The Thirteenth
+International Conference on Learning Representations.
+Sun, Y.; Wang, X.; Liu, Z.; Miller, J.; Efros, A.; and Hardt, M.
+2020. Test-Time Training with Self-Supervision for General-
+ization under Distribution Shifts. In International conference
+on machine learning, 9229–9248. PMLR.
+Tang, Y.-C.; Chen, P.-Y.; and Ho, T.-Y. 2024. Neural Clamp-
+ing: Joint Input Perturbation and Temperature Scaling for
+Neural Network Calibration.
+Transactions on Machine
+Learning Research.
+Thompson, N. C.; Greenewald, K.; Lee, K.; and Manso, G. F.
+2020. The Computational Limits of Deep Learning. arXiv
+preprint arXiv:2007.05558.
+Touvron, H.; Lavril, T.; Izacard, G.; Martinet, X.; Lachaux,
+M.-A.; Lacroix, T.; Rozière, B.; Goyal, N.; Hambro, E.;
+Azhar, F.; et al. 2023. LLaMA: Open and Efficient Founda-
+tion Language Models. arXiv preprint arXiv:2302.13971.
+Uesato, J.; Kushman, N.; Kumar, R.; Song, F.; Siegel, N.;
+Wang, L.; Creswell, A.; Irving, G.; and Higgins, I. 2022.
+Solving math word problems with process- and outcome-
+based feedback. arXiv preprint arXiv:2211.14275.
+Wang, D.; Shelhamer, E.; Liu, S.; Olshausen, B.; and Dar-
+rell, T. 2021. Tent: Fully Test-Time Adaptation by Entropy
+Minimization. In International Conference on Learning Rep-
+resentations.
+Wang, X.; Wei, J.; Schuurmans, D.; Le, Q. V.; Chi, E. H.;
+Narang, S.; Chowdhery, A.; and Zhou, D. 2023.
+Self-
+Consistency Improves Chain of Thought Reasoning in Lan-
+guage Models. In The Eleventh International Conference on
+Learning Representations.
+Wei, J.; Wang, X.; Schuurmans, D.; Bosma, M.; Ichter, B.;
+Xia, F.; Chi, E. H.; Le, Q. V.; and Zhou, D. 2022. Chain
+of Thought Prompting Elicits Reasoning in Large Language
+Models. In Oh, A. H.; Agarwal, A.; Belgrave, D.; and Cho,
+K., eds., Advances in Neural Information Processing Sys-
+tems.
+Yang, A.; Zhang, B.; Hui, B.; Gao, B.; Yu, B.; Li, C.; Liu, D.;
+Tu, J.; Zhou, J.; Lin, J.; Lu, K.; Xue, M.; Lin, R.; Liu, T.; Ren,
+X.; and Zhang, Z. 2024. Qwen2.5-Math Technical Report:
+Toward Mathematical Expert Model via Self-Improvement.
+arXiv preprint arXiv:2409.12122.
+Zhang, Z.; Zheng, C.; Wu, Y.; Zhang, B.; Lin, R.; Yu, B.;
+Liu, D.; Zhou, J.; and Lin, J. 2025. The lessons of devel-
+oping process reward models in mathematical reasoning. In
+Findings of the Association for Computational Linguistics:
+ACL 2025, 10495–10516.
+Zhao, Z.; Wallace, E.; Feng, S.; Klein, D.; and Singh, S. 2021.
+Calibrate Before Use: Improving Few-shot Performance of
+Language Models. In Meila, M.; and Zhang, T., eds., Pro-
+ceedings of the 38th International Conference on Machine
+Learning, volume 139 of Proceedings of Machine Learning
+Research, 12697–12706. PMLR.
+Zhou, D.; Schärli, N.; Hou, L.; Wei, J.; Scales, N.; Wang,
+X.; Schuurmans, D.; Cui, C.; Bousquet, O.; Le, Q. V.; and
+Chi, E. H. 2023. Least-to-Most Prompting Enables Com-
+plex Reasoning in Large Language Models. In The Eleventh
+International Conference on Learning Representations.
+
+[[PAGE 10]]
+Supplementary Material for
+Test-Time Calibration for Parallel Sampling in LLM Reasoning
+A
+Theory Proofs
+A.1
+Local Feasibility of Logit Calibration
+Proposition A.1 (Local Feasibility of Logit Calibration).
+Let L(δ, T) denote the empirical calibration objective, with
+T > 0. If
+∇δ,T L(0, Tb) ̸= 0,
+then there exists a sufficiently small update (δ′, T ′) such that
+L(δ′, T ′) < L(0, Tb).
+Proof. The empirical calibration loss is a finite sum of token-
+level negative log-likelihood terms. Since affine logit trans-
+formations, division by T > 0, softmax, and logarithms are
+smooth on their domains, L is continuously differentiable on
+Rd × (0, ∞). Let
+g = ∇δ,T L(0, Tb).
+Under the premise, g ̸= 0, and therefore −g is a strict descent
+direction. For sufficiently small α > 0, the update
+(δ′, T ′) = (0, Tb) −αg
+remains in Rd × (0, ∞) and Taylor expansion gives
+L(δ′, T ′) = L(0, Tb) −α∥g∥2
+2 + o(α) < L(0, Tb).
+This proves the claim.
+The logit adapter can move the model toward the selected
+empirical distribution when the allowed parameter directions
+contain a descent direction.
+A.2
+Proof of the Correctness Transfer Lemma
+Proof. By definition, the total variation distance between pc
+and qx is
+DTV(pc, qx) = sup
+A
+|pc(A) −qx(A)| ,
+where the supremum is taken over all events A in the trajec-
+tory space. Therefore, for the event Cx of generating a correct
+trajectory,
+|pc(Cx) −qx(Cx)| ≤DTV(pc, qx),
+which implies
+pc(Cx) ≥qx(Cx) −DTV(pc, qx).
+If
+DTV(pc, qx) < qx(Cx) −p0(Cx),
+then
+pc(Cx) ≥qx(Cx) −DTV(pc, qx)
+> qx(Cx) −[qx(Cx) −p0(Cx)]
+= p0(Cx).
+Thus, the calibrated distribution has a higher probability of
+correct trajectories than the base distribution.
+A.3
+Proof of Rollout Sample-Complexity
+Reduction
+Proof. The failure probability of N independent base roll-
+outs is
+P BoN
+f
+= (1 −p0)N.
+For a two-stage sampler with N1 base rollouts and N2 cali-
+brated rollouts, the corresponding failure probability is
+P TTC
+f
+= (1 −p0)N1(1 −pc)N2.
+Matching the two failure probabilities gives
+(1 −pc)N2 = (1 −p0)N−N1,
+and hence
+N ⋆
+2 = (N −N1)log(1 −p0)
+log(1 −pc).
+Because pc > p0, we have
+0 < log(1 −p0)
+log(1 −pc) < 1,
+which implies N ⋆
+2 < N −N1 and therefore N1 + N ⋆
+2 < N.
+Finally, when p0, pc ≪1, using log(1 −p) ≈−p gives
+N ⋆
+2 ≈p0
+pc
+(N −N1) = 1
+τ (N −N1).
+For integer budgets, one uses the ceiling of N ⋆
+2 ; the reduction
+is strict whenever the gain exceeds integer rounding.
+B
+Additional Experimental Details and
+Results
+B.1
+Verifier Scoring Example
+This subsection expands the verifier illustration referenced
+in Section 5.1. To illustrate this, Fig. 4 visualizes two dis-
+tinct trajectories for a sample problem. The verifier assigns
+consistently high scores to the valid reasoning chain while
+penalizing the logical error in the incorrect path, thereby
+providing a signal to distinguish high-quality candidates for
+calibration.
+B.2
+Calibration Score Distributions
+Fig. 5 illustrates this transformation using the empirical score
+distribution when solving a problem before and after cal-
+ibration. The comparison reveals a shift: while the initial
+exploration phase (N1) exhibits a dispersed distribution, the
+calibrated exploitation phase (N2) successfully concentrates
+probability mass in the high-reward region.
+
+[[PAGE 11]]
+How many positive whole-number divisors does 196 have?
+Problem
+High-Reward Trajectory
+## Step 1:
+To find the total number of positive whole-number
+divisors, first we need to find the prime factorization of 196. Prime 
+factorization of 196 is 2^2 * 7^2.
+## Step 2:
+Now, for each prime factor, we add 1 to it and multiply
+the results together to get the number of divisors. For 2^2, we have 1 + 2 
+= 3. For 7^2, we have 1 + 7 = 8. Therefore, the total number of positive 
+whole-number divisors of 196 is 3 * 8 = 24.
+The final answer is: $\\boxed{24}$
+Low-Reward Trajectory
+## Step 1: Prime Factorize 196
+To find the number of positive whole-number divisors, we first need to 
+prime factorize 196. We start by breaking down 196 into its prime factors.
+## Step 2: Identify Prime Factors
+Prime factorizing 196, we find that 196 = 2^2 * 7^2.
+## Step 3: Calculate Number of Divisors
+The formula to calculate the number of divisors for a number is 
+(a+1)(b+1), where a and b are the exponents of the prime factors. In this 
+case, a = 2 and b = 2.
+## Step 4: Apply the Formula
+Applying the formula, we get (2+1)(2+1) = 3 * 3 = 9.
+The final answer is: $\\boxed{9}$
+0.99
+0.99
+0.93
+0.99
+1.0
+0.99
+0.01
+0.05
+Figure 4: An example of PRM scoring distinguishing be-
+tween valid and invalid reasoning steps. The High-Reward
+Trajectory follows a valid reasoning path, receiving a high
+final score. In contrast, the Low-Reward Trajectory commits
+a logical error at Step 2 (highlighted in red), causing the ver-
+ifier’s score to drop to 0.01. This penalty propagates to the
+final step, ensuring the last score captures the entire reason-
+ing chain. Our framework utilizes these discriminative final
+scores to calibrate the model’s generation distribution.
+Figure 5: Effectiveness of the calibration mechanism. Empir-
+ical score distributions for the same problem from MATH-
+500 across four models. The plots illustrate a consistent shift
+from the exploration phase (N1, blue) to the exploitation
+phase (N2, green), with calibrated samples becoming in-
+creasingly concentrated in the high-score region.
+Figure 6: Verifier score distributions (KDE) on MATH-500
+for Llama-3.2-1B-Instruct (left) and Qwen2.5-Math-1.5B-
+Instruct (right). Comparing exploration (N1) versus cali-
+brated exploitation (applying only δ), the calibration consis-
+tently shifts the probability mass toward the high-confidence
+region (dashed lines indicate means). Y-axes are log-scaled.
+B.3
+Verifier-Score Distribution under Delta
+Calibration
+To explicitly isolate the functional role of δ, we revisit the ex-
+perimental setting from our ablation study where the temper-
+ature parameter is fixed, and the model is optimized solely via
+the δ term. We examine the impact of δ through a macro per-
+spective by analyzing the distribution of verifier scores across
+the MATH-500 dataset. Fig. 6 presents the Kernel Density
+Estimation (KDE) plots for generated responses, contrasting
+the standard exploration phase (N1) against the exploitation
+phase (N2) driven specifically by δ. The results demonstrate a
+clear distributional shift: inference with δ consistently steers
+probability mass toward the high-scoring region. Llama-3.2-
+1B-Instruct exhibits a distinct rightward shift in mode, while
+for Qwen2.5-Math-1.5B-Instruct, the distribution highlights
+the effective suppression of low-quality tails.
+
+[[PAGE 12]]
+B.4
+Baseline Temperature Grid Search
+Figure 7 reports the complete temperature sweep on the
+MATH training set used to select the fixed Best-of-N base-
+line temperature.
+(a) Llama-3.2-1B-Instruct
+(b) Qwen2.5-1.5B-Instruct
+Best-of-N (vanilla)
+Best-of-N (weighted)
+Best-of-N (weighted)
+Best-of-N (vanilla)
+Figure 7: Results of (a) Llama-3.2-1B-Instruct and (b)
+Qwen2.5-1.5B-Instruct on the MATH training set with differ-
+ent temperatures T for Best-of-N inference. Each row shows
+two strategies: vanilla and weighted selection. Blue curves
+indicate lower temperatures, red curves indicate higher tem-
+peratures. Lower temperatures improve accuracy, but overly
+low temperatures limit diversity and the benefit of increasing
+N.
+B.5
+System Prompt
+For all experiments, we follow previous work (Snell et al.
+2025) and adopt the same system prompt across all models
+to ensure consistency and comparability of results. This al-
+lows us to isolate the effects of the scaling methods without
+introducing variability from different prompts. The system
+prompt we used for all test-time scaling experiments in this
+work is provided in Table 8.
+System Prompt
+Solve the following math problem efficiently and clearly:
+- For simple problems (2 steps or fewer):
+Provide a concise solution with minimal explanation.
+- For complex problems (3 steps or more):
+Use this step-by-step format:
+## Step 1: [Concise description]
+[Brief explanation and calculations]
+## Step 2: [Concise description]
+[Brief explanation and calculations]
+...
+Regardless of the approach, always conclude with:
+Therefore, the final answer is: $\\boxed{answer}$. I hope
+it is correct.
+Where [answer] is just the final number or expression that
+solves the problem.
+Table 8: System Prompt for all experiments
+B.6
+Full Experimental Results
+In this subsection, we provide the full experimental results
+for the MATH-500 benchmark, complementing the summary
+tables in the main text.
+Table 9 reports the corresponding accuracy results for both
+Vanilla and Weighted decoding across all four models and
+different N. For small N, Vanilla selection can occasionally
+achieve the highest accuracy, but for larger N (128, 256), Car-
+BoN consistently outperforms other methods, showing stable
+gains under both Vanilla and Weighted selection. Table 10
+provides the detailed statistical significance analysis (paired
+t-test) comparing CarBoN against the Best-of-N baselines.
+End-to-end latency.
+To account for the additional cali-
+bration overhead, Table 11 reports the average end-to-end
+wall-clock latency per MATH-500 problem under weighted
+selection. At a fixed rollout budget, CarBoN incurs additional
+latency from its per-instance TTC optimization. Neverthe-
+less, in the approximately matched-accuracy comparison of
+CarBoN at N = 64 versus BoN at N = 256, CarBoN is
+faster for three of the four models.
+B.7
+Robustness to Verifier Noise
+We evaluate CarBoN under controlled verifier corruption
+on MATH-500 using Llama-3.2-1B-Instruct and Qwen2.5-
+Math-1.5B-Instruct at rollout budgets N ∈{64, 128, 256}
+under weighted selection.
+For each problem, we randomly select a fraction r ∈
+{0, 0.25, 0.5, 0.75, 1.0} of candidate trajectories and per-
+mute their verifier scores within the problem. This preserves
+the set of score values while progressively degrading the
+association between verifier rankings and trajectory correct-
+ness. The setting r = 0 uses the original scores, whereas
+r = 1 produces a fully randomized ranking.
+For CarBoN, the corrupted scores are used both to con-
+struct the top-k calibration set and to perform final weighted
+selection. For BoN, the same corruption rate and procedure
+are applied during final weighted selection.
+
+[[PAGE 13]]
+Model
+Method
+N
+8
+16
+32
+64
+128
+256
+Llama-3.2-1B-Instruct
+Best-of-N Vanilla
+42.84 ± 1.26 45.40 ± 1.33 47.60 ± 1.16 48.60 ± 1.67 49.72 ± 1.34 49.84 ± 1.49
+Weighted 41.44 ± 0.84 44.00 ± 0.89 47.08 ± 0.58 48.40 ± 0.40 49.88 ± 0.50 50.24 ± 0.36
+CarBoN
+Vanilla
+43.28 ± 0.76 46.64 ± 1.15 48.32 ± 0.88 49.16 ± 1.16 50.68 ± 0.66 51.00 ± 0.63
+Weighted 42.44 ± 0.77 45.40 ± 0.94 48.36 ± 0.33 51.12 ± 0.30 51.40 ± 0.32 51.72 ± 0.11
+Llama-3.2-3B-Instruct
+Best-of-N Vanilla
+55.12 ± 1.21 57.12 ± 1.11 58.64 ± 1.08 59.24 ± 0.65 59.32 ± 0.73 59.28 ± 0.93
+Weighted 55.44 ± 1.13 58.56 ± 0.36 60.44 ± 0.89 61.32 ± 0.46 61.88 ± 1.03 62.36 ± 0.26
+CarBoN
+Vanilla
+55.80 ± 0.79 57.76 ± 0.65 59.44 ± 1.13 60.32 ± 0.81 60.32 ± 0.86 60.64 ± 0.75
+Weighted 56.64 ± 0.77 59.76 ± 0.73 61.76 ± 0.68 62.24 ± 0.38 62.72 ± 0.76 63.40 ± 0.14
+Qwen2.5-1.5B-Instruct
+Best-of-N Vanilla
+54.76 ± 1.65 56.36 ± 3.04 57.80 ± 2.86 58.32 ± 2.49 58.28 ± 2.34 58.44 ± 2.42
+Weighted 57.20 ± 1.39 59.72 ± 1.35 62.72 ± 1.10 63.20 ± 0.95 63.72 ± 0.88 63.52 ± 0.89
+CarBoN
+Vanilla
+54.72 ± 2.63 57.00 ± 3.23 58.16 ± 3.50 59.08 ± 2.22 59.24 ± 2.42 60.08 ± 1.85
+Weighted 57.16 ± 1.75 61.20 ± 1.16 63.20 ± 1.06 63.92 ± 0.94 64.60 ± 0.66 64.88 ± 1.05
+Qwen2.5-Math-1.5B-Instruct
+Best-of-N Vanilla
+71.32 ± 0.73 71.28 ± 0.70 71.28 ± 0.73 71.32 ± 0.78 71.20 ± 0.75 71.20 ± 0.75
+Weighted 73.96 ± 0.43 75.24 ± 0.62 76.04 ± 0.43 75.92 ± 0.23 76.56 ± 0.26 76.20 ± 0.42
+CarBoN
+Vanilla
+71.52 ± 0.88 71.80 ± 0.60 72.32 ± 0.69 72.32 ± 0.54 72.40 ± 0.80 72.40 ± 0.75
+Weighted 74.80 ± 0.51 76.12 ± 0.50 76.60 ± 0.28 76.92 ± 0.33 77.12 ± 0.33 77.32 ± 0.30
+Table 9: Accuracy (%) of four models on the MATH-500 benchmark, comparing Vanilla and Weighted Best-of-N methods
+before and after calibration. At N = 64, CarBoN exceeds the N = 256 Best-of-N result for three of four models and nearly
+matches the fourth, corresponding to up to 4× fewer rollouts at matched accuracy. Bold numbers indicate the better accuracy
+within the same method type (Vanilla vs. Vanilla, Weighted vs. Weighted) for each N. Results are reported as the mean ±
+standard deviation over five independent runs.
+Model
+Comparison (CarBoN vs. Baseline)
+N
+8
+16
+32
+64
+128
+256
+Llama-3.2-1B-Instruct
+Vanilla (CarBoN vs. BoN)
+0.522 0.154 0.300
+0.556
+0.188
+0.148
+Weighted (CarBoN vs. BoN)
+0.085 0.059 0.003 < 0.001 < 0.001 < 0.001
+Llama-3.2-3B-Instruct
+Vanilla (CarBoN vs. BoN)
+0.324 0.299 0.285
+0.049
+0.082
+0.035
+Weighted (CarBoN vs. BoN)
+0.084 0.011 0.030
+0.009
+0.179 < 0.001
+Qwen2.5-1.5B-Instruct
+Vanilla (CarBoN vs. BoN)
+0.978 0.756 0.863
+0.624
+0.542
+0.263
+Weighted (CarBoN vs. BoN)
+0.969 0.100 0.502
+0.264
+0.112
+0.049
+Qwen2.5-Math-1.5B-Instruct Vanilla (CarBoN vs. BoN)
+0.706 0.243 0.049
+0.047
+0.040
+0.035
+Weighted (CarBoN vs. BoN)
+0.023 0.039 0.042 < 0.001
+0.018
+0.001
+Table 10: Statistical significance (p-values) of CarBoN improvements over Best-of-N on the MATH-500 benchmark. Values
+represent the p-value from a paired t-test between CarBoN (Vanilla/Weighted) and the corresponding Best-of-N baseline at
+each N. Bold indicates p < 0.05 (significant improvement). Values < 0.001 are denoted as such.
+Pairwise AUC measures whether correct trajectories are
+ranked above incorrect trajectories, while calibration-set en-
+richment is measured by Acc(Dc)/Acc(Y1).
+Tables 12 and 13 report the complete results. Across all
+budgets, partial corruption preserves calibration-set enrich-
+ment above one, while fully randomized rankings drive pair-
+wise AUC toward 0.5 and enrichment toward one. CarBoN
+achieves higher mean accuracy than BoN in all 30 evaluated
+model–budget–corruption settings.
+At r = 1, the gain is lower than in the clean setting for
+every model–budget pair, but remains positive: 0.44–1.30
+percentage points on Llama-3.2-1B and 0.08–0.18 points on
+Qwen2.5-Math-1.5B. The residual gain when enrichment is
+approximately one does not contradict our analysis, since
+Assumption 1 provides a sufficient rather than necessary
+condition for improvement.
+B.8
+Temperature Adaptation to Rollout Budget
+Figure 8 provides the full breakdown of learned temperature
+by rollout budget and problem difficulty.
+B.9
+Temperature Adaptation to Problem
+Difficulty
+We find that calibration temperature strongly correlates with
+problem difficulty. In Fig. 9 (with N1 = 128 for explo-
+ration, k = 32 for calibration), harder questions have higher
+
+[[PAGE 14]]
+Model
+Method
+N
+8
+16
+32
+64
+128
+256
+Llama-3.2-1B-Instruct
+Best-of-N 4.26
+5.46
+7.20 10.76 17.66
+30.30
+CarBoN
+6.27 11.09 16.82 34.47 47.98
+82.15
+Llama-3.2-3B-Instruct
+Best-of-N 5.06
+7.70
+9.68 14.08 19.14
+32.48
+CarBoN
+7.36 13.33 19.29 29.74 49.27
+88.92
+Qwen2.5-1.5B-Instruct
+Best-of-N 5.44 10.92 15.10 17.00 25.72
+44.14
+CarBoN
+8.25 14.00 20.59 31.54 55.23
+99.59
+Qwen2.5-Math-1.5B-Instruct Best-of-N 7.80
+9.54 15.32 16.22 25.62
+46.22
+CarBoN
+9.39 12.49 20.93 27.19 60.56 113.05
+Table 11: Average end-to-end latency per MATH-500 problem (seconds) under weighted selection. Latency is measured
+from receiving the input problem to returning the final selected answer, and CarBoN latency includes the per-instance TTC
+optimization. At the approximately matched-accuracy operating point (CarBoN at N = 64 versus BoN at N = 256), CarBoN
+is faster for three of the four models. Values are averaged over all 500 problems. For each model and rollout budget, BoN and
+CarBoN are measured using the same hardware and batching configuration.
+N
+r
+Pairwise AUC
+Enrichment
+BoN Acc. (%)
+CarBoN Acc. (%)
+∆(pp)
+64
+0.00
+0.840 ± 0.006
+1.604 ± 0.008
+48.40 ± 0.40
+51.12 ± 0.30
++2.72
+0.25
+0.762 ± 0.006
+1.461 ± 0.010
+47.72 ± 0.81
+50.08 ± 0.41
++2.36
+0.50
+0.670 ± 0.004
+1.303 ± 0.025
+46.24 ± 0.54
+49.24 ± 0.53
++3.00
+0.75
+0.588 ± 0.005
+1.150 ± 0.014
+44.40 ± 0.91
+46.28 ± 0.93
++1.88
+1.00
+0.499 ± 0.005
+0.997 ± 0.012
+41.20 ± 1.14
+42.40 ± 1.24
++1.20
+128
+0.00
+0.835 ± 0.006
+1.623 ± 0.016
+49.88 ± 0.50
+51.40 ± 0.32
++1.52
+0.25
+0.754 ± 0.005
+1.476 ± 0.011
+48.80 ± 1.33
+50.28 ± 0.78
++1.48
+0.50
+0.672 ± 0.005
+1.321 ± 0.011
+47.60 ± 0.40
+48.90 ± 0.52
++1.30
+0.75
+0.584 ± 0.004
+1.160 ± 0.012
+45.48 ± 1.08
+46.84 ± 0.81
++1.36
+1.00
+0.498 ± 0.002
+0.993 ± 0.005
+42.60 ± 0.73
+43.04 ± 0.81
++0.44
+256
+0.00
+0.833 ± 0.006
+1.626 ± 0.006
+50.24 ± 0.36
+51.72 ± 0.11
++1.48
+0.25
+0.748 ± 0.005
+1.472 ± 0.007
+49.00 ± 0.73
+50.54 ± 0.23
++1.54
+0.50
+0.668 ± 0.007
+1.319 ± 0.005
+48.00 ± 0.58
+49.86 ± 0.62
++1.86
+0.75
+0.584 ± 0.005
+1.157 ± 0.006
+45.80 ± 0.84
+47.12 ± 0.84
++1.32
+1.00
+0.501 ± 0.007
+0.992 ± 0.007
+43.12 ± 0.63
+44.42 ± 0.97
++1.30
+Table 12: Robustness to verifier-score corruption for Llama-3.2-1B-Instruct on MATH-500 under weighted selection. Enrichment
+denotes Acc(Dc)/Acc(Y1), and ∆denotes CarBoN minus BoN accuracy. The setting r = 1 corresponds to a fully randomized
+verifier ranking. Results are mean ± standard deviation over five runs.
+Figure 8: Learned calibration temperature adapts to rollout budget N and problem difficulty. Larger rollout budgets and higher
+difficulty lead to higher learned temperatures, preserving diversity as more samples become available. This complements the
+grid-search findings in Fig. 7.
+temperatures, since greater diversity improves the chance of
+reaching correct answers. To explain this, we analyze the
+entropy of the top-k high-scoring completions used for cali-
+bration. The blue curve shows entropy rising with difficulty,
+meaning the model produces more diverse outputs when less
+confident. Although calibration only uses high-scoring re-
+sponses, this diversity remains, enabling the model to learn
+an appropriate temperature for different difficulty levels.
+
+[[PAGE 15]]
+N
+r
+Pairwise AUC
+Enrichment
+BoN Acc. (%)
+CarBoN Acc. (%)
+∆(pp)
+64
+0.00
+0.759 ± 0.004
+1.105 ± 0.007
+75.92 ± 0.23
+76.92 ± 0.33
++1.00
+0.25
+0.696 ± 0.008
+1.081 ± 0.004
+75.76 ± 0.22
+76.22 ± 0.42
++0.46
+0.50
+0.632 ± 0.006
+1.054 ± 0.006
+75.64 ± 0.36
+76.02 ± 0.64
++0.38
+0.75
+0.566 ± 0.006
+1.028 ± 0.003
+75.56 ± 0.33
+75.82 ± 0.72
++0.26
+1.00
+0.502 ± 0.005
+1.004 ± 0.006
+75.60 ± 0.51
+75.72 ± 0.88
++0.12
+128
+0.00
+0.763 ± 0.009
+1.106 ± 0.007
+76.56 ± 0.26
+77.12 ± 0.33
++0.56
+0.25
+0.700 ± 0.005
+1.079 ± 0.008
+76.40 ± 0.47
+76.83 ± 0.49
++0.43
+0.50
+0.635 ± 0.003
+1.054 ± 0.005
+76.16 ± 0.38
+76.60 ± 0.42
++0.44
+0.75
+0.568 ± 0.009
+1.027 ± 0.006
+76.00 ± 0.68
+76.24 ± 0.73
++0.24
+1.00
+0.504 ± 0.003
+1.003 ± 0.006
+75.84 ± 0.50
+76.02 ± 0.56
++0.18
+256
+0.00
+0.771 ± 0.003
+1.104 ± 0.002
+76.20 ± 0.42
+77.32 ± 0.30
++1.12
+0.25
+0.703 ± 0.003
+1.079 ± 0.002
+75.80 ± 0.47
+76.84 ± 0.42
++1.04
+0.50
+0.639 ± 0.006
+1.053 ± 0.002
+75.84 ± 0.43
+76.12 ± 0.52
++0.28
+0.75
+0.566 ± 0.004
+1.025 ± 0.003
+75.52 ± 0.52
+75.88 ± 0.63
++0.36
+1.00
+0.500 ± 0.004
+0.998 ± 0.002
+75.60 ± 0.40
+75.68 ± 0.54
++0.08
+Table 13: Robustness to verifier-score corruption for Qwen2.5-Math-1.5B-Instruct on MATH-500 under weighted selection.
+Enrichment denotes Acc(Dc)/Acc(Y1), and ∆denotes CarBoN minus BoN accuracy. The setting r = 1 corresponds to a fully
+randomized verifier ranking. Results are mean ± standard deviation over five runs.
+Figure 9: Correlation between problem difficulty, calibrated temperature, and top-k completion entropy on MATH-500. Bars
+(left y-axis) show the average learned temperature across five difficulty levels, while the line plot (right y-axis) shows the average
+token-level predictive entropy of the top-k completions used for calibration. Both temperature and entropy strongly increase
+with problem difficulty, indicating that harder problems require higher temperatures to capture the more diverse top-k token
+distributions. See Appendix B.11 for full Spearman correlation statistics.
+B.10
+Token-Level Delta Example
+Extending the aggregate distributional analysis in Ap-
+pendix B.3, we trace a specific failure case identified by
+the verifier, previously shown in Fig. 4, where the model at-
+tempts to calculate the number of divisors for 196. We focus
+on the critical reasoning step where the model computes the
+exponent term for the prime factor 7. In the exploration phase
+(N1), the model actually identifies the correct token “2” as
+the top candidate (81.7%). However, the 18.2% probabil-
+ity assigned to the incorrect token ‘7’ introduces stochastic
+risk during sampling, potentially leading to incorrect selec-
+tion. Applying δ increases the likelihood of the correct token
+(+4.3%) while decreasing the incorrect token (−5.1%).
+B.11
+Correlation between Problem Difficulty and
+Calibration Statistics
+For Best-of-N with N = 256 (N1 = N2 = 128), Table 14
+reports aggregate Spearman correlations between problem
+difficulty, learned temperature, and the entropy of the top-k
+calibration set.
+Model
+Entropy Temperature
+Llama-3.2-1B-Instruct
+0.999
+0.999
+Llama-3.2-3B-Instruct
+0.999
+0.999
+Qwen2.5-1.5B-Instruct
+0.899
+0.999
+Qwen2.5-Math-1.5B-Instruct
+0.999
+0.999
+Table 14: Spearman rank correlations (ρ) in the Best-of-N
+setting (rollout budget N = 256), between problem diffi-
+culty and calibration dataset entropy from top-k completions
+(N1 = 128, k = 32 for calibration dataset), and learned cal-
+ibration temperature (N2 = 128).
+B.12
+Full Calibration-Parameter Ablation
+We report the complete calibration-parameter ablation
+on Llama-3.2-1B-Instruct and Qwen2.5-Math-1.5B-Instruct.
+For each model, we compare uncalibrated Best-of-N, cali-
+bration using only the additive shift δ, calibration using only
+the learned temperature T, and their joint optimization in
+CarBoN. We evaluate both vanilla and weighted selection
+across all rollout budgets N ∈{8, 16, 32, 64, 128, 256}.
+The full results confirm the trend summarized in the main
+paper. The individual parameters provide gains in several set-
+
+[[PAGE 16]]
+How many positive whole-number divisors does 196 have?
+Problem
+Prefix Response
+## Step 1:
+To find the total number of positive whole-number
+divisors, first we need to find the prime factorization of 196. Prime 
+factorization of 196 is 2^2 * 7^2.
+## Step 2:
+Now, for each prime factor, we add 1 to it and multiply
+the results together to get the number of divisors. For 2^2, we have 1 + 2 
+= 3. For 7^2, we have 1 +  ___
+Token
+"2" (✅Correct)
+"7" (❌Incorrect)
+Base Prob.
+81.7%
+18.2%
+Calibrated
+86.0% (+4.3%)
+13.1% (-5.1%)
++𝛿
+Next token prediction
+Figure 10: Llama-3.2-1B-Instruct example illustrating δ cal-
+ibration on next-token prediction. During the critical step of
+calculating the exponent for factor 7, the bottom panel con-
+trasts the exploration (Base) with the calibrated exploitation
+(applying only δ). The calibration effectively sharpens the
+distribution, increasing the correct token “2” (+4.3 pp) while
+suppressing the incorrect token “7” (-5.1 pp).
+tings, while joint calibration yields the strongest overall per-
+formance, particularly under weighted selection and larger
+rollout budgets.
+B.13
+Beam-Search Implementation Details
+We instantiate Test-Time Calibration on beam search using
+two sequential search runs: an exploration run that estimates
+the calibration parameters from completed trajectories, fol-
+lowed by an exploitation run that applies the learned pa-
+rameters. Following prior test-time scaling work (Snell et al.
+2025), we set the maximum reasoning depth to 40, the sam-
+pling temperature to T = 0.8, and the beam width (number
+of survivors) to M = 4. The per-step candidate-generation
+budget N denotes the total number of candidates generated
+across all active beams at each reasoning step.
+• Baseline Beam Search. A single beam-search run uses
+a total generation budget of N candidates per step. At
+each step, the search maintains M active candidates, and
+each active candidate generates N/M continuations. The
+verifier scores the resulting N candidates, and the top-
+M candidates are retained for the next step. This process
+continues until a final response is generated.
+• Calibrated Beam Search. The per-step budget N is split
+equally across two sequential runs. The exploration run
+uses budget N/2 and selects the top-k completed trajec-
+tories according to the verifier scores to estimate (δ, T).
+The exploitation run uses the remaining budget N/2 and
+generates responses with the learned calibration parame-
+ters.
+Both methods are therefore compared under the same total
+per-step candidate-generation budget. Table 16 reports the
+full accuracy results across all rollout budgets, while Table 17
+provides the paired statistical comparisons.
+
+[[PAGE 17]]
+Model
+Method
+N
+8
+16
+32
+64
+128
+256
+Llama-3.2-1B-Instruct
+Best-of-N
+Vanilla
+42.84 ± 1.26 45.40 ± 1.33 47.60 ± 1.16 48.60 ± 1.67 49.72 ± 1.34 49.84 ± 1.49
+Weighted 41.44 ± 0.84 44.00 ± 0.89 47.08 ± 0.58 48.40 ± 0.40 49.88 ± 0.50 50.24 ± 0.36
+Best-of-N w/ δ Vanilla
+42.00 ± 0.73 46.28 ± 1.39 48.16 ± 1.21 49.28 ± 1.48 49.92 ± 1.17 50.04 ± 1.32
+Weighted 41.16 ± 0.65 44.04 ± 0.33 47.60 ± 0.58 48.96 ± 0.30 50.56 ± 0.33 50.60 ± 0.40
+Best-of-N w/ T Vanilla
+42.16 ± 0.93 46.36 ± 1.39 47.56 ± 0.83 48.32 ± 1.42 50.20 ± 0.88 50.36 ± 1.19
+Weighted 41.48 ± 0.81 44.28 ± 0.76 46.96 ± 0.38 49.08 ± 0.41 49.64 ± 0.17 50.36 ± 0.17
+CarBoN
+Vanilla
+43.28 ± 0.76 46.64 ± 1.15 48.32 ± 0.88 49.16 ± 1.16 50.68 ± 0.66 51.00 ± 0.63
+Weighted 42.44 ± 0.77 45.40 ± 0.94 48.36 ± 0.33 51.12 ± 0.30 51.40 ± 0.32 51.72 ± 0.11
+Qwen2.5-Math-1.5B-Instruct
+Best-of-N
+Vanilla
+71.32 ± 0.73 71.28 ± 0.70 71.28 ± 0.73 71.32 ± 0.78 71.20 ± 0.75 71.20 ± 0.75
+Weighted 73.96 ± 0.43 75.24 ± 0.62 76.04 ± 0.43 75.92 ± 0.23 76.56 ± 0.26 76.20 ± 0.42
+Best-of-N w/ δ Vanilla
+71.32 ± 0.61 71.48 ± 0.58 71.52 ± 0.54 71.48 ± 0.58 71.44 ± 0.62 71.52 ± 0.72
+Weighted 74.04 ± 0.17 74.96 ± 0.50 76.00 ± 0.37 76.64 ± 0.26 76.68 ± 0.11 76.84 ± 0.17
+Best-of-N w/ T Vanilla
+70.84 ± 0.75 71.16 ± 0.50 71.16 ± 0.48 71.12 ± 0.50 71.20 ± 0.58 71.44 ± 0.68
+Weighted 73.80 ± 0.60 74.96 ± 0.68 75.80 ± 0.28 76.04 ± 0.38 76.04 ± 0.48 76.08 ± 0.36
+CarBoN
+Vanilla
+71.52 ± 0.88 71.80 ± 0.60 72.32 ± 0.69 72.32 ± 0.54 72.40 ± 0.80 72.40 ± 0.75
+Weighted 74.80 ± 0.51 76.12 ± 0.50 76.60 ± 0.28 76.92 ± 0.33 77.12 ± 0.33 77.32 ± 0.30
+Table 15: Ablation study on calibration parameters (δ, T) and their combination (CarBoN) for Best-of-N search on MATH-500.
+We compare vanilla Best-of-N, applying a shift (δ), a temperature scaling (T), and their joint calibration (CarBoN), under
+both vanilla and weighted selection strategies. All values report accuracy (%). Results show that CarBoN consistently improves
+accuracy across different N, especially with the weighted variant, highlighting the complementary benefits of δ and T. Bold
+numbers indicate the better accuracy within the same method type (Vanilla vs. Vanilla, Weighted vs. Weighted) for each N.
+Results are reported as the mean ± standard deviation over five independent runs.
+Model
+Method
+N
+8
+16
+32
+64
+Llama-3.2-1B-Instruct
+Beam Search
+58.24 ± 1.55 60.36 ± 1.45 61.76 ± 1.82 62.16 ± 1.40
+Calibrated Beam Search 59.16 ± 1.34 61.76 ± 1.05 63.32 ± 1.22 64.44 ± 0.74
+Qwen2.5-Math-1.5B-Instruct
+Beam Search
+78.36 ± 0.48 78.52 ± 0.48 79.36 ± 0.55 80.44 ± 0.74
+Calibrated Beam Search 78.24 ± 0.41 78.92 ± 0.54 80.08 ± 0.73 81.44 ± 1.09
+Table 16: Accuracy (%) of standard and calibrated beam search on the MATH-500 benchmark. Calibrated beam search generally
+improves test-time reasoning performance, especially for larger N rollout budgets. Results are reported as the mean ± standard
+deviation over five independent runs.
+Model
+Comparison
+8
+16
+32
+64
+Llama-1B
+Beam vs. Calibrated
+0.345
+0.119
+0.150
+0.012
+Qwen-Math-1.5B
+Beam vs. Calibrated
+0.681
+0.252
+0.117
+0.128
+Table 17: Statistical Significance (p-values) comparing Stan-
+dard Beam Search vs. Calibrated Beam Search. Values repre-
+sent the p-value from a paired t-test. Calibrated Beam Search
+shows a positive trend, with a statistically significant gain
+for Llama-3.2-1B-Instruct at N = 64. Model abbreviations
+follow Table 16. Bold indicates p < 0.05.

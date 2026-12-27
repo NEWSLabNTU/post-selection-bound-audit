@@ -1,0 +1,1014 @@
+[[PAGE 1]]
+Test-Time Augmentation for LLMs:
+Where to Inject Diversity at Inference Time
+Nikita Kozodoi
+Amazon Web Services
+kozodoi@amazon.com
+Zainab Afolabi
+Amazon Web Services
+zafolabi@amazon.com
+Jack Butler
+Amazon Web Services
+jackbtlr@amazon.com
+Abstract
+Aggregating several LLM responses to the same question can improve accuracy,
+but every method that does so must decide where the responses should differ.
+Established test-time scaling methods such as self-consistency vary only the rea-
+soning path, resampling from a fixed input. The input modification offers several
+further options: the wording of the question can be rephrased, the spelling can be
+perturbed, and the accompanying images can be transformed. We study Test-Time
+Augmentation (TTA), which aggregates predictions across transformed versions
+of the input, and use it to ask where diversity is best injected. Comparing these
+options across six benchmarks at a matched number of inference calls, we find
+that where the diversity comes from matters more than how much of it there
+is. Meaning-preserving paraphrases of the input yield the largest accuracy gains
+(+1.80 pp over a single call) and reach peak accuracy with the fewest samples.
+Yet, they are not the most diverse: character-level noise makes the responses
+disagree far more often (37.8% versus 27.4%) while gaining less accuracy, and
+perturbing two modalities at once falls below the single-call baseline. Not all
+diversity is equally useful: perturbations that keep the meaning intact produce
+disagreement that aggregation can use, while those that corrupt it produce disagree-
+ment that is wrong. Overall, our results suggest that for mid-tier LLMs such as
+Claude Haiku, varying how a question is phrased is a better use of an inference
+call than varying the reasoning path. Our TTA implementation is available at
+github.com/aws-samples/sample-genai-reflection-for-bedrock.
+1
+Introduction
+Large Language Models (LLMs) demonstrate strong performance across diverse tasks, from math-
+ematical reasoning to multi-modal understanding, yet their answers depend not only on what a
+question asks but on how it is worded. Semantically equivalent phrasings of the same question can
+yield different predictions, a sensitivity to surface form documented across punctuation, instruction
+perturbations, and paraphrase type [33, 9, 40]. Much of the literature measures this effect in order to
+reduce it, treating it as a weakness to be fixed. A second line of work instead puts it to use, rephrasing
+inputs to improve accuracy on individual tasks [14, 48, 43]. We follow that view: if wording moves
+predictions, varying it on purpose yields responses whose errors are less correlated than repeated
+samples of one phrasing, and aggregating turns that spread into accuracy improvements.
+This is the intuition behind Test-Time Augmentation (TTA), a well-established technique in supervised
+learning that aggregates predictions across multiple transformed versions of a test input [35]. In
+computer vision, TTA combines predictions over rotated, flipped, or cropped images, and prior work
+has shown smaller gains in NLP applications such as text classification [24] and factual probing [22].
+Despite its success in supervised settings, TTA has not been systematically studied for generative
+LLMs. Applied to LLMs, it generates multiple variants of an input, such as paraphrases of a question,
+40th Conference on Neural Information Processing Systems (NeurIPS 2026). Workshop: Linguistic Principles for Foundation
+Models.
+arXiv:2608.09351v2  [cs.LG]  19 Oct 2026
+
+[[PAGE 2]]
+Figure 1: TTA framework. The input question and image are augmented into k variants through
+text paraphrasing and image transformations. Each variant is processed independently by the LLM,
+producing answer candidates that are aggregated via majority voting.
+and aggregates predictions over them via majority voting, as Figure 1 illustrates for multi-modal
+question answering. TTA is training-free and independent of the choice of base model, making it
+straightforward to layer onto existing inference pipelines.
+Most inference-time scaling techniques sample, refine, or restructure the model’s output: examples
+include self-consistency [41], which samples multiple reasoning paths from chain-of-thought (CoT)
+prompting [42], Self-Refine [27], and Tree of Thoughts [44]. These methods spend the entire
+compute budget on the output side, repeatedly re-running the model on the same input. TTA can
+be viewed as extending self-consistency: rather than sampling repeatedly from a fixed input, it also
+perturbs the input before sampling, adding input-side diversity on top of output-side diversity. Both
+approaches spend the same thing, an extra inference call, and each call is a chance to vary something.
+The reasoning path is therefore only one of several places diversity can enter. On the input side
+alone, an augmentation can reword the question while keeping its meaning, disturb its spelling, or
+transform an accompanying image, and there is no reason to expect the resulting variation to be
+equally useful in each case. The techniques we study, paraphrasing, character-level noise, and image
+transforms, are all established, so our comparison focuses on where diversity is injected rather than
+on any particular augmentation design. Prior work has applied paraphrase aggregation to narrow
+tasks such as mathematical reasoning [48] and intent classification [43], but to our knowledge none
+systematically compares these options against one another at a matched inference budget.
+This paper investigates the following question. Given a fixed number of inference calls, where should
+diversity be injected: into the meaning of the input, its surface form, its non-text modalities, or the
+reasoning path? We answer it on MMLU, MMMLU, MMMU, HLE, Math500, and IMDB Reviews.
+Our contributions are three-fold. First, we place several ways of diversifying responses in direct com-
+petition under one framework, benchmarking semantic, lexical, visual, and combined augmentation
+against CoT prompting and self-consistency at a matched number of inference calls. Second, we show
+that where the diversity comes from matters more than how much of it there is: meaning-preserving
+paraphrases give the largest gains and reach peak accuracy with the fewest samples, yet character-
+level noise produces markedly more candidate disagreement while gaining less, and perturbing two
+modalities at once falls below the single-call baseline. We show that not all diversity is equally useful:
+the perturbations that keep the meaning intact are the ones that aggregation can benefit from. Third,
+we ablate the number of augmentations, the augmented modality, the rephrasing model, and the base
+model, establishing when varying the input is worth its extra inference calls.
+2
+Related Work
+A growing body of work scales test-time compute to improve LLM accuracy without retraining. Snell
+et al. [36] show that repeated sampling and verification can outperform scaling model parameters,
+while Butler et al. [6] examine cost-quality-speed trade-offs in iterative reflection. Self-Refine
+[27] and self-debugging [10] use iterative self-critique, although the reliability of self-verification
+is contested [37, 39]. Structured reasoning approaches such as Tree of Thoughts [44], Graph of
+2
+
+[[PAGE 3]]
+Thoughts [5], and process reward models [23, 34] modify the reasoning process itself, and test-time
+training [3, 20] adapts model parameters during inference. Unlike these approaches, TTA operates
+only on input representations and requires neither parameter updates nor self-verification.
+Among output-side methods, self-consistency [41] is the most widely used baseline, with extensions
+including Mirror-Consistency [19] and confidence-weighted voting [38]. The input-side regime we
+study is motivated by the well-documented sensitivity of LLMs to prompt phrasing [33, 9, 1, 40],
+where minor surface changes shift predictions substantially, and which has been quantified into
+dedicated indices [8]. Closest to the use we make of it, Cox et al. [13] sample across paraphrases to
+improve uncertainty calibration, treating the spread over semantically equivalent prompts as signal
+rather than noise, though they target calibration rather than accuracy. One study disagrees with the
+premise: Hua et al. [18] argue that much reported prompt sensitivity is an artifact of rigid answer
+matching and disappears under LLM-as-a-judge evaluation. Our setting is not subject to that critique,
+since we compare methods under one fixed extraction procedure, and the disagreement we measure
+is between a model’s own answers to different phrasings rather than between scoring schemes.
+The methods that already exploit input rephrasings each fix one way of perturbing the input. Deng
+et al. [14] propose Rephrase-and-Respond (RaR), which uses a single rephrasing for clarification
+rather than aggregation, whereas semantic TTA generates k rephrasings and majority-votes over
+them. SCoP [48] and PAG-LLM [43] do aggregate paraphrases, but on one task each and against
+task-specific baselines, CAPE [21] ensembles augmented prompts for calibration rather than accuracy,
+and Kamoda et al. [22] apply TTA to factual probing with mixed results. In computer vision, the
+closest analog is ZERO [15], which augments visual inputs N times for vision-language models. Our
+contribution is to bring these scattered options into one framework and ask which kind of perturbation
+makes the best use of each inference call.
+A separate line of research uses multiple distinct prompts through prompt ensembling: boosted
+ensembles [32], multi-prompt decoding [16], and PREFER [47], all of which typically require prompt
+optimization or selection. Model ensembles [2, 29] combine outputs from multiple models, which
+is often impractical at deployment scale. In contrast, TTA generates rephrasings on-the-fly without
+task-specific prompt engineering. Augmentation has also been extensively studied at training time
+[7, 12, 25, 45, 11]; our work differs by applying augmentation purely at inference time, with no
+parameter updates or additional training data.
+3
+Test-Time Augmentation for LLMs
+3.1
+Framework Overview
+Given an input query x and an LLM f, standard inference produces a single response y = f(x). TTA
+instead generates k augmented versions {x1, . . . , xk}, predicts on each, and aggregates.
+For tasks with discrete answers, we aggregate responses by majority voting. Let {y1, . . . , yk} denote
+the predictions for the augmented inputs. The final prediction is:
+ˆy = arg max
+c
+k
+X
+i=1
+1[yi = c]
+(1)
+where 1[·] is the indicator function and c ranges over answer choices. Ties are broken at random.
+The augmentation function is what decides where the diversity comes from, and it is the design choice
+we study. We consider three augmentations, each perturbing a different aspect of the input: semantic
+TTA changes the wording while keeping the meaning, lexical TTA changes the spelling, and visual
+TTA changes an accompanying image. Self-consistency serves as the output-side counterpart that
+leaves the input untouched. Table 1 shows examples for the text-based strategies.
+3.2
+Semantic TTA
+Semantic TTA generates paraphrased versions of the input that preserve meaning while varying
+surface form. Given a question x, we prompt an LLM to produce k semantically equivalent rephras-
+ings {xsem
+1 , . . . , xsem
+k } in a single LLM call. Each rephrasing is then answered independently and
+predictions are aggregated by majority voting. This exploits the well-documented sensitivity of LLMs
+3
+
+[[PAGE 4]]
+Table 1: Examples of inputs for each method. CoT prompting is the single-call baseline; TTA varies
+the input (input-side diversity); self-consistency feeds the same input k times and varies only the
+reasoning path (output-side diversity). Typos in lexical TTA are intentional.
+Method
+Diversity
+Transformation
+Input example
+CoT prompting
+None
+None
+What is the capital of France?
+Semantic TTA
+Input
+Paraphrasing
+Which city serves as France’s capital?
+Tell me the capital city of France
+Lexical TTA
+Input
+Character noise
+What is the captial of Frnace?
+Whatt is the capital of France?
+Self-consistency
+Output
+None
+What is the capital of France?
+What is the capital of France?
+to prompt phrasing [33, 9]: aggregating across phrasings reduces variance from any single surface
+form. The rephrasing prompt instructs the LLM to preserve meaning, intent, and answer format while
+varying vocabulary and sentence structure (see Appendix A).
+The diversity of the augmented inputs depends on the rephraser model and its sampling temperature.
+We treat both as design choices, including using a stronger model than the answering model to
+generate the rephrasings, which we evaluate in Appendix D. Producing all k rephrasings in a single
+call keeps the augmentation overhead small relative to the k answer calls. To ensure the rephrasings
+remain answerable, we explicitly instruct the rephraser to preserve answer choices, formatting
+requirements, and references to images so that the question stays well-posed under aggregation.
+3.3
+Lexical TTA
+Lexical augmentation applies character-level perturbations to the input, requiring no additional LLM
+call for augmentation and thus being computationally cheaper. We apply three transformation types:
+random character swaps within words, character insertions and deletions, and injection of typos and
+spelling mistakes. We use a perturbation probability of 5% per word, capped at 10 perturbations per
+question: prior work on character-level noise [1] suggests that higher rates degrade comprehension,
+while lower rates produce near-identical inputs.
+Lexical TTA is motivated by the observation that LLMs are largely robust to small character-level
+corruption such as typos and reordering, so perturbed inputs should yield correct answers most of the
+time while still inducing diversity in the model’s predictions. The trade-off is that the perturbations
+preserve surface form rather than meaning: they can shift predictions on borderline questions where
+the perturbed token coincides with a content word. As a result, lexical TTA is essentially free to apply
+but is expected to provide weaker gains than semantic TTA, a hypothesis we verify in Section 5.1.
+3.4
+Visual TTA
+For multi-modal tasks involving images, we extend TTA to visual transformations of the image
+inputs while keeping the textual question unchanged. We apply three transformation types: small-
+angle rotation, brightness adjustments, and contrast adjustments. The rotation range ±α◦and the
+photometric ranges ±β% act as hyperparameters that control augmentation strength.
+Following common practice in visual TTA [35], we keep transformations mild to preserve the
+semantic content of the image: small rotations and modest brightness or contrast shifts produce
+visibly distinct yet recognizable variants of the original. For each test input, we sample k independent
+transformation parameter triples and apply them to obtain k augmented images, each paired with the
+original question. The resulting k predictions are aggregated by majority voting. We also explore
+combining visual and text-based augmentations on multi-modal benchmarks.
+3.5
+Self-Consistency
+Self-consistency [41] is one of the most established inference-time scaling methods. Starting from
+CoT prompting [42], it samples k reasoning paths from the same input at temperature T > 0 and
+4
+
+[[PAGE 5]]
+aggregates the resulting answers by majority voting. Concretely, given input x, we sample k responses
+{y1, . . . , yk} via independent inference calls at T = 0.75 with CoT prompting, then majority-vote
+over the extracted answers. Since every TTA variant we study samples at the same temperature, its
+answers carry the same output-side diversity as self-consistency plus the input-side diversity from
+augmentation, so comparing the two at matched k isolates the contribution of input variation.
+4
+Experimental Setup
+4.1
+Datasets
+We evaluate TTA across six established LLM benchmarks. We chose datasets that allow us to vary the
+things an augmentation could act on: the answer format, the language of the question, and whether
+the input is text alone. MMLU [17] tests multitask language understanding across 57 subjects, and
+its multilingual extension MMMLU [30], translated into 14 languages, lets us assess TTA robustness
+beyond English. MMMU [46] requires joint image and text reasoning, while HLE [31] poses
+expert-crafted questions across math, sciences, and humanities. Math500 [23] covers math problems
+spanning algebra, arithmetic, geometry, and calculus, and IMDB Reviews [26] is a binary sentiment
+classification task over movie reviews.
+Together the datasets we use span multiple-choice, free-form mathematical, and binary answers,
+which lets us identify the methods that work well across answer formats rather than on any single
+one. We use a randomly sampled subset of 400 examples per dataset, balancing coverage with
+computational cost. Statistical significance testing is reported in Section 5.1.
+4.2
+Models and Methods
+We conduct experiments on the Claude 4.5 model family, using Claude 4.5 Haiku [4] as the primary
+model. All methods produce answers via the same CoT-prompting template at T = 0.75 (see
+Appendix A.1). Apart from the baseline, each diversity injection method aggregates k independent
+responses by majority voting, and they differ only in how those k candidates are generated. CoT
+prompting [42] is the single-call baseline with no aggregation. Self-consistency [41] feeds the
+same input to the LLM k times. Semantic TTA generates k rephrasings in one additional LLM
+call. Lexical TTA creates k character-perturbed copies of the input. Visual TTA applies k image
+transformations (rotation ±3◦, contrast and brightness ±5%) on multi-modal inputs.
+We evaluate each method with k ∈{2, 4, 6}, and extend k to 10 for ablations. Because the best k
+varies by task, we select it per method and dataset on a held-out sample drawn separately from the
+evaluation subset. On multi-modal datasets we also combine visual and semantic TTA.
+4.3
+Evaluation
+We employ task-appropriate accuracy metrics for each benchmark. For MMLU, MMMLU, MMMU
+and HLE, we measure the fraction of correctly answered questions, parsing each response to extract
+the answer and comparing it with the ground truth. For IMDB, we compute binary classification
+accuracy of the predicted sentiment. Math500 needs additional verification to assess semantic
+equivalence: we apply string matching on normalized LaTeX expressions, followed by symbolic
+equivalence checking with SymPy [28] to catch equivalent answers written differently.
+All methods incur cost proportional to k. Semantic TTA pays extra for generating rephrasings, while
+lexical augmentation is nearly free, and Section 5.2 analyzes the resulting trade-offs. All experiments
+run on Amazon Bedrock with a fixed seed, priced on demand as of June 2026.
+5
+Results and Analysis
+5.1
+Main Results
+Figure 2 reports the accuracy improvement of each TTA method and the self-consistency baseline
+over single-call CoT prompting for each dataset. Across all six benchmarks, semantic TTA delivers
+the largest average gain of 1.8 percentage points (pp), and outperforms self-consistency on five of six
+5
+
+[[PAGE 6]]
+Figure 2: Accuracy improvement over the CoT baseline (in pp). Semantic TTA achieves the highest
+gains across most benchmarks, outperforming the self-consistency baseline on five of six tasks. The
+number of samples for each method is selected via grid search over k ∈{2, 4, 6}.
+benchmarks. The gap over self-consistency is largest on Math500 and MMMLU (+1.52 and +1.50
+pp), where aggregating across alternative phrasings overcomes prompt-formulation sensitivity that
+repeated sampling does not address. Lexical TTA gains less (1.2 pp on average), suggesting that
+character-level perturbations add noise that partially offsets the aggregation benefit.
+Self-consistency improves over single-call CoT but is consistently outperformed by semantic TTA.
+This indicates that gains from aggregation have two sources: variance reduction from repeated
+sampling (captured by self-consistency), and additional diversity introduced by varying the input
+(captured by input-side TTA). Semantic TTA benefits from both, and Appendix B confirms that every
+aggregation method reduces prediction variance relative to a single call.
+How much diversity each method generates does not track what it gains. Measuring how often the
+aggregated candidates fail to agree, semantic TTA’s disagree on 27.4% of questions at matched k
+against 22.8% for self-consistency, so rewording does reach candidates that resampling one wording
+does not. Lexical TTA disagrees most of all at 37.8% while gaining less accuracy, and perturbing two
+modalities at once (Section 5.4) falls below the single-call baseline. More disagreement is therefore
+not better disagreement. What separates the methods is whether the perturbation keeps the meaning
+intact: paraphrases change which reading stands out while leaving the answer unchanged, so each
+candidate is plausible and voting can choose between them, whereas character corruption and stacked
+multi-modal noise produce variation that is often simply wrong. Appendix C reports the disagreement
+rates per dataset alongside a worked example where the original phrasing of a question yields the
+wrong answer while more explicit phrasings of it recover the right one.
+Figure 3: Pairwise statistical significance of accuracy gains across datasets. Semantic TTA shows
+statistically significant improvements over CoT and over self-consistency (p < 0.05).
+6
+
+[[PAGE 7]]
+(a) Accuracy gain per extra dollar spent.
+(b) Accuracy gain per extra LLM call.
+Figure 4: Cost-effectiveness of each method, measured as accuracy gain relative to additional cost
+(left) and number of LLM calls (right). Semantic TTA is most effective on both.
+Figure 3 reports paired t-tests on mean accuracy gains aggregated across all six datasets. Semantic
+TTA achieves statistically significant improvements over both single-call CoT (p < 0.01) and self-
+consistency (p < 0.05). Lexical TTA also significantly outperforms single-call CoT (p < 0.01), as
+does self-consistency (p < 0.05), but their gains are not significantly different from each other at
+the 5% level. A non-parametric paired bootstrap over the pooled per-question gains (n = 2,400)
+confirms these conclusions, with the 95% confidence interval for semantic TTA well above zero at
+[+0.88, +2.71] pp (see Appendix B.2 for details).
+5.2
+Cost-Accuracy Trade-offs
+Varying the input costs slightly more than resampling it, since semantic TTA spends one extra
+call on rephrasing. Here, we ask whether the input-side gains justify the additional cost. Figure 4
+compares accuracy gain per unit cost and per LLM call across methods. Semantic TTA is the most
+cost-effective option on both measures, delivering roughly 1.5× more accuracy per dollar and 1.9×
+more per additional LLM call than self-consistency. Per-dataset cost-accuracy frontiers, reported in
+Appendix E, show the same ordering: semantic TTA achieves the highest accuracy at nearly every
+cost level, while lexical TTA traces a cheaper frontier close to self-consistency, making it a reasonable
+fallback when even small augmentation overhead is undesirable.
+While statistically significant, we note that gains of 1–2pp may not justify a 2–6× cost increase in all
+settings. Therefore, TTA is most valuable when baseline accuracy is moderate (40–80%).
+5.3
+Number of Samples
+Table 2 reports the optimal k per dataset and method, where k counts the responses aggregated:
+augmented inputs for TTA, repeated samples for self-consistency. Semantic TTA peaks with fewer
+samples on average (k = 4.33), indicating higher-quality diversity than the alternatives.
+Figure 5 shows extended experiments on Math500 with k up to 10. Accuracy is non-monotonic
+in k: small drops at certain k reflect stochastic paraphrase generation and tie-breaking dynamics,
+particularly for odd vs. even k. These fluctuations are small (within 1 pp). Semantic TTA peaks
+at k = 5 with diminishing returns thereafter; self-consistency continues to improve up to k = 10,
+consistent with Wang et al. [41]’s finding that self-consistency benefits from larger sample counts,
+and at k = 10 it nearly matches semantic TTA on Math500. Based on these results, we recommend
+starting with k = 4 for semantic TTA, balancing accuracy and cost.
+5.4
+Augmentation Modality
+For multi-modal tasks, we examine whether text or image augmentation is more effective. Each
+MMMU example includes a textual question and at least one image. This allows us to compare
+augmenting text, images, or both. Table 3 reports results on MMMU.
+Text-based semantic TTA achieves the highest accuracy (68.09%) with k = 2, outperforming visual
+TTA (67.59%) at k = 6. This suggests that LLM predictions are more sensitive to question phrasing
+7
+
+[[PAGE 8]]
+Dataset
+Semantic
+Lexical
+Self-
+TTA
+TTA
+consistency
+HLE
+6
+6
+2
+IMDB
+4
+2
+6
+Math500
+4
+6
+6
+MMLU
+4
+6
+6
+MMMLU
+6
+6
+2
+MMMU
+2
+6
+6
+Average
+4.33
+5.33
+4.67
+Table 2: Optimal number of samples k per
+dataset and method, selected on a held-out
+sample via grid search over k ∈{2, 4, 6}.
+Bold marks the smallest optimal k in each
+row. Semantic TTA peaks at smaller k on
+average, reaching its best accuracy with less
+compute than other methods.
+Figure 5: Effect of the number of samples on Math500.
+Semantic TTA peaks at k = 5; self-consistency con-
+tinues to improve up to k = 10.
+than to the mild visual perturbations we apply: the model’s image understanding is already robust
+to the small rotations and brightness or contrast shifts we test. We emphasize that this conclusion
+is scoped to these mild photometric and geometric transforms; stronger or structurally different
+visual augmentations may behave differently and are left to future work. Visual TTA still beats
+self-consistency (67.09%), so input-side diversity helps even when applied to the image alone.
+We combine the two modalities in two ways: the combined variant perturbs both the question and the
+image in every variant, while the alternating variant perturbs only one modality per variant, chosen
+at random. Neither helps. The combined variant (65.08%) falls below single-call CoT (66.08%),
+indicating that perturbing both modalities at once accumulates enough noise to outweigh the benefits
+of aggregation, and alternating (66.33%) barely improves on the baseline because each variant
+dilutes the more useful text perturbation with image-only ones. For multi-modal tasks, we therefore
+recommend text-based semantic augmentation alone.
+5.5
+Base Model Choice
+We examine whether TTA benefits vary across model sizes by evaluating all methods on Claude 4.5
+Haiku, Sonnet, and Opus on MMMLU. Table 4 reports the results.
+Semantic TTA achieves the highest accuracy at every model size. The magnitude of improvement
+decreases with model scale: Haiku gains 2.75pp, Sonnet – 2pp, and Opus – only 0.25pp. This
+pattern suggests that TTA provides larger benefits when baseline accuracy leaves more room for
+improvement. For high-performing LLMs already near ceiling, TTA offers marginal gains as the
+model is already robust to prompt variations. The same pattern is even more pronounced for lexical
+TTA, which improves Haiku and Sonnet but degrades Opus (87.00% vs. 88.25% baseline), indicating
+that character-level noise can hurt strong models whose predictions are already close to ceiling.
+Table 3: Multi-modal results on MMMU. Visual TTA improves over baseline but falls behind text-
+based TTA. The k is selected on a held-out sample via grid search over k ∈{2, 4, 6}.
+Modality
+Method
+Selected k
+Accuracy (%)
+–
+CoT prompting
+–
+66.08
+Self-consistency
+6
+67.09
+Text
+Lexical TTA
+6
+67.84
+Semantic TTA
+2
+68.09
+Image
+Visual TTA
+6
+67.59
+Text + Image
+Alternating
+2
+66.33
+Combined
+4
+65.08
+8
+
+[[PAGE 9]]
+Table 4: Performance across the base model sizes on MMMLU. Semantic TTA shows the largest
+gains on smaller models. Gains diminish as base accuracy approaches ceiling.
+Method
+Claude 4.5 Haiku
+Claude 4.5 Sonnet
+Claude 4.5 Opus
+CoT prompting
+79.75
+85.50
+88.25
+Self-consistency
+81.00
+86.75
+88.25
+Lexical TTA
+81.25
+86.75
+87.00
+Semantic TTA
+82.50
+87.50
+88.50
+Semantic TTA gain over CoT
++2.75
++2.00
++0.25
+Comparing across tiers, Haiku with semantic TTA (82.50%) does not match Sonnet’s single-call
+accuracy (85.50%), and Sonnet with TTA (87.50%) remains below Opus’s single-call accuracy
+(88.25%). TTA is therefore not a substitute for upgrading to a stronger model when one is available
+within budget. Rather than a limitation, this shows where TTA belongs: it is a tool for smaller models,
+most valuable when a larger one is unavailable or prohibitively expensive and more accuracy must
+come from a fixed base model.
+Because the rephraser and the answering model may be different, we also test whether delegating
+augmentation to a stronger model helps. It does not reliably, as Haiku rephrasing its own inputs
+matches or beats Sonnet and Opus rephrasers on three of six benchmarks at a third to a fifth of the
+augmentation cost (Appendix D), so the model already serving the task can augment its own inputs.
+6
+Conclusion
+This paper asks where diversity should be injected when several LLM responses are aggregated at
+inference time. We study Test-Time Augmentation (TTA), which varies the input and aggregates the
+resulting predictions, evaluating semantic rephrasing, lexical perturbations, and visual transformations
+across six benchmarks against CoT prompting and self-consistency.
+Several key findings emerge from our experiments. Where the diversity comes from matters more
+than how much of it there is. Rewording the question gives the largest gains, beating self-consistency
+on five of six benchmarks at a lower cost per point of accuracy, and both semantic and lexical TTA
+improve significantly on single-call CoT prompting. Yet the ranking does not follow the amount of
+variation produced: character-level noise makes the aggregated candidates disagree more often than
+paraphrasing does while gaining less, and perturbing the question and the image together falls below
+the single-call baseline. What matters is whether the perturbation keeps the meaning intact, because
+only then is the disagreement it creates something that majority voting can use.
+Our ablations yield practical guidance. Semantic TTA reaches near-optimal accuracy at k = 4, while
+self-consistency keeps improving at larger k. Gains are larger for smaller LLMs whose baseline
+leaves more room, and lexical TTA can even degrade strong models already near ceiling. Delegating
+rephrasing to a stronger LLM does not help, so the LLM serving the task can augment its own inputs.
+TTA proves to be a simple way to extract more accuracy from a fixed base model, most useful when
+a stronger LLM is unavailable or too expensive. More broadly, the linguistic form of an input is not
+just a weakness to minimize but a design axis that can be varied at inference time. We hope these
+findings encourage further work treating surface form as something to use rather than only to control.
+Our study has several limitations. First, TTA applies only to tasks with a well-defined notion of answer
+equivalence, where majority voting is meaningful; open-ended generation such as summarization
+would require different aggregation mechanisms. Second, our evidence covers a single proprietary
+model family: patterns are consistent across Claude Haiku, Sonnet, and Opus, but behavior on
+open-weight families remains to be verified, so claims about LLMs in general should be read as
+claims about current small and mid-tier models. Third, our multilingual evidence aggregates over
+the fourteen languages of MMMLU, and paraphrase quality varies by language, so gains may not
+transfer uniformly to lower-resource languages. Fourth, majority voting can amplify confidently
+wrong answers, so aggregated predictions should not be treated as calibrated confidence estimates
+in high-stakes settings. Finally, since TTA extends rather than replaces self-consistency, tuning the
+balance of input-side and output-side diversity is a natural direction for future work.
+9
+
+[[PAGE 10]]
+References
+[1] Aryan Agrawal, Lisa Alazraki, Shahin Honarvar, and Marek Rei. Enhancing LLM robustness
+to perturbed instructions: An empirical study. arXiv preprint arXiv:2504.02733, 2025.
+[2] Rui Ai, Yuqi Pan, David Simchi-Levi, Milind Tambe, and Haifeng Xu. Beyond majority voting:
+LLM aggregation by leveraging higher-order information. arXiv preprint arXiv:2510.01499,
+2025.
+[3] Ekin Akyürek, Mehul Damani, Adam Zweiger, Linlu Qiu, Han Guo, Jyothish Pari, Yoon Kim,
+and Jacob Andreas. The surprising effectiveness of test-time training for few-shot learning.
+arXiv preprint arXiv:2411.07279, 2024.
+[4] Anthropic.
+Introducing Claude Haiku 4.5.
+https://www.anthropic.com/news/
+claude-haiku-4-5, 2025.
+[5] Maciej Besta, Nils Blach, Ales Kubicek, Robert Gerstenberger, Michal Podstawski, Lukas
+Gianinazzi, Joanna Gajda, Tomasz Lehmann, Hubert Niewiadomski, Piotr Nyczyk, et al. Graph
+of thoughts: Solving elaborate problems with large language models. In Proceedings of the
+AAAI conference on artificial intelligence, volume 38, pages 17682–17690, 2024.
+[6] Jack Butler, Nikita Kozodoi, Zainab Afolabi, Brian Tyacke, and Gaiar Baimuratov. Finding
+the sweet spot: Trading quality, cost, and speed during inference-time LLM reflection. arXiv
+preprint arXiv:2510.20653, 2025.
+[7] Yaping Chai, Haoran Xie, and Joe S. Qin. Text data augmentation for large language mod-
+els: A comprehensive survey of methods, challenges, and opportunities.
+arXiv preprint
+arXiv:2501.18845, 2025.
+[8] Anwoy Chatterjee, H S V N S Kowndinya Renduchintala, Sumit Bhatia, and Tanmoy
+Chakraborty. POSIX: A prompt sensitivity index for large language models. arXiv preprint
+arXiv:2410.02185, 2024.
+[9] Giannis Chatziveroglou, Richard Yun, and Maura Kelleher. Exploring LLM reasoning through
+controlled prompt variations. arXiv preprint arXiv:2504.02111, 2025.
+[10] Xinyun Chen, Maxwell Lin, Nathanael Schärli, and Denny Zhou. Teaching large language
+models to self-debug. arXiv preprint arXiv:2304.05128, 2023.
+[11] Minjoon Choi. RoParQ: Paraphrase-aware alignment of large language models towards robust-
+ness to paraphrased questions. arXiv preprint arXiv:2511.21568, 2025.
+[12] Marta R Costa-Jussà, James Cross, Onur Çelebi, Maha Elbayad, Kenneth Heafield, Kevin
+Heffernan, Elahe Kalbassi, Janice Lam, Daniel Licht, Jean Maillard, et al. No language left
+behind: Scaling human-centered machine translation. arXiv preprint arXiv:2207.04672, 2022.
+[13] Kyle Cox, Jiawei Xu, Yikun Han, Rong Xu, Tianhao Li, Chi-Yang Hsu, Tianlong Chen,
+Walter Gerych, and Ying Ding. Mapping from meaning: Addressing the miscalibration of
+prompt-sensitive language models. arXiv preprint arXiv:2510.17028, 2025.
+[14] Yihe Deng, Weitong Zhang, Zixiang Chen, and Quanquan Gu. Rephrase and respond: Let large
+language models ask better questions for themselves. arXiv preprint arXiv:2311.04205, 2023.
+[15] Matteo Farina, Gianni Franchi, Giovanni Iacca, Massimiliano Mancini, and Elisa Ricci. Frus-
+tratingly easy test-time adaptation of vision-language models. arXiv preprint arXiv:2405.18330,
+2024.
+[16] Jiaxin Guo, Daimeng Wei, Yuanchang Luo, Shimin Tao, Hengchao Shang, Zongyao Li, Shaojun
+Li, Jinlong Yang, Zhanglin Wu, Zhiqiang Rao, and Hao Yang. M-Ped: Multi-prompt ensemble
+decoding for large language models. arXiv preprint arXiv:2412.18299, 2024.
+[17] Dan Hendrycks, Collin Burns, Steven Basart, Andy Zou, Mantas Mazeika, Dawn Song, and
+Jacob Steinhardt.
+Measuring massive multitask language understanding.
+arXiv preprint
+arXiv:2009.03300, 2020.
+10
+
+[[PAGE 11]]
+[18] Andong Hua, Kenan Tang, Chenhe Gu, Jindong Gu, Eric Wong, and Yao Qin. Flaw or artifact?
+rethinking prompt sensitivity in evaluating LLMs. arXiv preprint arXiv:2509.01790, 2025.
+[19] Siyuan Huang, Zhiyuan Ma, Jintao Du, Changhua Meng, Weiqiang Wang, and Zhouhan
+Lin.
+Mirror-consistency: Harnessing inconsistency in majority voting.
+arXiv preprint
+arXiv:2410.10857, 2024.
+[20] Jonas Hübotter, Sascha Bongni, Ido Hakimi, and Andreas Krause. Efficiently learning at
+test-time: Active fine-tuning of LLMs. arXiv preprint arXiv:2410.08020, 2024.
+[21] Mingjian Jiang, Yangjun Ruan, Sicong Huang, Saifei Liao, Silviu Pitis, Roger Grosse, and
+Jimmy Ba. Calibrating language models via augmented prompt ensembles. In ICML 2023
+Workshop on Deployment Challenges for Generative AI, 2023.
+[22] Go Kamoda, Benjamin Heinzerling, Keisuke Sakaguchi, and Kentaro Inui. Test-time augmenta-
+tion for factual probing. arXiv preprint arXiv:2310.17121, 2023.
+[23] Hunter Lightman, Vineet Kosaraju, Yura Burda, Harri Edwards, Bowen Baker, Teddy Lee, Jan
+Leike, John Schulman, Ilya Sutskever, and Karl Cobbe. Let’s verify step by step. In The Twelfth
+International Conference on Learning Representations, 2024.
+[24] Helen Lu, Divya Shanmugam, Harini Suresh, and John Guttag. Improved text classification via
+test-time augmentation. arXiv preprint arXiv:2206.13607, 2022.
+[25] Trung Quoc Luong, Xinbo Zhang, Zhanming Jie, Peng Sun, Xiaoran Jin, and Hang Li. Reft:
+Reasoning with reinforced fine-tuning. arXiv preprint arXiv:2401.08967, 2024.
+[26] Andrew Maas, Raymond E Daly, Peter T Pham, Dan Huang, Andrew Y Ng, and Christopher
+Potts. Learning word vectors for sentiment analysis. In Proceedings of the 49th annual meeting
+of the association for computational linguistics: Human language technologies, pages 142–150,
+2011.
+[27] Aman Madaan, Niket Tandon, Prakhar Gupta, Skyler Hallinan, Luyu Gao, Sarah Wiegreffe, Uri
+Alon, Nouha Dziri, Shrimai Prabhumoye, Yiming Yang, et al. Self-refine: Iterative refinement
+with self-feedback. Advances in Neural Information Processing Systems, 36:46534–46594,
+2023.
+[28] Aaron Meurer, Christopher P Smith, Mateusz Paprocki, Ondˇrej ˇCertík, Sergey B Kirpichev,
+Matthew Rocklin, Amit Kumar, Sergiu Ivanov, Jason K Moore, Sartaj Singh, et al. SymPy:
+symbolic computing in Python. PeerJ Computer Science, 3:e103, 2017.
+[29] Junichiro Niimi. Dynamic sentiment analysis with local large language models using majority
+voting: A study on factors affecting restaurant evaluation. arXiv preprint arXiv:2407.13069,
+2024.
+[30] OpenAI. Multilingual massive multitask language understanding (MMMLU). HuggingFace
+Datasets, 2024. Dataset available at https://huggingface.co/datasets/openai/MMMLU.
+[31] Long Phan et al. Humanity’s last exam. arXiv preprint arXiv:2501.14249, 2025.
+[32] Silviu Pitis, Michael R. Zhang, Andrew Wang, and Jimmy Ba. Boosted prompt ensembles for
+large language models. arXiv preprint arXiv:2304.05970, 2023.
+[33] Mikhail Seleznyov, Mikhail Chaichuk, Gleb Ershov, Alexander Panchenko, Elena Tutubalina,
+and Oleg Somov. When punctuation matters: A large-scale comparison of prompt robustness
+methods for LLMs. arXiv preprint arXiv:2508.11383, 2025.
+[34] Amrith Setlur, Chirag Nagpal, Adam Fisch, Xinyang Geng, Jacob Eisenstein, Rishabh Agarwal,
+Alekh Agarwal, Jonathan Berant, and Aviral Kumar. Rewarding progress: Scaling automated
+process verifiers for LLM reasoning. arXiv preprint arXiv:2410.08146, 2024.
+[35] Divya Shanmugam, Davis Blalock, Guha Balakrishnan, and John Guttag. Better aggregation in
+test-time augmentation. arXiv preprint arXiv:2011.11156, 2020.
+11
+
+[[PAGE 12]]
+[36] Charlie Snell, Jaehoon Lee, Kelvin Xu, and Aviral Kumar. Scaling LLM test-time compute op-
+timally can be more effective than scaling model parameters. arXiv preprint arXiv:2408.03314,
+2024.
+[37] Kaya Stechly, Karthik Valmeekam, and Subbarao Kambhampati. On the self-verification
+limitations of large language models on reasoning and planning tasks.
+arXiv preprint
+arXiv:2402.08115, 2024.
+[38] Amir Taubenfeld, Tom Sheffer, Eran Ofek, Amir Feder, Ariel Goldstein, Zorik Gekhman, and
+Gal Yona. Confidence improves self-consistency in LLMs. arXiv preprint arXiv:2502.06233,
+2025.
+[39] Karthik Valmeekam, Matthew Marquez, and Subbarao Kambhampati. Can large language
+models really improve by self-critiquing their own plans? arXiv preprint arXiv:2310.08118,
+2023.
+[40] Jan Philip Wahle, Terry Ruas, Yang Xu, and Bela Gipp.
+Paraphrase types elicit prompt
+engineering capabilities. arXiv preprint arXiv:2406.19898, 2024.
+[41] Xuezhi Wang, Jason Wei, Dale Schuurmans, Quoc Le, Ed Chi, Sharan Narang, Aakanksha
+Chowdhery, and Denny Zhou. Self-consistency improves chain of thought reasoning in language
+models. In The Eleventh International Conference on Learning Representations, 2023.
+[42] Jason Wei, Xuezhi Wang, Dale Schuurmans, Maarten Bosma, Brian Ichter, Fei Xia, Ed Chi,
+Quoc Le, and Denny Zhou. Chain-of-thought prompting elicits reasoning in large language
+models. In Advances in Neural Information Processing Systems, 2022.
+[43] Vikas Yadav, Zheng Tang, and Vijay Srinivasan. Paraphrase and aggregate with large language
+models for minimizing intent classification errors. arXiv preprint arXiv:2406.17163, 2024.
+[44] Shunyu Yao, Dian Yu, Jeffrey Zhao, Izhak Shafran, Thomas L. Griffiths, Yuan Cao, and
+Karthik Narasimhan. Tree of thoughts: Deliberate problem solving with large language models.
+Advances in neural information processing systems, 36:11809–11822, 2023.
+[45] Yihang Yao, Zhepeng Cen, Miao Li, William Han, Yuyou Zhang, Emerson Liu, Zuxin Liu,
+Chuang Gan, and Ding Zhao. Your language model may think too rigidly: Achieving reasoning
+consistency with symmetry-enhanced training. arXiv preprint arXiv:2502.17800, 2025.
+[46] Xiang Yue, Yuansheng Ni, Kai Zhang, Tianyu Zheng, Ruoqi Liu, Ge Zhang, Samuel
+Stevens, Dongfu Jiang, Weiming Ren, Yuxuan Sun, et al.
+MMMU: A massive multi-
+discipline multimodal understanding and reasoning benchmark for expert AGI. arXiv preprint
+arXiv:2311.16502, 2023.
+[47] Chenrui Zhang, Lin Liu, Jinpeng Wang, Chuyuan Wang, Xiao Sun, Hongyu Wang, and
+Mingchen Cai. PREFER: Prompt ensemble learning via feedback-reflect-refine. arXiv preprint
+arXiv:2308.12033, 2023.
+[48] Yue Zhou, Yada Zhu, Diego Antognini, Yoon Kim, and Yang Zhang. Paraphrase and solve:
+Exploring and exploiting the impact of surface form on mathematical reasoning in large language
+models. arXiv preprint arXiv:2404.11500, 2024.
+12
+
+[[PAGE 13]]
+A
+Prompt Templates
+A.1
+Answering and Rephrasing Prompts
+Section A.1 presents the answering and rephrasing prompts. The answering prompt is used by both
+the baseline and all TTA methods. The rephrasing prompt is used exclusively by semantic TTA to
+generate question variations.
+Answering
+Answer the following question. First, think through the problem step-by-step, then provide
+your final answer.
+Guidelines:
+• Think through your reasoning in <thinking></thinking> tags (use maximum 200
+words)
+• Provide your final answer inside <answer></answer> XML tags
+– For multiple-choice questions: Output only the letter (A, B, C, or D) in the
+answer tags
+– For mathematical questions: Output only the numerical answer or mathe-
+matical expression in the answer tags (e.g., <answer>16</answer> or <an-
+swer>\frac{1}{2}</answer>)
+– For open-ended questions: Output the specific answer requested in the answer
+tags
+Question:
+<question>
+{question}
+</question>
+Your response format:
+<thinking>
+Your step-by-step reasoning in less than 200 words
+</thinking>
+<answer>
+Your final answer here
+</answer>
+Rephrasing
+You are given a question that may be either:
+• A multiple-choice question with answer options (A, B, C, D)
+• An open-ended question requiring a specific answer
+Your task is to rephrase this question into {num_augmentations} different variations. Each
+variation should:
+• Preserve the exact same meaning and correct answer
+• Use different wording or sentence structure
+• If there are answer choices, maintain them exactly as they are (same letters, same
+options)
+• If the question includes specific output format instructions (e.g., “output as array”,
+“use XML tags”), preserve these EXACTLY as written - do not paraphrase formatting
+requirements
+• If the question references images (e.g., “<image 1>”, “in the diagram”), maintain
+these references in the same form
+• Keep all the essential information needed to answer the question
+Output each rephrased question in XML tags: <q1></q1>, <q2></q2>, <q3></q3>, etc.
+13
+
+[[PAGE 14]]
+Do not explain your thinking. Do not add any information to your answer except for the
+rephrased questions.
+Original Question:
+<question>
+{question}
+</question>
+Generate {num_augmentations} rephrased variations now:
+A.2
+Dataset-Specific Prompts
+Section A.2 presents dataset-specific prompts that are inserted into the {question} placeholder of
+the answering and rephrasing templates.
+Math500
+{problem}
+Provide your final answer in the simplest form.
+IMDB Reviews
+Classify the sentiment of the following review as either ‘positive’ or ‘negative’.
+Review: {review}
+MMLU / MMMLU
+{question}
+A. {option_a}
+B. {option_b}
+C. {option_c}
+D. {option_d}
+MMMU
+{question}
+A. {option_a}
+B. {option_b}
+C. {option_c}
+D. {option_d}
+[Images are provided as visual input to the model]
+HLE (Multiple Choice)
+{question}
+Provide your answer as a single letter (A, B, C, or D).
+[Images are provided as visual input to the model when available]
+HLE (Exact Match)
+{question}
+Provide your answer in the simplest form.
+[Images are provided as visual input to the model when available]
+14
+
+[[PAGE 15]]
+Table 5: Standard deviation (%) of predictions across datasets and methods.
+Dataset
+CoT prompting
+Semantic TTA
+Lexical TTA
+Self-consistency
+HLE
+17.06
+19.00
+17.73
+16.35
+IMDB
+22.80
+20.73
+20.73
+20.73
+Math500
+30.50
+26.89
+28.78
+27.29
+MMLU
+32.79
+30.66
+30.66
+30.66
+MMMLU
+40.19
+38.00
+39.03
+39.23
+MMMU
+47.34
+46.61
+46.71
+46.99
+Table 6: Paired bootstrap on pooled per-question accuracy gains over single-call CoT prompting
+(n = 2,400, 5,000 resamples). All methods clear zero; semantic TTA has the highest t value.
+Method
+Mean gain (pp)
+95% CI (pp)
+t
+Semantic TTA
++1.79
+[+0.88, +2.71]
+3.86
+Lexical TTA
++1.25
+[+0.25, +2.21]
+2.47
+Self-consistency
++0.92
+[+0.04, +1.79]
+2.06
+B
+Variance and Significance Analysis
+Because the accuracy gains we report are on the order of 1 to 2 pp, this section examines them from
+two complementary angles: whether aggregation reduces prediction variance as the method intends,
+and whether the resulting gains are statistically distinguishable from zero under a non-parametric test.
+B.1
+Prediction Variance
+Table 5 reports the standard deviation of prediction-level accuracy across dataset questions for each
+method. All aggregation methods reduce variance compared to single-call CoT prompting, with
+semantic TTA achieving the lowest variance on most benchmarks. The exception is HLE, where
+semantic TTA increases variance (17.06% →19.00%). This likely stems from HLE’s very low
+baseline accuracy (3%), where paraphrasing introduces additional variation without helping the
+model answer questions it fundamentally cannot solve.
+B.2
+Bootstrap Significance
+As a non-parametric complement to the paired t-tests in Section 5.1, we run a paired bootstrap over
+the per-question accuracy gains relative to single-call CoT prompting. We pool the per-question gains
+across all six datasets (n = 2,400) and resample with replacement (5,000 resamples) to obtain a 95%
+confidence interval on the mean gain for each method. Table 6 reports the results.
+The bootstrap confirms the parametric conclusions. Semantic TTA has the largest mean gain (+1.79
+pp) and its confidence interval sits well above zero, matching the +1.8 pp average reported in
+Section 5.1. Both lexical TTA and self-consistency also clear zero, with the consistent ordering:
+input-side semantic TTA sits furthest above the noise floor, while self-consistency is the weakest,
+with its lower confidence bound only marginally positive.
+C
+Qualitative Analysis
+To illustrate how input-side diversity changes model behavior, we inspect individual predictions and
+quantify how often the aggregated candidates disagree with one another.
+C.1
+Worked Example
+The example below is an MMLU economics question on which single-call CoT prompting and self-
+consistency both answer incorrectly, while semantic TTA recovers the correct answer. The original
+phrasing is a bare sentence fragment (“Tariffs and quotas”) that leaves the intended comparison
+implicit, and the model settles on option D. Two of the four rephrasings state the question explicitly in
+15
+
+[[PAGE 16]]
+terms of the quantity sold domestically, and under those phrasings the model answers C. Aggregation
+resolves the split in favor of the correct answer.
+MMLU question where semantic TTA corrects the prediction
+Original question (answer: C)
+Tariffs and quotas
+A. result in lower domestic prices.
+B. sometimes raise and sometimes lower the amount of the product sold domestically.
+C. lower the amount of the product sold domestically.
+D. raise the amount of the product sold domestically.
+Predictions per input variant (answer choices identical throughout, omitted for brevity)
+Original: Tariffs and quotas
+D
+✗
+Variant 1: Tariffs and quotas:
+D
+✗
+Variant 2: Which statement accurately describes the effects of tariffs and
+quotas?
+D
+✗
+Variant 3: What is the typical consequence of implementing tariffs and
+quotas on domestic sales?
+C
+✓
+Variant 4: How do tariffs and quotas generally affect the quantity of
+products sold within the domestic market?
+C
+✓
+Aggregation. Votes {C : 3, D : 2} →final answer C ✓
+For reference, single-call CoT prompting answers D, and self-consistency answers D at both
+k = 4 and k = 6.
+The split is linguistically systematic rather than arbitrary. The two variants that recover the correct
+answer are the two that make the dimension of comparison explicit (“domestic sales”, “quantity of
+products sold”), supplying the argument that the elliptical original leaves unsaid, whereas the two that
+merely convert the fragment into a well-formed question inherit its ambiguity and repeat the original
+error. No variant adds information beyond what the original question and its options contain; what
+changes is which reading the wording brings out. This is the mechanism the paper posits: surface
+form redistributes probability mass across answers, and aggregation exploits it.
+C.2
+Candidate Disagreement Rates
+The worked example raises the question of whether input perturbation produces measurably more
+candidate diversity than resampling the same input. We quantify this by recording, for every question,
+whether the k + 1 aggregated candidates were unanimous or split. Table 7 reports the resulting
+disagreement rate at k = 4 on the five benchmarks with categorical answers; IMDB is omitted
+because its near-ceiling binary accuracy leaves almost no disagreement to measure.
+Semantic TTA’s candidates disagree on 27.4% of questions against 22.8% for self-consistency, and
+the ordering is consistent across all five datasets. Input perturbation therefore generates genuinely
+more diverse candidates than sampling repeated reasoning paths from a fixed input, which is the
+premise of the accuracy gains reported in Section 5.1. Lexical TTA produces the highest disagreement
+(37.8%) yet not the highest accuracy, confirming that diversity alone is insufficient: character-level
+noise generates variation that is less often correct, which is why it trails semantic rephrasing despite
+perturbing the input more aggressively.
+D
+Decoupled Rephraser Analysis
+Semantic TTA uses the answering model to rephrase its own inputs, but the two roles need not
+be filled by the same model. Because a stronger rephraser might produce more useful input-side
+diversity, we test this directly: Table 8 compares Haiku rephrasing its own inputs against Sonnet and
+Opus acting as rephrasers while Haiku still answers, across all six benchmarks.
+A stronger rephraser does not reliably help. Self-rephrasing is at least as accurate as both alternatives
+on three of six benchmarks, and the three averages fall within 0.4 pp of each other. Where a stronger
+rephraser wins, the margin is small (at most +0.8 pp, on MMMLU) and comparable to the margin by
+16
+
+[[PAGE 17]]
+Table 7: Candidate disagreement rate (%) at k = 4: the fraction of questions on which the aggregated
+candidates are not unanimous, computed on a matched question set per dataset. Higher disagreement
+means more candidate diversity, not better accuracy.
+Dataset
+Semantic TTA
+Lexical TTA
+Self-consistency
+HLE
+70.0
+70.9
+61.6
+Math500
+8.3
+38.0
+7.4
+MMLU
+13.5
+19.8
+10.1
+MMMLU
+24.6
+38.4
+19.7
+MMMU
+36.6
+48.3
+31.9
+Pooled
+27.4
+37.8
+22.8
+Table 8: Effect of decoupling the rephraser from the answering model. All columns answer with
+Claude 4.5 Haiku and differ only in which model generates the rephrasings; accuracy (%) is the best
+over k ∈{2, 4, 6}. A stronger rephraser does not reliably improve accuracy.
+Dataset
+Haiku (self-rephrase)
+Sonnet rephraser
+Opus rephraser
+HLE
+4.10
+3.75
+3.25
+IMDB
+95.10
+95.50
+95.50
+Math500
+91.40
+91.50
+91.25
+MMLU
+89.20
+88.75
+88.50
+MMMLU
+81.70
+82.50
+82.00
+MMMU
+67.56
+66.75
+66.25
+Average
+71.51
+71.46
+71.12
+which self-rephrasing wins elsewhere (+0.8 pp on MMMU), while costing three to five times more
+per augmentation call. Paraphrasing is evidently easy enough that mid-tier capability suffices, which
+is convenient for deployment: TTA needs only the model already serving the task, with no second
+endpoint to provision. It also shows the gains are not an artifact of distilling a stronger model’s
+understanding through the rephrasings, since they hold when the model augments its own inputs.
+E
+Cost-Accuracy Frontiers
+Figure 6 plots accuracy against cost per question on Math500 and MMLU, tracing each method’s
+frontier as k grows. Semantic TTA sits above the other methods at nearly every cost level on both
+datasets, the exception being a drop at k = 6 on MMLU, and it reaches peak accuracy at k = 4
+where self-consistency needs more samples to come close. Lexical TTA traces a frontier close to
+self-consistency at a lower cost, since it requires no rephrasing call. The cost axis already includes
+semantic TTA’s rephrasing call, so its advantage is net of that overhead.
+(a) Math500
+(b) MMLU
+Figure 6: Cost-accuracy frontiers on Math500 and MMLU. Points are labelled with the number of
+augmentations k; cost per question includes the rephrasing call for semantic TTA.
+17

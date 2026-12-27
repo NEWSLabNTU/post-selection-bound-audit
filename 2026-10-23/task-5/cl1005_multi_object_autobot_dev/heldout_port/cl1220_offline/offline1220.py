@@ -1,0 +1,229 @@
+"""Proposed in-process hooks. No production provider or filesystem discovery."""
+import hashlib
+import io
+import os
+from collections import defaultdict
+import numpy as np
+
+SYSTEMS = (20261006, 20261007, 20261008)
+ARMS = ('S0','C-med','N6','S','S_2','S_3','S_5')
+PURPOSE = '第二次接标签，用于多对象分析及事后单次换入场景分组分析，逐窗逐臂平均误差另签留存'
+
+def require(ok):
+    if not ok:
+        raise ValueError('offline contract refused')
+
+def prepare(run, pop):
+    # Only synthetic harnesses supply this interface. No implicit loader.
+    provider = getattr(run, 'offline_provider', None)
+    require(provider is not None and run.a.mode == 'standin')
+    require(run.cfg['write_all_action_errors'] is False)
+    groups = bind(pop.keys, provider.history())
+    provider.preflight(PURPOSE, run.root)
+    parent=os.path.abspath(os.path.dirname(run.root))
+    require(os.path.isabs(provider.leaf) and os.path.commonpath([parent,os.path.abspath(provider.leaf)]) not in (parent,os.path.abspath(provider.leaf)))
+    return groups, provider
+
+def bind(keys, rows):
+    keys = tuple(keys)
+    require(keys and len(keys)==len(set(keys)) and keys==tuple(sorted(keys)))
+    groups = []
+    for i, row in enumerate(rows):
+        require(i<len(keys) and row['key']==keys[i] and row['frame']==20)
+        seen=set()
+        k=0
+        for obj in (*row['context'], *row['candidates']):
+            if obj['padding'] is True:
+                continue
+            require(obj['padding'] is False)
+            uid=obj['id']
+            require(uid is not None and uid!='' and uid not in seen)
+            seen.add(uid)
+            require(type(obj['valid']) is bool and obj['type'])
+            if uid==row['ego'] or not obj['valid'] or obj['type']!='VEHICLE':
+                continue
+            x,y=obj['xy']
+            require(np.isfinite([x,y]).all())
+            k += int(float(x)**2 + float(y)**2 <= 900)
+        expected=row['expected_non_ego_ids']
+        require(row['ego'] is not None and row['ego'] not in expected and
+                len(expected)==len(set(expected)) and seen-{row['ego']}==set(expected))
+        groups.append(int(k>4)+int(k>9))
+    require(len(groups)==len(keys))
+    return keys, np.array(groups)
+
+def serialize(loss,n):
+    require(set(loss)==set(SYSTEMS))
+    arrays={}
+    for s in SYSTEMS:
+        require(set(loss[s])==set(ARMS))
+        for a in ARMS:
+            v=np.asarray(loss[s][a])
+            require(v.shape==(n,) and v.dtype.kind=='f' and np.isfinite(v).all() and (v>=0).all())
+            arrays[f'{a}_{s}']=v
+    b=io.BytesIO()
+    np.savez(b,**arrays)
+    return b.getvalue()
+
+def retain(provider,loss,n):
+    data=serialize(loss,n)
+    provider.audit_memory(data)
+    digest=hashlib.sha256(data).hexdigest()
+    # Provider supplies a fresh, isolated leaf below a trusted private parent.
+    # Each reservation persists before its operation. Neither can be replayed.
+    leaf=provider.leaf
+    provider.signed_count_log_once('mkdir',leaf,PURPOSE)
+    os.mkdir(leaf,0o700)
+    path=os.path.join(leaf,'WINDOW_ERRORS_MAIN.npz')
+    provider.signed_count_log_once('create-exclusive',path,PURPOSE)
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_BINARY',0),0o600)
+    try:
+        require(os.write(fd,data)==len(data))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    receipt=dict(write_sha256=digest,bytes=len(data),readback=False)
+    provider.complete_outside(receipt)
+    return receipt
+
+def pair(point, band=None):
+    d={'E':float(point),'G':-float(point)}
+    if band is not None:
+        lo,hi=map(float,band)
+        require(np.isfinite([lo,hi]).all() and lo<=hi)
+        d.update(E_interval=[lo,hi],G_interval=[-hi,-lo])
+    return d
+
+def paired(cells, strata, replicates=10000):
+    # cells[day] is recording x bin x system. NaN denotes absent support.
+    rng=np.random.Generator(np.random.PCG64(20261021))
+    draws=np.empty((replicates,3,3))
+    for b in range(replicates):
+        sums=np.zeros((3,3))
+        counts=np.zeros((3,1))
+        for city in sorted(strata):
+            days=sorted(strata[city])
+            for i in rng.integers(len(days),size=len(days)):
+                records=cells[days[i]]
+                x=records[rng.integers(len(records),size=len(records))]
+                n=np.isfinite(x[:,:,0]).sum(axis=0)[:,None]
+                sums+=np.nansum(x,axis=0)/np.maximum(n,1)
+                counts+=n>0
+        draws[b]=np.divide(sums,counts,out=np.full_like(sums,np.nan),where=counts>0)
+    return draws
+
+def summarize(pop,binding,loss,stats,primary):
+    keys,g=binding
+    require(tuple(pop.keys)==keys and pop.n==len(g))
+    E=np.stack([loss[s]['S']-loss[s]['N6'] for s in SYSTEMS],axis=1)
+    L,V=pop.L,pop.v0
+    require(E.shape==(pop.n,3) and np.isfinite(E).all() and (E[L==0]==0).all())
+    require((L>=0).all() and np.isfinite(V).all())
+    rows=defaultdict(lambda:defaultdict(list))
+    cities={}
+    require(len(pop.vday)==len(pop.recording)==len(pop.city)==pop.n)
+    for i,(day,rec,city) in enumerate(zip(pop.vday,pop.recording,pop.city)):
+        require(cities.setdefault(day,city)==city)
+        rows[day][rec].append(i)
+    require(sum(len(ix) for rs in rows.values() for ix in rs.values())==pop.n)
+    strata=defaultdict(list)
+    cells={}
+    for d,rs in rows.items():
+        strata[cities[d]].append(d)
+        cells[d]=np.full((len(rs),3,3),np.nan)
+        for r,rec in enumerate(sorted(rs)):
+            for k in range(3):
+                ix=[i for i in rs[rec] if g[i]==k]
+                if ix:
+                    cells[d][r,k]=E[ix].mean(axis=0)
+    def shown(mask):
+        return int(mask.sum())>=stats.SHOW_W and len({pop.vday[i] for i in np.flatnonzero(mask)})>=stats.SHOW_D
+    masks=[g==k for k in range(3)]
+    w0=stats.support_weights(pop,np.ones(pop.n,bool))
+    out={'units':'mm','all':(w0@E).tolist(),'bins':[]}
+    if not any(map(shown,masks)):
+        return {'status':'insufficient support'}
+    D=paired(cells,strata)
+    def columns(x):
+        return np.append(x,np.mean(x))
+    def estimates(pt,boot):
+        a=np.column_stack((boot,boot.mean(axis=1)))
+        intervals=None if not np.isfinite(a).all() else np.quantile(a,[.00625,.99375],axis=0,method='linear')
+        return [pair(p,None if intervals is None else intervals[:,i]) for i,p in enumerate(columns(pt))]
+    pts=[]
+    dayvalues=[]
+    for k,mask in enumerate(masks):
+        w=stats.support_weights(pop,mask)
+        pts.append(w@E)
+        dayvalues.append({d:x[:,k][np.isfinite(x[:,k,0])].mean(axis=0)
+                          for d,x in cells.items() if np.isfinite(x[:,k,0]).any()})
+        if not shown(mask):
+            out['bins'].append(None)
+            continue
+        p=float(w@(L>0))
+        entry=dict(p=p,conditional=(pts[k]/p).tolist() if p and shown(mask&(L>0)) else None,
+                   paired=estimates(pts[k],D[:,k]),primary=primary(dayvalues[k]),
+                   contribution=((w0*mask)@E).tolist())
+        for name,vec,bands in [('L',L,stats.L_BANDS),('speed',V,stats.V_BANDS)]:
+            bins=[(vec>=a)&((vec<=b) if name=='L' else (vec<b)) for _,a,b in bands]
+            if name=='L':
+                bins.insert(0,L==0)
+            entry[name]=[float(w@z) if shown(mask&z) else None for z in bins]
+        out['bins'].append(entry)
+    if out['bins'][0] and out['bins'][2]:
+        out['high_low']=estimates(pts[2]-pts[0],D[:,2]-D[:,0])
+        common=sorted(dayvalues[2].keys() & dayvalues[0].keys())
+        same=np.isin(pop.vday,common)
+        if shown(same&masks[0]) and shown(same&masks[2]):
+            out['common_day']=primary({d:dayvalues[2][d]-dayvalues[0][d] for d in common})
+    return out
+
+def primary_adapter(tab,m,pop):
+    # Give each included day its own constant E. Equal recording/window
+    # averaging leaves it invariant, including paired common-day differences.
+    def primary(values):
+        local=m.W.Tables(pop,m)
+        local.win=[r for r in tab.win if r['vehicle_day'] in values]
+        grouped={}
+        for j,s in enumerate(SYSTEMS):
+            errors={r['key']:{'b':float(values[r['vehicle_day']][j]),'t':0.} for r in local.win}
+            grouped[s]=m.PA.daily({'windows':local.win,'unavailable':set()},errors,'S-N6')
+        grouped['average']=m.DB.shared_mean([grouped[s] for s in SYSTEMS])
+        entries=local.bands({'E':grouped})['E']
+        expected=np.mean(list(values.values()),axis=0)
+        out=[]
+        for s,pt in zip((*SYSTEMS,'average'),[*expected,expected.mean()]):
+            entry=entries[str(s)]
+            require(abs(entry['point']-pt)<=1e-9)
+            out.append({k:pair(entry['point'],(entry[k]['low'],entry[k]['high']) if entry[k]['usable'] else None)
+                        for k in ('day','cluster')})
+        return out
+    return primary
+
+def adjudicate(blob,dates):
+    hits=[]
+    for t in dates:
+        for x in (t,t.replace(b'-',b'.'),t.replace(b'-',b'')):
+            i=blob.find(x)
+            while i>=0:
+                left=i>0 and blob[i-1:i].isdigit()
+                right=blob[i+len(x):i+len(x)+1].isdigit()
+                hits.append((i,left,right))
+                require(len(x)==8 and left and right)
+                i=blob.find(x,i+1)
+    return hits
+
+def memory_names(data,tok,found):
+    import zipfile
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        blobs=[('file',data),('basename',b'WINDOW_ERRORS_MAIN.npz')]
+        blobs.extend((n,z.read(n)) for n in z.namelist())
+    hits=[]
+    for name,b in blobs:
+        for k,ts in tok.items():
+            if k=='date':
+                hits.extend((name,*x) for x in adjudicate(b,ts))
+            else:
+                require(not any(t in b for t in ts))
+            require(found(k,ts,b)==0)
+    return hits

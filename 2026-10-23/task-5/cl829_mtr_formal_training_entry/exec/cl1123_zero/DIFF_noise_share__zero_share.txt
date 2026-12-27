@@ -1,0 +1,190 @@
+--- noise_share.py
++++ zero_share.py
+@@ -1,14 +1,17 @@
+-"""CL1020-34 section B: one segment computed on 133 and written straight to the NAS. Sets: the curve amplitudes (N1, N1b at 0.3,
+-1.0, 3.0 m) and N2 at 0.01 m. Same inputs, checks, model, batches, shard bytes and ledger lines as noise_curve.py (589912ff) and
+-noise_reg.py (4c395815), whose functions are used here unchanged. Only the writing differs: THREADS threads write the shards to
+-SEG_DIR (temporary file, fsync, rename) while the next window is computed, so the card does not wait for the NAS.
+-Usage (from the runtime directory; PYTHONPATH and process env as the driver sets them):
+-  runtime/bin/python -Bu tools/noise_share.py RUNTIME SEG_DIR SEED SET AMP_M LO HI STOP_FILE LEDGER_DIR [synthetic]
+-  SET 1, 2, 3 = amplitude index of 0.3, 1.0, 3.0 m (N1, N1b); SET n2_0p01m = N2 at index 0, 0.01 m
+-The running ledger is in LEDGER_DIR on the local disk, lines in window order, each only after its shard was renamed into place; a
+-resumed run re-hashes the shards it lists. When the range is complete the ledger is written to SEG_DIR in one piece. At most
+-WAITING windows are held in memory; if the NAS is slower than the card the loop waits: write_wait_s in NOISE_END.
+-No labels, no scoring. Exit 0 done or stopped at a boundary, 3 refused, 5 a file could not be written or read (resumable).
++"""CL1123 section A: the zero-amplitude ledgers of one segment, N2 (check V) and N1 (check R), one seed. Made from noise_share.py
++(a6ec922a), the program of the positive arms, by build_zero_share_r1.py: same inputs, model build, production functions
++noise_n2_window and noise_try_window, batches, shard bytes, ledger lines, writer. Only differences: both amplitude tables hold 0 while
++those functions run, and each window is checked as soon as it is forwarded:
++  inputs  the N2 arrays of the window and the first N1 batch equal the stored input bit for bit
++  V       the complete output of the N2 ledger call, written with the formal writer's own lines, has the SHA-256 that the formal
++          LEDGER.jsonl of the seed records for the window, so every stored field of every action is bitwise equal
++  R       every N1 row against the window's S0 (action 0 of that N2 ledger): x and y of the 30 stored steps, for the six modes the S0
++          forward returned and for all 64 queries; full-64 Top-1; mode probabilities
++A window that fails V, or R (Top-1 differs or a difference above 1e-3 m), is written and then the program ends with exit 4.
++Usage (from the runtime directory; PYTHONPATH and process env as the driver sets them; ZERO_FORMAL_LEDGER = the seed's formal LEDGER.jsonl):
++  runtime/bin/python -Bu zero_share.py RUNTIME SEG_DIR SEED zero 0 LO HI STOP_FILE LEDGER_DIR [synthetic]
++CHECK.jsonl in LEDGER_DIR (copied to SEG_DIR when complete) has one line per window. No labels, no scoring. Exit 0 done or stopped at a
++boundary, 3 refused, 4 a check failed, 5 a file could not be written or read (resumable).
+ """
+ import io
+ import json
+@@ -26,11 +29,84 @@
+ WAITING, THREADS = 16, 6
+ 
+ 
++FORMAL_LEDGER_SHA = {"06": "808d09961d7a1a2ad301e204dc64fd5d6c21b56eecb268ccc8e96afdc8a77a87",
++                     "07": "3fb6de34ffcbdc414f468ba5ae400173bacaae84564c1003ffdc7fd57f01c2a4",
++                     "08": "0b0e27f8b08bf43f06bf2454e92543837f11107c61e364daa22d8deda2272e55"}
++LIMIT_M, CAUSE_M = 1e-3, 1e-4
++FULL = {}   # complete output of the last ledger_window call
++_ledger_window = b.ledger_window
++
++
++def keep_full(*args):
++    out, side = _ledger_window(*args)
++    FULL.update(out=out, side=side)
++    return out, side
++
++
++b.ledger_window = keep_full
++
++
++def zero_window(adapter, kind, meta, arrays, idx, budget, rec):
++    """The production function of this kind with both amplitude tables at 0, after comparing its input with the stored input."""
++    keep = b.N1_AMPLITUDES, b.N2_EPSILONS
++    b.N1_AMPLITUDES, b.N2_EPSILONS = (0.0,) * len(keep[0]), (0.0,) * len(keep[1])
++    try:
++        if kind == "n2":
++            moved, _ = b.n2_perturb(meta, arrays, idx, 0.0)
++            same = set(moved) == set(arrays) and all(b.bitwise_equal(moved[k], arrays[k]) for k in arrays)
++        else:
++            table = b.noise_tries(kind, meta, idx)
++            n = min(128, len(table["try_index"]))
++            x, _, _ = b.build_noise_batch(kind, {f: arrays["s0_" + f] for f in b.AGENT_FIELDS}, table, 0, n, 0.0)
++            same = all(b.bitwise_equal(x[f], np.repeat(arrays["s0_" + f][None], n, axis=0)) for f in b.AGENT_FIELDS)
++        if not same:
++            raise b.Refused("%s input of window %s at amplitude 0 is not the stored input" % (kind, meta["window_id"]))
++        fn = b.noise_n2_window if kind == "n2" else lambda *a: b.noise_try_window(a[0], kind, *a[1:])
++        return fn(adapter, meta, arrays, idx, budget, rec)
++    finally:
++        b.N1_AMPLITUDES, b.N2_EPSILONS = keep
++
++
++def formal_sha(out, side, digest):
++    """SHA-256 of the shard the formal writer makes of this output (womd_production_s06.py, same lines for 07 and 08)."""
++    side = dict(side, input_sha256=digest, seed=b.SEED, packing="formal", checkpoint_sha256=z.CKPT_SHA)
++    buf = io.BytesIO()
++    np.savez(buf, side_json=np.frombuffer(b.canonical_json(side).encode(), dtype=np.uint8), **out)
++    return b.sha_bytes(buf.getvalue())
++
++
++def against_s0(out, s0):
++    """Every N1 row against the window's S0."""
++    six = [int(v) for v in s0["kept_ids"]]
++    res = {"rows": len(out["top1"]), "max_six_m": 0.0, "max_64_m": 0.0, "max_prob": 0.0, "rows_six_above_1e-4": 0, "rows_64_above_1e-4": 0,
++           "top1_differs": int((out["top1"] != s0["top1"]).sum()), "kept_ids_or_order_differ": int((out["kept_ids"] != s0["kept_ids"]).any(axis=1).sum())}
++    for lo in range(0, res["rows"], 512):
++        d = np.abs(out["traj"][lo:lo + 512].astype(np.float64) - s0["traj"]).reshape(-1, 64, s0["traj"][0].size).max(axis=2)
++        res["max_64_m"], res["max_six_m"] = max(res["max_64_m"], float(d.max())), max(res["max_six_m"], float(d[:, six].max()))
++        res["rows_six_above_1e-4"] += int((d[:, six].max(axis=1) > CAUSE_M).sum())
++        res["rows_64_above_1e-4"] += int((d.max(axis=1) > CAUSE_M).sum())
++        res["max_prob"] = max(res["max_prob"], float(np.abs(out["probs"][lo:lo + 512].astype(np.float64) - s0["probs"]).max()))
++    res["pass"] = res["top1_differs"] == 0 and res["max_six_m"] <= LIMIT_M and res["max_64_m"] <= LIMIT_M
++    return res
++
++
++def load_formal(seed, mode):
++    path = os.environ["ZERO_FORMAL_LEDGER"]
++    if mode == "real" and b.sha256_file(path) != FORMAL_LEDGER_SHA[seed]:
++        raise b.Refused("formal ledger index of seed %s has another digest" % seed)
++    return {x["window_id"]: x for x in map(json.loads, Path(path).read_text().splitlines())}
++
++
+ def plan_of(name, text):
+     """Registered pair or refusal; returns the kinds with their amplitude index and the receipt fields of the sister program."""
+     if name in ("1", "2", "3"):
+         c.check_amplitude(int(name), text)
+         return (("n1", int(name)), ("n1b", int(name))), {"amp_idx": int(name)}
++    if name == "zero":
++        r.check_set("0p1m", "0.1")   # the entry still holds the registered amplitudes, seed word and experiment numbers
++        if text != "0":
++            raise b.Refused("amplitude %r is not 0" % text)
++        return (("n2", 0), ("n1", 0)), {"set": name}
+     if name != "n2_0p01m":
+         raise b.Refused("set %r is not computed by this program" % name)
+     r.check_set(name, text)
+@@ -140,6 +216,7 @@
+             raise b.Refused("a local ledger exists but the segment folder does not: %s" % (ledgers / kind))
+         (ledgers / kind).mkdir(parents=True, exist_ok=True)
+         (seg / kind / "w").mkdir(parents=True, exist_ok=True)
++    formal = load_formal(seed, mode)
+     done = load_done(seg, ledgers, kinds)
+     complete = lambda item: r.needed(item, kinds) <= done.get(item["meta"]["window_id"], set())
+     adapter, ident, entry_code = (z.build_real if mode == "real" else z.build_synthetic)(runtime)
+@@ -175,17 +252,22 @@
+         if complete(item):
+             continue
+         meta, arrays, digest, _ = b.load_window(inputs, item)
+-        job = []
++        job, s0, check = [], None, {"ordinal": k, "window_id": meta["window_id"]}
++        if "n2" in done.get(meta["window_id"], set()):   # a run that ended between the two ledger lines of a window
++            with np.load(seg / "n2" / ("w/" + b.shard_key(meta["window_id"]) + ".npz"), allow_pickle=False) as x:
++                s0 = {f: x[f][0] for f in ("traj", "probs", "kept_ids", "top1")}
+         for kind, idx in plan:
+             if kind not in r.needed(item, kinds) - done.get(meta["window_id"], set()):
+                 continue
+             rec = {"edit_s": 0.0, "forward_s": 0.0}
+-            c.FED.update(meta=meta, arrays=arrays, amp_idx=idx, n2=kind == "n2")
++            out, side = zero_window(adapter, kind, meta, arrays, idx, budget, rec)
+             if kind == "n2":
+-                out, side = b.noise_n2_window(adapter, meta, arrays, idx, budget, rec)
++                s0, row = {f: out[f][0] for f in ("traj", "probs", "kept_ids", "top1")}, formal[meta["window_id"]]
++                got = formal_sha(FULL["out"], FULL["side"], digest)
++                check["V"] = {"actions": int(side["n_rows"]), "formal_sha256": row["sha256"], "rebuilt_sha256": got,
++                              "pass": got == row["sha256"] and row["n_actions"] == side["n_rows"]}
+             else:
+-                out, side = b.noise_try_window(adapter, kind, meta, arrays, idx, budget, rec)
+-            c.FED.clear()
++                check["R"] = against_s0(out, s0)
+             side.update(input_sha256=digest, seed=b.SEED, checkpoint_sha256=z.CKPT_SHA, manifest_ordinal=k)
+             buf = io.BytesIO()
+             np.savez(buf, side_json=np.frombuffer(b.canonical_json(side).encode("utf-8"), dtype=np.uint8), **out)
+@@ -197,8 +279,15 @@
+             stats["bytes"] += len(data)
+         if job:
+             writer.put(seg, job)
++            with open(ledgers / "CHECK.jsonl", "a", encoding="utf-8") as f:
++                f.write(b.canonical_json(check) + "\n")
++            failed = [q for q in "VR" if not check.get(q, {"pass": True})["pass"]]
+         done[meta["window_id"]] = done.get(meta["window_id"], set()) | {j[0] for j in job}
+         stats["windows"] += 1
++        if failed and mode == "real":
++            reason = "check failed: " + " ".join(failed)
++            print("ZERO_CHECK_FAILED", json.dumps(check, sort_keys=True), flush=True)
++            break
+         if stats["windows"] == 1 or stats["windows"] % 100 == 0:
+             el = time.monotonic() - t_loop
+             print("NOISE_PROGRESS", json.dumps({"ordinal": k, "windows": stats["windows"], "rows": stats["rows"],
+@@ -211,6 +300,7 @@
+         for kind in kinds:
+             text = (ledgers / kind / "LEDGER.jsonl").read_bytes() if (ledgers / kind / "LEDGER.jsonl").is_file() else b""
+             b.atomic_write_bytes(str(seg / kind / "LEDGER.jsonl"), text)
++        b.atomic_write_bytes(str(seg / "CHECK.jsonl"), (ledgers / "CHECK.jsonl").read_bytes())
+     shard_s = sorted(writer.shard_s) or [0.0]
+     summary = dict(this, stop_reason=reason, windows_this_process=stats["windows"], windows_complete_in_range=n_done,
+                    range_complete=n_done == len(first), rows=stats["rows"], bytes=stats["bytes"], tries_rechecked=c.COUNT["tries_rechecked"],
+@@ -219,11 +309,12 @@
+                    shard_write_p50_s=shard_s[len(shard_s) // 2], shard_write_max_s=shard_s[-1], rows_per_s=sum(stats["rows"].values()) / el if el else None, ended_utc=b.utc())
+     b.atomic_write_json(str(seg / ("END_%s.json" % time.strftime("%Y%m%dT%H%M%S"))), summary)
+     print("NOISE_END", json.dumps(summary, sort_keys=True), flush=True)
++    return 4 if reason.startswith("check failed") else 0
+ 
+ 
+ if __name__ == "__main__":
+     try:
+-        main()
++        sys.exit(main())
+     except b.Refused as exc:
+         print("NOISE_REFUSED", str(exc), flush=True)
+         sys.exit(3)

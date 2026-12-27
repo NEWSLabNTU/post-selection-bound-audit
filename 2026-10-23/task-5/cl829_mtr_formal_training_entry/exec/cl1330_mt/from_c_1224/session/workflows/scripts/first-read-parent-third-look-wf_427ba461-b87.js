@@ -1,0 +1,33 @@
+export const meta = {
+  name: 'first-read-parent-third-look',
+  description: 'Third look, by an agent that wrote none of it, at the repairs made after the second look at the MTR first-read parent',
+  phases: [{ title: 'Repairs', detail: 'one agent on the repaired state machine and the label-free pass' }],
+}
+const Q = 'D:/Codex/2026-10-23/task-5/cl829_mtr_formal_training_entry/exec/cl1330_mt/first_read_parent'
+const S = 'C:/Users/12254/AppData/Local/Temp/claude/s/424216203035/scratchpad/w'
+const PROMPT = `
+You review a small CHANGE to programs you did not write. The programs will be used ONCE, for a read of evaluation labels that cannot be repeated: three seeds 20261006, 20261007, 20261008 one after the other, each in its own process, then a joint step. The label source of a seed may be opened once. Losing a seed's process between that opening and its last sealed record loses that seed for good. Nothing is released now: only made-up data is used and no real label source is attached.
+
+Before: ${S}/next5/code and ${S}/next5/rehearsal. After (the candidate): ${S}/next10/code and ${S}/next10/rehearsal. The change: ${S}/review41c/code.diff and ${S}/review41c/rehearsal.diff. What it answers: ${S}/review41c/findings_second_look.txt (two independent reviews of the version before). The test drivers made for it: ${Q}/records/stand_in17.py, whole18.py, state18.py, hooks18.py. All files of code/ that the diff does not name are taken as given; read them where you need to know what they do (staged_r10.py: seed_stage, unfinished, finish, handed, restore, kept; check_records40.py; store41.py). Do not propose changes to them.
+
+Decisions already taken, not to be reopened: the end of the validity period is asked only until the first access record exists; a person's order 'accept' may let a seed go on whose analysis never succeeds, also after its process died (order file ORDER_<seed>_close.json bound to the digest of the last state); the whole stage is run on a stand-in truth before any label with a tenth of the tolerance and a constant velocity 100 m away, so that the usability gate passes there and C is reached; what a real label source must check for its form belongs to whoever attaches it.
+
+Your questions:
+1. Walk seed41.py from the opening of the labels to its last write once more with the new note(), whole(), the numbered STATE files, the rule for offering 'accept', acceptance() returning -1 without a verdict, and close() with a person's order. For every point at which the process can die or a write can fail: what does the same command line do next, is there a way on, can a hand-over be written that is wrong or that nobody judged? In particular: a STATE written before the person answered at records_open and then a death; a state older than the last sealed record; an order file left over from before; whole() where the new name or the final name exists; done() and the glob patterns with names like STATE_20261006_01.json.new_1 and HANDED_20261006.json.new_1; a STATE number above 99.
+2. Can the acceptance's verdict line be misread (Windows line ends, text on stderr, a refusal text that contains it, exit 3)? Can a right acceptance now end as 'no verdict' and strand a seed?
+3. Can the far constant velocity change anything but the gate, C reached or refuse a right set? (staged_r10.seed_stage and the analyses that use the constant velocity: what do they do with a value 100 m away; is there an overflow, a bound, a tie rule or a stop that a far value alone would trip at the real size of 5,858 windows?) The shared Source must be unchanged afterwards.
+4. Are the new rehearsal cases ('judged', 'lasting', 'review') and the four drivers able to fail when the property is false?
+
+Report only real defects of the candidate: something that can lose a read, spend it twice, accept what is wrong, refuse what is right after labels were opened, leak a window name or a reading into an administrative file, or give another number. For each: file and line, the exact sequence, what is lost, a reproduction (command and output) or the reasoning with the lines where it cannot be run on this Windows PC, and the smallest change that repairs it. Then which findings of the second look are closed, and what you could not check. No style, no wishes, no padding: no finding is a good answer.
+
+Hard rules: this Windows PC only; no ssh, no server, no network. Never start wsl.exe or a plain 'bash' subprocess from a program. No 'python -c', no stdin python: save every script as a file in your own folder ${S}/review41c/three and run it from there. Edit nothing outside that folder; delete nothing. Interpreter: "C:/Users/12254/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe" -B -s -X utf8, with OPENBLAS_NUM_THREADS, MKL_NUM_THREADS, OMP_NUM_THREADS = 1. The PC has about 2 GB of free memory and other work is running: one small process group at a time, each run about a minute; do not run whole scenarios of run41.py (they are being run elsewhere). A ready made-up set of 25 windows is in ${S}/run41/v2/varied_ppp (read only; parts.json holds its release entries).
+Rule on searching, verbatim: 内容检索（grep -r、find 加内容匹配、任何递归读文件的工具）和目录遍历（递归列名，即使只列文件名）只对派发点名的文件和目录做；不对任务根目录、别的任务的目录、服务器上本任务目录之外的路径做。默认已点名、不必再问：本任务在本机与服务器上的目录；本会话自己的记录；ssh 包装器自己的日志目录（只为编号列名字，只打开本任务自己的调用）。逐个打开点名的文件不受限。已绑定的程序按其自身设计读取，不在此限，第一次注意到时报告一句即可。交给子代理或工作流的提示原样带上本条。越了范围：立即停下，列出每次越界的命令、范围和输出里出现了什么。
+Named for you: ${Q}, ${S}/next5, ${S}/next10, ${S}/review41c, ${S}/run41/v2/varied_ppp.
+Aim to answer within about 10 minutes.`
+const FIND = { type: 'object', required: ['findings', 'earlier_findings', 'checked_right', 'not_checked'], properties: {
+  findings: { type: 'array', items: { type: 'object', required: ['title', 'where', 'sequence', 'loss', 'reproduction', 'repair', 'severity'], properties: {
+    title: { type: 'string' }, where: { type: 'string' }, sequence: { type: 'string' }, loss: { type: 'string' }, reproduction: { type: 'string' }, repair: { type: 'string' }, severity: { type: 'string', enum: ['loses or falsifies a read', 'refuses wrongly before any opening', 'weak evidence', 'minor'] } } } },
+  earlier_findings: { type: 'array', items: { type: 'object', required: ['finding', 'state', 'why'], properties: { finding: { type: 'string' }, state: { type: 'string', enum: ['closed', 'partly closed', 'open'] }, why: { type: 'string' } } } },
+  checked_right: { type: 'array', items: { type: 'string' } }, not_checked: { type: 'array', items: { type: 'string' } } } }
+phase('Repairs')
+return await agent(PROMPT, { label: 'repairs', phase: 'Repairs', schema: FIND })

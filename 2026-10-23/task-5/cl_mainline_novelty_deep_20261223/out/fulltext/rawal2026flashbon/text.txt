@@ -1,0 +1,2135 @@
+[[PAGE 1]]
+Flash-BoN: Instant Drafts for Inference-Time
+Scaling in Diffusion Models
+Ruchit Rawal1, Reza Shirkavand1, Sayak Paul2, Yuxin Wen1, Heng Huang1,
+Yizheng Chen1, Tom Goldstein1⋆, and Gowthami Somepalli1⋆
+1 University of Maryland, College Park, MD, USA
+2 Hugging Face, USA
+https://flash-bon.github.io
+Abstract. Inference-time scaling for text-to-image generation has pro-
+gressed from simple Best-of-N (BoN) sampling to guided search meth-
+ods that verify and steer candidate trajectories at intermediate denoising
+steps. These approaches focus on when and how often to verify during
+denoising but largely treat the cost of generation itself as fixed. More-
+over, the standard practice of comparing methods by number of function
+evaluations (NFEs) counts only denoising forward passes and ignores ver-
+ifier overhead, which can distort efficiency rankings. We show that under
+wall-clock evaluation, simple BoN already matches or outperforms sev-
+eral guided search techniques, suggesting that compute is better spent on
+broader exploration than on repeated intermediate verification. This mo-
+tivates Flash-BoN, which generates a large pool of inexpensive draft can-
+didates by combining three complementary acceleration knobs: timestep
+truncation, layer skipping, and activation proxies into a single config-
+uration optimized once per model. An efficient multi-stage verification
+procedure then identifies the most promising draft, which is refined at full
+quality. Across three benchmarks and three model scales, Flash-BoN con-
+sistently outperforms all baselines under fixed wall-clock budgets, with
+gains that grow at larger model scales (+8% AUC). We further show
+that our strategy combines well and improves existing orthogonal tech-
+niques such as reflection-based prompt optimization (+16% AUC). The
+gains correlate with increased candidate diversity, which also enables
+draft-guided selection to accelerate RL post-training convergence.
+Keywords: Inference-time scaling · Text-to-image generation · Diffu-
+sion models
+1
+Introduction
+Inference-time scaling has become a powerful lever for improving large language
+models [36], where allocating additional compute at test time enables exploration
+Correspondence to: ruchitr@umd.edu.
+⋆Equal advising.
+arXiv:2607.04461v1  [cs.CV]  5 Jul 2026
+
+[[PAGE 2]]
+2
+R. Rawal et al.
+100
+1k
+4k
+NFEs
+0.64
+0.68
+0.72
+0.76
+GenAI-Bench
+30
+60
+90 120 180
+300
+Total Time (s)
+BoN
+ZOS
+BFS
+DFS
+Flash-BoN (Ours)
+BoN
+ZOS
+BFS
+DFS
+Flash-BoN (Ours)
+Time to Reach 4k NFEs
+Fig. 1: [T2I Model: Wan2.1 1.3B] Comparison under matched NFE and matched
+wall-clock budgets. Left: At a fixed NFE budget, Breadth-First Search (BFS) is
+marginally best at high NFEs. Right: Under equal runtime, the trend reverses. Dashed
+vertical lines mark the wall-clock time each method needs to reach 4k NFEs (the maxi-
+mum NFE shown on the left). Methods with frequent verifier calls take longer to reach
+the same NFE budget, reducing exploration within a fixed runtime. Consequently,
+BoN-style approaches outperform under realistic latency constraints.
+of multiple solution candidates and selection of the best one. Diffusion-based
+text-to-image (T2I) models have begun to adopt analogous techniques [21, 26,
+43,45], but existing methods primarily vary when and how often to verify candi-
+dates during intermediate denoising timesteps to assess the potential of ongoing
+trajectories and prune, guide, or backtrack accordingly. This focus on verifica-
+tion scheduling overlooks an important axis: the cost of generation itself, which
+we find can be substantially reduced by exploiting redundancies in layer-level
+computation within and across denoising timesteps.
+Inference-time scaling for T2I involves two components: generation, which
+produces candidates via the denoising process, and verification, which scores
+them to select the best output. Best-of-N (BoN) sampling sits at one extreme,
+investing nearly all compute in generation, producing full trajectories from dif-
+ferent seeds and invoking the verifier only once at the end. Guided search tech-
+niques sit at the other extreme, invoking the verifier at intermediate timesteps to
+prune or steer trajectories [26,43]. This introduces additional design choices such
+as branching frequency, pruning thresholds, and modifications to the sampling
+process (e.g., converting deterministic ODE solvers to SDEs). Neither approach
+questions the per-trajectory generation cost, which raises a natural question:
+what is the most efficient way to allocate a fixed compute budget to verify many
+potential trajectories and produce the final output for the most promising ones?
+Answering this allocation question in practice depends critically on how we
+measure compute. Prior work typically compares inference-time scaling meth-
+ods using the Number of Function Evaluations (NFEs) as a hardware-agnostic
+
+[[PAGE 3]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+3
+proxy [21, 26, 43]. However, NFEs only count denoising forward passes and of-
+ten ignore verifier costs entirely. This matters because the allocation question is
+fundamentally about generation versus verification: if the verifier is unaccounted
+for, methods that verify more frequently appear efficient even when they are not,
+especially since the verifier step is often more compute intensive than a single
+denoising step [18]. In fact, once compute is adjusted to account for all forward
+passes, even simple Best-of-N (BoN) can outperform many sophisticated guided
+techniques. As illustrated in Fig. 1, BFS appears marginally better under a fixed
+NFE budget, but this trend reverses under a strict wall-clock budget. Because
+methods like BFS require frequent intermediate verifier calls, they take sub-
+stantially longer time to the same NFE limit, sharply reducing the number of
+candidates they can explore under realistic latency constraints.
+This motivates Flash-BoN, which combines the strengths of guided search
+and Best-of-N. Instead of spending the budget on repeated intermediate verifi-
+cation, it generates a large pool of inexpensive draft candidates, performs a single
+verification step to select the promising ones, and refines only those at full qual-
+ity. Our key insight is that several acceleration techniques previously explored in
+isolation to reduce generation latency while maintaining quality can be combined
+and repurposed for a different objective: expanding the set of explored candidates
+under a fixed wall-clock budget. Concretely, we combine three complementary ac-
+celeration knobs: timestep truncation, layer skipping, and activation proxies into
+a unified draft-generation configuration that jointly determines the speed fidelity
+trade-off. We formalize this design as a discrete optimization problem over the
+configuration space and solve it once per model to find the fastest configuration
+that preserves sufficient fidelity for verifier preferences to transfer after refine-
+ment. The resulting drafts are optimized for wall-clock efficiency by design and
+require no per-prompt tuning at inference time.
+Generating a large pool of drafts is only useful if we can reliably identify the
+one worth refining. Pointwise scoring with an off-the-shelf VLM is efficient but
+often poorly calibrated, with compressed score ranges that make top candidates
+hard to distinguish [35,41]; fully pairwise comparison provides stronger signal but
+incurs quadratic cost. We introduce a multi-stage selection procedure that com-
+bines both: fast pointwise scoring prunes the pool, then targeted pairwise com-
+parisons refine the ranking among a small subset of top candidates, yielding sub-
+stantially better selections than pointwise alone at a fraction of the pairwise cost.
+Together with the multi-stage selection procedure, Flash-BoN forms a com-
+plete inference-time scaling pipeline. Across three benchmarks and three model
+scales, it consistently outperforms all baselines. Our main contributions are:
+1. NFE vs. Wall-clock analysis. NFE comparisons often undercount verifier
+overhead, distorting method rankings; under wall-clock evaluation, simple
+BoN already matches or exceeds guided search (Fig. 1).
+2. Draft generation and verification. We show that different acceleration
+knobs are complementary and formalize their joint configuration as a discrete
+optimization problem, yielding a draft policy solved once per model. We also
+
+[[PAGE 4]]
+4
+R. Rawal et al.
+introduce a multi-stage verification procedure that pairs fast pointwise prun-
+ing with targeted pairwise comparisons to reliably identify the best draft.
+3. Consistent gains across scales and benchmarks. Flash-BoN leads across
+model–benchmark combinations (Tab. 1), with margins that grow at larger
+model scales (+8% AUC: area under the score-vs-wall-clock curve).
+4. Modular combination with orthogonal scaling techniques. The Flash
+draft strategy functions as a drop-in module that can be layered onto existing
+methods (such as Reflection-Tuning [45]), improving AUC by 6–16%.
+5. Diversity analysis & RL post-training. Performance gains correlate with
+increased candidate diversity (Pearson r=0.75), and the draft-guided selection
+principle transfers to RL: Flash-Flow-GRPO matches baseline convergence
+in 10× fewer gradient steps.
+2
+Related Works
+Recent work has studied allocating additional compute at inference time [40]
+to improve diffusion model performance. Broadly, existing approaches either
+search for better trajectories [13, 14, 17, 42] or steer sampling using a verifier
+or reward model without retraining the generator [11, 30]. Ma et al. [21] for-
+malize inference-time scaling as a search over noise space guided by learned
+verifiers such as ImageReward [39], and show that increasing compute can yield
+consistent gains. Singhal et al. [26] introduce Feynman–Kac (FK) steering, a
+particle-based framework that resamples intermediate diffusion states according
+to reward-defined potentials under deterministic schedulers such as DDIM [27].
+Zhang et al. [43] connect inference-time scaling to classical tree search, combin-
+ing local refinement with global exploration via breadth-first search (BFS) or
+depth-first search (DFS) over denoising trajectories. Other works extend scaling
+along additional axes: SANA 1.5 [38] studies joint training- and inference-time
+scaling with best-of-N selection, and ReflectionFlow [45] performs iterative self-
+refinement through textual feedback.
+Despite their differences, these methods share two characteristics: they mea-
+sure compute primarily via NFEs or FLOPs, abstracting away verifier and
+control-logic costs; and they use techniques such as timestep truncation or ar-
+chitectural simplifications to reduce latency while preserving baseline quality.
+In contrast, we treat wall-clock time as the primary constraint and repur-
+pose these efficiency techniques for a different goal: expanding the set of ex-
+plored candidates under a fixed runtime budget by combining complementary
+draft-generation strategies, jointly optimized once per model without repeated
+intermediate verification.
+3
+Problem Setup
+Let Dθ denote a pre-trained text-to-image diffusion model with parameters θ.
+Given a text x ∈X, standard sampling follows an iterative denoising trajec-
+tory through S discrete timesteps {tS, tS−1, . . . , t1, t0}, starting from Gaussian
+
+[[PAGE 5]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+5
+Fig. 2: [T2I Model: Wan2.1 1.3B] Acceleration strategies for draft generation: (1)
+activation proxies exploit redundancies in activations across timesteps, (2) layer skip-
+ping omits redundant layers within a timestep, and (3) early stopping truncates the
+denoising trajectory. The bottom row compares drafts that over-index on each strategy
+with our Flash-BoN draft (far right), which combines all three through a learned con-
+figuration ϕ∗. The balanced Flash-BoN draft preserves substantially more structure,
+enabling reliable verification and refinement.
+noise zT ∼N(0, I) and progressively denoising to produce the final image:
+y = Dθ(zT , x, {ti}S
+i=1). Each denoising step zti−1 = fθ(zti, x, ti) applies a neural
+network fθ, typically a U-Net [25] or DiT [24] architecture, consisting of L se-
+quential blocks {B1, B2, . . . , BL}. While we describe our method in the context
+of diffusion models for clarity, it applies equally to flow-matching models, which
+we also evaluate in our experiments.
+Given a prompt x ∈X and a wall-clock time budget T ∈R+, our goal is to
+return an image y∗that maximizes a verifier score V (y, x), where V serves as a
+proxy for a downstream benchmark-specific evaluation metric E(y, x). Inference-
+time scaling methods therefore generate a pool of candidate images {yj}N
+j=1 and
+select
+  \ lab el 
+{eq:wal
+l_c
+l ock _o
+bjec
+tive} y^{*} 
+= \a rg m ax _{y \in \{y_j\}_{j=1}^{N}} V(y, x) \quad \text {s.t.} \quad T_{\text {total}}(\{y_j\}_{j=1}^{N}, x) \leq T, 
+(1)
+where Ttotal encompasses all generation, verification, and (when applicable) data
+reading/loading costs incurred by the method.
+4
+Flash-BoN
+Flash-BoN builds on the observation that promising candidates can often be
+identified without full-cost generation. Rather than relying solely on early timestep
+truncation as in prior work, we define a draft configuration ϕ that combines three
+
+[[PAGE 6]]
+6
+R. Rawal et al.
+acceleration knobs: (i) early timestep stopping, (ii) layer skipping, and (iii) sub-
+stituting full layer computation with activation proxies. We precompute ϕ once
+per model via discrete optimization to obtain ϕ∗that is fast while preserving
+sufficient fidelity. Flash-BoN operates in three stages:
+1. Draft Generation: Generate M cheap candidates {˜y1, . . . , ˜yM} using ϕ∗.
+2. Verification: Score all previews with verifier V and select the best draft ˜y∗.
+3. Refinement: Resume generation from ˜y∗with full computation to obtain
+final output y∗.
+4.1
+Acceleration Knobs & Precomputing ϕ∗
+To generate cheap previews, we must decide which shortcuts to apply without
+degrading quality. We consider three complementary acceleration techniques:
+(1) Early Timestep Stopping. Instead of running all S denoising steps, we
+generate previews using only the first S′ < S steps, inspired by
+[16, 32]. Let
+zt ∈Rd denote the latent at timestep t. The full denoising trajectory is:
+  z_{ t _{i-1}}  =  f_
+\th e t a ( z _{ t _ i } , x, t_i) \quad \text {for } i = S, S-1, \ldots , 1, 
+(2)
+where fθ is the denoising network. Early stopping truncates this to i = S, . . . , S−
+S′ + 1.
+(2) Activation Proxies. We can reduce computation by using activation prox-
+ies computed from cached features at previously visited timesteps [1,6,12]. Since
+denoising proceeds from high to low timesteps (tS →t0), when processing step
+i the activations at ti+1, ti+2, . . . are already available. Following Liu et al. [18],
+we forecast the activation h(ℓ)
+ti
+for layer ℓvia a second-order Taylor expansion
+anchored at these cached values. Let ∆t = ti −ti+1. We estimate temporal
+derivatives from cached features:
+  \do
+t {h }
+_{t_
+{i+1 } }^{(
+\ell
+ )} \ appr
+ox \frac {h_{t_{i+1}}^{(\ell )} - h_{t_{i+2}}^{(\ell )}}{t_{i+1} - t_{i+2}}, 
+(3)
+and
+  \dd
+ot { h
+}_{t
+_{i+ 1 }}^{(
+\ell  )} \
+appr
+ox \f r ac {h_
+{t_{i+1}}^{(\ell )} - 2h_{t_{i+2}}^{(\ell )} + h_{t_{i+3}}^{(\ell )}}{(t_{i+1} - t_{i+2})^2}, 
+(4)
+and then form the activation proxy:
+  \ti
+ld e  {h}
+_{t_ i }^ {(\el
+l )}  =
+ h_
+{ t_{i+
+1}}^{(\ell )} + \Delta _t \dot {h}_{t_{i+1}}^{(\ell )} + \frac {1}{2}\Delta _t^{2} \ddot {h}_{t_{i+1}}^{(\ell )}, 
+(5)
+which is used as the layer output in place of a full forward computation.
+
+[[PAGE 7]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+7
+(3) Layer Skipping. While activation proxies exploit redundancy across timesteps
+within a layer, we can also leverage redundancy across layers within a sin-
+gle timestep [5, 44]. To do this, we selectively skip a subset of layers Lskip ⊂
+{1, . . . , L} during denoising. At timesteps where skipping is applied, if layer ℓis
+skipped, we simply propagate the previous activation:
+  h^
+{( \ ell )}
+_{t_i} = h^{(\ell -1)}_{t_i} 
+(6)
+instead of computing the full block output:
+  h^
+{( \ ell )}_{t
+_i
+}  =  B_\ell (h^{(\ell -1)}_{t_i}, x, t_i), 
+(7)
+where Bℓdenotes the ℓ-th block of the denoising network.
+Configuration Space. The three knobs above define a joint configuration
+ϕ = (S′, nskip, ℓstart, ℓend, ffull), where S′ is the number of denoising steps for
+previews, nskip is the number of initial timesteps before layer skipping begins,
+ℓstart, ℓend ∈[1, L] specify the contiguous range of layers to skip that is Lskip =
+{ℓstart, . . . , ℓend}, and ffull controls how frequently full (non-proxied) computa-
+tion is performed. Each ϕ induces a different speed–fidelity trade-off for draft
+generation; Fig. 2 illustrates how over-indexing on any single knob degrades
+quality compared to a balanced combination at the same speedup.
+Precomputing ϕ∗. We select an optimal configuration ϕ∗once per model by
+solving a black-box discrete optimization problem that jointly maximizes wall-
+clock speedup and perceptual similarity (LPIPS) to full-compute outputs, evalu-
+ated on a held-out calibration set of 120 prompts. We use dual annealing [29,37]
+as the optimizer and select ϕ∗from the resulting Pareto frontier by maximizing
+speedup subject to a minimum similarity constraint. The optimization runs for
+200 iterations; the resulting ϕ∗is then reused across all prompts and benchmarks
+at inference time. This step is important as the same knobs in a random config-
+uration produce drafts too degraded for the verifier to rank, falling below BoN
+(App. B.4). Full details of the objective, optimizer comparisons, calibration set
+design, and the Pareto frontier are provided in Appendix C.
+4.2
+Flash-BoN Stages
+Stage 1: Draft Generation. Using the precomputed configuration ϕ∗, we
+generate a pool of M preview candidates {˜y1, . . . , ˜yM} by sampling different
+random seeds. Each preview is generated as:
+ \ t ilde {y
+} _ j = \m
+athc
+a
+l  {D} _\theta (z_T^{(j)}, x, \phi ^*), \quad z_T^{(j)} \sim \mathcal {N}(0, I), 
+(8)
+where Dθ(·, ·, ϕ∗) denotes the model with acceleration configuration ϕ∗applied.
+Stage 2: Verification and Selection. Given M draft candidates {˜yj}M
+j=1, the
+simplest selection strategy is pointwise scoring: apply an off-the-shelf verifier Vpw
+independently to each candidate and retain the highest-scoring one,
+  j ^* = \
+argma
+x _
+{j  \in [M]}  \ ;  s_ j ,  \ qquad s_j = V_{\text {pw}}(\tilde {y}_j, x) \in \{1,\ldots ,10\}. 
+(9)
+
+[[PAGE 8]]
+8
+R. Rawal et al.
+This is cheap and fully parallelizable, but often unreliable: VLM-based veri-
+fiers are noisy and poorly calibrated as absolute scorers [35], and integer-valued
+outputs compress resolution at the top ranks. In practice, over 80% of prompts
+produce tied highest scores, with roughly 30% having 20+ candidates sharing the
+same top score, making selection effectively random (Appendix B.3). Pairwise
+comparison, where the verifier judges two candidates head-to-head, avoids score
+compression and is better calibrated for relative quality, but incurs prohibitive
+O(M 2) cost when applied exhaustively.
+Multi-stage selection with Elo ranking. We combine both views in a
+progressive filter that maintains Elo ratings [7] throughout. Let ρk ∈(0, 1] be
+the retention ratio at stage k and κ ≥0 the average sparse pairwise comparisons
+per survivor.
+1. Pointwise pruning + Elo seeding. Score all M candidates and retain the
+top-ρ1 fraction. Each candidate’s Elo rating is initialized from its pointwise
+score via r(0)
+j
+= 1500 + (sj −5) · 100, seeding subsequent stages with an
+informed prior:
+  \ mathcal 
+{
+S}_1 
+=  \
+mat
+h
+r
+m {T op}_{\lceil \rho _1 M \rceil }\!\bigl (\{r_j^{(0)}\}_{j=1}^M\bigr ), \quad M_1 \coloneqq |\mathcal {S}_1|. 
+(10)
+2. Sparse pairwise (adjacent comparisons). Sort S1 by Elo and form C2 =
+⌈κM1⌉pairs between adjacent entries, concentrating comparisons where the
+ranking is most uncertain. Each outcome updates both ratings via Elo with
+a confidence-weighted K-factor.3 Retain the top-ρ2 fraction:
+  \ mathcal {
+S
+}_2 = \m
+a
+t
+hr m {Top}_{\lceil \rho _2 M_1 \rceil }\!\bigl (\{r_j\}_{j \in \mathcal {S}_1}\bigr ), \quad M_2 \coloneqq |\mathcal {S}_2|. 
+(11)
+3. Dense pairwise tournament. Run all
+ M2
+2
+
+comparisons within S2, update
+ratings, and select:
+ \ t ilde 
+{y } ^{* } =
+ \ti
+lde {y}_{j^*}, \qquad j^* = \argmax _{j \in \mathcal {S}_2}\; r_j. 
+(12)
+With our defaults (ρ1=ρ2=0.5, κ=1.5), the procedure uses roughly 3
+2M ver-
+ifier calls compared to the 1
+2M 2 required by exhaustive pairwise ranking. We
+ablate alternative ranking algorithms (Swiss tournaments, knockout brackets,
+and full pairwise Elo), and effect of varying ρ1, ρ2, κ in Appendix B.3.
+We distinguish the verifier V used at inference time from the evaluation
+metric E used for reporting. The verifier guides candidate selection and is typi-
+cally an off-the-shelf VLM or reward model, while E denotes benchmark-facing
+metrics such as programmatic checkers or evaluation-tuned VLMs. Using the
+same model for both conflates selection with evaluation and risks metric overfit-
+ting [21]. We provide qualitative examples for this in Fig. 8.
+3 The pairwise verifier returns a confidence level (high/medium/low), scaling K by
+1.2/1.0/0.7 respectively.
+
+[[PAGE 9]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+9
+Stage 3: Selective Refinement. After selecting the best candidate ˜y∗, we
+resume generation from its cached latent state and perform the remaining de-
+noising steps with full computation (i.e., no skipping or proxying). Let S′ denote
+the number of steps used during draft generation. We complete the rest of the
+trajectory as:
+  y ^* = 
+\mat hc al {D}_\theta (z_{t_{S'}}^*, x, \phi _{\text {full}}), 
+(13)
+where z∗
+tS′ is the latent at the draft truncation point and ϕfull corresponds to
+the standard, unaccelerated configuration. This is valid because the diffusion
+sampling process is Markovian: future outputs depend only on the current latent,
+not on how it was produced. The cached state comprises the latent tensor ztS′,
+optionally the layer activations {h(ℓ)
+tS′}L
+ℓ=1 for warm-starting activation proxies,
+and the random seed for reproducibility. To limit GPU memory usage during
+draft generation, we offload cached tensors to CPU and transfer only the selected
+candidate back for refinement. This data-transfer overhead is absent from NFE
+accounting but fully captured by our wall-clock evaluation; despite it, Flash-BoN
+still outperforms BoN and BFS in end-to-end runtime.
+5
+Experiments
+We compare Flash-BoN against four baselines: Best-of-N (BoN), Breadth-First
+Search (BFS), Depth-First Search (DFS) [43], and Zeroth-Order Search (ZOS) [21].
+Together these cover the main families of inference-time scaling, from simple
+global exploration to guided trajectory search. For flow-based models (FLUX.1-
+dev), which use deterministic ODE solvers, we convert to an SDE to enable
+trajectory branching (Appendix A.1). We evaluate on GenAI-Bench [15] (300
+prompts), GenEval [9] (full), and UniGenBench [34] (300 prompts). For GenAI-
+Bench and UniGenBench, we uniformly subsample from the evaluation set, as
+running all methods for 300 s per prompt on the full benchmarks would be
+computationally prohibitive (details in Appendix A.2). Experiments span three
+model scales: Wan 2.1 1.3B, Wan 2.1 14B [31], and FLUX.1-dev [4]. All methods
+run on NVIDIA H200 GPUs with end-to-end wall-clock timing covering gener-
+ation, verification, refinement, and data transfer4.
+Performance under wall-clock constraints. Fig. 3 extends the single-model
+comparison from Fig. 1 to three architectures spanning an order of magnitude in
+parameter count: Wan2.1 1.3B, Wan2.1 14B, and FLUX.1-dev. Across all three
+models, BoN-style approaches that prioritize broad exploration consistently out-
+perform guided search methods that invest compute in intermediate verification.
+BFS, DFS, and ZOS produce modest gains on the smaller 1.3B model but scale
+poorly to larger architectures; on Wan2.1 14B and FLUX.1-dev their curves are
+nearly flat, indicating that repeated verifier calls leave little room for additional
+candidates as per-image cost grows. Flash-BoN improves upon BoN across nearly
+4 We incorporated warming up of the system to reduce variance.
+
+[[PAGE 10]]
+10
+R. Rawal et al.
+30
+60
+90120 180
+300
+Total Time (s)
+0.64
+0.68
+0.72
+0.76
+GenAI-Bench
+Wan2.1 1.3B
+30
+60
+90120 180
+300
+Total Time (s)
+Wan2.1 14B
+30
+60
+90120 180
+300
+Total Time (s)
+FLUX.1-dev
+BoN
+ZOS
+BFS
+DFS
+Flash-BoN (Ours)
+Fig. 3: GenAI-Bench under fixed wall-clock budgets. Performance versus total
+runtime (seconds). All methods are evaluated under identical hardware and end-to-end
+time accounting. Best-of-N (BoN) consistently outperforms guided search baselines
+across models. Flash-BoN achieves the strongest performance at all time budgets, with
+gains that persist and widen at larger scales.
+Table 1: Normalized AUC (↑) comparison of inference-time search techniques across
+benchmarks and models. Best results per column are bold.
+GenAI-Bench
+GenEval
+UniGenBench
+Method
+Wan 1.3B Wan 14B FLUX Wan 1.3B Wan 14B FLUX Wan 1.3B Wan 14B FLUX
+ZOS
+0.52
+0.57
+0.57
+0.29
+0.36
+0.37
+0.45
+0.52
+0.49
+DFS
+0.55
+0.50
+0.51
+0.36
+0.37
+0.35
+0.47
+0.46
+0.45
+BFS
+0.50
+0.43
+0.44
+0.31
+0.28
+0.29
+0.43
+0.39
+0.38
+BoN
+0.65
+0.60
+0.60
+0.43
+0.42
+0.42
+0.54
+0.53
+0.54
+Flash-BoN
+0.66
+0.68
+0.68
+0.45
+0.49
+0.47
+0.57
+0.60
+0.61
+the entire runtime range, with gains that widen as the budget increases and per-
+sist across model sizes. Table 1 summarizes these trends via AUC/Time, the area
+under the score-versus-wall-clock curve normalized by total time, and shows that
+Flash-BoN leads in every model–benchmark combination across GenAI-Bench,
+GenEval, and UniGenBench. The advantage over the next best baseline, BoN,
+is most pronounced on larger models (Wan2.1 14B and FLUX.1-dev), where
+higher per-image generation cost makes inexpensive drafts particularly effec-
+tive for expanding exploration within a fixed budget. A practical implication is
+that Wan2.1 1.3B with Flash-BoN at 300 s reaches GenAI-Bench scores com-
+parable to Wan2.1 14B at 120–150 s, suggesting that inference-time scaling can
+partially substitute for model size under deployment constraints. Additionally,
+we break down each knob’s contribution in App. B.4, and show in App. B.5
+that the draft-and-select approach still pays off on few-step distilled models like
+FLUX.1-schnell, where the per-step budget is already small.
+Performance across different prompt categories. Fig. 4 breaks down per-
+formance on Wan2.1 1.3B by GenAI-Bench prompt category. Flash-BoN leads
+
+[[PAGE 11]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+11
+0.70
+0.72
+0.74
+0.76
+0.78
+0.80
+GenAI-Bench
+Spatial Relation
+0.66
+0.68
+0.70
+0.72
+0.74
+0.76
+Attribute
+0.64
+0.66
+0.68
+0.70
+0.72
+0.74
+0.76
+Scene
+0.68
+0.70
+0.72
+0.74
+0.76
+0.78
+0.80
+Action Relation
+0.64
+0.66
+0.68
+0.70
+0.72
+0.74
+Part Relation
+30
+60 90120180 300
+Total Time (s)
+0.64
+0.66
+0.68
+0.70
+0.72
+0.74
+0.76
+0.78
+GenAI-Bench
+Comparison
+30
+60 90120180 300
+Total Time (s)
+0.44
+0.46
+0.48
+0.50
+0.52
+0.54
+0.56
+Negation
+30
+60 90120180 300
+Total Time (s)
+0.74
+0.76
+0.78
+0.80
+0.82
+0.84
+Differentiation
+30
+60 90120180 300
+Total Time (s)
+0.70
+0.72
+0.74
+0.76
+0.78
+0.80
+Counting
+30
+60 90120180 300
+Total Time (s)
+0.64
+0.66
+0.68
+0.70
+0.72
+Universal
+BoN
+ZOS
+BFS
+DFS
+Flash-BoN (Ours)
+Fig. 4: Per-category GenAI-Bench scores on Wan2.1 1.3B under wall-clock time bud-
+gets. Flash-BoN leads across all ten categories.
+in every category, with the largest gains on compositional prompts (Spatial Re-
+lation, Comparison, Part Relation), where the primary failure mode is incorrect
+layout or missing structure; a broader draft pool increases the chance of sam-
+pling a valid composition. The gap narrows for fine-grained categories such as
+Attribute and Counting, where relevant distinctions are harder to resolve from
+draft-quality previews. Among guided search methods, BFS is most competi-
+tive on Counting and Attribute, where partially formed images already carry
+informative signal. On holistic categories such as Universal and Negation, where
+correctness depends on full image context, intermediate verification provides less
+actionable information and the overhead dominates. Fig. 5 compares the best
+candidates selected by each method across a range of prompts.
+Combining Flash drafts with existing scaling methods. The draft strat-
+egy can be layered onto existing inference-time scaling algorithms (Fig. 6). We
+demonstrate this on two representative methods: Reflection-Tuning [45] and
+BFS [43]. Reflection-Tuning iteratively generates an image, critiques it via a
+VLM, and revises the text prompt accordingly; each cycle requires a full im-
+age generation. In Flash-Reflection-Tuning, the critique loop operates on draft
+images instead, and a full-quality generation is produced only after the prompt
+converges, substantially reducing the cost per cycle. BFS prunes trajectories via
+intermediate verification; in Flash-BFS, we accelerate the steps between veri-
+fication points using drafts, reverting to full computation only after the final
+pruning decision (see Appendix A.3 for implementation details). To summarize
+performance across all time budgets in a single number, we report AUC/Time,
+the area under the score-versus-wall-clock curve normalized by total time.
+Flash-Reflection-Tuning improves AUC from 0.46 to 0.62, a large gain be-
+cause cheaper cycles enable more prompt revisions within the same budget.
+Flash-BFS improves more modestly, from 0.49 to 0.55: faster intermediate steps
+allow more candidates, but BFS searches locally and cannot escape to distant
+regions of noise space where compositionally correct solutions may lie. The con-
+trast is instructive: methods that expand the effective search space benefit most
+
+[[PAGE 12]]
+12
+R. Rawal et al.
+Fig. 5: Qualitative comparison across methods. Each row shows the best image
+selected by each technique under a fixed 300 s wall-clock budget. Prompts span spatial
+relations, negation, counting, and complex scene composition. Flash-BoN consistently
+produces images that more faithfully satisfy the prompt.
+from cheaper drafts, while those that refine within a fixed region see diminishing
+returns.
+Why does broader exploration help? A diversity analysis. The results
+above show that exploring more seeds under a fixed budget consistently im-
+proves quality. A natural question is whether this simply reflects more lottery
+tickets or whether effective methods cover a genuinely more diverse region of the
+output space. To examine this, we measure the diversity of each method’s can-
+didate pool using the Vendi Score [8], defined as VS(K) = exp
+ −P
+i ˆλi log ˆλi
+
+with ˆλi = λi/tr(K), where K is a pairwise similarity matrix computed from DI-
+NOv2 [23] features. Intuitively, VS equals 1 for n identical images and n for n per-
+fectly distinct ones. We compute it over all candidates generated within the 300 s
+
+[[PAGE 13]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+13
+Reflection-Tuning
+(Baseline)
+Flash-Reflection-
+Tuning (Ours)
+0.45
+0.5
+0.55
+0.6
+0.65
+GenAI-Bench (AUC / Time)
+0.467
+0.624
+Reflection-Tuning
+BFS
+(Baseline)
+Flash-BFS
+(Ours)
+0.495
+0.558
+BFS
+Fig. 6: Combining the Flash draft
+strategy
+with
+existing
+inference-
+time
+scaling
+methods
+on
+Wan2.1
+1.3B
+(GenAI-Bench).
+We
+report
+AUC/Time, the area under the score-vs-
+wall-clock curve normalized by total time,
+as a summary efficiency metric. Applying
+Flash drafts to Reflection-Tuning yields
+a large improvement (0.46 to 0.62), while
+the gain on BFS is more modest (0.49 to
+0.55).
+2
+4
+6
+8
+10
+12
+Diversity of Generated Images
+0.45
+0.50
+0.55
+0.60
+0.65
+0.70
+GenAI-Bench (AUC / Time)
+r = 0.75
+BoN
+ZOS
+BFS
+DFS
+Flash-BoN (Ours)
+BoN
+ZOS
+BFS
+DFS
+Flash-BoN (Ours)
+Wan2.1 1.3B
+Wan2.1 14B
+FLUX.1-dev
+Fig. 7:
+Candidate
+pool
+diversity
+vs. final GenAI-Bench performance
+across three models. Diversity is mea-
+sured using the Vendi Score. Each point
+is one method averaged over all prompts;
+color indicates technique, shape indicates
+model. Dashed line shows the linear cor-
+relation fit. Methods that explore more
+diverse candidates consistently achieve
+higher quality (Pearson r=0.75).
+budget for each method–model–prompt combination. As shown in Fig. 7, diver-
+sity and final quality are positively correlated (Pearson r=0.75). Guided search
+methods cluster in the low-diversity, lower-performance region, while Flash-BoN
+consistently sits at the high-diversity end, suggesting that inexpensive drafts en-
+able not only more candidates but also meaningfully different ones (qualitative
+examples in Appendix D.3).
+Effect of verifier and evaluation metric. Next, we examine how inference-
+time scaling interacts with the choice of verifier and eval. metric. For each veri-
+fier V and metric E, we report the percent improvement of Flash-BoN over the
+no-scaling baseline (Fig. 9). Gains are largest along the diagonal, where veri-
+fier matches evaluator, but the magnitude varies strikingly: ImageReward shows
+270% improvement versus 40% for HPSv3 and 26% for VQAScore. We hypothe-
+size that ImageReward is particularly susceptible to reward over-optimization: its
+no-scaling baseline is low relative to the post-scaling score, yet once even a small
+candidate pool is available, scores plateau almost immediately and remain flat
+(Appendix B.2), suggesting the model locks onto a narrow preference and stops
+discriminating. This is consistent with findings that holistic preference models
+tend to favor aesthetic outputs even when they deviate from the prompt [10,39].
+We share qualitative examples of this failure mode in Appendix D.1.
+More broadly, no evaluation metric is bias-free: learned preference models
+are constrained by their training data and annotation protocols [22, 39], and
+optimizing against any single metric risks exploiting its blind spots, producing
+
+[[PAGE 14]]
+14
+R. Rawal et al.
+Fig. 8: Failure modes when verifier and evaluator coincide (Wan 2.1 1.3B).
+Left two columns: the evaluator incorrectly accepts flawed outputs (false positives).
+Right two columns: the evaluator incorrectly rejects valid outputs (false negatives).
+When the same model serves both roles, inference-time scaling may exploit these biases,
+influencing scores without genuine quality improvement.
+artifacts not present in the prompt [22]. Fig. 8 illustrates this: when the same
+model acts as both verifier and evaluator, scaling selects for that model’s biases
+rather than true quality. A distinct proxy verifier avoids this loop: in our setup,
+general VLM verifiers produce consistent gains across all evaluation metrics
+(6–14%), even without topping any single matched column, indicating stronger
+cross-metric generalization. Our multi-stage verification further improves over
+pointwise scoring across all three metrics, supporting our selection design.
+Application to RL post-training. The draft-and-select strategy also ap-
+plies beyond inference-time scaling. In RL post-training methods such as Flow-
+GRPO [19], the model generates a group of G rollout trajectories per prompt,
+scores them with a reward model, and updates the policy via group-relative ad-
+vantage estimation. Sampling these rollouts is both memory and time intensive,
+so trajectories are typically drawn at random. For difficult prompts, this makes
+it unlikely that any rollout in a small group will produce a strong positive exam-
+ple, leaving the optimizer with limited signal. In Flash-Flow-GRPO, we replace
+random sampling with draft-guided selection: generate 2G=16 inexpensive draft
+rollouts, score them, and retain the top 6 and bottom 2 candidates for gra-
+dient computation, performing full forward passes only on these G=8 selected
+trajectories. The broader draft pool increases the probability of encountering
+informative positive and negative examples. All hyperparameters are identical
+to the baseline except for rollout selection and a slightly higher KL penalty to
+account for the draft-selected distribution (Appendix A.4).
+Fig. 10 shows results on Wan2.1 1.3B. Flash-Flow-GRPO opens a clear gap
+within the first 60 steps and maintains it throughout training, reaching 0.699 vs.
+0.692 for the baseline. Notably, Flash-Flow-GRPO at step 60 already matches
+the baseline’s final performance, suggesting roughly 10× faster convergence. We
+show qualitative examples for the same in Appendix D.2.
+
+[[PAGE 15]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+15
+HPSv3
+ImageReward
+VQAScore
+Evaluation Metric
+HPSv3
+ImageReward
+VQAScore
+Qwen2.5-VL
+(Pointwise Scoring)
+Qwen2.5-VL
+(Multi-Stage)
+Verifier (Selection) Metric
+40.2%
+97.4%
+4.8%
+19.2%
+270.5%
+9.6%
+10.3%
+76.9%
+26.0%
+6.4%
+65.9%
+11.1%
+11.6%
+87.0%
+13.8%
+50
+100
+150
+200
+250
+% Improvement (
+ better)
+Fig. 9:
+Percent
+improvement
+over
+no-scaling baseline (Wan 2.1 1.3B).
+Each cell reports relative improvement
+when
+using
+a
+given
+verifier
+(rows)
+and evaluating with a specific metric
+(columns). Diagonal entries, where veri-
+fier matches evaluation metric, show the
+largest gains, while off-diagonal entries re-
+flect cross-metric generalization.
+0
+60
+120
+180
+240
+300
+360
+420
+480
+540
+600
+660
+Steps
+0.684
+0.686
+0.688
+0.690
+0.692
+0.694
+0.696
+0.698
+GenAI-Bench
+Flow-GRPO (Baseline)
+Flash Flow-GRPO (Ours)
+Fig. 10:
+RL
+post-training
+with
+Flash-BoN
+rollouts.
+GenAI-Bench
+(VQAScore) during Flow-GRPO training
+on Wan2.1 1.3B. Flash-Flow-GRPO con-
+verges faster and maintains a consistent
+advantage throughout training.
+6
+Discussion
+We introduced Flash-BoN, an inference-time scaling method that generates a
+large pool of inexpensive draft candidates, identifies the most promising one via
+an efficient multi-stage verification procedure, and refines only that candidate
+at full quality. Across multiple benchmarks and models, Flash-BoN consistently
+outperforms baselines under fixed wall-clock budgets, with gains that grow at
+larger model scales. These improvements are driven by genuinely broader and
+more diverse exploration (Pearson r=0.75), combine well with orthogonal tech-
+niques such as Reflection-Tuning, and transfer to RL post-training, where Flash-
+Flow-GRPO matches baseline convergence while requiring 10× fewer gradient
+steps. While our results show strong improvements, several open questions re-
+main for future work, such as, extending draft-and-refine scaling to text-to-video
+with policies that retain temporal consistency and verifiers trained specifically
+to compare draft-quality images to improve reliability.
+Acknowledgments
+This work was supported by DOE Office of Science’s ASCR AI for Science
+initiative, the NSF TRAILS Institute (2229885), and Coefficient Giving, and
+Longview Philanthropy. R.S. and H.H. were partially supported by NSF IIS
+2347592, 2348169, DBI 2405416, CCF 2348306, CNS 2347617, RISE 2536663.
+
+[[PAGE 16]]
+16
+R. Rawal et al.
+References
+1. Agarwal, S., Mitra, S., Chakraborty, S., Karanam, S., Mukherjee, K., Saini, S.K.:
+Approximate caching for efficiently serving Text-to-Image diffusion models. In: 21st
+USENIX Symposium on Networked Systems Design and Implementation (NSDI
+24). pp. 1173–1189. USENIX Association, Santa Clara, CA (Apr 2024), https:
+//www.usenix.org/conference/nsdi24/presentation/agarwal-shubham
+2. Albergo, M., Boffi, N.M., Vanden-Eijnden, E.: Stochastic interpolants: A unifying
+framework for flows and diffusions. Journal of Machine Learning Research 26(209),
+1–80 (2025), http://jmlr.org/papers/v26/23-1605.html
+3. Bai, S., Chen, K., Liu, X., Wang, J., Ge, W., Song, S., Dang, K., Wang, P., Wang,
+S., Tang, J., Zhong, H., Zhu, Y., Yang, M., Li, Z., Wan, J., Wang, P., Ding, W.,
+Fu, Z., Xu, Y., Ye, J., Zhang, X., Xie, T., Cheng, Z., Zhang, H., Yang, Z., Xu, H.,
+Lin, J.: Qwen2.5-vl technical report (2025), https://arxiv.org/abs/2502.13923
+4. Black Forest Labs: FLUX.1 [dev]. https://huggingface.co/black-forest-labs/
+FLUX.1-dev (2024), 12 billion parameter rectified flow transformer for text-to-
+image generation. Accessed: June 28, 2026
+5. Chen, G., Zhao, X., Zhou, Y., Qu, X., Chen, T., Cheng, Y.: Towards stabilized
+and efficient diffusion transformers through long-skip-connections with spectral
+constraints. In: 2025 IEEE/CVF International Conference on Computer Vision
+(ICCV). pp. 17708–17718 (2025). https://doi.org/10.1109/ICCV51701.2025.
+01645
+6. Chen, P., Shen, M., Ye, P., Cao, J., Tu, C., Bouganis, C.S., Zhao, Y., Chen, T.: δ-
+dit: A training-free acceleration method tailored for diffusion transformers (2024),
+https://arxiv.org/abs/2406.01125
+7. Elo, A.E.: The Rating of Chessplayers, Past and Present. Arco Publishing, New
+York (1978)
+8. Friedman, D., Dieng, A.B.: The vendi score: A diversity evaluation metric for
+machine learning. Transactions on Machine Learning Research (2023), https://
+openreview.net/forum?id=g97OHbQyk1
+9. Ghosh, D., Hajishirzi, H., Schmidt, L.: Geneval: An object-focused framework for
+evaluating text-to-image alignment. Advances in Neural Information Processing
+Systems 36, 52132–52152 (2023)
+10. Guo, W.M., Qian, Q., Hasan, K., Du, S.: Aesthetic alignment risks assimilation:
+How image generation and reward models reinforce beauty bias and ideological"
+censorship". arXiv preprint arXiv:2512.11883 (2025)
+11. Guo, Y., Yang, Y., Yuan, H., Wang, M.: Training-free guidance beyond differen-
+tiability: Scalable path steering with tree search in diffusion and flow models. In:
+The Thirty-ninth Annual Conference on Neural Information Processing Systems
+(2025), https://openreview.net/forum?id=nqVLJTPoQC
+12. Habibian, A., Ghodrati, A., Fathima, N., Sautiere, G., Garrepalli, R., Porikli, F.,
+Petersen, J.: Clockwork diffusion: Efficient generation with model-step distilla-
+tion. In: 2024 IEEE/CVF Conference on Computer Vision and Pattern Recogni-
+tion (CVPR). pp. 8352–8361 (2024). https://doi.org/10.1109/CVPR52733.2024.
+00798
+13. He, H., Liang, J., Wang, X., Wan, P., Zhang, D., Gai, K., Pan, L.: Scaling
+image and video generation via test-time evolutionary search. arXiv preprint
+arXiv:2505.17618 (2025)
+14. Lee, G., Truong, B.N.N., Yoon, J., Lee, D., Kim, M., Bengio, Y., Ahn, S.:
+Adaptive inference-time scaling via cyclic diffusion search. In: The Thirty-ninth
+
+[[PAGE 17]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+17
+Annual Conference on Neural Information Processing Systems (2025), https:
+//openreview.net/forum?id=jkCH6iwFZm
+15. Li, B., Lin, Z., Pathak, D., Li, J., Fei, Y., Wu, K., Ling, T., Xia, X., Zhang, P.,
+Neubig, G., et al.: Genai-bench: Evaluating and improving compositional text-to-
+visual generation. arXiv preprint arXiv:2406.13743 (2024)
+16. Li, L., Li, H., Zheng, X., Wu, J., Xiao, X., Wang, R., Zheng, M., Pan, X.,
+Chao, F., Ji, R.: Autodiffusion: Training-free optimization of time steps and
+architectures for automated diffusion model acceleration. In: 2023 IEEE/CVF
+International Conference on Computer Vision (ICCV). pp. 7082–7091 (2023).
+https://doi.org/10.1109/ICCV51070.2023.00654
+17. Li, X., Uehara, M., Su, X., Scalia, G., Biancalani, T., Regev, A., Levine, S., Ji, S.:
+Dynamic search for inference-time alignment in diffusion models. arXiv preprint
+arXiv:2503.02039 (2025)
+18. Liu, J., Zou, C., Lyu, Y., Chen, J., Zhang, L.: From reusing to forecasting: Ac-
+celerating diffusion models with taylorseers. In: Proceedings of the IEEE/CVF
+International Conference on Computer Vision (ICCV). pp. 15853–15863 (October
+2025)
+19. Liu, J., Liu, G., Liang, J., Li, Y., Liu, J., Wang, X., Wan, P., ZHANG, D., Ouyang,
+W.: Flow-grpo: Training flow matching models via online rl. In: The Thirty-ninth
+Annual Conference on Neural Information Processing Systems (2025), https://
+openreview.net/forum?id=oCBKGw5HNf
+20. Liu, X., Gong, C., Liu, Q.: Flow straight and fast: Learning to generate and transfer
+data with rectified flow. arXiv preprint arXiv:2209.03003 (2022)
+21. Ma, N., Tong, S., Jia, H., Hu, H., Su, Y.C., Zhang, M., Yang, X., Li, Y., Jaakkola,
+T., Jia, X., Xie, S.: Scaling inference time compute for diffusion models. In: Pro-
+ceedings of the Computer Vision and Pattern Recognition Conference (CVPR).
+pp. 2523–2534 (June 2025)
+22. Ma, Y., Wu, X., Sun, K., Li, H.: Hpsv3: Towards wide-spectrum human preference
+score. In: Proceedings of the IEEE/CVF International Conference on Computer
+Vision (ICCV). pp. 15086–15095 (October 2025)
+23. Oquab, M., Darcet, T., Moutakanni, T., Vo, H.V., Szafraniec, M., Khalidov, V.,
+Fernandez, P., HAZIZA, D., Massa, F., El-Nouby, A., Assran, M., Ballas, N.,
+Galuba, W., Howes, R., Huang, P.Y., Li, S.W., Misra, I., Rabbat, M., Sharma, V.,
+Synnaeve, G., Xu, H., Jegou, H., Mairal, J., Labatut, P., Joulin, A., Bojanowski, P.:
+DINOv2: Learning robust visual features without supervision. Transactions on Ma-
+chine Learning Research (2024), https://openreview.net/forum?id=a68SUt6zFt,
+featured Certification
+24. Peebles, W., Xie, S.: Scalable diffusion models with transformers. In: Proceedings of
+the IEEE/CVF international conference on computer vision. pp. 4195–4205 (2023)
+25. Ronneberger, O., Fischer, P., Brox, T.: U-net: Convolutional networks for biomedi-
+cal image segmentation. In: International Conference on Medical image computing
+and computer-assisted intervention. pp. 234–241. Springer (2015)
+26. Singhal, R., Horvitz, Z., Teehan, R., Ren, M., Yu, Z., McKeown, K., Ranganath, R.:
+A general framework for inference-time scaling and steering of diffusion models.
+In: Forty-second International Conference on Machine Learning (2025), https:
+//openreview.net/forum?id=Jp988ELppQ
+27. Song, J., Meng, C., Ermon, S.: Denoising diffusion implicit models. In: International
+Conference on Learning Representations (2021), https://openreview.net/forum?
+id=St1giarCHLP
+
+[[PAGE 18]]
+18
+R. Rawal et al.
+28. Song, Y., Sohl-Dickstein, J., Kingma, D.P., Kumar, A., Ermon, S., Poole, B.: Score-
+based generative modeling through stochastic differential equations. In: Interna-
+tional Conference on Learning Representations (2021), https://openreview.net/
+forum?id=PxTIG12RRHS
+29. Tsallis, C.: Possible Generalization of Boltzmann-Gibbs Statistics. J. Statist. Phys.
+52, 479–487 (1988). https://doi.org/10.1007/BF01016429
+30. Uehara, M., Zhao, Y., Wang, C., Li, X., Regev, A., Levine, S., Biancalani, T.:
+Inference-time alignment in diffusion models with reward-guided generation: Tu-
+torial and review. arXiv preprint arXiv:2501.09685 (2025)
+31. Wan, T., Wang, A., Ai, B., Wen, B., Mao, C., Xie, C.W., Chen, D., Yu, F., Zhao,
+H., Yang, J., Zeng, J., Wang, J., Zhang, J., Zhou, J., Wang, J., Chen, J., Zhu, K.,
+Zhao, K., Yan, K., Huang, L., Feng, M., Zhang, N., Li, P., Wu, P., Chu, R., Feng,
+R., Zhang, S., Sun, S., Fang, T., Wang, T., Gui, T., Weng, T., Shen, T., Lin, W.,
+Wang, W., Wang, W., Zhou, W., Wang, W., Shen, W., Yu, W., Shi, X., Huang,
+X., Xu, X., Kou, Y., Lv, Y., Li, Y., Liu, Y., Wang, Y., Zhang, Y., Huang, Y., Li,
+Y., Wu, Y., Liu, Y., Pan, Y., Zheng, Y., Hong, Y., Shi, Y., Feng, Y., Jiang, Z.,
+Han, Z., Wu, Z.F., Liu, Z.: Wan: Open and advanced large-scale video generative
+models (2025), https://arxiv.org/abs/2503.20314
+32. Wang, G., Cai, Y., lijiang Li, Peng, W., Su, S.Z.: PFDiff: Training-free acceleration
+of diffusion models combining past and future scores. In: The Thirteenth Interna-
+tional Conference on Learning Representations (2025), https://openreview.net/
+forum?id=wmmDvZGFK7
+33. Wang, W., Gao, Z., Gu, L., Pu, H., Cui, L., Wei, X., Liu, Z., Jing, L., Ye, S., Shao,
+J., et al.: Internvl3.5: Advancing open-source multimodal models in versatility,
+reasoning, and efficiency. arXiv preprint arXiv:2508.18265 (2025)
+34. Wang, Y., Li, Z., Zang, Y., Zhou, Y., Bu, J., Wang, C., Lu, Q., Jin, C., Wang,
+J.: Pref-grpo: Pairwise preference reward-based grpo for stable text-to-image rein-
+forcement learning. arXiv preprint arXiv:2508.20751 (2025)
+35. Whitehouse, C., Wang, T., Yu, P., Li, X., Weston, J.E., Kulikov, I., Saha, S.:
+J1: Incentivizing thinking in LLM-as-a-judge via reinforcement learning. In: The
+Fourteenth International Conference on Learning Representations (2026), https:
+//openreview.net/forum?id=dnJEHl6DI1
+36. Wu, Y., Sun, Z., Li, S., Welleck, S., Yang, Y.: Inference scaling laws: An em-
+pirical analysis of compute-optimal inference for LLM problem-solving. In: The
+Thirteenth International Conference on Learning Representations (2025), https:
+//openreview.net/forum?id=VNckp7JEHn
+37. Xiang, Y., Sun, D., Fan, W., Gong, X.: Generalized simulated annealing algorithm
+and its application to the thomson model. Physics Letters A 233(3), 216–220
+(1997). https://doi.org/https://doi.org/10.1016/S0375-9601(97)00474-X,
+https://www.sciencedirect.com/science/article/pii/S037596019700474X
+38. Xie, E., Chen, J., Zhao, Y., YU, J., Zhu, L., Lin, Y., Zhang, Z., Li, M., Chen,
+J., Cai, H., Liu, B., Zhou, D., Han, S.: SANA 1.5: Efficient scaling of training-
+time and inference-time compute in linear diffusion transformer. In: Forty-second
+International Conference on Machine Learning (2025), https://openreview.net/
+forum?id=27hOkXzy9e
+39. Xu, J., Liu, X., Wu, Y., Tong, Y., Li, Q., Ding, M., Tang, J., Dong, Y.: Imagere-
+ward: learning and evaluating human preferences for text-to-image generation. In:
+Proceedings of the 37th International Conference on Neural Information Processing
+Systems. pp. 15903–15935 (2023)
+
+[[PAGE 19]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+19
+40. Xu, Y., Deng, M., Cheng, X., Tian, Y., Liu, Z., Jaakkola, T.: Restart sampling
+for improving generative processes. Advances in Neural Information Processing
+Systems 36, 76806–76838 (2023)
+41. Xuan, W., Zeng, Q., Qi, H., Wang, J., Yokoya, N.: Seeing is believing, but how
+much? a comprehensive analysis of verbalized calibration in vision-language mod-
+els. In: Christodoulopoulos, C., Chakraborty, T., Rose, C., Peng, V. (eds.) Pro-
+ceedings of the 2025 Conference on Empirical Methods in Natural Language
+Processing. pp. 1408–1450. Association for Computational Linguistics, Suzhou,
+China (Nov 2025). https://doi.org/10.18653/v1/2025.emnlp-main.74, https:
+//aclanthology.org/2025.emnlp-main.74/
+42. Yoon, J., Cho, H., Baek, D., Bengio, Y., Ahn, S.: Monte carlo tree diffusion for
+system 2 planning. In: Forty-second International Conference on Machine Learning
+(2025), https://openreview.net/forum?id=XrCbBdycDc
+43. Zhang, X., Lin, H., Ye, H., Zou, J., Ma, J., Liang, Y., Du, Y.: Inference-time scaling
+of diffusion models through classical search. In: The Fourteenth International Con-
+ference on Learning Representations (2026), https://openreview.net/forum?id=
+b7Ftp6U78i
+44. Zhu, H., Tang, D., Liu, J., Lu, M., Zheng, J., Peng, J., Li, D., Wang, Y.,
+Jiang, F., Tian, L., Tiwari, S., Sirasao, A., Yong, J., Wang, B., Barsoum,
+E.: Dip-go: A diffusion pruner via few-step gradient optimization. In: Glober-
+son, A., Mackey, L., Belgrave, D., Fan, A., Paquet, U., Tomczak, J., Zhang,
+C. (eds.) Advances in Neural Information Processing Systems. vol. 37, pp.
+92581–92604. Curran Associates, Inc. (2024). https://doi.org/10.52202/
+079017-2940, https://proceedings.neurips.cc/paper_files/paper/2024/
+file/a845fdc3f87751710218718adb634fe7-Paper-Conference.pdf
+45. Zhuo, L., Zhao, L., Paul, S., Liao, Y., Zhang, R., Xin, Y., Gao, P., Elhoseiny, M.,
+Li, H.: From reflection to perfection: Scaling inference-time optimization for text-
+to-image diffusion models via reflection tuning. In: Proceedings of the IEEE/CVF
+International Conference on Computer Vision (ICCV). pp. 15329–15339 (October
+2025)
+
+[[PAGE 20]]
+20
+R. Rawal et al.
+Flash-BoN: Instant Drafts for Inference-Time Scaling in
+Diffusion Models
+Supplemental Material
+A
+Additional Experiment Setup Details
+A.1
+Enabling Guided Search on Flow
+Models via ODE-to-SDE Conversion
+Guided search baselines (BFS, DFS, ZOS) rely on branching or resampling at
+intermediate denoising steps: from a shared latent state, multiple child
+trajectories are spawned by drawing different noise realizations. This
+mechanism requires stochasticity in the sampling process. Diffusion models
+support this natively, since the reverse process is an SDE with explicit noise
+injection at every step. Flow matching models such as FLUX.1-dev [4],
+however, use a deterministic ODE for sampling:
+  \ m athrm {d }x_t = v_\theta (x_t, t)\,\mathrm {d}t, 
+(14)
+where vθ is the learned velocity field. A deterministic solver produces a
+one-to-one mapping between noise and output, so branching from a shared
+intermediate state yields identical children. This makes guided search methods
+inapplicable without modification.
+Following Liu et al. [19] and the stochastic interpolant framework [2,28], we
+convert the probability-flow ODE into an equivalent SDE that preserves the
+marginal distribution pt(x) at all timesteps while introducing the stochasticity
+needed for branching. The key construction proceeds as follows.
+The marginal density pt(x) of the ODE evolves according to the continuity
+equation
+  \part i al  _t p_t (x) = -\nabla \cdot [v_t(x)\, p_t(x)]. 
+(15)
+An SDE of the form dxt = fSDE(xt, t) dt + σt dw produces a marginal density
+governed by the Fokker–Planck equation
+  \part i al  _t p_ t(x) =  -
+\na
+b la \cdot [f_{\mathrm {SDE}}\, p_t(x)] + \tfrac {1}{2}\sigma _t^2\,\nabla ^2 p_t(x). 
+(16)
+Matching the two expressions yields the required SDE drift:
+  f_{\ma th r m {SDE } }(
+x
+_ t , t ) = v_t(x_t) + \tfrac {\sigma _t^2}{2}\,\nabla \log p_t(x_t). 
+(17)
+The corresponding reverse-time SDE [28] is
+  \ m
+a
+thrm { d }x
+_
+t  = \ bigl [
+v
+_t ( x_ t) - \tfrac {\sigma _t^2}{2}\,\nabla \log p_t(x_t)\bigr ]\,\mathrm {d}t + \sigma _t\,\mathrm {d}w. \label {eq:reverse_sde_general} 
+(18)
+
+[[PAGE 21]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+21
+For rectified flow [20] with xt = (1 −t) x0 + t x1, the score can be expressed in
+terms of the velocity field as
+  \n abla \ lo
+g
+ 
+p _ t( x ) = -\f
+r
+ac {1}{t}\bigl [x + (1-t)\,v_t(x)\bigr ]. 
+(19)
+Substituting into Equation (18) and applying Euler–Maruyama discretization
+gives the update rule we use in practice:
+  x_{ t +\ D
+e
+lta t}  =  x_
+t
+ +
+ 
+\B i gl  [v _\thet a 
+(x
+_t ,  t
+)
+ +  \
+f r ac { \sigma _t^2}{2t}\bigl (x_t + (1-t)\,v_\theta (x_t, t)\bigr )\Bigr ]\Delta t + \sigma _t\sqrt {\Delta t}\;\epsilon , \quad \epsilon \sim \mathcal {N}(0, I). \label {eq:sde_update} 
+(20)
+The noise schedule σt = a
+p
+t/(1 −t) is controlled by a scalar hyperparameter a
+that governs the level of stochasticity. Setting a = 0 recovers the original
+deterministic ODE, while larger values of a increase diversity at the cost of
+sample quality. In our experiments, we set a = 0.3, which provides sufficient
+stochasticity for trajectory branching while preserving image fidelity.
+We emphasize that this conversion is applied only for the guided search
+baselines (BFS, DFS, ZOS) that require branching at intermediate steps. Our
+proposed Flash-BoN does not require stochastic sampling, since it generates
+independent draft candidates from different initial noise seeds and does not
+branch from shared intermediate states.
+A.2
+Evaluation Protocol Details & Hyper-parameters
+Benchmark subsampling. GenAI-Bench contains 1,600 prompts and UniGen-
+Bench contains 600 prompts. Running all baselines for up to 300 s per prompt
+on the full benchmarks would require thousands of GPU-hours per model,
+making exhaustive evaluation intractable. We therefore uniformly sample 300
+prompts from the evaluation set of each benchmark and use these fixed subsets
+across all experiments. GenEval contains 553 prompts and is evaluated in full.
+Evaluation protocol. GenEval [9] evaluates compositional text-to-image
+generation by assessing whether generated images satisfy structured
+compositional constraints (object presence, counting, spatial relations,
+attribute binding, etc.). For GenAI-Bench [15], we use VQAScore as the
+evaluation metric, following the official benchmark release. VQAScore measures
+text-image alignment by computing the probability that a visual question
+answering model would answer “yes” to the question “Does this image match
+the description: {prompt}?” For UniGenBench [34], we use the officially
+released composite evaluation metric that combines multiple assessment
+dimensions including semantic alignment, attribute accuracy, and spatial
+correctness.
+We follow the standard evaluation protocol of generating 4 images per prompt
+and reporting the average benchmark-specific score across these 4 images. In
+the inference-time scaling setting, each method generates a pool of candidates
+under a fixed wall-clock budget and selects the best ones via its respective
+selection mechanism. We report the average evaluation score over the top-4
+images as ranked by the verifier for each method at each time budget.
+
+[[PAGE 22]]
+22
+R. Rawal et al.
+Hyper-params for different techniques: All methods run on NVIDIA H200
+GPUs with a batch size of 8: for BoN and Flash-BoN, 8 candidates are
+explored in parallel per batch; for particle-based methods (BFS, DFS, ZOS),
+the particle group size is 8. We reserve two GPUs per node, one for generation
+and one for verification, ensuring that verifier inference does not interfere with
+generation wall-clock measurements. For BFS we follow Zhang et al. [43] and
+use their improved configuration: an increasing tempering schedule that
+upweights later (less noisy) timesteps, Max scoring that tracks the best verifier
+estimate along each particle’s trajectory, and Srinivasan sampling process
+(SSP) resampling for low-variance particle allocation. For DFS, we use a
+backtracking budget of K=3 and backtrack step size ∆T=10. For ZOS [21], we
+use guidance weight λ=0.1. For Flash-BoN, the optimal draft configurations ϕ∗
+obtained via discrete optimization are as follows. Wan2.1 1.3B: S′=49, nskip=3,
+Lskip={22, 23}, ffull=5. Wan2.1 14B: S′=49, nskip=2, Lskip={34, 35}, ffull=4.
+FLUX.1-dev: S′=48, nskip=11, Lskip={40, ..., 44}, ffull=3.
+A.3
+Combining Drafts with Existing
+Scaling Methods: Additional Details
+We use the same draft configuration ϕ∗as standalone Flash-BoN. The critique
+and revision steps both use Qwen2.5-VL-7B [3], with the exact prompting
+templates from the Reflection-Tuning paper [45]. The reflection loop runs on
+draft images until the VLM no longer suggests revisions or a maximum
+iteration count is reached; a full-quality generation is produced only after
+convergence. Similarly, we apply the same ϕ∗(layer skipping and activation
+proxies) to accelerate denoising steps between BFS verification points,
+reverting to full computation only after the final pruning decision. All BFS
+hyperparameters (Increase tempering, Max scoring, SSP resampling) remain
+identical to the standalone BFS baseline described in Appendix A.
+A.4
+RL Post-Training: Additional Details.
+Both the baseline Flow-GRPO and Flash-Flow-GRPO share the same core
+hyperparameters: LoRA α=64, r=32, learning rate 10−4, GRPO clip range
+10−3, noise level a=0.7, CFG scale 5.0, training denoising steps T=20,
+evaluation denoising steps T=50. Training prompts are drawn from the
+GenAI-Bench train set combined with the HPSv3 dataset [22]. The two runs
+differ only in rollout selection and regularization. In Flash-Flow-GRPO, we
+generate 2G=16 draft rollouts and retain the top-6 and bottom-2 for gradient
+computation. The top-heavy selection ratio (6 positive, 2 negative) was chosen
+after sweeping top-heavy, balanced, and bottom-heavy strategies; top-heavy
+selection empirically performed best, likely because difficult prompts benefit
+more from having multiple strong positive examples to reinforce than from
+additional negative signal. The draft configuration ϕgrpo is intentionally less
+aggressive than the inference-time ϕ∗: we use activation proxies only (ffull=5),
+with no layer skipping or early stopping. This conservative choice reflects a
+
+[[PAGE 23]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+23
+stricter requirement than at inference time: drafts must not only preserve
+verifier ranking fidelity, but also ensure that reference-model log-probabilities
+computed from full forward passes on the selected trajectories remain
+well-calibrated. For the same reason, we increase the KL penalty to β=0.1 (vs.
+0.05 for the baseline) to prevent the policy from diverging too far under the
+draft-selected distribution.
+To ensure a fair comparison, the total cost of the expanded rollout pipeline
+(draft generation + reward scoring + filtering) is calibrated to be
+approximately equal to, and in practice slightly faster than, the baseline’s
+rollout sampling time. This means any improvement from Flash-Flow-GRPO
+is attributable to better rollout selection, with no increase in sampling time.
+After selection, the GRPO gradient step is identical between the two methods:
+full forward passes are computed on the same number of trajectories (G=8),
+and the policy update uses the same loss and clipping. Fig. 19 illustrates the
+benefit of the expanded rollout pool. For compositionally challenging prompts,
+the baseline’s G=8 random rollouts often produce visually similar candidates
+that all fail in the same way, providing limited training signal. The expanded
+2G=16 draft pool is more likely to contain at least one rollout that satisfies the
+prompt, giving the optimizer a concrete positive example to reinforce.
+B
+Additional Experiments
+B.1
+Wall-Clock vs. NFE on Additional Benchmarks
+100
+1k
+4k
+NFEs
+0.36
+0.40
+0.44
+0.48
+0.52
+0.56
+GenEval
+30
+60
+90 120 180
+300
+Total Time (s)
+BoN
+ZOS
+BFS
+DFS
+Flash-BoN (Ours)
+BoN
+ZOS
+BFS
+DFS
+Flash-BoN (Ours)
+Time to Reach 4k NFEs
+Fig. 11: [T2I Model: Wan2.1 1.3B, Dataset: GenEval] Comparison under matched
+NFE and matched wall-clock budgets. Left: At a fixed NFE budget, Breadth-First
+Search (BFS) is marginally best at high NFEs. Right: Under equal runtime, the trend
+reverses. Dashed vertical lines mark the wall-clock time each method needs to reach
+4k NFEs (the maximum NFE shown on the left). Methods with frequent verifier calls
+take longer to reach the same NFE budget, reducing exploration within a fixed runtime.
+Consequently, BoN-style approaches outperform under realistic latency constraints.
+
+[[PAGE 24]]
+24
+R. Rawal et al.
+100
+1k
+4k
+NFEs
+0.56
+0.60
+0.64
+UniGenBench
+30
+60
+90 120 180
+300
+Total Time (s)
+BoN
+ZOS
+BFS
+DFS
+Flash-BoN (Ours)
+BoN
+ZOS
+BFS
+DFS
+Flash-BoN (Ours)
+Time to Reach 4k NFEs
+Fig. 12: [T2I Model: Wan2.1 1.3B, Dataset: UniGenBench] Comparison under
+matched NFE and matched wall-clock budgets. Left: At a fixed NFE budget, Breadth-
+First Search (BFS) is marginally best at high NFEs. Right: Under equal runtime, the
+trend reverses. Dashed vertical lines mark the wall-clock time each method needs to
+reach 4k NFEs (the maximum NFE shown on the left). Methods with frequent verifier
+calls take longer to reach the same NFE budget, reducing exploration within a fixed
+runtime. Consequently, BoN-style approaches outperform under realistic latency con-
+straints.
+B.2
+Reward Score Trajectories
+Fig. 13 provides direct evidence for the reward over-optimization hypothesis
+discussed in §5. When ImageReward is used as the verifier, its score jumps
+from the no-scaling baseline of 0.331 to approximately 1.22 within the first
+batch of candidates and remains effectively flat for the remaining 300 s budget.
+This rapid saturation suggests that ImageReward identifies a narrow band of
+preferred images early and assigns near-identical scores to all subsequent
+candidates, providing almost no discriminative signal for further selection. In
+contrast, HPSv3 and VQAScore plateau at substantially lower ImageReward
+scores (∼0.65 and ∼0.59), indicating that they select for different image
+properties that do not maximally exploit ImageReward’s scoring criteria. The
+Qwen-based verifiers (both pointwise and multi-stage) show a gradual upward
+trend throughout the budget, suggesting more continuous discrimination
+among candidates. This pattern is consistent with the heatmap in Fig. 9. We
+also qualitatively observe this effect in Fig. 18: images selected by
+ImageReward as verifier tend to converge on a narrow aesthetic style regardless
+of prompt content, whereas selections by other cross-verifiers exhibit greater
+visual diversity and prompt fidelity.
+
+[[PAGE 25]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+25
+30
+60
+90
+120
+180
+300
+Time (seconds)
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+1.2
+ImageReward Score
+HPSv3 Verifier
+ImageReward Verifier
+VQAScore Verifier
+Qwen2.5-VL (Pointwise)
+Qwen2.5-VL (Multi-Stage)
+Random Baseline (0.331)
+Fig. 13: ImageReward score trajec-
+tories under different verifiers (Wan
+2.1 1.3B). Each curve shows the average
+ImageReward score of the best candidate
+selected by a given verifier as the wall-
+clock budget increases. The ImageReward
+verifier (blue) saturates almost immedi-
+ately to ∼1.22, while others plateau much
+lower. Dashed line: no-scaling baseline
+(0.331).
+30
+60
+90
+120
+180
+300
+Total Time (s)
+0.64
+0.68
+0.72
+0.76
+GenAI-Bench
+  Random Baseline
+Pointwise
+Exhaustive
+High
+Medium
+Low
+Minimal
+Fig. 14: Effect of verification budget
+on selection quality (Wan 2.1 1.3B,
+GenAI-Bench). Higher pairwise bud-
+gets consistently improve performance
+over
+pointwise-only
+scoring
+(dashed),
+with the gap widening as the candidate
+pool grows at larger time budgets.
+B.3
+Verification and Selection Ablations
+Effect of Verification Budget on Multi-Stage Filtering Our main
+experiments use the exhaustive budget for multi-stage filtering. To understand
+whether scaling verification compute improves selection quality, we sweep five
+budget levels that control the retention ratios ρ1, ρ2 and per-candidate compar-
+ison count κ in our three-stage pipeline (§4.2). We evaluate on 100 randomly
+sampled prompts from GenAI-Bench, as running all budget configurations ex-
+haustively on the full set is not tractable. All levels perform pointwise scoring on
+every candidate; they differ only in how many additional pairwise comparisons
+are allocated per surviving candidate. Minimal: ∼1 pairwise comparison per
+surviving candidate; barely augments pointwise signal. Low: ∼1.5 pairwise com-
+parisons per survivor; slight improvement in top-rank discrimination. Medium:
+∼2 pairwise comparisons per survivor; moderate refinement of the filtered subset.
+High: ∼3 pairwise comparisons per survivor; strong ranking with diminishing
+returns over medium. Exhaustive: full pairwise among all stage-3 survivors
+(
+ ρ1ρ2M
+2
+
+comparisons in the final stage); used for all main paper results.
+Fig. 14 shows GenAI-Bench performance on Wan2.1 1.3B as a function of
+wall-clock time for each budget level. The trend is intuitive: increasing the
+pairwise budget improves selection quality, with exhaustive and high budgets
+consistently outperforming pointwise-only scoring across the full time range. At
+lower budgets (minimal, low), the sparse pairwise signal provides limited
+benefit over pointwise alone, and performance tracks closely with the pointwise
+baseline. These results confirm that scaling along the verification axis yields
+
+[[PAGE 26]]
+26
+R. Rawal et al.
+30
+60
+90
+120
+180
+300
+Total Time (s)
+0.44
+0.48
+0.52
+0.56
+0.60
+0.64
+0.68
+0.72
+0.76
+GenAI-Bench
+  Random Baseline
+Pointwise
+Multi-Stage
+Full Pairwise
+Hybrid
+Pairwise ELO
+Swiss
+Knockout
+Top-K Maint.
+Fig. 15:
+Comparison
+of
+pairwise
+ranking strategies (Wan 2.1 1.3B,
+GenAI-Bench). Strategies that com-
+bine pointwise screening with pairwise
+refinement (Hybrid, Multi-Stage) consis-
+tently lead. Full Pairwise is hampered at
+small budgets by its quadratic cost, while
+Knockout and Top-k Maintenance lack
+sufficient comparison structure for reli-
+able selection.
+30
+60
+90
+120
+180
+300
+Total Time (s)
+0.60
+0.64
+0.68
+0.72
+0.76
+GenAI-Bench
+  Random Baseline
+Pointwise
+Qwen2.5-VL-7B
+Qwen2.5-VL-3B
+InternVL3-9B
+Qwen2.5-VL-72B
+Fig. 16:
+Effect
+of
+verifier
+model
+on
+selection
+quality
+(Wan
+2.1
+1.3B, GenAI-Bench). Mid-scale ver-
+ifiers
+(Qwen2.5-VL-7B,
+InternVL3-9B)
+perform best under wall-clock constraints.
+The 3B model lacks discrimination abil-
+ity, while the 72B model’s higher infer-
+ence cost limits exploration, offsetting its
+stronger per-comparison judgments.
+meaningful gains, complementary to scaling along the exploration axis via
+cheaper drafts.
+Alternative Pairwise Ranking Strategies. In the main paper, we report
+results with pointwise scoring and our multi-stage filtering procedure. To
+understand how ranking strategy affects final selection quality, we experiment
+with six alternatives that span the cost–accuracy spectrum. All use the same
+VLM (Qwen2.5-VL-7B) and candidate pools; they differ only in how pairwise
+comparisons are allocated. We evaluate on 100 randomly sampled prompts
+from GenAI-Bench, as running all strategies exhaustively on the full set is not
+tractable.
+1. Full Pairwise. Compares every pair of candidates exhaustively (
+ M
+2
+
+VLM
+calls per batch) and ranks by ELO rating. This provides the strongest
+ranking signal but is prohibitively expensive for large candidate pools.
+2. Hybrid. First scores all candidates via pointwise evaluation, then runs full
+pairwise comparisons among only the top-k (we use k=3). Balances the
+speed of pointwise screening with the accuracy of pairwise refinement,
+though performance depends on whether the true best candidate survives
+the pointwise filter.
+3. Pairwise ELO. Runs a configurable number of pairwise comparisons
+(scaled as a multiple of M) with adaptive pairing that matches candidates
+of similar current rating. More flexible than full pairwise but requires tuning
+the comparison budget.
+
+[[PAGE 27]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+27
+4. Swiss Tournament. Pairs candidates by current score over ⌈log2 M⌉
+rounds, analogous to a Swiss-system chess tournament. Each round uses
+M/2 comparisons, giving O(M log M) total cost. Efficient for moderate pool
+sizes but provides less resolution at the top than dense pairwise methods.
+5. Knockout. Single-elimination bracket tournament requiring exactly M−1
+comparisons. Extremely cheap but fragile: a single incorrect judgment early
+in the bracket can eliminate the best candidate permanently.
+6. Top-k Maintenance. Maintains a running leaderboard of the best k
+candidates across batches. New candidates are compared against the current
+top-k; the leaderboard is updated after each batch.
+Fig. 15 shows results on Wan2.1 1.3B (GenAI-Bench). We find that strategies
+integrating both pointwise and pairwise signals (Hybrid, Multi-Stage)
+consistently outperform the rest, confirming that cheap pointwise pruning
+followed by targeted pairwise refinement is a strong recipe. Full Pairwise starts
+well below the pointwise baseline at small budgets because its quadratic
+comparison cost consumes time that could otherwise be spent exploring more
+candidates; it catches up only at larger budgets where the ranking advantage
+compensates for reduced exploration. At the other extreme, Knockout and
+Top-k Maintenance underperform throughout, as their limited comparison
+structure is too fragile to reliably identify the best candidate from noisy VLM
+judgments.
+Effect of Verifier Model Choice Our main experiments use
+Qwen2.5-VL-7B as the verifier for both pointwise scoring and pairwise
+comparison. To understand how verifier capacity and architecture affect
+selection quality, we evaluate Flash-BoN with three additional VLMs spanning
+different model families and scales.
+Qwen2.5-VL-3B: smaller variant of our default verifier; tests whether a 2×
+reduction in verifier size, and the corresponding wall-clock savings, degrades
+selection quality. Qwen2.5-VL-72B: largest Qwen variant; tests whether
+additional verifier capacity translates to better candidate discrimination.
+InternVL3-9B [33]: comparable scale to our default but a different
+architecture and training recipe; tests cross-family generalization of the
+multi-stage pipeline.
+All verifiers use identical prompting templates (pointwise rubric and pairwise
+rubric) and the same multi-stage filtering pipeline with exhaustive budget.
+Differences in final selection quality therefore reflect verifier discrimination
+ability rather than pipeline design. We evaluate on 100 randomly sampled
+prompts from GenAI-Bench, as running all verifier models exhaustively on the
+full set is not tractable.
+Fig. 16 shows results on Wan2.1 1.3B (GenAI-Bench). The 7B-scale models
+(Qwen2.5-VL-7B and InternVL3-9B) perform best, with Qwen2.5-VL-7B
+maintaining a consistent lead and InternVL3-9B converging to competitive
+performance at larger budgets. This suggests that the multi-stage pipeline
+generalizes across VLM families at this scale. Qwen2.5-VL-3B underperforms
+
+[[PAGE 28]]
+28
+R. Rawal et al.
+Table 2: Component ablation on GenAI-Bench. Each knob is added progressively
+on top of the previous. AUC (↑): area under the score-vs-wall-clock curve; P@90 (↑):
+score at a 90 s budget; Speedup@PBoN(300) (↑) = 300/τ, where τ is the time to match
+BoN’s 300 s score (<1: never matched). TS / LS / AP = early timestep stopping / layer
+skipping / activation proxies. Significance for Flash-BoN is a one-sided Wilcoxon test
+vs. BoN (∗p<0.05, ∗∗p<0.01, ∗∗∗p<0.001).
+Wan2.1 1.3B
+FLUX.1-dev
+Configuration
+AUC
+P@90
+Speedup@
+PBoN(300)
+AUC
+P@90
+Speedup@
+PBoN(300)
+BoN (reference)
+0.645
+0.709
+1.00
+0.594
+0.727
+1.00
+Random config
+0.551
+0.613
+<1
+0.548
+0.674
+<1
+TS only
+0.623
+0.685
+<1
+0.586
+0.709
+1.07
+TS + LS
+0.646
+0.719
+1.43
+0.621
+0.731
+1.24
+TS + LS + AP
+0.652
+0.729
+2.58
+0.664
+0.757
+1.76
+Flash-BoN (full)
+0.666∗0.731∗
+3.33∗∗∗
+0.680∗∗0.754∗∗
+1.88∗∗
+throughout, indicating that the smaller model lacks sufficient discrimination
+ability for reliable pairwise judgments. Qwen2.5-VL-72B presents an interesting
+trade-off: while it is presumably a stronger judge per comparison, its
+substantially higher inference cost reduces the number of candidates that can
+be explored and verified within the same wall-clock budget, resulting in lower
+overall performance. This reinforces a recurring theme: under fixed wall-clock
+constraints, verifier cost must be balanced against exploration breadth, and a
+moderately sized but fast verifier often outperforms a stronger but slower one.
+B.4
+Component Ablations: Contribution of Each Acceleration Knob
+Flash-BoN combines three acceleration knobs—early timestep stopping (TS),
+layer skipping (LS), and activation proxies (AP)—into a single draft
+configuration ϕ∗(§4.1). Here we isolate each knob’s contribution and verify
+that the discrete optimization over ϕ is necessary rather than incidental.
+In Tab. 2, starting from a random valid configuration, we progressively enable
+one knob at a time until reaching the full method.
+Each knob expands the candidate pool. A random valid configuration performs
+well below BoN on both models (AUC 0.551 / 0.548): overly aggressive
+shortcuts degrade drafts to the point where the verifier can no longer rank
+them reliably. Enabling early timestep stopping alone recovers most of this
+gap, and each additional knob yields a further gain in both AUC and
+iso-quality speedup—layer skipping raises the Wan2.1 speedup to 1.43× and
+activation proxies to 2.58×. The full method, which adds multi-stage pairwise
+verification on top of all three knobs, attains the best AUC and the largest
+speedup (3.33× on Wan2.1 1.3B, 1.88× on FLUX.1-dev). Each knob helps by
+
+[[PAGE 29]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+29
+Table
+3:
+FLUX.1-schnell
+on
+GenAI-Bench
+under
+wall-clock
+budgets.
+AUC (↑); P@20s (↑): score at 20 s; iso-quality speedup to match BoN’s 150 s score.
+Significance for Flash-BoN via one-sided Wilcoxon vs. BoN.
+Method
+AUC
+P@20s
+Speedup@PBoN(150s)
+BoN
+0.708
+0.726
+1.0
+ReNO
+0.689
+0.720
+<1
+Flash-BoN
+0.733∗∗0.773∗∗
+7.5∗∗∗
+enlarging the candidate pool explorable within a fixed budget, while pairwise
+verification keeps selection reliable as that pool grows.
+Why discrete optimization is necessary. The collapse of the random
+configuration shows that stacking the three knobs is not enough on its own: the
+speed–fidelity trade-off must be calibrated per model. The discrete
+optimization of §4.1 is a one-time cost of ∼3 hours per model that generalizes
+across benchmarks (App. C.1) and amortizes over all subsequent inference.
+Calibration also transfers only partially across models: applying the
+FLUX.1-dev configuration to Wan2.1 14B yields AUC 0.61—above random
+and on par with BoN (0.60), but below the 0.68 obtained with native
+per-model calibration—reinforcing that the optimization is best run once per
+target model.
+B.5
+Few-Step Distilled Models
+Few-step distilled regime. Our main experiments use multi-step T2I models. To
+test whether the draft-and-select trade-off survives when the denoising budget
+is already small, we evaluate on FLUX.1-schnell, a 4-step distilled model, with
+a dedicated configuration (S′=3, Lskip={40, . . . , 44}, ffull=2). Even with only
+four steps to work with, Flash-BoN outperforms BoN under matched
+wall-clock budgets (Tab. 3), reaching BoN’s 150 s score 7.5× faster. The
+approach is therefore not limited to expensive many-step samplers: as long as a
+cheaper draft preserves verifier-relevant structure, expanding the candidate
+pool remains beneficial.
+C
+Additional Optimization Details
+C.1
+Configuration for Precomputation
+Each configuration ϕ defines a trade-off between generation speed and draft
+quality. To determine an optimal setting ϕ∗, we formulate a black-box discrete
+optimization problem balancing runtime and output fidelity.
+
+[[PAGE 30]]
+30
+R. Rawal et al.
+Discrete Optimization Our goal is to select a configuration ϕ∗that
+maximizes generation efficiency without compromising draft quality. We start
+with a held-out calibration set P of 120 prompts, sampled from
+general-purpose text-to-image datasets (e.g., Open-Image-Preferences,
+HPSv2D) and training splits of standard evaluation benchmarks (e.g.,
+GenEval). We evaluate each candidate configuration ϕ along two axes:
+1. Wall-clock speedup over the full baseline ϕbase, measured as Tbase/T(ϕ).
+2. Image fidelity, measured by perceptual similarity to the baseline using
+LPIPS.
+For a given prompt x, let yϕ(x) and ybase(x) denote outputs generated using ϕ
+and the baseline configuration. We define:
+  \mat h r m  
+{Si
+m
+}(\
+phi ) = 1 - \frac {1}{|\mathcal {P}|} \sum _{x \in \mathcal {P}} \mathrm {LPIPS}(y_{\phi }(x), y_{\text {base}}(x)). 
+(21)
+We then optimize the scalar objective:
+  J( \ p h
+i ) = 
+\lam
+b
+d a \ cd o t \left (\frac {T_{\text {base}}}{T(\phi )}\right ) + (1 - \lambda ) \cdot \mathrm {Sim}(\phi ), 
+(22)
+where λ ∈[0, 1] controls the speed–quality trade-off.
+Because J(ϕ) is non-differentiable and expensive to evaluate (requiring full
+image generation and LPIPS computation), and the search space for ϕ includes
+mixed discrete and ordinal variables, we use dual annealing [29,37] as our
+optimizer. Dual annealing alternates between global exploration via stochastic
+proposals and local refinement in promising regions. At iteration t, a new
+configuration ϕ′ is accepted with probability
+  p_{\t e xt 
+{
+ac c}}
+(t) = \ min \
+le
+ft
+ \{1,\; \exp \left ( \frac {J(\phi ') - J(\phi _t)}{\tau _t}\right )\right \}, 
+(23)
+where τt is the annealing temperature at step t. We run the optimizer for 200
+iterations per model, evaluating all configurations. Optimization typically
+completes in 2–4 hours depending on model size.
+Pareto Selection After evaluating all configurations, we plot the
+speed–fidelity trade-off and compute the empirical Pareto frontier, shown in
+Fig. 17. The scatter highlights a clear trade-off: very large speedups tend to
+incur significant fidelity loss, while high-similarity drafts cluster at moderate
+acceleration factors. We select ϕ∗by maximizing speedup subject to a
+minimum similarity constraint, Sim(ϕ) ≥0.6 (star in Fig. 17). The chosen
+configuration lies in the high-similarity region of the frontier, providing
+substantial acceleration while preserving draft faithfulness for reliable
+downstream verification and refinement.
+
+[[PAGE 31]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+31
+4
+6
+8
+10
+12
+Generation Speedup (×)
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+LPIPS Similarity
+Dual Annealing
+2.5
+5.0
+7.5
+10.0
+12.5
+15.0
+17.5
+Generation Speedup (×)
+Bayesian
+4
+6
+8
+10
+12
+14
+Generation Speedup (×)
+Diff. Evolution
+4
+6
+8
+10
+12
+14
+Generation Speedup (×)
+CMA-ES
+Fig. 17: [T2I Model: Wan2.1 1.3B] Pareto frontier of draft configurations showing
+speedup versus LPIPS similarity to full-compute outputs. The selected configuration
+ϕ∗attains high similarity with substantial speedup across a wide array of discrete
+optimizers
+Effect of Discrete Optimizer We compare dual annealing against three
+alternative black-box optimizers: Bayesian optimization (surrogate-based
+sequential model), differential evolution (population-based evolutionary
+search), and CMA-ES (covariance matrix adaptation, which adapts a
+multivariate Gaussian proposal distribution). Fig. 17 shows the Pareto frontiers
+obtained by each method on Wan2.1 1.3B.
+Dual annealing, Bayesian optimization, and differential evolution all converge
+to remarkably similar configurations. Dual annealing: S′=49, nskip=3,
+Lskip={22, 23}, ffull=5. Bayesian: S′=45, nskip=0, Lskip={22, 23}, ffull=4.
+Differential evolution: S′=46, nskip=0, Lskip={22, 23}, ffull=5. All three
+identify the same layer-skip range and similar caching frequencies, suggesting
+that the objective landscape has a well-defined basin in this region. Minor
+differences in S′ and nskip reflect optimizer-specific exploration patterns but
+yield nearly identical Pareto frontiers. CMA-ES is the exception: its selected
+configuration (S′=48, nskip=5, Lskip={1, . . . , 27}, ffull=7) skips the majority of
+layers, which achieves high speedup but at substantial fidelity cost. CMA-ES’s
+Gaussian proposal distribution is better suited to smooth, continuous
+landscapes and appears to over-explore aggressive layer-skipping regimes from
+which it does not recover, resulting in a weaker Pareto frontier overall.
+Effect of Calibration Prompts Our default calibration set P draws from
+general-purpose datasets (Open-Image-Preferences, HPSv3) to ensure the
+learned configuration is prompt-agnostic. We test whether in-distribution
+prompts improve optimization by constructing an alternative calibration set of
+100 GenAI-Bench prompts from a non-overlapping split. The resulting
+configuration (S′=42, nskip=1, Lskip={17, 18}, ffull=5) is structurally similar
+to the general-purpose one, with comparable speedup (3.9×) but slightly
+higher fidelity (Sim=0.64 vs. 0.60). This suggests that in-distribution prompts
+can modestly improve the speed–fidelity trade-off, but the general-purpose
+calibration set already captures the relevant redundancy structure well enough
+for robust optimization.
+
+[[PAGE 32]]
+32
+R. Rawal et al.
+Fig. 18: Example of same-metric bias when the verifier and evaluator are both Im-
+ageReward. For the prompt “a plate without a banana but with two apples,” each
+verifier selects its top-ranked image, and all selected images are then evaluated us-
+ing ImageReward. The image selected by the ImageReward verifier contains a banana
+and therefore violates the prompt, yet it receives the highest ImageReward score. This
+shows that using the same metric for both selection and evaluation can reward images
+that exploit evaluator-specific bias rather than genuinely satisfy the prompt.
+D
+Qualitative Examples
+D.1
+Correlation between Verifier and Generation Performance
+The choice of verifier is a crucial factor governing the search process. However,
+a verifier may be disproportionately weak relative to the generator, for instance
+when evaluating outputs from a recent model using a much older reward
+model. In such cases, verifier scores may not meaningfully discriminate between
+candidates, leading to misleading conclusions. We therefore recommend
+manually inspecting the alignment between verifier judgments and actual
+generation quality, at least for a representative subset of samples.
+Figure 18 illustrates a complementary failure mode that arises when the
+verifier and the evaluation metric are the same. In this example, each verifier
+selects its top candidate for the prompt “a plate without a banana but with
+two apples,” and all selected images are then scored by ImageReward. The
+ImageReward verifier selects an image that clearly violates the prompt because
+it contains a banana, yet this image also receives by far the highest
+ImageReward score. This suggests that the search procedure can exploit biases
+of the evaluator rather than improve true prompt alignment. Put differently,
+when the verifier and evaluator coincide, the verifier can overfit to the
+evaluator’s preferences, making the resulting scores look artificially strong. For
+this reason, agreement between verifier and evaluator should be interpreted
+with caution, especially when the same model is used for both roles.
+Conversely, if the generator itself lacks diversity across noise seeds, the search
+process becomes limited regardless of verifier quality. When most candidates
+are visually similar, a verifier targeting aesthetics or fidelity has little signal to
+differentiate among them. It is therefore important that the verifier metric be
+chosen to account for the diversity characteristics of the generator, ensuring a
+productive search landscape.
+
+[[PAGE 33]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+33
+Fig. 19: Expanded rollouts improve training signal for difficult prompts.
+Prompt: “The rear end of a giraffe with a bird sitting on it,” the original rollouts (left,
+red borders) all show the giraffe from the front or side. The expanded draft pool (right)
+contains candidates with greater diversity, including images that correctly depict the
+rear view (green borders), providing the optimizer with informative positive examples
+that would otherwise be absent.
+D.2
+GRPO Expanded Rollout
+Fig. 19 illustrates why expanded rollouts may improve training signal. When
+the baseline’s G=8 random rollouts fail to produce a high signal rollout, the
+expanded 2G=16 draft pool covers a wider region of the output space, making
+it substantially more likely to include at least one correct positive example for
+the optimizer to reinforce.
+D.3
+Diversity Qualitative Examples
+As discussed in §5, candidate pool diversity is strongly correlated with final
+selection quality (Pearson r=0.75). Fig. 20 illustrates this across time budgets:
+Flash-BoN explores a visually diverse set of compositions in the cheap draft
+space before selecting and refining the best candidate, while guided search
+methods produce fewer and more similar candidates due to intermediate
+verification overhead. Fig. 21 highlights the contrast more directly on a single
+prompt. The BFS particles (top) collapse into near-identical compositions after
+repeated pruning and resampling: the pixel difference map (scaled 4×)
+confirms that inter-particle variation is confined to imperceptible texture-level
+differences. This is a direct consequence of local search: upsampling
+high-scoring trajectories concentrates exploration in a narrow region, and if
+that region is suboptimal, additional compute cannot escape it. In contrast,
+BoN-style candidates (bottom) exhibit substantial diversity in layout, lighting,
+furniture style, and camera angle, as reflected in the much more saturated pixel
+difference map. This broader coverage is what enables the verifier to identify
+meaningfully different compositions rather than choosing among
+near-duplicates.
+E
+System Prompts
+We provide the system prompts we used during the pairwise and pointwise
+verification rounds conducted with Qwen2.5-VL-7B (§4.2).
+
+[[PAGE 34]]
+34
+R. Rawal et al.
+Fig. 20: Diverse candidate exploration as inference-time budget grows
+(prompt: “a photo of a bear above a clock”). Each row shows the best candidate se-
+lected by a method at increasing time budgets, with the leftmost column highlighting
+the final selection. Flash-BoN explores candidates in the cheap draft space and applies
+selective refinement only to the best, enabling substantially broader exploration within
+the same budget. Guided search methods (ZOS, BFS, DFS) generate fewer candidates
+due to intermediate verifier overhead. The number of images per row is illustrative and
+does not reflect exact speedup ratios.
+System Prompt: Pointwise Scoring
+You are a strict prompt-adherence evaluator. Ignore minor visual
+quality issues. Judge the image on only two criteria:
+1. Object & Scene Match - Are all objects, characters, and key
+scene elements requested in the prompt present?
+2. Visual Elements Match - Do colors, styles, compositions,
+lighting, or other visual attributes appear as described?
+Assign a single integer Score (0-10) representing overall prompt
+adherence:
+– 9-10: Perfect semantic match - ALL elements clearly present and
+correct
+– 7-8: Strong match - Most elements correct, minor omissions
+acceptable
+– 5-6: Moderate match - Core concept present but significant gaps
+– 3-4: Weak match - Only partial/vague connection to prompt
+– 1-2: Minimal match - Barely any connection
+– 0: Complete failure - No connection whatsoever
+Finally, output exactly three newline-separated lines with no
+extra text :
+
+[[PAGE 35]]
+Flash-BoN: Instant Drafts for Inference-Time Scaling in Diffusion Models
+35
+Fig. 21: BFS particles vs. BoN-style candidates. Top: BFS particles converge to
+near-identical outputs despite starting from independent seeds; pixel differences (left,
+scaled 4×) are imperceptible. Bottom: BoN-style candidates explore diverse composi-
+tions, layouts, and styles within the same prompt.
+Reasoning: ⟨1-2 sentences⟩
+Verdict: ⟨yes|no⟩
+Score: ⟨0-10⟩
+System Prompt: Pairwise Scoring
+You are comparing two AI-generated images (Image A and Image B)
+against the same text prompt. Your task: Determine which image
+BETTER matches the prompt.
+Consider these criteria:
+1. Object & Scene Match - Which image has more of the requested
+objects/characters/elements?
+2. Visual Elements Match - Which image better matches described
+colors, styles, compositions?
+Rules:
+– Focus ONLY on prompt adherence, not general image quality
+– If both are equally good/bad, still pick the slightly better
+one
+– Only output ‘TIE’ if they are truly indistinguishable
+
+[[PAGE 36]]
+36
+R. Rawal et al.
+Output exactly three lines:
+Reasoning: ⟨1-2 sentences comparing the images⟩
+Winner: ⟨A, B, or TIE⟩
+Confidence: ⟨high, medium, low⟩

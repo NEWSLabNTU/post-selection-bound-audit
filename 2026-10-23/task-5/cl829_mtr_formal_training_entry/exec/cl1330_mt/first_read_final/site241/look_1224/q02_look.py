@@ -1,0 +1,97 @@
+"""Reads only, writes nothing, opens no label file. Three parts:
+  stat     every scene file and the annotation file named in the bindings: there, a plain file, size, times; against the time the bindings were written
+  classes  can the reader's own unpickler reach every class numpy arrays and plain containers are stored with, in this interpreter
+  source   what the installed MetaDrive lets the converter store: the lines of its own check (the text of the library, not run)
+No scenario name and no path of a scene is printed. Usage: q02_look.py <bindings> <its sha256> <converted root> <folder of the programs>"""
+import ast
+import collections
+import hashlib
+import importlib.util
+import json
+import os
+import pickle
+import stat
+import sys
+import time
+import warnings
+from io import BytesIO
+
+bindings, pin, root, code = sys.argv[1:5]
+me = os.getuid() if hasattr(os, 'getuid') else 0          # this PC has none
+day = lambda t: time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t))
+print('python', sys.version.split()[0], 'isolated', sys.flags.isolated, 'no user site', sys.flags.no_user_site)
+
+raw = open(bindings, 'rb').read()
+print('== stat | bindings as pinned:', hashlib.sha256(raw).hexdigest() == pin)
+d = json.loads(raw)
+made = os.lstat(bindings)
+print('bindings written', day(made.st_mtime), '| inode last changed', day(made.st_ctime))
+
+
+def look(paths, word):
+    out, later, sizes, m, c = collections.Counter(), collections.Counter(), [], [], []
+    for p in paths:
+        try:
+            a = os.lstat(p)
+        except OSError as e:
+            out['not there: ' + type(e).__name__] += 1
+            continue
+        out['plain file' if stat.S_ISREG(a.st_mode) else 'NOT a plain file'] += 1
+        out['own' if a.st_uid == me else 'of another user'] += 1
+        out['one name' if a.st_nlink == 1 else 'more than one name'] += 1
+        out['readable' if os.access(p, os.R_OK) else 'NOT readable'] += 1
+        out['EMPTY'] += a.st_size == 0
+        later['contents changed after the bindings were written'] += a.st_mtime > made.st_mtime
+        later['inode changed after the bindings were written'] += a.st_ctime > made.st_mtime
+        sizes.append(a.st_size), m.append(a.st_mtime), c.append(a.st_ctime)
+    print(word, 'asked', len(paths), dict(out))
+    if sizes:
+        print('  bytes: sum', sum(sizes), 'smallest', min(sizes), 'largest', max(sizes))
+        print('  contents last changed: first', day(min(m)), 'last', day(max(m)), '| inode: first', day(min(c)), 'last', day(max(c)))
+        print('  ', dict(later))
+
+
+scenes = [x['path'] for x in d['locators'].values()]
+print('scenes', len(scenes), 'different', len(set(scenes)), 'all below the converted root:', all(p.startswith(root.rstrip('/') + '/') for p in scenes),
+      '| fields of a locator', sorted({k for x in d['locators'].values() for k in x}))
+look(scenes, 'scene files:')
+look([d['annotations']['path']], 'annotation file:')
+kinds = collections.Counter(os.path.dirname(p) for p in scenes)
+print('folders with scenes', len(kinds))
+
+print('== classes')
+sys.path.insert(0, code)
+import numpy as np
+import labels41
+print('numpy', np.__version__, '| the program is', labels41.__file__)
+ask = [(a % b, n) for n, a in (('_reconstruct', 'numpy.%s.multiarray'), ('scalar', 'numpy.%s.multiarray'), ('_frombuffer', 'numpy.%s.numeric')) for b in ('core', '_core')]
+ask += [('numpy', 'ndarray'), ('numpy', 'dtype'), ('collections', 'OrderedDict'), ('collections', 'defaultdict'), ('builtins', 'set'), ('_codecs', 'encode'),
+        ('metadrive.scenario.scenario_description', 'ScenarioDescription')]
+for module, name in ask:
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        try:
+            x = labels41.Scene(BytesIO(b'')).find_class(module, name)
+            said = 'reached, ' + ('the stand-in' if x is labels41.Plain else type(x).__name__)
+        except BaseException as e:
+            said = 'NOT REACHED ' + type(e).__name__
+    print('  %-42s %-20s %s%s' % (module, name, said, ' | warns ' + w[0].category.__name__ if w else ''))
+for protocol in (4, 5):
+    x = dict(a=np.arange(6, dtype=np.float32).reshape(3, 2), b=np.float64(1.5), c=np.array([True, False]), d=['x', 1, None])
+    y = labels41.Scene(BytesIO(pickle.dumps(x, protocol))).load()
+    print('  own arrays, protocol', protocol, 'come back the same:', all(np.array_equal(x[k], y[k]) for k in 'abc') and x['d'] == y['d'])
+
+print('== source')
+for package in ('metadrive', 'scenarionet'):
+    s = importlib.util.find_spec(package)
+    where = list(s.submodule_search_locations or [])[:1] if s else []
+    print(package, 'installed for this interpreter:', bool(s), where)
+    if package == 'metadrive' and where:
+        text = open(os.path.join(where[0], 'scenario', 'scenario_description.py'), encoding='utf-8').read()
+        print('  sha256', hashlib.sha256(text.encode()).hexdigest())
+        rows = text.splitlines()
+        for n in ast.walk(ast.parse(text)):
+            if isinstance(n, ast.Assign) and any(getattr(t, 'id', '') == 'ALLOW_TYPES' for t in n.targets) or isinstance(n, ast.FunctionDef) and n.name in ('_recursive_check_type', 'to_dict'):
+                print('\n'.join('  %d: %s' % (k, rows[k - 1]) for k in range(n.lineno, n.end_lineno + 1)))
+            if isinstance(n, ast.FunctionDef) and n.name == 'sanity_check':
+                print('\n'.join('  %d: %s' % (k, rows[k - 1]) for k in range(n.lineno, n.end_lineno + 1) if any(v in rows[k - 1] for v in ('check_self_type', 'isinstance', '_recursive', 'ALLOW'))))

@@ -1,0 +1,1424 @@
+[[PAGE 1]]
+MISSINGNESS BIAS CALIBRATION IN
+FEATURE ATTRIBUTION EXPLANATIONS
+Shailesh Sridhar
+University of Pennsylvania
+shai2403@seas.upenn.edu
+Anton Xue
+University of Texas at Austin
+anton.xue@utexas.edu
+Eric Wong
+University of Pennsylvania
+exwong@seas.upenn.edu
+ABSTRACT
+Popular explanation methods often produce unreliable feature importance scores
+due to missingness bias, a systematic distortion that arises when models are probed
+with ablated, out-of-distribution inputs. Existing solutions treat this as a deep rep-
+resentational flaw that requires expensive retraining or architectural modifications.
+In this work, we challenge this assumption and show that missingness bias can be
+effectively treated as a superficial artifact of the model’s output space. We intro-
+duce MCal, a lightweight post-hoc method that corrects this bias by fine-tuning a
+simple linear head on the outputs of a frozen base model. Surprisingly, we find
+this simple correction consistently reduces missingness bias and is competitive
+with, or even outperforms, prior heavyweight approaches across diverse medical
+benchmarks spanning vision, language, and tabular domains.
+1
+INTRODUCTION
+As black-box deep learning systems are increasingly deployed in high-stakes settings such as
+medicine, finance, and law, there is increasing demand for reliable and trustworthy model expla-
+nations. A common approach for explaining model predictions is to use feature attribution methods,
+which assign importance scores to input features based on their influence on the output. Popular
+methods, such as LIME (Ribeiro et al., 2016) and SHAP (Lundberg & Lee, 2017), estimate these
+scores by perturbing the input, typically by ablating selected features and measuring the change in
+prediction. Because true feature removal is often infeasible (e.g., one cannot physically delete im-
+age pixels or omit words from tokenized sequences), attribution methods approximate removal by
+substituting the selected features with default or placeholder values, such as black pixels or special
+tokens (Ancona et al., 2017; Sundararajan et al., 2017).
+These substitutions often result in out-of-distribution inputs that deviate significantly from the
+model’s training data, inducing a systematic distortion in predictions known as missingness
+bias (Hase et al., 2021; Hooker et al., 2019; Jain et al., 2022). Such bias can severely undermine the
+reliability of explanations. As illustrated in Figure 1, a classifier that accurately detects a brain tumor
+from clean inputs fails to do so when irrelevant features are masked, demonstrating how seemingly
+innocuous ablations can corrupt model behavior. Since perturbation-based attributions are derived
+directly from these corrupted predictions, their reliability is fundamentally compromised, leading
+to inconsistent feature importance scores (Duan et al., 2024; Goldwasser & Hooker, 2024; Hooker
+et al., 2019). This also opens the door to adversarial manipulation: malicious actors can exploit this
+vulnerability to design deceptive models that obscure their use of sensitive attributes such as race or
+gender (Joe et al., 2022; Koyuncu et al., 2024; Slack et al., 2020).
+1
+arXiv:2603.04831v2  [cs.LG]  23 Mar 2026
+
+[[PAGE 2]]
+Tumor ✓
+Tumor ✓
+Healthy ✗
+Figure 1: Removing irrelevant features can cause a misdiagnosis. A fine-tuned ViT (Dosovitskiy
+et al., 2020) correctly predicts “tumor” on the clean image (left) and a subset of the relevant features
+(middle). However, masking irrelevant features flips the prediction to “healthy”, despite the tumor
+remaining visible (right). For visualization, gray stripes denote zero-valued pixels, and images are
+contrast-boosted.
+A variety of mitigation strategies have been proposed to address missingness bias. Replacement-
+based methods aim to reduce distributional shift by imputing masked features with more realistic
+content (Agarwal & Nguyen, 2020; Chang et al., 2018; Kim et al., 2020; Sturmfels et al., 2020).
+Training-based methods fine-tune or retrain the model to better handle ablations (Hase et al., 2021;
+Hooker et al., 2019; Park et al., 2024; Rong et al., 2022), while architecture-based approaches embed
+robustness directly into the model via structural design changes (Balasubramanian & Feizi, 2023;
+Jain et al., 2022).
+However, these strategies are often impractical. Replacement-based methods are usually specialized
+to specific domains (e.g., text (Kim et al., 2020)) or might require training model-specific imputa-
+tions (Chang et al., 2018). On the other hand, training-based solutions require intensive engineering
+and computing resources, while architecture-based modifications require a deep understanding of
+model internals. Moreover, it is also increasingly common that models are complete black boxes,
+such as when interacting with API-based LLM providers.
+In this work, we question whether such complex interventions are necessary. We investigate a simple
+yet surprisingly powerful strategy for mitigating missingness bias: finetuning a linear head on the
+outputs of a frozen base model. This approach, which we call MCal, is lightweight, model-agnostic,
+and post-hoc. It is significantly cheaper in implementation effort than training-based methods, does
+not require model-specific adaptations like architecture-based and replacement-based methods, and
+only needs access to the model’s output logits. In the following, we summarize the development of
+MCal and our contributions.
+A New Perspective on Missingness Bias.
+We find that missingness bias, a problem often treated
+as a deep representational flaw, can be effectively mitigated with a simple post-hoc correction in the
+model’s output space. This finding suggests the bias is often a superficial artifact, challenging the
+prevailing assumption that expensive retraining or architectural modifications are necessary.
+A Lightweight Method with Theoretical Guarantees.
+We formalize this approach as MCal,
+a lightweight calibrator that is highly efficient to optimize (Section 3). Furthermore, our simple
+formulation provides theoretical guarantees of convergence to a globally optimal solution, ensuring
+a level of stability and reproducibility rare for deep learning interventions.
+A Strong and Practical Baseline.
+We demonstrate MCal’s effectiveness across diverse models
+and data modalities, where it is often competitive with heavyweight approaches (Section 4). This
+establishes a strong and practical baseline that can be immediately adopted by researchers and prac-
+titioners to improve the reliability of their explanations.
+2
+UNDERSTANDING MISSINGNESS BIAS
+Perturbation-based feature attribution methods like LIME (Ribeiro et al., 2016) and SHAP (Lund-
+berg & Lee, 2017) evaluate models on inputs with ablated features, typically replaced by fixed
+2
+
+[[PAGE 3]]
+Clean
+Inputs
+Ablated
+Inputs
+Predictions are balanced
+when inputs are clean ✔
+Predictions skew "healthy"
+even when tumors are visible ✘
+Figure 2: Feature ablations induce class distribution shifts. Masking non-critical regions skews
+predictions towards the “healthy” class, even when tumors remain visible. This effect, known as
+missingness bias, causes the model to misclassify inputs that retain relevant features, and undermines
+the reliability of feature attribution explanations.
+baseline values (e.g., zero-vectors or mean-pixel values). However, because these synthetic inputs
+often fall outside the model’s training distribution, they can induce systematic prediction distortions,
+a phenomenon known as missingness bias. This section provides a background on this bias and its
+consequences for explanation reliability.
+2.1
+PATHOLOGY: SYMPTOMS AND MEASUREMENTS
+The effects of missingness bias are not merely statistical curiosities; they manifest as tangible fail-
+ures that undermine the reliability of explanation methods.
+Systematic Skew in Predictions.
+The most direct failure mode of missingness bias is a systematic
+skew in model predictions (Jain et al., 2022). As illustrated in Figure 2, the model’s accuracy
+degradation is not random but systematic: it develops a consistent bias towards one class (in this
+case, “healthy”) even when the core evidence for the correct class remains visible. This failure
+mode is particularly pernicious, persisting even when we selectively avoid masking the central image
+patches most likely to contain the tumor.
+Unreliable Feature Attributions.
+Another consequence of this degraded accuracy is that any fea-
+ture attributions derived from the model are fundamentally unreliable. If a model’s predictions are
+incorrect on ablated inputs, the importance scores computed from these predictions cannot be trusted
+to reflect the model’s true reasoning. Empirical findings support this; for instance, Jain et al. (2022)
+show that feature importance scores from models with high missingness bias fail standard robust-
+ness tests such as top-k removal. Prior work has also shown that minor changes to the ablation
+process can yield vastly different explanations, suggesting they reflect perturbation artifacts rather
+than genuine model logic (Hooker et al., 2019).
+Quantifying Missingness Bias.
+Many feature attribution methods operate under the assumption
+that feature ablation is a neutral act of intervention intended to simulate the removal of informa-
+tion (Sturmfels et al., 2020; Sundararajan et al., 2017). When a model’s behavior deviates from
+this expected neutrality, the resulting shift in its aggregate predictive distribution serves as a direct
+measure of missingness bias. This shift is typically quantified as the distribution shift between the
+class frequencies on the clean data distribution D versus the ablated data distribution D′ (Balasub-
+ramanian & Feizi, 2023; Jain et al., 2022):
+MissingnessBias(f) = DKL
+
+E
+x′∼D′ Class(f(x′))
+ E
+x∼D Class(f(x))
+
+,
+(1)
+where D′ is the distribution of inputs where each feature is i.i.d. ablated with some given probability,
+and let Class(f(x)) be the one-hot vector representation of the class predicted by f on x. The above
+can then be understood as a measure of information-theoretic “surprise” when f is evaluated on un-
+biased ablations, supposing only knowledge of its behavior on clean inputs. In particular, Jain et al.
+3
+
+[[PAGE 4]]
+MCal (Calibrated Classiﬁer)
+Healthy: 70% ✘ 
+Tumor: 30%
+Healthy: 40%
+Tumor: 60% ✔
+Ablated Input
+Figure 3: MCal corrects class distribution shifts induced by input ablations. The model initially
+predicts “healthy” from the ablated input. MCal applies a learned transformation Rθ to adjust the
+output probabilities, thereby restoring alignment with expected class distributions. This calibration
+method is model-agnostic, requiring only the classifier’s output probabilities of each class.
+(2022) specifically introduces this to measure missingness bias, rather than of adjacent phenomena,
+such as prediction sensitivity with respect to top-k feature selections (Hase et al., 2021).
+2.2
+THE CHALLENGE OF MITIGATION
+A variety of strategies have been proposed to address missingness bias, which can be broadly cate-
+gorized as follows:
+• Replacement-based. These methods aim to make ablated inputs appear more in-distribution.
+Beyond simple values (e.g., zero and mean-valued (Hase et al., 2021)), more complex variants
+include marginalization, which averages outputs over plausible replacement values (Chirkova
+et al., 2023; Frye et al., 2020; Haug et al., 2021; Kim et al., 2020; Vo et al., 2024), random
+noising (Rong et al., 2022), and generative modeling, which uses a secondary model to in-paint
+realistic content (Agarwal & Nguyen, 2020; Chang et al., 2018). However, these approaches are
+often complex and can introduce their own artifacts.
+• Training-based. This approach treats feature ablations as a form of data augmentation. Methods
+like ROAR (Hooker et al., 2019) and GOAR (Park et al., 2024) retrain or fine-tune the model
+on masked inputs to align its train and test distributions. Although effective at building robust
+representations, this strategy is computationally expensive and only possible when the model
+can be modified.
+• Architecture-based. These methods embed robustness directly into the model’s design. For ex-
+ample, modified vision transformers (Dosovitskiy et al., 2020; Jain et al., 2022) and CNNs (Bal-
+asubramanian & Feizi, 2023) can be altered to use dedicated mask tokens or explicitly suppress
+the influence of ablated regions. However, these changes are often non-trivial, architecture-
+specific, and not generalizable.
+While often effective, the high cost and complexity of these methods make them impractical for
+many modern use cases, especially those involving large-scale, pre-trained foundation models. Fur-
+thermore, such approaches are entirely infeasible when working with API-based models that do not
+permit retraining or architectural changes. This gap highlights the need for a practical, lightweight,
+and model-agnostic approach to mitigating missingness bias that we introduce next.
+3
+MCAL: A LIGHTWEIGHT CALIBRATOR FOR MISSINGNESS BIAS
+Having established the pathology of missingness bias and the practical limitations of existing heavy-
+weight solutions, we now introduce our method. We propose MCal, a lightweight, post-hoc correc-
+tion that is surprisingly effective at mitigating missingness bias.
+3.1
+ARCHITECTURE AND OPTIMIZATION
+The calibration process is illustrated in Figure 3. A base classifier f : Rn →Rm first processes an
+input x to output the raw logits z = f(x). A calibrator Rθ : Rm →Rm then transforms the raw
+logits into the calibrated logits Rθ(z). Specifically, we implement this as an affine transform:
+Rθ(z) = Wz + b,
+(2)
+4
+
+[[PAGE 5]]
+where the calibrator is parametrized by θ = (W, b), with W ∈Rm×m and b ∈Rm. To fit the cali-
+brator, we use a standard cross-entropy objective that aligns the calibrated prediction on an ablated
+input with the base model’s prediction on the clean input:
+L(θ) =
+E
+(x,x′)∼D CrossEntropy[Rθ(f(x′)), Class(f(x))],
+(3)
+where (x, x′) ∼D are samples of a clean input x and its ablated version x′, and Class(f(x)) denotes
+the one-hot prediction on the clean input.
+Our approach is deliberately minimalist, prioritizing efficiency without compromising performance.
+We apply a standard cross-entropy objective, identical to that used in heavyweight retraining meth-
+ods (Hooker et al., 2019), but only to a lightweight matrix-scaling calibrator (Guo et al., 2017). This
+design is highly efficient, with orders of magnitude fewer parameters (m2 + m) than fine-tuning or
+even parameter-efficient methods like LoRA (Hu et al., 2022). Our experiments in Section 4 con-
+firm that this minimalist approach is, in fact, sufficient to yield competitive performance with more
+engineering-intensive approaches like retraining the model or architecture modifications. Further-
+more, this simple design also comes with strong theoretical guarantees on its optimization process,
+which we detail next.
+3.2
+THEORETICAL GUARANTEES AND GEOMETRIC INTERPRETATION
+Our affine parametrization of Rθ means that standard gradient-based optimization will provably
+converge to an optimal solution, which we formalize as follows.
+Theorem 3.1 (Guaranteed Optimal Convergence). The MCal objective L(θ) is convex in θ.
+Proof. The function L(θ) is convex in θ, as it is a composition of the convex cross-entropy loss and
+an affine transformation. Because local minimums are also global minimums for convex functions,
+standard gradient-based optimization (e.g., SGD, Adam) will converge to an optimal solution.
+The importance of this guarantee is twofold. First, it ensures reproducibility and stability: the
+optimization process is guaranteed to converge to the same optimal solution, reducing the need for
+extensive hyperparameter sweeps or random seed searches. Second, it provides a strong assurance
+of quality, guaranteeing that the resulting calibrator is a globally optimal affine correction for the
+given data.
+Geometric Interpretation.
+MCal also has a clear geometric interpretation, visualized in Figure 4.
+The uncalibrated outputs form biased point clouds on the probability simplex, with the Class A
+cluster pulled towards the Class B vertex, leading to systematic misclassification. MCal learns an
+optimal affine transformation in the logit space that rotates, scales, and shifts these distributions.
+This untangles the clouds and pushes them towards their correct vertices. Theorem 3.1 guarantees
+that this correction is globally optimal for our parametrization.
+3.3
+IMPLEMENTATION CONSIDERATIONS
+Conditioning on Ablation Rates.
+Our experience shows that the severity of missingness bias is
+strongly correlated with the fraction of features that are ablated. To account for this, we recommend
+using an “ensemble” of specialized calibrators, each one fit for a specific ablation rate (e.g., 10%,
+20%, etc.). At inference time, we apply the calibrator that was trained for the ablation rate closest to
+that of the input. We study the advantage of this ensemble in Section 4.
+Integration with Explainers.
+As a post-hoc wrapper, MCal is compatible with any perturbation-
+based explanation method. The calibrated model, ˜f, can be used as a drop-in replacement for the
+original model, f, in any existing explainability pipeline. The resulting feature attributions are then
+generated from a model that has been explicitly corrected for the missingness bias induced by the
+explanation method’s own perturbation strategy.
+5
+
+[[PAGE 6]]
+Class A
+Class B
+Class C
+Uncalibrated Accuracy: 59.33%
+Class A
+Class B
+Class C
+Calibrated Accuracy: 93.00%
+MCal
+Figure 4: Geometric intuition of MCal on a synthetic dataset. Missingness bias causes the uncal-
+ibrated outputs to shift. For instance, the Class A cluster (blue circles) is pulled towards the Class
+B vertex, leading to systematic misclassification and low accuracy. MCal applies an optimal affine
+transformation to the uncalibrated outputs, correcting the shift and improving accuracy.
+Training Set Size and Overfitting.
+Dense parametrizations of W risk overfitting when the num-
+ber of parameters exceeds the number of training samples (Guo et al., 2017), which can occur when
+there are many classes. In such cases, the training loss may go to zero while test performance does
+not improve. We recommend two strategies to mitigate overfitting. First, one may consider adding
+a regularization term to the objective. Second, one may also consider sparse parametrizations, such
+as taking W to be a diagonal matrix (also known as “vector-scaling”), which would reduce the total
+parameter count to O(m).
+4
+EXPERIMENTS
+We now present experiments to validate the impact of missingness bias in explainability, as well
+as the ability of MCal to mitigate it. Moreover, we demonstrate that MCal repeatedly outperforms
+more expensive baselines, such as full retraining and architecture modifications. Additional details
+are given in Appendix A.
+Models, Datasets, and Compute.
+We evaluate on a diverse set of medical benchmarks that span
+vision (Brain MRI (Nickparvar, 2021), Chest X-ray (CheXpert) (Irvin et al., 2019), and Breast Can-
+cer Histopathology (BreakHis) (Spanhol et al., 2015)), language (MedQA (Jin et al., 2021), MedM-
+CQA (Pal et al., 2022)), and tabular domains (PhysioNet (Haug et al., 2021), Breast Cancer (Wolberg
+et al., 1993), Cardiotocography (CTG) (Campos & Bernardes, 2000)). We respectively evaluate on
+these domains with ViT-B16 (Dosovitskiy et al., 2020), Llama-3.1-8B-Instruct (AI@Meta, 2024),
+and XGBoost (Chen & Guestrin, 2016), which are trained using standard methods. For compute,
+we had access to a machine with four NVIDIA H100 NVL GPUs.
+Input Ablations and Calibration.
+We say that an input x ∈Rn has ablation rate p = k/n if k of
+its features are ablated. To evaluate on a tractable range of p, we use p ∈{0/16, 1/16, . . . , 15/16}
+for vision, p ∈{0/10, 1/10, . . . , 9/10} for language, and p ∈{0/10, 1/10, . . . , 9/10} for tabular,
+where recall that we recover the clean input at p = 0. For imputations, we use zero-valued (black)
+patches for vision, we replace whitespace-separated words with the special string UNKWORDS for
+language, and we perform mean imputation for tabular data. For vision specifically, we select k
+patches to ablate, regardless of their original values (e.g., some MRI images already have black
+patches). Following discussion from Section 3.3, the unconditioned calibrator was fit on inputs
+where each feature was uniformly ablated with probability 1/2, whereas the conditioned ensemble
+has a calibrator fit at each value of p. All calibrators were optimized using Adam (Kingma & Ba,
+2014) with a learning rate of 10−3 for 5000 steps.
+Question 1: Do calibrated models lead to better explanations?
+Missingness bias is known to
+skew the explanation quality of feature attribution methods (Jain et al., 2022). To that end, we con-
+sider how two representative methods, LIME (Ribeiro et al., 2016) and SHAP (Lundberg & Lee,
+2017), perform on calibrated vs. uncalibrated models. These methods output a ranking of each in-
+6
+
+[[PAGE 7]]
+2
+4
+6
+8
+10 12
+LIME Top-K
+0
+5
+10
+Sufficiency
+Base
+MCal
+2
+4
+6
+8
+10
+12
+SHAP Top-K
+0
+5
+10
+Sufficiency
+Base
+MCal
+2
+4
+6
+8
+10
+12
+LIME Top-K
+5
+10
+Sensitivity
+Base
+MCal
+2
+4
+6
+8
+10
+12
+SHAP Top-K
+0
+5
+10
+Sensitivity
+Base
+MCal
+Figure 5: Calibrated models have better explanations. Compared to an uncalibrated baseline
+model (Base), LIME and SHAP explanations on MCal-calibrated models have more accurate feature
+importance scores (sufficiency ↓). In addition, calibrated models are also more robust to feature
+ablations (sensitivity ↓). Results are shown for the MRI dataset using an unconditioned calibrator.
+0/16
+4/16
+8/16
+12/16
+MRI Ablation %
+10
+4
+10
+2
+100
+Miss. Bias
+Cond
+Uncond
+0/10 2/10 4/10 6/10 8/10
+MedQA Ablation %
+10
+5
+10
+4
+10
+3
+10
+2
+Miss. Bias
+Cond
+Uncond
+0/10 2/10 4/10 6/10 8/10
+PhysioNet Ablation %
+10
+5
+10
+4
+10
+3
+10
+2
+10
+1
+Miss. Bias
+Cond
+Uncond
+Figure 6: Conditioning on ablation rate improves MCal. Fitting an ensemble of calibrators at a
+discretized set of ablation rates can help reduce the overall missingness rate, compared to using a
+single unconditioned calibrator. (Left) MRI, (Middle) MedQA, (Right) PhysioNet.
+put feature’s importance to the model, which we evaluate using the standard sufficiency metric (Hase
+et al., 2021), detailed in Appendix A.1. Informally, sufficiency measures whether the features iden-
+tified as important are enough on their own to maintain the model’s original prediction confidence
+(lower values indicate a higher quality ranking). We report results in Figure 5.
+Question 2: How does calibration affect model robustness?
+It is generally desirable for models
+to be robust to feature perturbations, as this can improve generalization and reduce the risk of ad-
+versarial behaviors. To that end, we measure the robustness of the underlying model to the removal
+(ablation) of features via the sensitivity metric, detailed in Figure 5. We show our results in Ap-
+pendix A.1, which shows that the model is not overly dependent on its top-k features for prediction.
+Question 3: What is the impact of conditioning on feature ablation fractions?
+Rather than
+fitting a single calibrator, we observe that using an ensemble of calibrators, each conditioned upon a
+single fraction (ablation rate), can improve performance. We compare the performance of this con-
+ditioning in Figure 6, where we observe an improvement in performance over an unconditioned
+calibrator. This is expected, as a model’s missingness bias is known to vary with the ablation
+rate (Hooker et al., 2019; Jain et al., 2022), and an ensemble thereby allows each calibrator to
+specialize to their respective rates.
+Question 4: How does MCal compare to the baselines?
+We compare MCal to each of the fol-
+lowing prior approaches, which have all been employed in previous work to combat the problem of
+out-of-distribution inputs.
+• Base: This is the unmodified, uncalibrated classifier that acts as a reference baseline.
+• Replacement-based (Replace): Our implementation of replacement-based mitigation is in-
+spired from Hase et al. (2021). In particular, for vision, we use the channel-wise mean pixel
+value of the clean dataset (Carter et al., 2021). For language, we drop tokens from the sequence
+so that the ablated token sequence is shorter in length than the clean one (Hase et al., 2021). For
+tabular, we perform mean imputation.
+7
+
+[[PAGE 8]]
+Dataset
+Base
+Replace
+Retrain
+Arch
+TempCal PlattCal MCal (✓)
+Vision
+Brain MRI
+1.18 e−1 1.51 e−1 6.70 e−4 1.40 e−1 1.16 e−1 1.27 e−1
+7.43 e−3
+CheXpert
+1.70 e−1 9.70 e−2
+2.67 e−2
+1.50 e−1 1.65 e−1 2.02 e−1 8.82 e−3
+BreakHis
+1.87 e−1 4.20 e−1
+2.19 e−2
+1.54 e−1 1.86 e−1 1.66 e−1 4.29 e−3
+Language MedQA
+1.61 e−1 1.50 e−1
+1.70 e−1
+2.68 e−2 1.57 e−1 9.48 e−2 9.44 e−4
+MedMCQA
+1.89 e−1 2.59 e−1
+1.52 e−1
+1.40 e−1 7.81 e−1 1.13 e−1 9.01 e−3
+Tabular
+PhysioNet
+1.17 e−1 1.20 e−1
+5.59 e−3
+8.14 e−2 1.17 e−1 1.19 e−1 5.01 e−3
+Breast Cancer 1.02 e−1 1.44 e−1
+5.68 e−3
+2.13 e−1 1.02 e−1 1.08 e−1 1.92 e−5
+CTG
+1.06 e−1 7.02 e−2
+6.61 e−3
+2.85 e−1 1.06 e−1 9.20 e−2 3.35 e−3
+Table 1: MCal is an effective and lightweight way to reduce missingness bias. It repeatedly
+outperforms more computationally expensive baselines, such as retraining and architecture modifi-
+cation. We report the KL divergence-based metric in Equation (1).
+0/16
+4/16
+8/16
+12/16
+MRI Ablation %
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Accuracy
+Cond
+Uncond
+Base
+0/10 2/10 4/10 6/10 8/10
+MedQA Ablation %
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Accuracy
+Cond
+Uncond
+Base
+0/10 2/10 4/10 6/10 8/10
+PhysioNet Ablation %
+0.4
+0.6
+0.8
+1.0
+Accuracy
+Cond
+Uncond
+Base
+Figure 7: MCal does not harm classifier accuracy. Across different ablation levels, the accuracy
+of uncalibrated vs. calibrated classifiers is comparable. This also holds when the input is clean
+(ablation fraction zero). (Left) MRI, (Middle) MedQA, (Right) PhysioNet.
+• Training-based approaches (Retrain): Models are fine-tuned on ablated inputs, where each
+feature (patch, token) is uniformly ablated with probability 1/2.
+• Architectural-based (Arch): We perform a non-trivial modification of ViT to accept attention
+masks as in Jain et al. (2022). For models with architectural support for missing features, we
+use those: e.g., attention masking in Llama-3 and native support for NaN in XGBoost.
+• Standard calibration (TempCal, PlattCal): We additionally consider existing calibration-
+based methods from literature, particularly temperature (TempCal) and vector-scaling Platt cal-
+ibration (PlattCal), as described in Guo et al. (2017).
+We report in Table 1 the average of values from the ensemble of conditioned calibrators. We found
+that MCal is often superior even to more computationally and engineering-intensive baselines, such
+as model retraining and ViT architecture modifications. In support of our earlier claims, we also
+observe that MCal outperforms both temperature and Platt calibration. Replacement-based methods
+have inconsistent performance, which aligns with known observations on their sensitivity to impu-
+tation values. Finally, we note that architecture-native support for missing features may, in fact,
+exacerbate missingness bias, as seen in XGBoost on the Breast Cancer and CTG datasets.
+Question 5: How does MCal affect classifier accuracy?
+MCal fundamentally alters a pretrained
+base classifier f into ˜f, which is then deployed to downstream applications. Importantly, the accu-
+racy of ˜f must remain high, even when it is optimized on ablated images Equation (3). We show
+in Figure 7 that this is indeed the case: we compare the uncalibrated base model against both ab-
+lation rate-conditioned and unconditioned calibrators. We observe that both forms of calibration
+improve classifier accuracy at all ablation rates, where we recall that the clean image is obtained
+at an ablation rate of zero. Aligning with earlier findings, we see that the conditioned calibrator
+outperforms the unconditioned calibrator.
+8
+
+[[PAGE 9]]
+5
+RELATED WORK
+Missingness Bias in Explainability.
+Missingness bias (Jain et al., 2022) denotes the systematic
+distortions that arise when attribution methods “remove” features via ablations, e.g., with black
+pixels, zero-valued embeddings, or special [MASK] tokens. Such ablated inputs are often out-of-
+distribution with respect to the model’s training distribution, which can result in erratic predictions,
+inflated confidences, and unstable feature importance scores (Hooker et al., 2019; Vo et al., 2024).
+In particular, importance scores can vary drastically with the chosen replacement technique (Haug
+et al., 2021; Sturmfels et al., 2020) and can even be exploited adversarially (Slack et al., 2020).
+Consequently, feature-based explanations commonly reflect ablation artifacts rather than genuine
+model reasoning (Hase et al., 2021), which risks eroding trust in high-stakes settings. In addition
+to the methods described earlier in Section 2.2, there are several benchmarks related to missingness
+bias (Duan et al., 2024; Hesse et al., 2023; Liu et al., 2021).
+Calibration Methods.
+A calibration method post-hoc rescales the logits or probabilities of a
+model prediction without modifying the underlying model weights. Classic techniques include bin-
+ning (Zadrozny & Elkan, 2001), Platt scaling (Platt et al., 1999), and temperature scaling (Guo
+et al., 2017). This is often used to improve and calibrate model predictions under input distribution
+shift, such as in autonomous driving (Tomani et al., 2021), healthcare (Shashikumar et al., 2023),
+and LLMs (Kumar et al., 2022). A closely related work is Decker et al. (2025), which addresses
+perturbation-induced miscalibration but focuses on confidence rather than the systematic class-skew.
+Robust and Reliable Explanations.
+There is much interest in the development of robust expla-
+nations for machine learning models. Notable efforts include the development of benchmarks for
+explanations, particularly feature attribution methods (Adebayo et al., 2018; 2022; Agarwal et al.,
+2022; Dinu et al., 2020; Duan et al., 2024; Havaldar et al., 2025; Jin et al., 2024; Kindermans et al.,
+2019; Nauta et al., 2023; Rong et al., 2022; Zhou et al., 2022). There is also interest in formally cer-
+tifying explanations (Bassan & Katz, 2023; Bassan et al., 2025a;b; Jin et al., 2025; Lin et al., 2023;
+Xue et al., 2023; You et al., 2025). Other efforts, such as this work, involve adapting classifiers to
+be more robust to input ablations in feature attributions.
+6
+DISCUSSION, FUTURE DIRECTIONS, AND CONCLUSION
+Calibration Design.
+While other calibrator parametrizations are viable,
+any non-convex
+parametrization of the objective risks losing guarantees of optimality convergence. In turn, this
+risks introducing undesirable behavior, such as sensitivity to the initialization of calibrator parame-
+ters. Additionally, observe that the measure of missingness bias (Equation (1)) is different than the
+calibrator optimization objective. This is because the missingness bias measure is not differentiable
+due to the one-hot Class function, which motivated us to search for reasonable alternatives, e.g.,
+the standard cross-entropy objective in classification. While it would be interesting to explore, for
+instance, differentiable relaxations of Equation (1), we leave this to future work.
+Missingness Bias and Data Variability.
+Visual medical datasets, e.g., Chest X-rays, often exhibit
+lower variability than image datasets like ImageNet (Deng et al., 2009). Despite this, missingness
+bias can persist in models trained on datasets such as ImageNet (Jain et al., 2022). However, it is not
+known how missingness bias varies as a function of both dataset variability and model architecture.
+Beyond Explainability.
+Missingness bias is a fundamental risk when evaluating feature subsets
+on a model that is not explicitly designed to handle missing data. While we are primarily motivated
+by challenges in explainability, this work has broader applications. In vision, model evaluation
+with masked images is a standard practice. In language modeling, a token’s embedding is often
+dependent on its position, meaning that ablations are position-sensitive, whether via the attention
+mask, subsetting the input sequence, or replacement with special [MASK] tokens.
+Limitations.
+MCal requires access to a collection of clean and ablated prediction logits, which
+may not always be available, such as for some API-based LLMs. Even then, gradient-based opti-
+mization is only guaranteed to converge to global optimality under certain parameterizations of the
+9
+
+[[PAGE 10]]
+calibrator. Overfitting is also a potential risk, particularly in settings with a large number of possible
+classes (e.g., a language model’s vocabulary size), in which case regularization is warranted. Fur-
+thermore, MCal is only intended to mitigate missingness bias, and other forms of bias in the model
+and data may still be propagated. While our experiments show that linear corrections on the logits
+suffice to mitigate missingness bias, and hence our use of the description “superficial”, it may be the
+case that for missingness bias in certain model classes, it is harder to mitigate in this manner.
+Future Work.
+One direction is to investigate the theoretical guarantees and empirical performance
+of different calibrator parametrizations, such as a one-layer feedforward network instead of an affine
+transform. Another extension is to broaden our study on the performance of calibrated classifiers in
+explainability, such as with respect to the explanation methods and metrics surveyed in Section 5. It
+would be interesting to explore methods for mitigating missingness bias when prediction logits are
+not available, a common restriction for API-based large language models. Additionally, the idea of
+calibration may also be extended to other instances of domain shift and out-of-distribution inputs,
+which are prevalent throughout machine learning literature.
+Conclusion.
+Missingness bias threatens the reliability of popular explanation methods and tech-
+niques, a problem magnified by the increasing impracticality of existing engineering-intensive solu-
+tions. To overcome this, we introduce MCal, a lightweight calibration method that requires only a
+collection of clean and ablated prediction pairs. We demonstrate that a simple, affine parametriza-
+tion of the calibrator offers strong theoretical guarantees while achieving empirical performance
+that often outperforms more expensive baselines. In summary, MCal is an efficient, model-agnostic
+calibration scheme that improves the reliability of popular feature-based explanation methods.
+Ethics Statement.
+This work presents a method for improving the reliability of feature-based
+explanation methods. Our intended audience includes researchers and practitioners interested in
+explainability. While there may be potential for misuse, we do not believe that the contents of this
+paper warrant concern.
+Reproducibility Statement.
+All code and experiments for this paper are available at:
+https://github.com/ShaileshSridhar2403/MCal
+REFERENCES
+Julius Adebayo, Justin Gilmer, Michael Muelly, Ian Goodfellow, Moritz Hardt, and Been Kim.
+Sanity checks for saliency maps. Advances in neural information processing systems, 31, 2018.
+Julius Adebayo, Michael Muelly, Harold Abelson, and Been Kim. Post hoc explanations may be
+ineffective for detecting unknown spurious correlation. In International conference on learning
+representations, 2022.
+Chirag Agarwal and Anh Nguyen. Explaining image classifiers by removing input features using
+generative models. arXiv preprint arXiv:1910.04256, 2020.
+Chirag Agarwal, Satyapriya Krishna, Eshika Saxena, Martin Pawelczyk, Nari Johnson, Isha Puri,
+Marinka Zitnik, and Himabindu Lakkaraju. Openxai: Towards a transparent evaluation of model
+explanations. Advances in neural information processing systems, 35:15784–15799, 2022.
+AI@Meta. Llama 3 model card, 2024. URL https://github.com/meta-llama/llama3/
+blob/main/MODEL_CARD.md.
+Marco Ancona, Enea Ceolini, Cengiz ¨Oztireli, and Markus Gross. Towards better understanding of
+gradient-based attribution methods for deep neural networks. arXiv preprint arXiv:1711.06104,
+2017.
+Sriram Balasubramanian and Soheil Feizi. Towards improved input masking for convolutional neu-
+ral networks. In Proceedings of the IEEE/CVF International Conference on Computer Vision, pp.
+1855–1865, 2023.
+10
+
+[[PAGE 11]]
+Shahaf Bassan and Guy Katz. Towards formal xai: formally approximate minimal explanations of
+neural networks. In International Conference on Tools and Algorithms for the Construction and
+Analysis of Systems, pp. 187–207. Springer, 2023.
+Shahaf Bassan, Guy Amir, Meirav Zehavi, and Guy Katz. What makes an ensemble (un) inter-
+pretable? arXiv e-prints, pp. arXiv–2506, 2025a.
+Shahaf Bassan, Yizhak Yisrael Elboher, Tobias Ladner, Matthias Althoff, and Guy Katz.
+Ex-
+plaining, fast and slow: Abstraction and refinement of provable explanations. arXiv preprint
+arXiv:2506.08505, 2025b.
+D. Campos and J. Bernardes. Cardiotocography. UCI Machine Learning Repository, 2000. DOI:
+https://doi.org/10.24432/C51S4N.
+Brandon Carter, Siddhartha Jain, Jonas W Mueller, and David Gifford. Overinterpretation reveals
+image classification model pathologies. Advances in Neural Information Processing Systems, 34:
+15395–15407, 2021.
+Chun-Hao Chang, Elliot Creager, Anna Goldenberg, and David Duvenaud. Explaining image clas-
+sifiers by counterfactual generation. arXiv preprint arXiv:1807.08024, 2018.
+Tianqi Chen and Carlos Guestrin. Xgboost: A scalable tree boosting system. In Proceedings of the
+22nd acm sigkdd international conference on knowledge discovery and data mining, pp. 785–794,
+2016.
+Nadezhda Chirkova, Germ´an Kruszewski, Jos Rozen, and Marc Dymetman. Should you marginalize
+over possible tokenizations? arXiv preprint arXiv:2306.17757, 2023.
+Thomas Decker, Volker Tresp, and Florian Buettner. Improving perturbation-based explanations by
+understanding the role of uncertainty calibration. arXiv preprint arXiv:2511.10439, 2025.
+Jia Deng, Wei Dong, Richard Socher, Li-Jia Li, Kai Li, and Li Fei-Fei. Imagenet: A large-scale hi-
+erarchical image database. In 2009 IEEE conference on computer vision and pattern recognition,
+pp. 248–255. Ieee, 2009.
+Jonathan Dinu, Jeffrey Bigham, and J Zico Kolter. Challenging common interpretability assump-
+tions in feature attribution explanations. arXiv preprint arXiv:2012.02748, 2020.
+Alexey Dosovitskiy, Lucas Beyer, Alexander Kolesnikov, Dirk Weissenborn, Xiaohua Zhai, Thomas
+Unterthiner, Mostafa Dehghani, Matthias Minderer, Georg Heigold, Sylvain Gelly, et al. An
+image is worth 16x16 words: Transformers for image recognition at scale.
+arXiv preprint
+arXiv:2010.11929, 2020.
+Jiarui Duan, Haoling Li, Haofei Zhang, Hao Jiang, Mengqi Xue, Li Sun, Mingli Song, and Jie
+Song. On the evaluation consistency of attribution-based explanations. In European Conference
+on Computer Vision, pp. 206–224. Springer, 2024.
+Christopher Frye, Damien de Mijolla, Tom Begley, Laurence Cowton, Megan Stanley, and Ilya
+Feige. Shapley explainability on the data manifold. arXiv preprint arXiv:2006.01272, 2020.
+Jeremy Goldwasser and Giles Hooker. Provably stable feature rankings with shap and lime. arXiv
+preprint arXiv:2401.15800, 2024.
+Chuan Guo, Geoff Pleiss, Yu Sun, and Kilian Q Weinberger.
+On calibration of modern neural
+networks. In International conference on machine learning, pp. 1321–1330. PMLR, 2017.
+Peter Hase, Harry Xie, and Mohit Bansal. The out-of-distribution problem in explainability and
+search methods for feature importance explanations. Advances in neural information processing
+systems, 34:3650–3666, 2021.
+Johannes Haug, Stefan Z¨urn, Peter El-Jiz, and Gjergji Kasneci. On baselines for local feature attri-
+butions. arXiv preprint arXiv:2101.00905, 2021.
+11
+
+[[PAGE 12]]
+Shreya Havaldar, Helen Jin, Chaehyeon Kim, Anton Xue, Weiqiu You, Marco Gatti, Bhuvnesh Jain,
+Helen Qu, Daniel A Hashimoto, Amin Madani, et al. T-fix: Text-based explanations with features
+interpretable to experts. arXiv preprint arXiv:2511.04070, 2025.
+Robin Hesse, Simone Schaub-Meyer, and Stefan Roth. Funnybirds: A synthetic vision dataset for
+a part-based analysis of explainable ai methods. In Proceedings of the IEEE/CVF International
+Conference on Computer Vision, pp. 3981–3991, 2023.
+Sara Hooker, Dumitru Erhan, Pieter-Jan Kindermans, and Been Kim. A benchmark for interpretabil-
+ity methods in deep neural networks. Advances in neural information processing systems, 32,
+2019.
+Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang,
+Weizhu Chen, et al. Lora: Low-rank adaptation of large language models. ICLR, 1(2):3, 2022.
+Aaron Hurst, Adam Lerer, Adam P Goucher, Adam Perelman, Aditya Ramesh, Aidan Clark, AJ Os-
+trow, Akila Welihinda, Alan Hayes, Alec Radford, et al. Gpt-4o system card. arXiv preprint
+arXiv:2410.21276, 2024.
+Jeremy Irvin, Pranav Rajpurkar, Michael Ko, Yifan Yu, Silviana Ciurea-Ilcus, Chris Chute, Henrik
+Marklund, Behzad Haghgoo, Robyn Ball, Katie Shpanskaya, et al.
+Chexpert: A large chest
+radiograph dataset with uncertainty labels and expert comparison. In Proceedings of the AAAI
+conference on artificial intelligence, volume 33, pp. 590–597, 2019.
+Saachi Jain, Hadi Salman, Eric Wong, Pengchuan Zhang, Vibhav Vineet, Sai Vemprala, and Alek-
+sander Madry. Missingness bias in model debugging. arXiv preprint arXiv:2204.08945, 2022.
+Di Jin, Eileen Pan, Nassim Oufattole, Wei-Hung Weng, Hanyi Fang, and Peter Szolovits. What dis-
+ease does this patient have? a large-scale open domain question answering dataset from medical
+exams. Applied Sciences, 11(14):6421, 2021.
+Helen Jin, Shreya Havaldar, Chaehyeon Kim, Anton Xue, Weiqiu You, Helen Qu, Marco Gatti,
+Daniel A Hashimoto, Bhuvnesh Jain, Amin Madani, et al. The fix benchmark: Extracting features
+interpretable to experts. arXiv preprint arXiv:2409.13684, 2024.
+Helen Jin, Anton Xue, Weiqiu You, Surbhi Goel, and Eric Wong. Probabilistic stability guarantees
+for feature attributions. arXiv preprint arXiv:2504.13787, 2025.
+Byunggill Joe, Yonghyeon Park, Jihun Hamm, Insik Shin, Jiyeon Lee, et al. Exploiting missing
+value patterns for a backdoor attack on machine learning models of electronic health records:
+Development and validation study. JMIR Medical Informatics, 10(8):e38440, 2022.
+Siwon Kim, Jihun Yi, Eunji Kim, and Sungroh Yoon. Interpretation of nlp models through input
+marginalization. In Proceedings of the 2020 Conference on Empirical Methods in Natural Lan-
+guage Processing (EMNLP), pp. 3154–3167, 2020.
+Pieter-Jan Kindermans, Sara Hooker, Julius Adebayo, Maximilian Alber, Kristof T Sch¨utt, Sven
+D¨ahne, Dumitru Erhan, and Been Kim. The (un) reliability of saliency methods. Explainable AI:
+Interpreting, explaining and visualizing deep learning, pp. 267–280, 2019.
+Diederik P Kingma and Jimmy Ba. Adam: A method for stochastic optimization. arXiv preprint
+arXiv:1412.6980, 2014.
+Deniz Koyuncu, Alex Gittens, B¨ulent Yener, and Moti Yung. Exploiting the data gap: Utilizing non-
+ignorable missingness to manipulate model learning. arXiv preprint arXiv:2409.04407, 2024.
+Ananya Kumar, Tengyu Ma, Percy Liang, and Aditi Raghunathan. Calibrated ensembles can mit-
+igate accuracy tradeoffs under distribution shift. In Uncertainty in Artificial Intelligence, pp.
+1041–1051. PMLR, 2022.
+Chris Lin, Ian Covert, and Su-In Lee. On the robustness of removal-based feature attributions.
+Advances in Neural Information Processing Systems, 36:79613–79666, 2023.
+12
+
+[[PAGE 13]]
+Yang Liu, Sujay Khandagale, Colin White, and Willie Neiswanger. Synthetic benchmarks for sci-
+entific research in explainable machine learning. arXiv preprint arXiv:2106.12543, 2021.
+Scott M Lundberg and Su-In Lee. A unified approach to interpreting model predictions. Advances
+in neural information processing systems, 30, 2017.
+Meike Nauta, Jan Trienes, Shreyasi Pathak, Elisa Nguyen, Michelle Peters, Yasmin Schmitt, J¨org
+Schl¨otterer, Maurice Van Keulen, and Christin Seifert. From anecdotal evidence to quantitative
+evaluation methods: A systematic review on evaluating explainable ai. ACM Computing Surveys,
+55(13s):1–42, 2023.
+Msoud Nickparvar. Brain tumor mri dataset, 2021. URL https://www.kaggle.com/dsv/
+2645886.
+Ankit Pal, Logesh Kumar Umapathi, and Malaikannan Sankarasubbu. Medmcqa: A large-scale
+multi-subject multi-choice dataset for medical domain question answering. In Conference on
+health, inference, and learning, pp. 248–260. PMLR, 2022.
+Yong-Hyun Park, Junghoon Seo, Bomseok Park, Seongsu Lee, and Junghyo Jo.
+Geometric
+remove-and-retrain (goar):
+Coordinate-invariant explainable ai assessment.
+arXiv preprint
+arXiv:2407.12401, 2024.
+John Platt et al. Probabilistic outputs for support vector machines and comparisons to regularized
+likelihood methods. Advances in large margin classifiers, 10(3):61–74, 1999.
+Marco Tulio Ribeiro, Sameer Singh, and Carlos Guestrin. ” why should i trust you?” explaining the
+predictions of any classifier. In Proceedings of the 22nd ACM SIGKDD international conference
+on knowledge discovery and data mining, pp. 1135–1144, 2016.
+Yao Rong, Tobias Leemann, Vadim Borisov, Gjergji Kasneci, and Enkelejda Kasneci. A consistent
+and efficient evaluation strategy for attribution methods. arXiv preprint arXiv:2202.00449, 2022.
+Supreeth P Shashikumar, Fatemeh Amrollahi, and Shamim Nemati. Unsupervised detection and
+correction of model calibration shift at test-time. In 2023 45th Annual International Conference
+of the IEEE Engineering in Medicine & Biology Society (EMBC), pp. 1–4. IEEE, 2023.
+Dylan Slack, Sophie Hilgard, Emily Jia, Sameer Singh, and Himabindu Lakkaraju. Fooling lime
+and shap: Adversarial attacks on post hoc explanation methods. In Proceedings of the AAAI/ACM
+Conference on AI, Ethics, and Society, pp. 180–186, 2020.
+Fabio A Spanhol, Luiz S Oliveira, Caroline Petitjean, and Laurent Heutte. A dataset for breast
+cancer histopathological image classification. Ieee transactions on biomedical engineering, 63
+(7):1455–1462, 2015.
+Pascal Sturmfels, Scott Lundberg, and Su-In Lee.
+Visualizing the impact of feature attribution
+baselines. Distill, 5(1):e22, 2020.
+Mukund Sundararajan, Ankur Taly, and Qiqi Yan. Axiomatic attribution for deep networks. In
+International conference on machine learning, pp. 3319–3328. PMLR, 2017.
+Christian Tomani, Sebastian Gruber, Muhammed Ebrar Erdem, Daniel Cremers, and Florian Buet-
+tner. Post-hoc uncertainty calibration for domain drift scenarios. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition, pp. 10124–10132, 2021.
+Tuan L Vo, Thu Nguyen, Luis M Lopez-Ramos, Hugo L Hammer, Michael A Riegler, and Pal
+Halvorsen.
+Explainability of machine learning models under missing data.
+arXiv preprint
+arXiv:2407.00411, 2024.
+William Wolberg, Olvi Mangasarian, Nick Street, and W. Street. Breast Cancer Wisconsin (Diag-
+nostic). UCI Machine Learning Repository, 1993. DOI: https://doi.org/10.24432/C5DW2B.
+Anton Xue, Rajeev Alur, and Eric Wong. Stability guarantees for feature attributions with mul-
+tiplicative smoothing. Advances in Neural Information Processing Systems, 36:62388–62413,
+2023.
+13
+
+[[PAGE 14]]
+Weiqiu You, Anton Xue, Shreya Havaldar, Delip Rao, Helen Jin, Chris Callison-Burch, and
+Eric Wong.
+Probabilistic soundness guarantees in llm reasoning chains.
+arXiv preprint
+arXiv:2507.12948, 2025.
+Bianca Zadrozny and Charles Elkan. Obtaining calibrated probability estimates from decision trees
+and naive bayesian classifiers. In Proceedings of the Eighteenth International Conference on
+Machine Learning, pp. 609–616, 2001.
+Yilun Zhou, Serena Booth, Marco Tulio Ribeiro, and Julie Shah. Do feature attribution methods
+correctly attribute features?
+In Proceedings of the AAAI conference on artificial intelligence,
+volume 36, pp. 9623–9633, 2022.
+14
+
+[[PAGE 15]]
+A
+ADDITIONAL EXPERIMENTS AND DETAILS
+We present our experimental setup here, along with any additional experiments and relevant details.
+Compute.
+We had access to a server with four NVIDIA H100 NVL GPUs.
+A.1
+METRICS FOR FEATURE ATTRIBUTIONS
+Given an input x ∈Rn and a classifier f : Rn →Rm, a feature attribution explanation method
+returns a vector α ∈Rn where αi denotes the importance of feature xi. We now discuss some
+metrics for evaluating the quality of the feature attribution α.
+Sufficiency.
+One way to assess the quality of an attribution α is by using only its top-k-selected
+features for prediction. Let Topk(x, α) ∈Rn be the version of x where its top-k features are
+selected, as ranked by α. Equivalently, Topk(x, α) is the version of x where its bottom n −k
+features are ablated. Then, the top-k sufficiency metric (Hase et al., 2021) is defined as:
+Sufficiency(f, x, k) = f(x)ˆy −f(Topk(x, α))ˆy,
+(4)
+where ˆy = arg maxy f(x)y is the predicted class. In this formulation, a lower sufficiency is prefer-
+able, as it indicates that the selected features can more reliably attain the confidence associated with
+a clean input’s prediction.
+Sensitivity.
+Conversely, one can also assess how much omitting the top-k features would affect
+prediction. Analogously to the sufficiency metric, let Botn−k(x, α) denote the version of x where
+the bottom n −k features are selected; i.e., the top k features are ablated. The top-k sensitivity
+metric, also called comprehensiveness (Hase et al., 2021), is defined as:
+Sensitivity(f, x, k) = f(x)ˆy −f(Botn−k(x, α))ˆy
+(5)
+A higher score indicates the features were critical to the prediction, whereas a lower score suggests
+that the model is more robust (i.e., less sensitive) to their inclusion.
+A.2
+MCAL TRAINING DYNAMICS
+Here, we investigate the training dynamics and performance of MCal as the training set size varies.
+We show the results in Figure 8. In general, as the training dataset size increases, test-time accuracy
+increases. When n is small, however, the problem is over-parametrized, meaning that the training
+loss continues to decrease without significantly improving test-time accuracy.
+A.3
+MCAL VS. RETRAIN
+We note an interesting phenomenon in Table 1, where MCal often outperforms retrain-based meth-
+ods. At first glance, this is surprising because the model’s representational capacity should exceed
+that of MCal. We suspect that this may be due to our use of conditioned MCal to train an ensemble
+of calibrator heads, which may at times be sufficient to overcome this gap in representational power.
+Indeed, we observe that unconditioned MCal, in which only a single calibrator head is used across
+all missingness levels, typically underperforms retraining.
+In attempting to diagnose this observation with more intensive training runs (25K steps, 10−3 learn-
+ing rate and 50 ablations per data point) we observe that while retrain can outperform MCal in
+certain situations, its unconditioned variant may also do so.
+We suspect this may be due to the differences between the formulations of missingness bias in Equa-
+tion (1) and the optimization objective in Equation (3). A more in-depth analysis would be warranted
+in future work. We show these trends in Figure 9, with a focus on tabular models given their ease of
+retraining.
+15
+
+[[PAGE 16]]
+0
+2000
+4000
+MRI Train Steps
+10
+3
+10
+1
+101
+Loss
+n=5
+n=10
+n=25
+n=50
+n=100
+n=250
+n=500
+n=1000
+n=2500
+n=5000
+0
+2000
+4000
+MedQA Train Steps
+10
+1
+100
+Loss
+n=5
+n=10
+n=25
+n=50
+n=100
+n=250
+n=500
+n=1000
+n=2500
+n=5000
+0
+2000
+4000
+PhysioNet Train Steps
+100
+3 × 10
+1
+4 × 10
+1
+6 × 10
+1
+2 × 100
+Loss
+n=5
+n=10
+n=25
+n=50
+n=100
+n=250
+n=500
+n=840
+101
+102
+103
+MRI Train Samples
+0.75
+0.80
+0.85
+0.90
+0.95
+Test Accuracy
+101
+102
+103
+MedQA Train Samples
+0.2
+0.3
+0.4
+0.5
+0.6
+Test Accuracy
+101
+102
+103
+PhysioNet Train Samples
+0.60
+0.65
+0.70
+Test Accuracy
+101
+102
+103
+MRI Train Samples
+10
+4
+10
+3
+10
+2
+10
+1
+Miss. Bias
+Base
+MCal
+101
+102
+103
+MedQA Train Samples
+10
+3
+10
+2
+10
+1
+100
+Miss. Bias
+Base
+MCal
+101
+102
+103
+PhysioNet Train Samples
+10
+1
+2 × 10
+1
+3 × 10
+1
+Miss. Bias
+Base
+MCal
+101
+102
+103
+MRI Train Samples
+3.8
+4.0
+4.2
+4.4
+Train Time (s)
+101
+102
+103
+MedQA Train Samples
+4.1
+4.2
+4.3
+4.4
+Train Time (s)
+101
+102
+103
+PhysioNet Train Samples
+4.1
+4.2
+4.3
+Train Time (s)
+Figure 8: MCal training dynamics and performance on different dataset sizes. For different
+amounts (n) of clean-ablated input pairs, we show the training loss curves and test-set accuracies.
+Each training run consisted of 5000 iterations, and all runs finished in ≤5 seconds.
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+0.8
+0.9
+Ablation Fraction
+10
+5
+10
+3
+10
+1
+Miss. Bias
+Breast Cancer
+Base
+Retrain
+Uncond
+Cond
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+0.8
+0.9
+Ablation Fraction
+10
+4
+10
+3
+10
+2
+10
+1
+Miss. Bias
+CTG
+Base
+Retrain
+Uncond
+Cond
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+0.8
+0.9
+Ablation Fraction
+10
+4
+10
+2
+100
+Miss. Bias
+PhysioNet
+Base
+Retrain
+Uncond
+Cond
+Figure 9: MCal can outperform retrain due to its specialization Fitting an ensemble of calibrators
+at a discretized set of ablation rates can even outperform retraining the model at times (Left) Breast
+Cancer, (Middle) CTG, (Right) PhysioNet.
+A.4
+CASE STUDY: INTEGRATION WITH API-BASED MODELS
+Current-day machine learning workflows are increasingly dependent on closed-weight API-based
+models. Recognizing this, we perform a case study demonstrating how MCal can be extended to
+such settings, assuming only access to output logits.
+16
+
+[[PAGE 17]]
+Baseline (Uncalibrated) LIME Explanation for "A"
+ A 
+ 52-year-old 
+ male 
+ with 
+ follicular 
+ non-Hodgkin 
+ lymphoma 
+ undergoes 
+ chemotherapy. 
+ He 
+ develops 
+ suprapubic 
+ pain 
+ and 
+ hematuria. 
+ Which 
+ of 
+ the 
+ following 
+ compounds 
+ is 
+ most 
+ likely 
+ responsible 
+ for 
+ this 
+ patient's 
+ symptoms? 
+Strong
+Negative
+Negative
+Neutral
+Positive
+Strong
+Positive
+Normalized LIME Importance Score
+Unconditioned MCal (Calibrated) LIME Explanation for "A"
+ A 
+ 52-year-old 
+ male 
+ with 
+ follicular 
+ non-Hodgkin 
+ lymphoma 
+ undergoes 
+ chemotherapy. 
+ He 
+ develops 
+ suprapubic 
+ pain 
+ and 
+ hematuria. 
+ Which 
+ of 
+ the 
+ following 
+ compounds 
+ is 
+ most 
+ likely 
+ responsible 
+ for 
+ this 
+ patient's 
+ symptoms? 
+Strong
+Negative
+Negative
+Neutral
+Positive
+Strong
+Positive
+Normalized LIME Importance Score
+Figure 10: For a selected example question, MCal results in different feature importances, for
+example medically relevant features/terms such as ”hematuria” gain importance in the calibrated
+heatmap. The model task is, for the above question, to choose between the Options: A: Cyclophos-
+phamide, B: Cisplatin, C: Mesna, D: Bleomycin.
+0.2
+0.1
+0.0
+0.1
+0.2
+LIME Importance Score
+suprapubic
+patient's
+Which
+this
+compounds
+52-year-old
+likely
+is
+lymphoma
+male
+A
+of
+following
+non-Hodgkin
+most
+0.2304
+-0.1494
+0.1461
+-0.1383
+-0.1383
+-0.1330
+0.1173
+0.1087
+0.1062
+-0.0857
+0.0825
+0.0773
+0.0772
+-0.0668
+-0.0653
+Baseline (Uncalibrated)
+Top 15 Words for "A"
+0.04
+0.02
+0.00
+0.02
+0.04
+0.06
+0.08
+0.10
+LIME Importance Score
+suprapubic
+patient's
+Which
+this
+compounds
+52-year-old
+likely
+is
+lymphoma
+male
+A
+of
+following
+non-Hodgkin
+most
+0.0378
+-0.0117
+0.0542
+-0.0382
+-0.0166
+-0.0230
+0.0014
+0.0499
+0.0093
+-0.0128
+0.0272
+0.0023
+0.0868
+-0.0255
+0.0219
+Unconditioned MCal (Calibrated)
+Top 15 Words for "A"
+0.25
+0.20
+0.15
+0.10
+0.05
+0.00
+0.05
+0.10
+0.15
+Importance Change
+suprapubic
+patient's
+Which
+this
+compounds
+52-year-old
+likely
+is
+lymphoma
+male
+A
+of
+following
+non-Hodgkin
+most
+-0.1926
++0.1377
+-0.0920
++0.1002
++0.1217
++0.1100
+-0.1159
+-0.0588
+-0.0969
++0.0728
+-0.0553
+-0.0750
++0.0096
++0.0413
++0.0872
+Difference
+(Calibrated - Baseline)
+Figure 11: Direct comparison of LIME-derived feature importance values, with (a) Uncalibrated,
+(b) Calibrated, and (c) demonstrating the difference between the two, i.e., (b) - (a).
+In particular, we demonstrate how GPT-4o-mini (Hurst et al., 2024) can be calibrated on selected
+MedQA instances in Figure 10 and Figure 11. The calibrated model redistributes feature impor-
+tance in potentially meaningful ways, elevating diagnostic symptoms like “hematuria”(a hallmark
+sign of cyclophosphamide toxicity) and “pain”, while reducing dominance of the anatomical term
+“suprapubic”. This rebalancing suggests calibration may produce more clinically-aligned and faith-
+ful explanations, though domain expert validation and further faithfulness testing are needed.
+17
+
+[[PAGE 18]]
+Original Image
+True Label: 0
+Uncalibrated LIME
+Pred: [1.00, 0.00, 0.00, 0.00]
+MCal Calibrated LIME
+Pred: [1.00, 0.00, 0.00, 0.00]
+Difference
+(Calibrated - Uncalibrated)
+1.00
+0.75
+0.50
+0.25
+0.00
+0.25
+0.50
+0.75
+1.00
+Importance Change
+Original Image
+True Label: 1
+Uncalibrated LIME
+Pred: [0.00, 1.00, 0.00, 0.00]
+MCal Calibrated LIME
+Pred: [0.00, 1.00, 0.00, 0.00]
+Difference
+(Calibrated - Uncalibrated)
+1.00
+0.75
+0.50
+0.25
+0.00
+0.25
+0.50
+0.75
+1.00
+Importance Change
+Original Image
+True Label: 2
+Uncalibrated LIME
+Pred: [0.00, 0.00, 1.00, 0.00]
+MCal Calibrated LIME
+Pred: [0.75, 0.17, 0.07, 0.01]
+Difference
+(Calibrated - Uncalibrated)
+1.00
+0.75
+0.50
+0.25
+0.00
+0.25
+0.50
+0.75
+1.00
+Importance Change
+Original Image
+True Label: 3
+Uncalibrated LIME
+Pred: [0.00, 0.00, 0.00, 1.00]
+MCal Calibrated LIME
+Pred: [0.00, 0.00, 0.35, 0.64]
+Difference
+(Calibrated - Uncalibrated)
+1.00
+0.75
+0.50
+0.25
+0.00
+0.25
+0.50
+0.75
+1.00
+Importance Change
+Figure 12: Selected examples of LIME on the MRI dataset. In calibrated models, we observe that
+LIME tends to assign less importance to border patches, where relevant features are less likely to
+occur. The four classes are: Meningioma (0), Glioma (1), Pituitary Tumor (2), and No Tumor (3).
+18

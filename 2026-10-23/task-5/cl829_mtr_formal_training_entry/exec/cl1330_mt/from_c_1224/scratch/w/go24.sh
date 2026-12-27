@@ -1,0 +1,2 @@
+F="D:/Codex/2026-10-23/task-5/cl829_mtr_formal_training_entry/exec/cl1330_mt/first_read_parent/records/final24.sh"; V="C:/Users/12254/AppData/Local/Temp/claude/s/424216203035/scratchpad/w/run41/v2"
+( bash "$F" a; bash "$F" j ) & ( bash "$F" b; bash "$F" h "$(ls -d $V/plain_*/root | sort | tail -1)"; bash "$F" g ) & ( bash "$F" c; bash "$F" e ) & ( bash "$F" f; bash "$F" i ) & ( bash "$F" d ) & wait; date

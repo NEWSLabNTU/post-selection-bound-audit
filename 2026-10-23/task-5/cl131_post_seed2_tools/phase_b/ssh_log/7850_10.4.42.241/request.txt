@@ -1,0 +1,1 @@
+cd /home/thsxw; echo "TAR $(tar -cf - cl999_ho7b_decision/code_r3 cl999_glue_rehearsal/join_build/bound cl999_ho7b_decision/code_g1 --exclude='*.pyc' --exclude='*.json' --exclude='*.csv' --exclude='*.npz' --exclude='*.bin' --exclude='*.log' --exclude='*.txt' | gzip -9 | base64 -w0)"

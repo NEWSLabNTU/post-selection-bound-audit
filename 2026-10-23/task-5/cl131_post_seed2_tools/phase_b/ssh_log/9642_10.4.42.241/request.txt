@@ -1,0 +1,35 @@
+nvidia-smi --query-gpu=index,utilization.gpu --format=csv,noheader
+set -eu
+date -Is
+test "$(id -un)" = thsxw
+test "$(hostname)" = newslab-server-241
+umask 077
+ulimit -c 0
+/usr/bin/python3 -IB - <<'PY'
+from pathlib import Path
+import os,stat,hashlib,subprocess,socket,time
+M=Path('/home/thsxw/labdrive_home')
+D=M/'ndpnet_densetnt_evalprep_20261203'
+R=D/'DenseTNT_CL1313'
+def need(ok):
+    if not ok:raise ValueError('HOLD')
+def col(k):return subprocess.check_output(['/usr/bin/findmnt','-rn','-M',str(M),'-o',k]).rstrip(b'\n')
+def site():
+    need(os.getuid()==os.geteuid()==1000090)
+    need(hashlib.sha256(col('SOURCE')).hexdigest()=='584ff93215d598bd3f4c3893e25355c9f6a7de929b6522ad620f37fba7aa5097')
+    need(col('FSTYPE')==b'fuse.sshfs' and col('TARGET')==os.fsencode(M))
+    opts=col('OPTIONS').split(b',')
+    need(b'rw' in opts and b'allow_other' not in opts)
+    for p in (M,D):
+        need(p.resolve(strict=True)==p and p.is_dir() and p.stat().st_uid==os.getuid() and os.access(p,7))
+    v=os.statvfs(D)
+    need(v.f_bavail*v.f_frsize>=2**30)
+    return v.f_bavail*v.f_frsize
+def describe(p):
+    a=p.lstat()
+    return (a.st_uid,oct(stat.S_IMODE(a.st_mode)),stat.S_ISDIR(a.st_mode),p.resolve(strict=True)==p,os.access(p,7))
+print(socket.gethostname(),site())
+
+print(R,describe(R))
+PY
+date -Is

@@ -1,0 +1,3531 @@
+[[PAGE 1]]
+How You Move Tells What You’ll Do:
+Trajectory-Conditioned Egocentric Prediction
+Sejoon Jun1,2
+Hai Nguyen-Truong1
+jun.se@northeastern.edu
+nguyentruong.h@northeastern.edu
+Luigi Seminara1,3
+Lorenzo Torresani1
+seminara.l@northeastern.edu
+l.torresani@northeastern.edu
+1Khoury College of Computer Sciences, Northeastern University, Boston
+2Korea Advanced Institute of Science and Technology, Daejeon
+3Department of Mathematics and Computer Science, University of Catania, Italy
+Abstract
+Predicting how a person’s first-person view will evolve (what action will follow,
+what plan completes a task, whether an in-progress shot will score) is fundamentally
+under-specified: the same context admits many plausible futures, and a model
+trained to minimize prediction error is forced to hedge or average across them,
+getting it wrong either way. Two findings shape our approach. First, the future
+camera trajectory, the path the head carves through space, lets the model commit
+to one of those futures: it carries the operator’s intent in a form fine enough
+to determine how an action will unfold, substantially outperforming language
+as a conditioning signal. Second, this same intent makes the trajectory itself
+partially predictable from the context at hand, enough that trajectory need not be
+observed at test time to recover most of the gain. We instantiate these findings
+as TrajPilot, a model that predicts future trajectories from egocentric context by
+retrieval and learned selection, and uses them to pilot action prediction in an action-
+aligned embedding space where language shapes the structure but is never used
+as a conditioning input. TrajPilot beats VLM and structured-planner baselines
+on procedural planning across Ego-Exo4D atomic, Ego-Exo4D Keystep, Ego4D
+GoalStep, and EgoPER, with the trajectory advantage widening with horizon
+(exactly where prior planners collapse) and holding under RGB-only camera-pose
+estimation. With the goal masked at inference and trained with goal dropout, the
+same architecture performs goal-free anticipation, beating VLM baselines on Ego-
+Exo4D atomic and extending to EPIC-Kitchens-100 and basketball shot-outcome
+prediction. Project page: https://farsightlab.github.io/TrajPilot/
+1
+Introduction
+Imagine an AI assistant that observes a person through a wearable camera and predicts their near
+future: whether a basketball shot will score before release (Figure 1), or whether a wrench-turn will
+misseat a bracket before damage compounds. Both are near-future predictions from first-person
+video, and both are hard for the same reason: many continuations fit the observed context, and a
+model that minimizes prediction error against any single one hedges or averages, getting it wrong
+either way.
+What signal determines which of these futures will occur? The conventional answer is language.
+A description of the wearer’s intent, “the player shoots a jump shot,” “the cook whisks the eggs,”
+narrows the space of plausible futures, and procedural planners and action-anticipation models built
+on this idea have made steady progress [21, 30, 18, 9]. Yet language descriptions are coarse. There
+40th Conference on Neural Information Processing Systems (NeurIPS 2026).
+arXiv:2605.20388v2  [cs.CV]  4 Dec 2026
+
+[[PAGE 2]]
+Same view, many futures
+One egocentric moment,
+different shot outcomes.
+Future camera trajectory is a key-signal
+that disambiguates the outcome
+Left miss
+Future orientation 
+rotates left
+Right miss
+Future orientation 
+rotates right
+Center make
+Little / no rotation
+Pre-shot context
+Shot outcome prediction
+Will the ball go in?
+Made?
+Missed?
+Pixels only 
+(baseline)
+Ours: predicted future trajectory
+Oracle: observed future trajectory
+Made?
+Made?
+Accuracy
+81.1%
+Accuracy 
+93.2%
+Accuracy: 
+56.8%
+(near chance)
++
++
+Figure 1: A single pre-shot view admits multiple shot outcomes (left). The future camera trajectory disambiguates
+them: head rotation is leftward for a left miss, minimal for a center make, and rightward for a right miss (middle).
+On a 74-shot held-out split, predicting from pixels alone is near chance (56.8%); given the ground-truth future
+trajectory, the model commits to the correct outcome (93.2%, oracle). Future trajectory is unobserved at test time,
+so we predict it from the pre-shot context, recovering most of that gain (81.1%). Numbers from Ego-Exo4D
+basketball (§E).
+are many ways to “whisk the eggs,” and the difference between a gentle whisk that incorporates them
+smoothly and an aggressive one that splatters them out of the bowl is not the description “whisk
+the eggs” (both attempts share that description) but the small motor details that determine outcome.
+The same is true for the basketball shot and the bracket installation: the description is shared across
+success and failure, and what separates them is how the body moves. Whatever signal determines
+outcome has to be finer-grained than what language provides.
+A surprisingly strong such signal is the camera trajectory: the path that the wearer’s motion carves
+through space, recorded directly by the head-mounted camera. Trajectory is a physically grounded,
+fine-grained signal causally tied to outcome: the same motion that produces the action also produces
+the trajectory, so the trajectory carries enough of the action’s structure to disambiguate it. CamFormer
+recently established this for the recognition setting: trajectory already executed by the wearer, without
+any pixels, suffices to recognize what someone has just done across a range of egocentric activities
+[32]. The signal that resolves ambiguity in the prediction setting, however, is future trajectory:
+the motion the wearer is about to execute, not the motion already observed, and a signal that is not
+available at test time. A usable model must therefore both predict plausible trajectories and commit
+to action predictions consistent with them.
+Two findings shape the design.
+The first is that future trajectory dominates language as a condi-
+tioning signal for short-range egocentric prediction. Trained on Ego-Exo4D under four conditioning
+regimes (none, language description of the upcoming action, future trajectory, and both), a future-
+latent predictor cuts validation ℓ1 roughly twenty times more under trajectory than under language,
+and adding language on top of trajectory adds nothing (Table 1). Shuffling the trajectory input at test
+time hurts ℓ1 sharply; shuffling the text input leaves it untouched: the signature of a content-sensitive
+trajectory channel and a content-agnostic text channel.
+Conditioning
+none
+text
+trajectory
+text + trajectory
+shuffled text∗
+shuffled trajectory∗
+Best val ℓ1 (↓)
+0.4773
+0.4761
+0.4572
+0.4569
+0.4575
+0.4964
+Gain over none
+—
+−0.001
+−0.020
+−0.020
+−0.020
++0.019
+Table 1: Trajectory dominates language as a conditioning signal for future-latent prediction on Ego-Exo4D
+(H=1, predicting one action ahead). The first four columns are independent training regimes. The text condition
+is the Ego-Exo4D atomic description of the upcoming action, one short sentence naming action, object, and
+usually instrument, drawn from the 8,472-description bank.
+∗Shuffled-input columns are ablations on the
+best text+trajectory checkpoint with the named input replaced by input instance drawn from a different
+example (in-distribution but unrelated to the target). Shuffling trajectory degrades val ℓ1 by +0.039; shuffling
+text degrades it by only +0.0006. The contrast is the signature of a content-sensitive trajectory channel and a
+content-agnostic text channel.
+2
+
+[[PAGE 3]]
+The second finding is that future trajectory is itself partially predictable: start- and goal-state observa-
+tions constrain plausible motions, and a small bank of reference motions from training data often
+covers the right answer. A model can therefore predict candidates and use them as conditioning,
+recovering most of the gain that ground-truth trajectory would have provided.
+TrajPilot.
+TrajPilot instantiates these findings: it predicts future trajectories from egocentric context
+by retrieval and learned selection, then uses them to pilot a causal predictor toward an action sequence.
+Predictions are read out in an action-aligned embedding space (language shapes the space but is
+never an input). Self-supervised video latents are strong for perception but not organized around
+actions, and prove a poor space to plan in (§3). The alignment between camera-trajectory latents
+and action embeddings lets TrajPilot combine the geometry of the body’s path with the semantics
+of the action it indicates. Section 4 shows the trajectory channel is what stabilizes long horizons.
+Across planning, anticipation, and event prediction, TrajPilot is one recipe: planning is the standard
+start-and-goal-conditioned setting, anticipation masks the goal at inference, and event prediction
+applies the predictor to a few frames of context. Planning and anticipation use checkpoints that differ
+only in goal dropout during training.
+Contributions.
+• Two empirical findings. Future camera trajectory substantially outperforms language as a
+conditioning signal, and is itself partially predictable from the observed context, together making
+future trajectory a deployable conditioning signal at test time.
+• TrajPilot, a trajectory-piloted predictor of human activity. A causal model conditioned on
+(start, goal, predicted future trajectory) that reads predictions out in an action-aligned embedding
+space, with an inference-time scorer that decides when to trust a predicted trajectory and when to
+fall back. Section 3 also diagnoses why a previously natural choice, predicting in self-supervised
+visual-latent space, fails for action-level planning.
+• Procedural planning across four egocentric benchmarks. On Ego-Exo4D atomic, Keystep,
+GoalStep, and EgoPER, TrajPilot outperforms strong VLM and structured-planner baselines
+(SCHEMA, PDPP, ViterbiPlanNet) re-trained under matched V-JEPA 2.1 features. The trajectory
+advantage widens with horizon, where the structured planners collapse, and holds when ground-
+truth trajectory is replaced with PI3 RGB-only pose estimation.
+• One recipe, multiple tasks. The same recipe applies to goal-free anticipation on EPIC-Kitchens-
+100 (the action-aligned readout token gives a small consistent gain over the visual-only probe;
+trajectory headroom on this corpus is small), and predicts whether a shot will score from a few
+frames of pre-shot context (Ego-Exo4D basketball).
+2
+Related Work
+Ego world models for embodied agents.
+A line descending from Dreamer [14] predicts future
+visual states conditioned on an agent’s own action signal: V-JEPA 2 / V-JEPA-2-AC [3] (joint-
+embedding predictor post-trained on robot trajectory data, enabling image-goal pick-and-place),
+NWM [6] (navigation conditioned on locomotion controls), Cosmos [1] (pixels from text and image
+prefixes), GEM [15] (ego-trajectory, sparse features, human poses), PEVA [5] (whole-body pose),
+and EgoWM [4] (video diffusion fine-tuned into action-conditioned simulators for 3-DoF mobile
+robots and 25-DoF humanoid joints). All condition on the agent’s actuator state and predict what
+the agent will see. We instead observe a person passively, condition on the wearer’s trajectory, and
+predict their activity, not pixels.
+Procedural planning in instructional video.
+Procedural planning [8], benchmarked on COIN [28]
+and CrossTask [35], predicts a sequence of action steps from start and goal observations. Approaches
+include diffusion planners (PDPP [30] with classifier-free guidance [16]), state-change-aware planners
+(SCHEMA [21]), and frozen-encoder diffusion transformers (VEDiT [18]). JEPA-style entrants
+descended from I-JEPA [2] and V-JEPA [7] select actions whose predicted latent minimizes goal
+distance: V-JEPA-2-AC in V-JEPA latent space, and GeoWorld [34] in hyperbolic latent space with
+CEM over geodesics. None use camera trajectory. We add trajectory as a planning input and diagnose
+(§3) why CEM in self-supervised visual-latent space fails for action-level planning.
+Trajectory as a semantic signal.
+CamFormer [32] shows that camera trajectories alone, without
+pixels, suffice to recognize what someone is doing across egocentric activities. We extend this
+from recognition to prediction: we adapt their trajectory encoder as our alignment encoder (§3)
+3
+
+[[PAGE 4]]
+and use future trajectory as a planner’s control signal. EgoDistill [27] uses head-motion-from-IMU
+as a distillation target for efficient video understanding; we instead treat trajectory as a first-class
+conditioning input that the model predicts and consumes at inference.
+Text-embedding-target prediction.
+A recent line predicts language-space targets in place of tokens
+or pixels: VL-JEPA [10] predicts continuous text embeddings as a general-purpose vision-language
+JEPA, and VLWM [9] predicts trajectories of language-described actions and world-state changes
+with a self-supervised critic for reflective system-2 planning. We share the language-aligned readout
+but our model never reads language: it predicts in EgoVLPv2 [23] space without language input, and
+prediction is structured around a (start, mid1 . . . midh, goal) skeleton rather than free-form text, with
+trajectory piloting the per-step rollout.
+Action anticipation in egocentric video.
+EPIC-Kitchens-100 [11] anticipation has driven dedicated
+models from AVT [12] to recent joint-embedding predictors V-JEPA 2 [3] and V-JEPA 2.1 [20]. We
+obtain anticipation from our planner by masking the goal token at inference, rather than training a
+separate model.
+3
+Method
+3.1
+Problem setup
+We consider near-future prediction from egocentric video: given a short clip of egocentric context,
+predict an aspect of the immediate future. Three concrete instantiations recur in this paper. In
+procedural planning, context is a start clip and a goal clip, and the prediction is the middle of an
+H-step plan [Start, Mid1, . . . , Midh, Goal] with h = H −2 middle actions to fill in, drawn from an
+open-vocabulary action bank (H ∈{3, . . . , 8}, so h ∈{1, . . . , 6}). In action anticipation, context
+is the start clip alone with no goal, and the prediction is the upcoming action sequence. In event
+prediction, context is a few frames and the prediction is a single discrete outcome.
+All three instantiations share the same internal decomposition. A predictor consumes the available
+context and produces an intermediate representation z1, . . . , zh at each future step. A readout maps
+each zt to a discrete action or outcome label. The central design questions are: in what space should
+the predictor operate, and what additional signal should condition it? §3.2 and §3.3 answer the first
+question. §3.4 to §3.6 then build TrajPilot in three stages: alignment, prediction, and selection.
+3.2
+Background: latent-space planning
+The natural baseline for this kind of prediction is to operate entirely in the latent space of a strong
+self-supervised video encoder (e.g., V-JEPA 2.1 [20]). A frozen encoder maps the start clip and the
+goal clip to start and goal latents zstart, zgoal. A learned predictor takes (zstart, zgoal) and produces
+predicted intermediate latents ˆz1, . . . , ˆzh. A candidate plan is scored by how close its predicted final
+latent ˆzh is to zgoal under an ℓ1 objective, and the action label at each step is read out from ˆzt via
+a separately trained classification head. To select among candidates, this recipe typically searches
+over action sequences with the cross-entropy method (CEM), which iteratively refines a proposal
+distribution toward sequences whose predicted final latent lands close to zgoal. GeoWorld [34] is a
+recent instance of this recipe in a hyperbolic latent space, with CEM search over geodesics.
+In this paper, we test a stronger version of the recipe by giving the predictor an additional conditioning
+signal: future camera trajectory. We compare three settings, all sharing the same predictor architecture
+and the same ℓ1-to-goal scoring objective, with each setting trained for its intended test-time use.
+No-Traj is trained without trajectory tokens and runs without any trajectory input at inference. Oracle
+is trained with ground-truth trajectory tokens and fed the ground-truth future trajectory at inference,
+providing an upper bound on what trajectory conditioning can buy in this latent space. CEM uses the
+same trained predictor as Oracle, but at inference samples candidate future trajectories, rolls each
+through the predictor, and selects the one whose predicted final latent lands closest to zgoal under ℓ1,
+refining the proposal distribution with the cross-entropy method.
+4
+
+[[PAGE 5]]
+3.3
+Diagnostic: latent-space planning fails
+We instantiated this recipe with V-JEPA 2.1 as the encoder and a 10-layer transformer as the predictor,
+and evaluated all three settings on Ego-Exo4D atomic-action planning across horizons H = 3 to
+H = 8. Figure 2 shows the result.
+Two patterns emerge. First, Oracle substantially outperforms No-Traj at every horizon: trajectory
+carries useful signal in this latent space, and a predictor with access to it makes meaningfully better
+predictions than one without. Second, and damagingly, CEM underperforms even No-Traj at every
+horizon. Searching for the best trajectory under the ℓ1-to-goal objective picks worse trajectories than
+ignoring trajectory entirely. The search is not just imperfect; it is actively harmful.
+3
+4
+5
+6
+7
+8
+Planning horizon H
+0
+2
+4
+6
+8
+10
+Success rate (%)
+No-Traj
+CEM (ℓ1 to goal)
+Oracle
+Figure 2: Latent-space planning fails on Ego-
+Exo4D atomic-action planning. CEM (searching
+trajectory candidates by ℓ1 to the goal latent) under-
+performs No-Traj at every horizon; Oracle (ground-
+truth trajectory) shows trajectory carries substantial
+signal. Full mean accuracy in Figure 6.
+The cause is straightforward. Self-supervised video
+encoders are trained to predict future frames, not
+to separate actions: their latent space is organized
+by visual continuity, not by what someone is doing.
+A direct probe of the structure confirms this: two
+clips from the same recording are closer in V-JEPA
+space than two clips of the same action from different
+recordings (Table 8), and ground-truth trajectories
+rarely move monotonically closer to the goal in latent
+ℓ1 at long horizons (Table 9). ℓ1 distance in this space
+therefore distinguishes obviously-different futures
+but cannot tell apart candidate trajectories that lead to
+visually similar futures, which is exactly what CEM
+needs to do. Oracle sidesteps this issue by skipping
+CEM altogether: given the ground-truth trajectory
+directly as input, the predictor never needs ℓ1-to-goal
+scoring to find it. The harm is specific to the search
+step.
+Three design choices follow, realized in the next three
+subsections: predict in an action-aligned space rather
+than V-JEPA latent space (§3.4), encode trajectory into that same space (§3.5), and predict trajectory
+at inference (§3.6). Figure 3 summarizes the resulting architecture.
+3.4
+Trajectory–action alignment
+Given the readout space chosen, we want trajectory to live in the same space, so that the predictor
+can attend to a single action-aligned representation. Following CamFormer [32], we encode each
+segment’s 16-knot relative 6-DoF trajectory u ∈R16×6 with a small transformer (4 layers, width
+128, mean-pooled), trained from scratch under a contrastive objective that aligns its outputs with
+EgoVLPv2 text embeddings rather than with action class labels. Any frozen text encoder can serve
+this role, and Appendix B.6 repeats the experiment with EgoVideo [22] in its place. Concretely,
+for a batch of B clips, let zi = Eτ(ui) ∈Rd be the trajectory embedding and ei ∈Rd the frozen
+EgoVLPv2 embedding of the clip’s action description, both ℓ2-normalized; let ti be the action’s
+text ID. We compute similarity logits ℓij = τ z⊤
+i ej with learnable temperature τ, and define a
+duplicate-aware positive mask Mij = 1[ti = tj]. The loss is the symmetrized multi-positive
+cross-entropy
+Lalign =
+1
+2
+ mpCE(ℓ, M) + mpCE(ℓ⊤, M ⊤)
+
+,
+mpCE(ℓ, M) = −1
+B
+X
+i
+h
+log
+X
+j:Mij=1
+eℓij −log
+X
+j
+eℓiji
+,
+treating all paraphrases of the same action as positives rather than as negatives of one another. Without
+this correction, standard one-hot InfoNCE penalizes the model for putting paraphrases close together.
+After this alignment, Eτ produces per-step trajectory embeddings that live in EgoVLPv2 space and
+cluster by action semantics. The alignment encoder is frozen for the remainder of the pipeline.
+5
+
+[[PAGE 6]]
+3.5
+Causal predictor in action-aligned space
+The
+predictor
+is
+a
+causal
+transformer
+[29].
+It
+takes
+the
+input
+sequence
+[ Start1:8, Goal1:8, Mid1, . . . , Midh ] of length 16 + h and predicts the EgoVLPv2 embed-
+ding of each mid-step in a single forward pass. Token type, step position within the plan, and plan
+horizon enter as learned additive embeddings. Start and Goal are each represented as 8 compressed
+tokens. A bank of 8 learnable query tokens produces them by cross-attending into the V-JEPA 2.1
+token sequence of the corresponding clip. The per-segment trajectory embedding zstart, zgoal from Eτ
+is projected and added into these compressed context tokens. Each mid-token sums five learnable
+inputs: (i) the trajectory embedding from Eτ for that step, (ii) a query token, the slot the model writes
+its prediction into, (iii) a step-position embedding, (iv) a horizon embedding, and (v) a mid-type
+embedding that distinguishes mid tokens from start/goal context tokens. A structured attention mask
+makes Start/Goal bidirectional, mids causal, and one-way from context into mids (context is blind to
+mids), so Midj cannot leak into Midi for i < j.
+The training loss combines two terms. A cosine-alignment term pulls each predicted embedding
+toward its ground-truth EgoVLPv2 target. A symmetric multi-positive InfoNCE term (§3.4) runs
+over the pooled set of all predicted tokens (Start, Mid1, . . . , Midh, Goal) in the batch:
+Lpred =
+X
+r∈{S,M,G}
+ 1 −cos(ˆer, er)
+
++ λ Lpool
+InfoNCE,
+with λ = 0.5. The InfoNCE term uses the same duplicate-aware positive mask as the alignment loss.
+Pooling Start, Mid, and Goal predictions into one set prevents role-specific shortcuts. Trajectory
+dropout (p = 0.1) regularizes against over-reliance on the trajectory channel.
+3.6
+Trajectory retrieval and gate-then-rank scorer
+At inference, the test-time trajectory is unobserved. The gate-then-rank scorer fills this gap. For each
+test input (xs, xg), we retrieve the top-K=64 training-set trajectories by Start/Goal endpoint cosine
+and roll each through the frozen trajectory-conditioned predictor; in parallel, the frozen No-Traj
+predictor produces a fallback prediction. A scorer transformer reads the per-candidate predictions, the
+fallback prediction, retrieved trajectory features, and a query vector pooled from Start/Goal, and emits
+two outputs: a binary gate logit (does any retrieved candidate beat the fallback?) and per-candidate
+rank scores used when the gate is open. At test time, if the gate fires negative, return the No-Traj
+prediction; else return the highest-rank retrieved candidate (Figure 7 in Appendix B.4). The top-64
+retrieved pool is rich: an oracle picking the best candidate from the pool roughly doubles per-step
+accuracy relative to No-Traj at H=5 (Table 10), so the bottleneck is selection, not retrieval. The
+scorer is trained with a retrieval-aligned utility (precise form in Appendix B.4). It is trained on the
+training bank with leave-one-out retrieval: for each training query we retrieve K=64 candidates by
+Start/Goal cosine with the query’s own trajectory excluded, roll the frozen predictor over all of them
+in one batch, and take the frozen No-Traj prediction as the fallback. The gate target is positive only
+when the best candidate beats that fallback on the utility by a margin (Appendix B.4). At H=3 it
+falls back to No-Traj for roughly 81% of test inputs (where Start/Goal alone determine the plan); at
+H=8, only ∼18% (Appendix B.4).
+4
+Experiments
+We evaluate TrajPilot on procedural planning and goal-free anticipation. Throughout, the visual
+encoder (frozen V-JEPA 2.1) and alignment encoder Eτ are held fixed; the causal predictor and
+scorer are trained once on open-vocabulary atomic data and either evaluated as-is or fine-tuned per
+benchmark with a shared recipe.
+4.1
+Setup
+Datasets.
+We evaluate on four egocentric benchmarks: Ego-Exo4D atomic [13], an open-
+vocabulary atomic-action benchmark whose 8,472 labels are short action descriptions (e.g. “cut the
+carrot with a knife”); Ego-Exo4D Keystep [13], a closed-vocabulary keystep benchmark with 375
+labels and per-clip scenario tags; Ego4D GoalStep [26], a long-take closed-vocabulary procedural-
+planning benchmark; and EgoPER [17], an egocentric procedural-error benchmark with 57 labels.
+Dataset statistics and splits are in Appendix A.1.
+6
+
+[[PAGE 7]]
+Start Clip
+Goal Clip
+Start
+Goal
+GT trajectory
+(per step)
+V-JEPA 
+2.1
+Trajectory 
+encoder
+𝐸𝜏
+8 learnable queries
+Cross-attend to visual tokens
+Compressor
+Endpoint Compressor 
+(Start/Goal)
+Trajstart
+Trajgoal
+Trajt  (per step)
+1 x 768
+8 x 768
+Token Construction
+Compressed 
+endpoint
+Compressed 
+endpoint
+8 x 768
+Trajstart/goal
+Start/goal 
+tokens
+8 x 768
+Broadcast ( Trajstart/goal)
+=
+1.  Start/goal tokens
+2.  Middle tokens (repeat for t = 1…h)
+Trajt
+Mid_queryt
+(learnable)
+Mid_type
+(shared)
+Mid_post
+Horizon (H)
++
++
++
+1 x 768
+1 x 768
+Mid_tokenst
+Causal Predictor and Readout
++
+=
+Start1:8          Goal1:8          Mid1   
+Midh
+…
+Token Sequence Input
+Causal Predictor
+Start
+Goal
+Mid1
+Midh
+…
+Start Goal
+Mid1
+…
+Midh
+EgoVLPv2 readout
+action bank
+No-Traj mode
+Scorer mode
+Start
+Goal
++
+NoTraj
+Causal 
+Predictor
+No-Traj 
+Plan
++
+Retrieval 
+Bank
+Causal 
+Predictor
+K candidate action plans
++ No-Traj fallback
+1 x 768
+1 x 768
+1 x 768
+A. TRAINING
+B. INFERENCE
+Visual token
+Trajectory Embedding
+Learnable
+Frozen
+Context attention
+ 
+Causal mid attention
+ 
+Masked
+ 
+Start
+Goal
+1 x 768
+8 x 768
+…
+0.27
+0.75
+0.65
+No-Traj Plan 
+Argmax and find winner
+Scorer
+1 x 768
+Start
+Start
+Figure 3: TrajPilot architecture overview. (A) Training: V-JEPA context features and trajectory embeddings
+from Eτ feed an additive token construction read by a causal predictor that scores against the EgoVLPv2 action
+bank (§3.4–3.5). (B) Inference: No-Traj mode runs the predictor with a zero trajectory input; Scorer mode
+retrieves K candidate trajectories, runs the predictor over each in parallel, and selects via the gate-then-rank
+scorer, with a no-trajectory fallback (§3.6). Panel (B) shows the planning mode. Anticipation runs the same path
+with the goal token masked (§4.5).
+Variants of TrajPilot compared.
+No-Traj is a separate checkpoint trained from scratch with no
+trajectory input. Scorer and Oracle share a single trajectory-trained checkpoint and differ only at
+inference. Scorer is the gate-then-rank pipeline of §3.6: it retrieves K candidate trajectories from
+training data and either picks one or falls back to the no-trajectory branch (K values per benchmark in
+Appendix A.5). This is the actual test-time TrajPilot, since future trajectory is not observed. Oracle
+feeds the predictor the ground-truth middle trajectory and is reported only as an upper bound.
+Metrics.
+For open-vocabulary atomic, middle-step retrieval R@1/R@5 (M@1, M@5), exact
+middle-sequence match (MSeq), and full-sequence counterparts (F@1, F@5, FSeq). For closed-
+vocabulary benchmarks, mid and full mean accuracy (Mid/Full mAcc), exact-sequence success rate
+(SR), full-sequence mIoU, and Levenshtein edit distance (lower is better). Parameter counts and
+inference latency are in Appendix A.7.
+Baselines.
+For open-vocabulary atomic planning and anticipation, we compare against two VLM
+baselines. Qwen-ZS prompts Qwen3-VL-32B zero-shot to generate the missing action sequence from
+the visual context; the generated string is matched into the 8,472-label action bank by EgoVLPv2
+cosine similarity. Qwen-SFT+LLM is a two-stage version: a supervised-finetuned Qwen3-VL is run
+on the start and goal clips alone to predict the start and goal action labels (reaching 43.6% R@1 on
+this endpoint-recognition subtask, see Table 5); Qwen3-30B then receives those predicted endpoint
+labels plus the action-name bank and fills the middle sequence. The two-stage version isolates how
+much of the TrajPilot gap is due to weak VLM recognition versus the harder middle-step inference
+(full prompts and SFT recipe in Appendix A.4). For closed-vocabulary planning, we compare against
+SCHEMA [21], PDPP [30], and ViterbiPlanNet [25], retrained on matched V-JEPA 2.1 features and
+run with its native decoder.
+4.2
+Atomic-action planning on Ego-Exo4D
+We evaluate procedural planning on Ego-Exo4D atomic under two vocabularies: the open 8,472-label
+bank, with all methods scored against the same EgoVLPv2 text bank; and a closed 1,165-label
+collapse that classical procedural planners can be trained on. TrajPilot is the same model in both
+regimes, with only the readout bank restricted at evaluation; SCHEMA, PDPP, and ViterbiPlanNet
+are retrained on matched V-JEPA 2.1 features and run with their native decoders, and apply only
+7
+
+[[PAGE 8]]
+3
+4
+5
+6
+7
+8
+Planning horizon H
+0
+10
+20
+30
+Mid R@1 (%)
+3
+4
+5
+6
+7
+8
+Planning horizon H
+0
+10
+20
+30
+MSeq (%)
+3
+4
+5
+6
+7
+8
+Planning horizon H
+20
+30
+Mid R@1 (%)
+Qwen-ZS
+TrajPilot (No-Traj)
+Qwen-SFT+LLM
+TrajPilot (Oracle)
+TrajPilot (Scorer)
+ViterbiPlanNet
+SCHEMA
+PDPP
+Figure 4: Atomic-action planning on Ego-Exo4D. Left and middle: open vocabulary (|V|=8,472); mid-step
+retrieval (M@1) and exact mid-sequence match (MSeq) versus planning horizon H; baselines are VLMs. Right:
+closed vocabulary (|V|=1,165); Mid R@1; baselines are structured procedural planners. Oracle (dashed) is a
+diagnostic upper bound that uses ground-truth middle trajectory at inference. Per-horizon open-vocabulary detail
+in Table 14.
+Table 2: Per-domain trajectory gain on Ego-Exo4D atomic open-vocabulary planning, M@1 in percentage
+points, sample-weighted across H=3, . . . , 8, over the dataset’s eight official domains. The second row is each
+domain’s share of the 52,499 test planning windows.
+Domain
+Basket.
+Dance
+Boulder.
+Soccer
+Bike rep.
+Cooking
+Health
+Music
+Gain over No-Traj
++16.30
++12.46
++11.69
++6.27
++2.77
++0.81
++0.30
+−0.73
+Share of windows
+30.6%
+13.0%
+10.2%
+8.2%
+4.4%
+23.0%
+9.2%
+1.4%
+in the closed-vocabulary regime. The closed-vocabulary protocol is structurally favourable to the
+baselines: their capacity is matched to the 1,165-class graph, while TrajPilot is trained for the larger
+open bank. Results across horizons H ∈{3, . . . , 8} are in Figure 4.
+Open vocabulary.
+Three findings. 1) Both VLMs fail at the open-vocabulary task. Qwen-ZS
+retrieves poorly (1–3% M@1, far below the trajectory variants), and even Qwen-SFT+LLM reaches
+only 9–11% M@1, leaving a +22–24 pp gap below TrajPilot (Scorer). 2) No-Traj collapses with
+horizon (29.4 →15.1% M@1 from H=3 to H=8): without trajectory conditioning, Start and Goal
+alone leave the plan under-determined as the horizon stretches. 3) The Scorer recovers most of the
+No-Traj-to-Oracle gap without any test-time trajectory supervision, and the recovery widens with
+horizon. At H=8, the Scorer reaches 24.7% M@1 against an Oracle upper bound of 34.4%, while
+No-Traj sits at 15.1%. Qualitative examples are in Appendix F.
+Where the gain comes from.
+The trajectory gain is not confined to one activity. Broken down by
+the dataset’s eight official domains (Table 2), Scorer improves M@1 over No-Traj in seven of eight.
+The gains are largest on basketball (+16.3 pp), dance (+12.5) and bouldering (+11.7), and smallest
+on cooking (+0.8) and health care (+0.3). The one loss is music, at −0.7 pp on 1.4% of windows.
+We believe the ordering tracks how much the body moves. The gain is largest where locomotion or
+whole-body execution drives the action, and smallest where the head stays nearly still. That is the
+regime EK100 occupies (Appendix D).
+Retrieval against a learned generator.
+We also trained a generative predictor, which follows the
+more general design. A 15.9M-parameter transformer takes the same observed context used to index
+retrieval and regresses the middle trajectory against ground-truth Aria motion. Its output is consumed
+by the identical frozen Eτ and causal predictor. Sample-weighted across H=3, . . . , 8 it reaches
+18.5% M@1 against 29.7% for the Scorer, and it overtakes No-Traj only at the two longest horizons
+(16.7 against 16.5 at H=7, 16.6 against 15.1 at H=8). We believe the reason is that regression
+averages over multimodal futures. Retrieval instead commits to a motion that was actually executed
+(Appendix B.7).
+Closed vocabulary.
+TrajPilot (Scorer) wins on the 1,165-class graph too: sample-weighted overall,
+Mid R@1 30.6 / Mid Seq 15.2, ahead of ViterbiPlanNet (26.5/15.1), SCHEMA (25.6/14.5), and
+PDPP (20.4/10.3); Oracle reaches 34.8/16.2. The gap widens with horizon (Figure 4, right). Closed-
+vocab decoders win M@5, where the transition prior helps most, but TrajPilot leads on Mid R@1
+and Mid Seq while also supporting the open bank.
+8
+
+[[PAGE 9]]
+Table 3: Closed-vocabulary procedural planning, average across horizons H=3, . . . , 8. Test sets: Ego-Exo4D
+Keystep (|V|=375), Ego4D GoalStep (|V|=310), and EgoPER (|V|=57). SR is full-sequence exact match;
+mAcc is mid-step mean accuracy; mIoU is full-sequence IoU. All metrics in percent (higher is better). We
+report mid mAcc rather than full mAcc because the start and goal endpoints are observed, so any effect of
+trajectory conditioning is concentrated in the middle steps. Best non-oracle method per (dataset, metric) is
+bolded. TrajPilot (Oracle) is a diagnostic upper bound that uses ground-truth middle trajectory at inference.
+Per-horizon detail and edit-distance results in Table 15.
+Keystep
+GoalStep
+EgoPER
+Method
+SR
+mAcc
+mIoU
+SR
+mAcc
+mIoU
+SR
+mAcc
+mIoU
+Random
+0.00
+0.27
+0.75
+0.00
+0.32
+0.84
+0.00
+1.76
+4.93
+Random + scenario mask
+0.00
+2.42
+6.73
+0.00
+1.20
+3.13
+0.01
+8.44
+25.64
+Most frequent
+0.00
+3.63
+3.49
+0.00
+2.75
+2.61
+0.00
+7.62
+7.59
+Markov (NN endpoints)
+0.29
+3.20
+7.73
+0.01
+1.21
+2.69
+8.27
+14.57
+26.24
+Endpoint-NN plan copy
+0.24
+2.35
+5.44
+0.01
+1.09
+2.32
+8.52
+11.98
+17.79
+SCHEMA
+2.19
+13.39
+23.86
+0.48
+5.17
+5.49
+23.88
+45.27
+56.00
+PDPP
+1.75
+14.56
+23.94
+0.21
+4.90
+8.57
+70.40
+81.49
+88.97
+ViterbiPlanNet
+2.98
+15.26
+26.78
+0.63
+7.25
+9.77
+53.10
+73.43
+80.97
+TrajPilot (No-Traj)
+2.56
+16.63
+29.55
+0.66
+6.79
+10.12
+70.17
+82.56
+90.68
+TrajPilot (Scorer)
+2.64
+16.75 29.58 0.82
+6.86
+10.63 70.59 82.78 90.76
+TrajPilot (Oracle)
+2.98
+20.11
+29.52
+0.77
+7.77
+11.14
+72.35
+84.04
+89.97
+4.3
+Closed-vocabulary planning across procedural benchmarks
+We transfer the same backbone to Ego-Exo4D Keystep, Ego4D GoalStep, and EgoPER, fine-tuning
+the predictor with a per-benchmark classifier head and leaving goal dropout, attention, and the scorer
+unchanged (per-benchmark hyperparameters in Table 6, per-horizon detail and edit-distance results
+in Table 15). Five naive baselines in the top block of Table 3 calibrate the difficulty: uniform random
+labels (100 seeds), the same under the benchmark’s scenario mask, the most frequent training label per
+step position, a scenario-conditioned first-order Markov model Viterbi-decoded between endpoints,
+and verbatim copy of the nearest training plan’s middle steps. Endpoints come from Start/Goal cosine
+retrieval, never from ground truth. Nothing naive exceeds 0.3 SR on Keystep or GoalStep, while on
+EgoPER the scenario mask alone reaches 25.6 mIoU. TrajPilot (Scorer) wins 7 of 9 (dataset, metric)
+cells against the structured-planner baselines (Table 3; ViterbiPlanNet edges us on Keystep SR and
+GoalStep mAcc, where the transition prior helps most). The atomic-pretrained backbone transfers
+without benchmark-specific encoder retraining: TrajPilot (No-Traj) alone matches or exceeds the
+strongest prior planner on Keystep mAcc/mIoU, GoalStep mIoU, and all three EgoPER metrics. The
+Scorer-vs-No-Traj gap is under 1 pp on most cells, versus 5–10 pp in open-vocab, reflecting that the
+smaller label space already constrains the prediction; the trajectory advantage is largest where the
+vocabulary is least restrictive. Note that Oracle is an upper bound on trajectory information, not a
+ceiling on every metric. Scorer selects per input among K candidates and a No-Traj fallback, which
+is why it edges Oracle on GoalStep SR and EgoPER mIoU (Appendix C.1).
+4.4
+Robustness to RGB-only camera-pose estimation
+Aria 6-DoF pose is not always available: most egocentric video has only RGB. We test TrajPilot
+with PI3 [31] pose estimated from RGB on Keystep (Table 4), comparing matched training/eval
+sources (Aria→Aria, PI3→PI3), the source-mismatch failure mode (Aria→PI3), and a mixed
+checkpoint (Aria+PI3→PI3) trained on the union and evaluated on PI3. All settings share the same
+frozen Eτ; only the predictor’s trajectory input distribution differs. PI3→PI3 matches Aria→Aria
+within ±0.2 Mid mAcc (19.65 vs. 19.47): the frozen Eτ transfers to RGB-estimated trajectories
+without retraining, so adaptation is on the predictor side. The Aria→PI3 row shows this adaptation is
+necessary: an Aria-only predictor drops to 12.65 Mid mAcc on PI3 (−6.82 pp). A mixed Aria+PI3
+checkpoint matches both single-source variants within ±0.2 Mid/Full mAcc.
+4.5
+Goal masking unlocks anticipation
+Action anticipation differs from procedural planning only in that the goal endpoint is unobserved. To
+test whether the same model serves both tasks, we mask the goal token at inference and compare
+9
+
+[[PAGE 10]]
+3
+4
+5
+6
+7
+8
+Anticipation horizon H
+0
+10
+20
+30
+Future R@1 (%)
+3
+4
+5
+6
+7
+8
+Anticipation horizon H
+0
+10
+20
+30
+Future Seq (%)
+Qwen-ZS
+Qwen-SFT+LLM
+TrajPilot (No-Traj)
+TrajPilot (Scorer)
+TrajPilot (Oracle)
+Figure 5: Open-vocabulary atomic anticipation on Ego-Exo4D atomic
+(8,472-label action bank), goal removed at inference. Future-step re-
+trieval (Future R@1, left) and exact future-sequence match (Future
+Seq, right) versus anticipation horizon H. Oracle (dashed) is a diagnos-
+tic upper bound that uses ground-truth middle trajectory at inference.
+Per-horizon detail across all six metrics in Table 16.
+Table 4: Trajectory-source robustness
+for TrajPilot (Oracle) on Keystep,
+sample-weighted
+across
+H=3–8
+(train→eval;
+higher
+is
+better).
+Aria→PI3
+is
+a
+source-mismatch
+failure mode; Aria+PI3→PI3 trains
+on the union and evaluates on PI3.
+Setting
+Mid mAcc Full mAcc
+Aria→Aria
+19.47
+24.29
+PI3→PI3
+19.65
+24.23
+Aria→PI3
+12.65
+18.96
+Aria+PI3→PI3
+19.53
+24.37
+two checkpoints: a no-dropout checkpoint trained as a standard goal-conditioned planner, and a
+goal-dropout checkpoint trained with per-sample goal dropout at pgoal=0.5 (§3.5), which sees a
+masked goal 50% of the time during training. Goal dropout is neutral or better on standard full-goal
+retrieval and costs at most 0.4 pp of exact-sequence match at H=8 (overall Future R@1: 33.8 →34.6
+with trajectory, 20.8 →23.2 without; full per-horizon table in Table 17). With the goal masked at
+inference, dropout lifts overall Future R@1 from 30.7 to 33.9 with trajectory (+3.2 pp) and from
+11.2 to 18.7 without (+7.5 pp), shrinking the planning-to-anticipation drop with trajectory from −3.1
+to −0.7 pp. We therefore report planning with the no-dropout checkpoint and anticipation with the
+goal-dropout one. They differ only in goal dropout during training (per-horizon detail in Table 18).
+Atomic anticipation against VLM baselines.
+Using the goal-dropout checkpoint, we compare
+atomic anticipation against the same VLM baselines as §4.2. The scorer indexes by start only (top-64);
+the rest of the pipeline is unchanged. Results are in Figure 5. Two observations. 1) TrajPilot (Scorer)
+is the strongest test-time method on Future R@1 at every horizon, beating the best VLM by +13
+to +19 pp. 2) Oracle stays nearly flat at ∼33.9 Future R@1 across H=3, . . . , 8, identical to its
+planning value with the goal observed (cf. Table 14). With correct trajectory the goal becomes nearly
+redundant: trajectory carries enough of the procedural intent to disambiguate the future on its own.
+Cross-corpus transfer.
+The recipe applies to EPIC-Kitchens-100 anticipation [11] on the V-JEPA 2
+attentive-probe protocol [20]: injecting the predictor’s action-aligned readout token into the probe
+lifts every metric over the visual-only baseline (+0.5 Action R@5, +1.35 Action Acc); adding
+retrieved trajectory does not further improve Action R@5, and even ground-truth trajectory adds only
++0.78 pp Action R@5, so trajectory headroom on this corpus is small. Detail in Appendix D.
+5
+Conclusion
+Two findings shape this work. Future camera trajectory carries enough of how the body moves to
+determine outcome, far more than language does, and is itself predictable from the context at hand.
+TrajPilot predicts candidate trajectories from start and goal context and pilots a causal predictor in
+an action-aligned embedding space, outperforming VLM and structured-planner baselines on four
+egocentric planning benchmarks under matched conditions. The advantage widens at long horizons
+and holds under RGB-only pose estimation, and the same model trained with goal dropout serves
+goal-free anticipation. Two limits remain. The deployable Scorer trails the Oracle at long horizons,
+where the bottleneck is selection rather than coverage. Trajectory adds little where long-tail object
+recognition, rather than motor disambiguation, drives the task (EK100). We model neither the hands
+nor their contact with objects, and leave hand-pose integration to future work. In that regime the body
+barely moves. Everywhere else, how you move tells what you’ll do.
+10
+
+[[PAGE 11]]
+Acknowledgements and Disclosures
+This work was supported in part by Northeastern University startup funds and the President Joseph E.
+Aoun Chair. Sejoon Jun’s visit to Northeastern was supported by the Korea Institute for Advancement
+of Technology (KIAT). This work was completed in part using the Explorer Cluster, supported
+by Northeastern University’s Research Computing team. We thank Zihui Xue for sharing camera-
+trajectory data and code. The authors declare no competing interests.
+References
+[1] Niket Agarwal, Arslan Ali, Maciej Bala, Yogesh Balaji, Erik Barker, Tiffany Cai, Prithvijit
+Chattopadhyay, Yongxin Chen, Yin Cui, Yifan Ding, et al. Cosmos world foundation model
+platform for physical AI. arXiv preprint arXiv:2501.03575, 2025.
+[2] Mahmoud Assran, Quentin Duval, Ishan Misra, Piotr Bojanowski, Pascal Vincent, Michael
+Rabbat, Yann LeCun, and Nicolas Ballas. Self-supervised learning from images with a joint-
+embedding predictive architecture. In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), 2023.
+[3] Mahmoud Assran, Adrien Bardes, David Fan, Quentin Garrido, Russell Howes, Mojtaba
+Komeili, et al. V-JEPA 2: Self-supervised video models enable understanding, prediction and
+planning. arXiv preprint arXiv:2506.09985, 2025.
+[4] Anurag Bagchi, Zhipeng Bao, Homanga Bharadhwaj, Yu-Xiong Wang, Pavel Tokmakov, and
+Martial Hebert. Walk through paintings: Ego-centric world models from internet priors. arXiv
+preprint arXiv:2601.15284, 2026.
+[5] Yutong Bai, Danny Tran, Amir Bar, Yann LeCun, Trevor Darrell, and Jitendra Malik. Whole-
+body conditioned egocentric video prediction. In Advances in Neural Information Processing
+Systems (NeurIPS), 2025. arXiv:2506.21552.
+[6] Amir Bar, Gaoyue Zhou, Danny Tran, Trevor Darrell, and Yann LeCun. Navigation world mod-
+els. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 15791–15801, 2025.
+[7] Adrien Bardes, Quentin Garrido, Jean Ponce, Xinlei Chen, Michael Rabbat, Yann LeCun,
+Mahmoud Assran, and Nicolas Ballas. Revisiting feature prediction for learning visual repre-
+sentations from video. arXiv preprint arXiv:2404.08471, 2024.
+[8] Chien-Yi Chang, De-An Huang, Danfei Xu, Ehsan Adeli, Li Fei-Fei, and Juan Carlos Niebles.
+Procedure planning in instructional videos. In European Conference on Computer Vision
+(ECCV), 2020.
+[9] Delong Chen, Théo Moutakanni, Willy Chung, Yejin Bang, Ziwei Ji, Allen Bolourchi, and
+Pascale Fung. Planning with reasoning using vision language world model. arXiv preprint
+arXiv:2509.02722, 2025.
+[10] Delong Chen, Mustafa Shukor, Theo Moutakanni, Willy Chung, Jade Yu, Tejaswi Kasarla, Allen
+Bolourchi, Yann LeCun, and Pascale Fung. VL-JEPA: Joint embedding predictive architecture
+for vision-language. arXiv preprint arXiv:2512.10942, 2025.
+[11] Dima Damen, Hazel Doughty, Giovanni Maria Farinella, et al. Rescaling egocentric vision:
+Collection, pipeline and challenges for EPIC-Kitchens-100. International Journal of Computer
+Vision, 130:33–55, 2022.
+[12] Rohit Girdhar and Kristen Grauman. Anticipative video transformer. In Proceedings of the
+IEEE/CVF International Conference on Computer Vision (ICCV), pages 13505–13515, 2021.
+[13] Kristen Grauman, Andrew Westbury, Lorenzo Torresani, et al. Ego-Exo4D: Understanding
+skilled human activity from first- and third-person perspectives. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR), 2024.
+11
+
+[[PAGE 12]]
+[14] Danijar Hafner, Jurgis Pasukonis, Jimmy Ba, and Timothy Lillicrap. Mastering diverse domains
+through world models. arXiv preprint arXiv:2301.04104, 2023.
+[15] Mariam Hassan, Sebastian Stapf, Ahmad Rahimi, Pedro M B Rezende, Yasaman Haghighi,
+David Brüggemann, Isinsu Katircioglu, Lin Zhang, Xiaoran Chen, Suman Saha, Marco Cannici,
+et al. GEM: A generalizable ego-vision multimodal world model for fine-grained ego-motion,
+object dynamics, and scene composition control. arXiv preprint arXiv:2412.11198, 2024.
+[16] Jonathan Ho and Tim Salimans.
+Classifier-free diffusion guidance.
+arXiv preprint
+arXiv:2207.12598, 2022.
+[17] Shih-Po Lee, Zijia Lu, Zekun Zhang, Minh Hoai, and Ehsan Elhamifar. Error detection in
+egocentric procedural task videos. In 2024 IEEE/CVF Conference on Computer Vision and
+Pattern Recognition (CVPR), pages 18655–18666, 2024. doi: 10.1109/CVPR52733.2024.
+01765.
+[18] Han Lin, Tushar Nagarajan, Nicolas Ballas, Mahmoud Assran, Mojtaba Komeili, Mohit Bansal,
+and Koustuv Sinha. VEDiT: Latent prediction architecture for procedural video representation
+learning. In International Conference on Learning Representations (ICLR), 2025.
+[19] Himangi Mittal, Nakul Agarwal, Shao-Yuan Lo, and Kwonjoon Lee. Can’t make an omelette
+without breaking some eggs: Plausible action anticipation using large video-language models.
+In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR), 2024.
+[20] Lorenzo Mur-Labadia, Matthew Muckley, Amir Bar, Mido Assran, Koustuv Sinha, Mike Rabbat,
+Yann LeCun, and Nicolas Ballas. V-JEPA 2.1: Unlocking dense features in video self-supervised
+learning. In European Conference on Computer Vision, pages 671–689. Springer, 2026.
+[21] Yulei Niu, Wenliang Guo, Long Chen, Xudong Lin, and Shih-Fu Chang. SCHEMA: State
+CHangEs MAtter for procedure planning in instructional videos. In International Conference
+on Learning Representations (ICLR), 2024. arXiv:2403.01599.
+[22] Baoqi Pei, Guo Chen, Jilan Xu, Yuping He, Yicheng Liu, Kanghua Pan, Yifei Huang, Yali
+Wang, Tong Lu, Limin Wang, and Yu Qiao. EgoVideo: Exploring egocentric foundation model
+and downstream adaptation. arXiv preprint arXiv:2406.18070, 2024.
+[23] Shraman Pramanick, Yale Song, Sayan Nag, Kevin Qinghong Lin, Hardik Shah, Mike Zheng
+Shou, Rama Chellappa, and Pengchuan Zhang. EgoVLPv2: Egocentric video-language pre-
+training with fusion in the backbone. In Proceedings of the IEEE/CVF International Conference
+on Computer Vision (ICCV), 2023.
+[24] Debaditya Roy, Ramanathan Rajendiran, and Basura Fernando. Interaction region visual trans-
+former for egocentric action anticipation. In Proceedings of the IEEE/CVF Winter Conference
+on Applications of Computer Vision (WACV), 2024.
+[25] Luigi Seminara, Davide Moltisanti, and Antonino Furnari. ViterbiPlanNet: Injecting procedural
+knowledge via differentiable Viterbi for planning in instructional videos. In Proceedings
+of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), pages
+31240–31249, June 2026.
+[26] Yale Song, Eugene Byrne, Tushar Nagarajan, Huiyu Wang, Miguel Martin, and Lorenzo
+Torresani. Ego4D Goal-Step: Toward hierarchical understanding of procedural activities. In
+Advances in Neural Information Processing Systems (NeurIPS) Datasets and Benchmarks Track,
+2023.
+[27] Shuhan Tan, Tushar Nagarajan, and Kristen Grauman. EgoDistill: Egocentric head motion
+distillation for efficient video understanding. In Advances in Neural Information Processing
+Systems (NeurIPS), 2023.
+[28] Yansong Tang, Dajun Ding, Yongming Rao, Yu Zheng, Danyang Zhang, Lili Zhao, Jiwen Lu,
+and Jie Zhou. COIN: A large-scale dataset for comprehensive instructional video analysis. In
+Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR),
+2019.
+12
+
+[[PAGE 13]]
+[29] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N Gomez,
+Łukasz Kaiser, and Illia Polosukhin. Attention is all you need. In Advances in Neural Informa-
+tion Processing Systems (NeurIPS), volume 30, 2017.
+[30] Hanlin Wang, Yilu Wu, Sheng Guo, and Limin Wang. PDPP: Projected diffusion for procedure
+planning in instructional videos. In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), pages 14836–14845, 2023.
+[31] Yifan Wang, Jianjun Zhou, Haoyi Zhu, Wenzheng Chang, Yang Zhou, Zizun Li, Junyi Chen,
+Jiangmiao Pang, Chunhua Shen, and Tong He. Scalable permutation-equivariant visual geometry
+learning. arXiv preprint arXiv:2507.13347, 2025.
+[32] Zihui Xue, Kristen Grauman, Dima Damen, Andrew Zisserman, and Tengda Han. Seeing
+without pixels: Perception from camera trajectories. arXiv preprint arXiv:2511.21681, 2025.
+[33] Hang Zhang, Xin Li, and Lidong Bing. Video-LLaMA: An instruction-tuned audio-visual
+language model for video understanding. In Proceedings of the 2023 Conference on Empirical
+Methods in Natural Language Processing: System Demonstrations, 2023.
+[34] Zeyu Zhang, Danning Li, Ian Reid, and Richard Hartley. GeoWorld: Geometric world models.
+In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR), 2026. arXiv:2602.23058.
+[35] Dimitri Zhukov, Jean-Baptiste Alayrac, Ramazan Gokberk Cinbis, David Fouhey, Ivan Laptev,
+and Josef Sivic. Cross-task weakly supervised learning from instructional videos. In Proceedings
+of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2019.
+13
+
+[[PAGE 14]]
+A
+Implementation details
+A.1
+Datasets
+Ego-Exo4D atomic.
+We use the open-vocabulary Ego-Exo4D atomic-action benchmark [13]:
+151.8K short atomic-action segments across 2,549 takes and 71 task scenarios. The split is take-
+disjoint, with 140,413 train segments from 2,237 train takes and 11,425 validation segments from
+312 validation takes. Planning manifests for horizons H ∈{3, . . . , 8} are constructed as consecutive
+atomic-action windows within each split. Predictions are scored against the EgoVLPv2 atomic text
+bank with |Vatomic| = 8,472 open-vocabulary labels.
+Ego-Exo4D Keystep.
+We use the Ego-Exo4D Keystep actions [13]: 18,091 segment clips, split take-
+disjointly into 13,819 train clips and 4,272 validation clips. The label space contains |Vkeystep| = 375
+closed labels across 16 scenarios. Each clip has a scenario tag, and scenario-masked decoding restricts
+predictions to the allowed labels for that scenario.
+Ego4D GoalStep.
+We use the Ego4D GoalStep actions [26]: 9,137 train segments from 480 takes
+and 2,709 evaluation segments from 124 take-disjoint validation takes. The closed label space has
+|Vgoalstep| = 310 labels. Scenario masking is enabled at decode time. We report Mid / Full mAcc,
+SR, mIoU, and Levenshtein edit distance.
+EgoPER.
+We use the EgoPER actions [17]: 2,018 train segments from 149 videos and 921 evalua-
+tion segments from 67 take-disjoint validation videos, with |Vegoper| = 57 labels over five recipe-style
+tasks. Scenario masking is disabled, and the closed-vocabulary verifier uses unmasked Viterbi.
+A.2
+Qwen3-VL endpoint cache (LLM-based baseline)
+The Qwen3-VL SFT + Qwen3-30B baseline first uses a supervised Qwen3-VL endpoint-action
+cache to recognize the start and goal actions; Qwen3-30B then receives those endpoint predictions
+plus the action-name bank and fills the middle sequence. The endpoint cache is intentionally strong:
+it is tuned on endpoint action recognition and reaches 43.58% endpoint R@1 and 47.17% endpoint
+R@5 over the unique start/goal segments appearing in the H=3–8 planning manifests. The LLM
+gap-filler is therefore not bottlenecked by raw visual parsing alone; it tests whether accurate endpoint
+names plus a large LLM can infer the missing procedure.
+A.3
+Frame and trajectory preprocessing
+Visual frame preprocessing.
+We precompute one frozen V-JEPA 2.1 ViT-G/384 feature per action
+segment and reuse this cache in all training and evaluation runs. The predictor consumes a single 16-
+frame action-centered clip per segment. For Ego-Exo4D atomic actions, the action interval is derived
+from the official atomic-action timestamps: the left and right boundaries are the temporal midpoints
+to the neighboring atomic-action timestamps within the same take. For benchmark segments with
+their own timestamps, the interval is centered on the annotated segment midpoint and clipped to
+the annotated segment boundaries. Frames are resized to 384 × 384, normalized with ImageNet
+mean and standard deviation, encoded by V-JEPA, and mean-pooled into a single 1664-dimensional
+segment feature.
+Aria trajectory-control preprocessing.
+For Ego-Exo4D trajectory-conditioned experiments, the
+motion input comes from the time-synchronized 6-DoF Aria-glasses pose trajectory provided by
+Ego-Exo4D. Because the predictor expects a fixed-size control tensor per action, we resample the
+Aria pose trajectory over the corresponding action interval and express the sampled motion as relative
+6-DoF controls:
+[∆x, ∆y, ∆z, ∆rx, ∆ry, ∆rz].
+The first three values represent relative translation, and the last three represent relative orientation in
+rotation-vector form.
+PI3 trajectory preprocessing.
+For PI3 trajectory-source experiments, we replace the Aria pose
+stream with RGB-camera poses estimated by PI3 [31]. PI3 predicts a timestamped camera-pose
+sequence from 16 RGB frames. We align those poses to video time, interpolate translation and
+rotation, and convert the result into the same relative 6-DoF control format. PI3 controls match
+the predictor’s input shape but come from a different motion source: Aria controls are read off the
+glasses pose stream, while PI3 controls are estimated from RGB appearance. Aria 6-DoF poses are
+14
+
+[[PAGE 15]]
+released only for Ego-Exo4D; for Keystep, GoalStep, and EgoPER, the Oracle rows therefore use
+PI3-estimated trajectories on the same ground-truth videos.
+A.4
+VLM/LLM baseline details
+Qwen-ZS: zero-shot sequence generation.
+Qwen-ZS uses Qwen3-VL-32B without a LoRA
+adapter. For each horizon H ∈{3, . . . , 8}, the model receives 16 sampled RGB frames per input
+segment, resized to a maximum side length of 336 pixels: start and goal segments for planning, the
+start segment only for anticipation. For planning, the prompt is the following template, with H filled
+by the horizon and the full 8,472-label action bank appended as one action name per line:
+You are given two ordered image groups from the same procedural window. START endpoint
+frames show the first observed atomic action and initial state. GOAL endpoint frames show
+the last observed atomic action and final state. Predict exactly H atomic actions from START
+to GOAL. The first action should describe the START endpoint frames. The last action
+should describe the GOAL endpoint frames. Fill any intermediate actions that likely occur
+between them. Use only actions from the action taxonomy when it is provided. Return JSON
+only. Use this shape with exactly H items: {"sequence":[{"action_name":"..."},
+...]}. Action taxonomy: one valid action name per line.
+For anticipation, the goal frames are removed and the prompt becomes:
+You are given one ordered image group from a procedural video. START frames show the
+first observed atomic action and initial state. Predict exactly H atomic actions starting from
+this observed START action and continuing with the most likely future actions. The first
+action should describe the START frames. All remaining actions should be plausible future
+atomic actions after the START action. No goal or final-state frames are provided. Use
+only actions from the action taxonomy when it is provided. Return JSON only. Use this
+shape with exactly H items: {"sequence":[{"action_name":"..."}, ...]}. Action
+taxonomy: one valid action name per line.
+The output is parsed as a JSON sequence and each generated action string is matched against the
+8,472-label bank. Exact bank matches use the matched label as top-1, with top-5 expanded by cosine
+nearest neighbors over the frozen EgoVLPv2 bank embeddings. Strings that do not exactly match a
+bank label are encoded with EgoVLPv2 and projected into the same bank. Decoding is deterministic
+via vLLM with temperature 0.0, top-p = 1.0, max output length 256 tokens, max model length
+131,072, and one sequence per prompt.
+Endpoint-action recognizer (stage 1 of Qwen-SFT+LLM).
+The endpoint stage is a Qwen3-VL-
+32B LoRA SFT model trained on 140,413 atomic-segment records from the Ego-Exo4D atomic
+training split. Each example contains 16 sampled segment frames at 336 pixel max side, with a target
+atomic action label. Each prompt includes 32 valid action-label exemplars sampled from different
+scenarios, followed by the instruction
+These time-ordered egocentric frames show one short atomic action. Examples of valid
+atomic action label style: [32 example labels]. Identify the action being performed. Return
+only one concise lowercase action label in the same style. Do not include JSON, IDs,
+punctuation, explanations, or notes.
+SFT uses LoRA rank 8, alpha 32, dropout 0.05, with target modules q_proj, k_proj, v_proj,
+o_proj, gate_proj, up_proj, down_proj. The base model is loaded in bfloat16 with gradient
+checkpointing. Training runs one epoch with AdamW, learning rate 2 × 10−5, microbatch size 1,
+gradient accumulation 4, on four H200 GPUs (seed 7). Loss is answer-only causal language modeling:
+prompt and padding tokens are masked, so gradients flow only through the target action-label tokens.
+Endpoint inference uses deterministic decoding (temperature 0.0, top-p = 1.0, max output length
+64). The resulting cache covers 10,849 unique start/goal segments at 43.58% R@1 and 47.17% R@5
+after bank projection (Table 5).
+LLM gap filling (stage 2 of Qwen-SFT+LLM).
+For each planning sample, the top-1 endpoint
+labels from stage 1 populate position 0 and position H−1 of an incomplete length-H sequence with
+-1 placeholders for the missing middle. Qwen3-30B receives the full 8,472-label action bank, eight
+15
+
+[[PAGE 16]]
+Table 5: Tuned Qwen3-VL-32B endpoint-action used as fixed start/goal input to the LLM planner. R@5 is
+computed after projecting the generated endpoint string into the atomic text bank and expanding with nearest
+neighbors from the precomputed text-bank embeddings.
+Quantity
+Count
+Percentage
+Endpoint segments
+10,849
+–
+Endpoint R@1
+4,728
+43.58
+Endpoint R@5
+5,118
+47.17
+Exact text-bank projection + bank cosine
+10,838
+99.90
+Fallback projection
+11
+0.10
+Table 6: Per-benchmark hyperparameters for the closed-vocabulary adaptation. All other architecture / optimiza-
+tion choices are shared across benchmarks: Stage-1 CamFormer frozen; same classifier-head template; same
+Stage-2 backbone initialization.
+Benchmark
+|V|
+λbridge
+Trans. w
+Smooth / temp
+Ego-Exo4D Keystep
+375
+0.15
+1.5
+0.5/1.0
+Ego4D GoalStep
+310
+0.0
+0.05
+0.05/1.2
+EgoPER
+57
+0.0
+2.5
+0.5/1.0
+completed training sequences from the same scenario when available, and the incomplete sequence.
+The system prompt is:
+You are a procedural planning assistant. Complete atomic action sequences using only
+actions from the provided action bank. Return JSON only. Do not write reasoning and do
+not output <think> tags.
+The user prompt specifies the sequence length, names the first and last actions as fixed endpoint
+predictions, instructs the model to replace only the intermediate -1 placeholders, and requires
+{"sequence":["<ACTION_NAME>", ...]} with names matching the bank exactly. Qwen thinking
+is disabled in the chat template, and any residual thinking tags are stripped before parsing. Decoding
+is deterministic (temperature 0.0, top-p = 1.0, max output length 256, one sequence per prompt) on
+the Transformers backend. Exact endpoint IDs and exact generated bank strings are kept as top-1
+with bank-neighbor cosine expansion; non-exact strings are encoded with EgoVLPv2 and projected
+into the same bank. This repaired 462 unique unmapped LLM strings and left a 0.00% parse-failure
+rate at H=3–8.
+A.5
+Closed-vocabulary adaptation
+For Ego-Exo4D Keystep, Ego4D GoalStep, and EgoPER, we adapt the same trained backbone with a
+single benchmark-agnostic recipe. Three properties of this recipe are critical to the transferability
+claim: the alignment encoder Eτ is frozen across all three benchmarks (no per-benchmark trajectory
+model is fit); a single shared classifier-head template cls_head : R768 →R|V| is instantiated per
+benchmark with the appropriate vocabulary size, while the backbone, attention pattern, and goal-
+dropout schedule are unchanged; and the gate-then-rank scorer is reused with only the readout
+swapped from the open-vocabulary text-space scorer to a post-head sequence verifier that ranks
+classifier-logit objects.
+Per-benchmark hyperparameters (Table 6) vary in only a handful of values: the predictor-loss weight
+λbridge, the transition weight, the smoothing/temperature pair. All other architecture and optimization
+choices are shared.
+The scorer’s retrieval pool is also reduced from K=64 (atomic) to K=5 across all three closed-
+vocabulary benchmarks: the smaller label space concentrates plausible continuations on a few
+candidates, and a smaller pool simplifies selection without losing recall in our diagnostics.
+A.6
+Compute
+All main TrajPilot training stages run on a single H200 GPU on an internal cluster, with frozen
+V-JEPA 2.1 ViT-G features extracted once and cached so that no encoder forward enters training
+16
+
+[[PAGE 17]]
+cost. Approximate wall-clock per stage: 30 minutes for trajectory–action alignment (Eτ), 50 minutes
+for the open-vocabulary causal predictor on Ego-Exo4D atomic, 10 minutes per closed-vocabulary
+fine-tuning run (Ego-Exo4D Keystep, Ego4D GoalStep, EgoPER), and 20 minutes for the gate-
+then-rank scorer, totaling roughly 2.2 H200-hours of reported compute. The Qwen-SFT endpoint
+cache additionally uses 4 H200 GPUs for one epoch (see §A.2). Including preliminary and ablation
+runs not appearing in the paper, the full project used approximately 100× the reported total (∼220
+H200-hours).
+A.7
+Model size and inference cost
+Table 7 reports parameter counts and per-sample latency on one H200. Scorer mode issues K
+predictor rollouts. These run as a single batched forward pass of a small transformer rather than
+K separate calls, so the full pipeline stays under 70 ms even at K=64. The closed-vocabulary
+benchmarks use K=5 and run four times faster again. For reference, the Qwen3-VL-32B baseline
+takes two orders of magnitude longer under the same protocol.
+Table 7: Parameter counts and inference latency per test sample on one H200.
+Component or mode
+Params
+Latency (ms)
+Alignment encoder Eτ
+0.63M
+—
+Causal predictor
+80.47M
+—
+Gate-then-rank scorer
+4.42M
+—
+No-Traj (one forward)
+—
+4.38
+Oracle (known trajectory)
+—
+4.51
+Scorer, K=64 (open vocab.)
+—
+68.23
+Scorer, K=5 (closed vocab.)
+—
+15.87
+Qwen3-VL-32B baseline
+32B
+8,100–9,400
+A.8
+Assets and licenses
+All datasets and pretrained models used in this paper are cited at their canonical sources and used
+under their published research-use terms. Datasets: Ego-Exo4D [13] (Ego-Exo4D Dataset License
+Agreement, signed access); Ego4D / GoalStep [26] (Ego4D License Agreement, signed access);
+EgoPER [17] (research use, distributed by author request); EPIC-Kitchens-100 [11] (CC BY-NC
+4.0). Pretrained models: V-JEPA 2.1 [20] (model weights Apache 2.0, code MIT); EgoVLPv2 [23]
+(MIT); CamFormer [32] (architecture reused; the trajectory encoder Eτ is retrained from scratch
+in our pipeline); PI3 [31] (code 2-clause BSD; model weights for non-commercial research and
+educational use only); Qwen3-VL-32B and Qwen3-30B (Apache 2.0). Baseline planners SCHEMA,
+PDPP, and ViterbiPlanNet are re-implemented from their published descriptions and retrained on
+matched V-JEPA 2.1 features.
+B
+Diagnostics
+B.1
+V-JEPA latent structure: scene dominates action
+The diagnostic in §3.3 claims that V-JEPA latents are organized by visual continuity rather than by
+action. Table 8 quantifies this on Ego-Exo4D atomic-action segments: clips from the same continuous
+recording are substantially closer in V-JEPA space than clips of the same action drawn from different
+recordings, and only random cross-recording pairs are clearly far. The same ordering holds under
+both ℓ1 and cosine similarity.
+The consequence for CEM is direct. We measured the correlation between V-JEPA latent ℓ1-to-goal
+and per-step action accuracy across 2,000 random training trajectories per horizon: Pearson −0.056,
+R2 = 0.3%. Cosine variants explain only 1–2% of action variation. The objective CEM optimizes
+is therefore close to uncorrelated with the metric we care about, which is why search picks worse
+trajectories than no search at all.
+17
+
+[[PAGE 18]]
+Table 8: V-JEPA latent structure. Same-recording proximity exceeds same-action cross-recording proximity, so
+raw latent distance is not a clean action metric.
+Pair type
+Mean ℓ1 ↓
+Mean cosine ↑
+Adjacent segments, same recording
+0.171
+0.975
+Far segments, same recording
+0.205
+0.964
+Same action text, different recording
+0.256
+0.944
+Random cross-recording pair
+0.369
+0.886
+B.2
+Goal-progress monotonicity collapses with horizon
+A second probe of the same problem: an ℓ1-to-goal scoring objective implicitly assumes that real
+trajectories make monotonic progress toward the goal in latent space. Table 9 reports, for 2,000
+random training trajectories per horizon, the fraction whose latent ℓ1 distance to the goal decreases
+monotonically as the plan unfolds.
+Table 9: Fraction of ground-truth trajectories that move monotonically closer to the goal in V-JEPA latent ℓ1,
+by horizon. Real human activity routinely moves away from the goal before returning, and the assumption
+underlying ℓ1-to-goal scoring breaks down beyond H = 3.
+H
+3
+4
+5
+6
+7
+8
+Monotonic fraction
+100%
+51%
+19%
+6%
+1.4%
+0.1%
+At H = 8 only three of 2,000 ground-truth trajectories satisfy the assumption. The ℓ1-to-goal
+objective therefore penalizes the trajectories CEM should be selecting.
+B.3
+Latent-space CEM: full mean accuracy
+Figure 2 in the main text reports Success Rate for the No-Traj / CEM / Oracle comparison. Figure 6
+reports the same comparison under Full mean accuracy. The qualitative picture is identical: CEM
+underperforms No-Traj at every horizon, while Oracle stays well above both, with the gap widening
+as the horizon grows.
+3
+4
+5
+6
+7
+8
+Planning horizon H
+15
+20
+25
+30
+35
+40
+Full mAcc (%)
+No-Traj
+CEM (ℓ1 to goal)
+Oracle
+Figure 6: Latent-space planning under Full mean accuracy (companion to Figure 2). Same predictor and three
+trajectory inputs.
+B.4
+Gate-then-rank scorer details
+Figure 7 illustrates the mechanism of §3.6. The retrieval bank holds one entry per training segment,
+indexed by Start/Goal endpoint embeddings. For each test query, the top-K=64 bank entries are
+retrieved by endpoint cosine and rolled through the frozen trajectory-conditioned predictor; in
+parallel, the frozen No-Traj predictor produces the fallback. A 2-layer 4-head transformer scorer
+encodes, per candidate, the candidate’s predicted plan, the No-Traj prediction for the same query,
+18
+
+[[PAGE 19]]
+the retrieved trajectory’s latent, the retrieved candidate’s action-label embedding, and a query vector
+from Start/Goal V-JEPA features and trajectory-encoder endpoint latents. Two heads emit (i) a binary
+gate logit and (ii) per-candidate rank scores.
+Training objective.
+The scorer optimizes a retrieval-aligned utility,
+ui = 0.1 steacher
+i
++ 1.0 R@1i + 0.5 R@5i + 1.0 seqi,
+where steacher
+i
+is the frozen predictor’s mean ground-truth label logit and R@1i, R@5i, seqi are the
+candidate’s atomic middle-step and exact-sequence retrieval scores. The gate target is positive only
+when the best retrieved candidate beats No-Traj on u by a margin. On gate-positive examples, the
+rank head is trained with cross-entropy to the best candidate plus KL to the softmax over candidate
+utilities.
+Training data preparation.
+The retrieval of §3.6 is run offline, before scorer training begins, so the
+predictor rollouts and the No-Traj fallbacks are cached rather than recomputed per epoch. Validation
+queries retrieve exclusively from the training bank.
+Selector behavior across horizons.
+The gate increasingly trusts retrieval as the horizon grows: it
+fires “No-Traj” for roughly 81% of H=3 test inputs and ∼18% at H=8. This tracks the Start–Goal
+uncertainty cone: at long horizons many plans are consistent with the endpoints, and the retrieved
+trajectory carries the discriminative signal the gate elects to use.
+Start clip
+Goal clip
+Input 
+context
+Candidate set
+construction
+Frozen causal 
+predictor rollout
+Retrieve trajectory candidate (top k)
+Start
+Start
+Start
+Goal
+Goal
+Goal
+Causal 
+Predictor
+Take 
+board
+Slice 
+tomatoes
+Crack 
+eggs
+Sauté
+tomatoes
+Pour
+eggs
+Fold to
+disk
+Take 
+board
+Slice
+tomatoes
+Crack
+eggs
+Heat
+pan
+Sauté
+tomatoes
+Fold to 
+disk
+Take 
+board
+Crack
+eggs
+Slice 
+tomatoes
+Heat
+pan
+Add 
+tomatoes
+Fold to 
+disk
+Take 
+board
+Heat
+pan
+Crack
+eggs
+Add
+tomatoes
+Cook 
+eggs
+Fold to 
+disk
+…
+…
+Predicted action sequences
+Causal
+Predictor
+Causal 
+Predictor
+Causal
+Predictor
+…
+Start
+Goal
+NoTraj fallback (null/zero trajectory)
+𝜏!
+𝜏"
+𝜏#
+𝜏∅- NoTraj
+Scorer
+Inference
+(after obtaining score from scorer)
+0.82
+0.45
+0.20
+0.34
+Ranked candidates
+(high to low)
+Selected plan
+0.82
+0.45
+0.20
+0.34
+Take board
+Slice tomatoes
+Crack eggs
+Sauté tomatoes
+Pour eggs
+Fold to disk
+…
+Predicted score
+Optimize
+𝜏!
+𝜏"
+𝜏#
+𝜏∅
+…
+Argmax
+(winner)
+•
+Scores retrieved candidates 
+and the NoTraj fallback jointly.
+•
+If the retrieval is poor, scorer 
+can fallback to NoTraj.
+Inference only
+No GT action 
+sequence
+Score all 
+candidate
+Argmax /
+Select top option
+Return selected
+plan
+Take the cutting 
+board and place it.
+Training only
+GT action 
+sequences
+Slice tomatoes into 
+strips and dice finely.
+Crack eggs into bowl.
+Sauté diced 
+tomatoes in the pan
+Fold into disk and serve
+Pour eggs into pan
+Action rollout  vs. GT:
+•
+Seq Exact Match
+•
+Bridge confidence 
+•
+R@1
+•
+R@5
+Score 
+training target
+(regression)
++
+=
+Fallback
+Trust Retrieval
+Figure 7: Gate-then-rank scorer mechanism. Top-K retrieved trajectory candidates are rolled through the frozen
+trajectory-conditioned predictor (left) to produce candidate plans; in parallel, the frozen No-Traj predictor
+produces the fallback. The scorer (center) reads all candidate plans plus the fallback and emits a binary gate
+logit and per-candidate rank scores. At inference (right), the gate routes to either the No-Traj fallback or the
+highest-rank retrieved candidate. (Best viewed with zoom).
+B.5
+Retrieval headroom: the bottleneck is selection
+The gate-then-rank scorer (§3.6) ranks among K = 64 candidates retrieved by Start/Goal cosine in
+the action-aligned space. Table 10 shows that this pool is rich enough to contain a relevant middle-step
+path for most test inputs, so the inference problem is selecting from the pool rather than expanding it.
+To convert this recall into a planning upper bound, we replaced the scorer with an oracle that picks the
+candidate from the top-64 pool whose plan best matches ground truth. At H = 5 this oracle reaches
+42.2% per-mid-step top-1 retrieval accuracy (M@1) and 21.9% exact mid-sequence match (MSeq),
+compared to No-Traj’s 20.5% M@1 and 4.3% MSeq. The retrieved pool therefore has substantial
+headroom over the no-trajectory baseline; the role of gate-then-rank is to recover as much of it as
+possible without trajectory supervision at test time. By contrast, top-1 retrieval (15.4% same-step
+recall) underperforms No-Traj at this horizon, confirming that naive nearest-neighbor lookup in the
+trajectory bank is not enough.
+19
+
+[[PAGE 20]]
+Table 10: Endpoint retrieval headroom on Ego-Exo4D at H = 5. Same-step recall: the retrieved pool contains a
+trajectory whose mid-step at the matching position is the ground-truth action. Any-step recall: the pool contains
+a trajectory whose mid-step at any position is the ground-truth action. Cosine local/random: mean Start/Goal
+endpoint cosine within the retrieved pool versus a random pool.
+Pool
+Mid same-step recall
+Mid any-step recall
+Cosine local / random
+top-1
+15.36%
+25.33%
+0.391/0.057
+top-5
+34.90%
+46.09%
+0.571/0.296
+top-16
+47.92%
+57.81%
+0.651/0.444
+top-64
+61.59%
+73.31%
+0.715/0.585
+B.6
+Readout-space robustness: replacing EgoVLPv2
+EgoVLPv2 is the reference embedding space for Ego-Exo4D atomic, so adopting it keeps our readout
+comparable to the standard protocol and to prior work. The architecture itself is agnostic: any frozen
+text encoder can serve as the target space. To check that the trajectory benefit is not a property of
+EgoVLPv2, we repeated the open-vocabulary atomic experiment with the official EgoVideo text
+tower in its place. The frozen V-JEPA 2.1 features, splits, and evaluation examples are unchanged.
+We re-embedded the 8,472-label action bank and retrained every text-space-dependent component,
+namely the alignment encoder Eτ, the No-Traj and trajectory-conditioned predictors, and the gate-
+then-rank scorer. Scorer improves over No-Traj at every horizon by 8.1 to 11.1 pp, so the benefit
+survives the change of readout space.
+Table 11: Ego-Exo4D atomic planning, open vocabulary, M@1 (%), with the EgoVideo text tower replacing
+EgoVLPv2. Same protocol as Table 14.
+H
+No-Traj
+Scorer
+Oracle
+3
+27.98
+36.10
+31.19
+4
+23.22
+32.70
+31.29
+5
+19.77
+30.18
+31.54
+6
+16.94
+27.90
+31.86
+7
+14.95
+26.04
+31.94
+8
+13.33
+24.28
+31.90
+B.7
+A learned generative trajectory predictor
+A closed-loop learned generator is the more general design than retrieval, so we built one. A 15.9M-
+parameter transformer receives the same per-query observed context used to index retrieval. That
+context is the frozen V-JEPA 2.1 Start/Goal features, the observed Start/Goal segment trajectories,
+and the horizon embedding. From it the transformer regresses the 16-knot 6-DoF middle trajectory
+of §3.5 against ground-truth Aria motion. Its generated trajectories are consumed by the identical
+frozen alignment encoder Eτ and causal predictor, so the comparison isolates the trajectory source.
+The result, an 11.2 pp M@1 gap behind Scorer, is in §4.2. Both designs share the same outer limit.
+The generator is learned from the same trajectories that populate the bank, so neither transfers to
+activity domains absent from training, which we do not claim.
+C
+Full results and significance
+C.1
+Statistical significance
+All intervals below come from a paired, horizon-stratified bootstrap with 10,000 draws over the fixed
+matched evaluation examples. All methods are scored on identical test splits, so resampling is paired.
+Table 12 compares TrajPilot (Scorer) against the strongest prior planner on each dataset, ViterbiPlan-
+Net on Keystep and GoalStep and PDPP on EgoPER. Six of the nine differences resolve in favour of
+TrajPilot at 95% and two against, with EgoPER SR unresolved. The two resolved losses are the two
+cells §4.3 already attributes to ViterbiPlanNet’s transition prior.
+20
+
+[[PAGE 21]]
+Table 12: Paired bootstrap against the strongest prior planner per dataset, averaged across H=3, . . . , 8. Differ-
+ences are Scorer minus prior, in percentage points.
+Dataset
+Metric
+Difference (pp)
+95% CI
+Keystep
+SR
+−0.34
+[−0.55, −0.13]
+Mid mAcc
++1.49
+[1.10, 1.89]
+mIoU
++2.80
+[2.51, 3.10]
+GoalStep
+SR
++0.18
+[0.07, 0.29]
+Mid mAcc
+−0.38
+[−0.70, −0.07]
+mIoU
++0.86
+[0.61, 1.12]
+EgoPER
+SR
++0.18
+[−1.21, 1.53]
+Mid mAcc
++1.30
+[0.31, 2.31]
+mIoU
++1.79
+[1.03, 2.56]
+On the open-vocabulary atomic benchmark the margins are far larger. Table 13 bootstraps Scorer
+against No-Traj per horizon on the data underlying Figure 4. All twelve intervals exclude zero, Scorer
+wins in every one of the 10,000 draws, and the M@1 advantage grows from +5.9 pp at H=3 to
++10.1 pp at H=6.
+Table 13: Paired bootstrap of TrajPilot (Scorer) against TrajPilot (No-Traj) per horizon, Ego-Exo4D atomic open
+vocabulary. Differences in percentage points.
+H
+M@1 (pp)
+95% CI
+MSeq (pp)
+95% CI
+3
++5.86
+[5.26, 6.48]
++5.86
+[5.25, 6.46]
+4
++8.21
+[7.63, 8.80]
++8.36
+[7.71, 9.03]
+5
++9.28
+[8.72, 9.84]
++7.58
+[6.92, 8.23]
+6
++10.09
+[9.56, 10.61]
++5.72
+[5.19, 6.22]
+7
++9.37
+[8.89, 9.87]
++3.77
+[3.34, 4.21]
+8
++9.59
+[9.11, 10.08]
++2.47
+[2.12, 2.83]
+Scorer above Oracle on two cells.
+Bootstrapping the two cells where Scorer is ahead, the GoalStep
+SR gap of +0.05 pp is unresolved (95% CI [−0.02, 0.11]), while the EgoPER mIoU gap of +0.79
+pp is small but resolved ([0.08, 1.49]). Oracle wins the ordered metrics on EgoPER.
+C.2
+Goal dropout
+The body (§4.5) reports a single sample-weighted-overall Future R@1 number for the anticipation
+gain from goal dropout. Tables 17 and 18 give the full per-horizon detail underneath that summary,
+with Future R@1 / Future R@5 / Future Seq in each cell. Table 17 supports the no-harm claim made
+in the body for standard full-goal planning; Table 18 gives the per-horizon view of the anticipation
+gain summarized in §4.5.
+Trade-off at long horizons.
+Goal dropout slightly hurts exact-sequence match (Future Seq) in the
+full-goal Traj setting at long horizons: at most −0.4 pp at H=8 (Future Seq 6.1 →5.7). The most
+plausible reading is that masking the goal half the time during training regularizes the model toward
+goal-free behavior, trading a small amount of peak full-goal exact-match for robustness to a missing
+goal. The cost is uniformly small (under 1 pp on every (horizon, metric) cell of Table 17), while the
+corresponding anticipation gain is large (+7.5 pp Future R@1 overall without trajectory; §4.5), so
+we use the goal-dropout checkpoint for anticipation and the no-dropout checkpoint for planning.
+D
+EPIC-Kitchens-100 cross-corpus transfer
+We test cross-corpus transfer of TrajPilot to EPIC-Kitchens-100 (EK100) action anticipation [11],
+building on the official V-JEPA 2 4-second full-token attentive-probe protocol [20]. The visual
+encoder is kept frozen. Because the V-JEPA 2.1 attentive-probe checkpoint is not publicly released at
+submission time, we use a hybrid setup: the attentive probe consumes full-token V-JEPA 2 features
+(the released checkpoint finetuned on EK100), while our predictor consumes mean-pooled V-JEPA 2.1
+21
+
+[[PAGE 22]]
+Table 14: Open-vocabulary atomic planning, full per-horizon results. Ego-Exo4D atomic test split, 8,472-
+label atomic action bank. Methods are scored by mid-step retrieval (M@1, M@5), mid-sequence exact-match
+(MSeq), and full-sequence counterparts (F@1, F@5, FSeq) that include the observed Start and Goal. Entries are
+percentages. Underlies Figure 4 in the main text.
+H
+Method
+M@1 ↑
+M@5 ↑
+MSeq ↑
+F@1 ↑
+F@5 ↑
+FSeq ↑
+3
+Qwen-ZS
+2.86
+7.36
+2.86
+3.24
+8.53
+0.01
+Qwen-SFT+LLM
+10.87
+14.45
+10.87
+33.29
+36.88
+5.41
+TrajPilot (No-Traj)
+29.38
+45.59
+29.38
+31.11
+46.96
+10.20
+TrajPilot (Scorer)
+35.24
+45.75
+35.24
+33.21
+46.57
+11.90
+TrajPilot (Oracle)
+33.04
+43.93
+33.04
+33.31
+44.37
+12.91
+4
+Qwen-ZS
+2.33
+7.25
+0.15
+2.83
+8.21
+0.00
+Qwen-SFT+LLM
+9.53
+11.83
+3.44
+27.19
+30.16
+1.89
+TrajPilot (No-Traj)
+24.20
+41.37
+11.00
+28.34
+44.91
+5.31
+TrajPilot (Scorer)
+32.42
+41.91
+19.37
+32.87
+44.42
+8.49
+TrajPilot (Oracle)
+33.55
+44.50
+19.50
+33.61
+44.68
+9.68
+5
+Qwen-ZS
+1.99
+6.57
+0.01
+2.39
+7.54
+0.00
+Qwen-SFT+LLM
+9.54
+11.80
+1.38
+23.78
+26.57
+0.85
+TrajPilot (No-Traj)
+20.50
+37.43
+4.30
+25.37
+41.88
+2.60
+TrajPilot (Scorer)
+29.79
+37.64
+11.88
+31.56
+41.24
+6.00
+TrajPilot (Oracle)
+34.02
+44.74
+13.62
+33.98
+44.97
+7.39
+6
+Qwen-ZS
+1.90
+6.58
+0.00
+2.25
+7.23
+0.00
+Qwen-SFT+LLM
+9.29
+11.52
+0.98
+21.28
+23.98
+0.62
+TrajPilot (No-Traj)
+18.09
+35.07
+1.95
+23.10
+39.63
+1.41
+TrajPilot (Scorer)
+28.18
+35.54
+7.67
+30.25
+39.25
+4.06
+TrajPilot (Oracle)
+34.10
+44.88
+10.32
+34.00
+45.01
+5.92
+7
+Qwen-ZS
+1.62
+6.47
+0.00
+2.00
+7.18
+0.00
+Qwen-SFT+LLM
+9.76
+12.21
+0.15
+19.96
+22.76
+0.11
+TrajPilot (No-Traj)
+16.52
+32.89
+1.37
+21.26
+37.47
+1.13
+TrajPilot (Scorer)
+25.89
+33.53
+5.14
+28.40
+37.34
+3.05
+TrajPilot (Oracle)
+34.14
+45.00
+7.79
+34.11
+45.16
+4.55
+8
+Qwen-ZS
+1.52
+6.47
+0.00
+1.85
+7.00
+0.00
+Qwen-SFT+LLM
+9.10
+11.35
+0.73
+18.23
+20.85
+0.41
+TrajPilot (No-Traj)
+15.11
+31.20
+1.20
+19.67
+35.74
+1.03
+TrajPilot (Scorer)
+24.70
+32.13
+3.67
+27.20
+35.76
+2.13
+TrajPilot (Oracle)
+34.39
+45.16
+6.12
+34.32
+45.28
+3.75
+ViT-g (1B) features [3]. We adapt the predictor to EK100 so that it maps these features from the
+[t−2, t−1] pre-action window to an action-pair embedding in the EK100 text space rather than the
+open-vocabulary atomic bank; the predicted embedding is injected as one additional token into the
+attentive probe. The gate-then-rank scorer is unchanged: at test time it ranks among top-5 retrieved
+candidate trajectories from the EK100 training set, with a no-trajectory fallback. Results in Table 19.
+In the matched ViT-g (1B) hybrid setting, the predictor’s action-aligned readout token (TrajPilot
+No-Traj) lifts every metric over the visual-only probe, with the largest gain on instance Action
+accuracy (+1.35 pp). Adding retrieved trajectory (TrajPilot Scorer) gives a further small bump on
+Verb and Noun mean-class R@5 but is a wash on the joint Action metrics; even ground-truth trajectory
+(TrajPilot Oracle) adds only +0.78 pp Action R@5 over the visual-only probe. EK100 anticipation is
+dominated by long-tail recognition rather than near-future disambiguation, so trajectory headroom
+on this corpus is small. The value of this transfer experiment is showing that the recipe applies to
+a different corpus and protocol without retraining the alignment encoder, with the action-aligned
+readout doing most of the work.
+E
+Basketball shot-outcome prediction
+To test the event-prediction instantiation of the framework (§3.1), we apply TrajPilot to predicting
+whether a basketball shot will score from pre-shot egocentric context on Ego-Exo4D [13]. The task
+is binary (made vs. missed); the model never sees the release or result frames, only the context
+22
+
+[[PAGE 23]]
+Table 15: Closed-vocabulary procedural planning, full per-horizon results across all four metrics. Test sets:
+Ego-Exo4D Keystep (|V|=375), Ego4D GoalStep (|V|=310), and EgoPER (|V|=57). All three share the same
+Stage-1 + Stage-2 backbone, the same goal-dropout schedule, and the same gate-then-rank machinery; only the
+per-benchmark hyperparameters of Table 6 differ. SR is full-sequence exact match; mAcc is mid-step mean
+accuracy; mIoU is full-sequence IoU; ED is full-sequence Levenshtein edit distance. SR / mAcc / mIoU are
+percentages, higher is better; ED is in steps, lower is better. Best per (horizon, dataset, metric) cell is bolded.
+Underlies Table 3 in the main text.
+Keystep (|V|=375)
+GoalStep (|V|=310)
+EgoPER (|V|=57)
+H
+Method
+SR↑
+mAcc↑
+mIoU↑
+ED↓
+SR↑
+mAcc↑
+mIoU↑
+ED↓
+SR↑
+mAcc↑
+mIoU↑
+ED↓
+3
+SCHEMA
+6.65
+17.42
+24.96
+2.29
+0.75
+4.55
+4.78
+2.86
+29.86
+43.84
+47.10
+1.69
+PDPP
+4.97
+17.94
+23.22
+2.29
+0.50
+4.84
+7.20
+2.78
+84.75
+87.80
+91.39
+0.30
+ViterbiPlanNet
+8.97
+20.72
+28.72
+2.14
+1.00
+7.51
+8.15
+2.77
+67.22
+78.65
+82.88
+0.61
+TrajPilot (No-Traj)
+7.89
+20.15
+28.86
+2.13
+1.38
+7.01
+10.77
+2.65
+83.86
+87.17
+91.33
+0.32
+TrajPilot (Scorer)
+8.07
+20.70
+29.43
+2.10
+1.34
+6.72
+10.82
+2.65
+84.24
+87.29
+91.48
+0.31
+TrajPilot (Oracle)
+8.69
+22.63
+29.42
+2.11
+1.21
+7.68
+10.96
+2.65
+80.81
+84.75
+89.69
+0.39
+4
+SCHEMA
+3.35
+14.95
+23.82
+3.16
+0.57
+3.45
+3.24
+3.86
+27.92
+49.79
+52.40
+2.02
+PDPP
+2.87
+16.13
+23.87
+3.09
+0.40
+5.33
+9.22
+3.67
+78.33
+85.14
+90.10
+0.48
+ViterbiPlanNet
+4.27
+17.29
+27.55
+2.99
+0.93
+7.56
+10.19
+3.59
+58.61
+77.85
+81.46
+0.86
+TrajPilot (No-Traj)
+3.24
+17.91
+29.00
+2.91
+0.66
+6.61
+9.67
+3.61
+79.44
+86.74
+91.90
+0.44
+TrajPilot (Scorer)
+3.38
+18.06
+29.20
+2.90
+0.88
+7.16
+10.56
+3.58
+79.58
+86.74
+91.99
+0.43
+TrajPilot (Oracle)
+4.16
+21.24
+29.52
+2.87
+0.80
+7.87
+10.77
+3.57
+78.47
+85.28
+89.90
+0.48
+5
+SCHEMA
+1.56
+12.41
+23.26
+4.08
+0.51
+5.92
+6.08
+4.69
+24.81
+46.96
+56.04
+2.48
+PDPP
+1.28
+14.18
+23.09
+3.99
+0.19
+3.36
+6.63
+4.73
+69.83
+81.01
+89.21
+0.73
+ViterbiPlanNet
+2.52
+15.38
+28.32
+3.82
+0.79
+7.33
+10.76
+4.52
+51.15
+72.18
+80.66
+1.20
+TrajPilot (No-Traj)
+2.27
+16.79
+29.67
+3.70
+0.61
+7.33
+10.48
+4.50
+71.52
+82.29
+91.18
+0.66
+TrajPilot (Scorer)
+2.33
+16.89
+29.70
+3.69
+0.75
+7.08
+10.70
+4.50
+72.28
+82.90
+91.42
+0.64
+TrajPilot (Oracle)
+2.41
+20.70
+29.52
+3.63
+0.79
+7.97
+10.93
+4.49
+74.73
+84.48
+90.42
+0.60
+6
+SCHEMA
+1.01
+12.13
+23.26
+4.90
+0.49
+6.15
+7.23
+5.60
+22.70
+45.95
+62.06
+2.72
+PDPP
+0.69
+13.54
+23.80
+4.84
+0.00
+4.32
+8.32
+5.62
+65.02
+79.39
+88.69
+0.95
+ViterbiPlanNet
+1.49
+14.61
+28.31
+4.60
+0.49
+7.56
+8.76
+5.50
+48.12
+72.57
+82.55
+1.38
+TrajPilot (No-Traj)
+1.01
+15.58
+29.63
+4.52
+0.69
+6.73
+9.92
+5.45
+63.99
+80.03
+89.84
+0.92
+TrajPilot (Scorer)
+0.95
+15.55
+29.57
+4.52
+0.69
+6.45
+10.00
+5.46
+65.19
+80.63
+89.84
+0.90
+TrajPilot (Oracle)
+1.25
+19.05
+29.05
+4.45
+0.64
+7.12
+10.85
+5.44
+70.48
+83.87
+90.14
+0.77
+7
+SCHEMA
+0.41
+12.08
+24.17
+5.71
+0.36
+5.46
+6.48
+6.58
+18.30
+42.35
+57.89
+3.35
+PDPP
+0.47
+14.54
+26.16
+5.50
+0.16
+5.10
+9.55
+6.51
+61.66
+77.92
+87.57
+1.19
+ViterbiPlanNet
+0.47
+11.55
+23.39
+5.75
+0.31
+6.66
+10.45
+6.42
+47.01
+70.40
+80.61
+1.74
+TrajPilot (No-Traj)
+0.72
+14.86
+29.93
+5.31
+0.36
+6.83
+10.18
+6.37
+62.04
+79.96
+89.98
+1.05
+TrajPilot (Scorer)
+0.88
+14.84
+29.59
+5.31
+0.68
+7.25
+10.85
+6.34
+62.04
+79.96
+89.98
+1.05
+TrajPilot (Oracle)
+0.82
+18.79
+29.43
+5.22
+0.68
+8.07
+11.47
+6.30
+66.09
+82.97
+89.72
+0.93
+8
+SCHEMA
+0.17
+11.35
+23.66
+6.56
+0.22
+5.47
+5.13
+7.56
+19.69
+42.70
+60.52
+3.66
+PDPP
+0.20
+11.03
+23.52
+6.59
+0.00
+6.47
+10.48
+7.39
+62.83
+77.65
+86.88
+1.41
+ViterbiPlanNet
+0.13
+11.99
+24.41
+6.50
+0.27
+6.85
+10.31
+7.34
+46.46
+68.95
+77.65
+2.15
+TrajPilot (No-Traj)
+0.20
+14.50
+30.20
+6.06
+0.27
+6.23
+9.70
+7.36
+60.18
+79.17
+89.85
+1.24
+TrajPilot (Scorer)
+0.23
+14.46
+30.01
+6.07
+0.55
+6.50
+10.85
+7.30
+60.18
+79.17
+89.85
+1.24
+TrajPilot (Oracle)
+0.53
+18.26
+30.15
+5.99
+0.49
+7.92
+11.87
+7.22
+63.50
+82.89
+89.94
+1.02
+that precedes the shot. Here H=2 denotes one pre-shot context segment plus one predicted future
+shot-action token, distinct from the planning horizon H used elsewhere.
+Data.
+We mine a binary shot-outcome split directly from Ego-Exo4D [13] using its own annotations,
+without any hand selection. We extract every segment whose action caption matches a shot-attempt
+pattern (shoot hoop, shoot jump_shot, shoot layup, attempt layup), then derive the binary outcome
+from the post-shot annotation text: a clip is labelled made if the next caption contains language
+consistent with the ball entering the basket (e.g. “shoots a jump shot into the hoop”, “enters the
+net”) and missed if it contains miss evidence (e.g. “bounces off the rim”, “hits the backboard”,
+“rebound ball”, “miss hoop”). This procedure yields 376 shot events across 52 basketball takes. We
+then class-balance the set to 184 made / 184 missed and split take-disjointly into 294 train events
+(147/147, 42 takes) and 74 test events (37/37, 10 takes). The context fed to every model is strictly
+the pre-shot preparation segment (1.0 s on average; 16 uniformly sampled frames at the source frame
+rate of 30 fps); no model sees the release or post-release frames, so the outcome can be inferred only
+from the body’s setup motion.
+Setup.
+The alignment encoder Eτ stays at its atomic-pretrained checkpoint; the causal predictor is
+fine-tuned with a binary classification head on mean-pooled output tokens (AdamW, 80 epochs, batch
+23
+
+[[PAGE 24]]
+Table 16: Open-vocabulary atomic action anticipation, full per-horizon results. Ego-Exo4D atomic test
+split, 8,472-label atomic action bank, goal removed at inference. TrajPilot uses the same Stage-2 checkpoint as
+planning evaluated with anticipation_mode = True; Scorer uses the start-only top-64 scorer. VLM baselines
+generate sequences from the start clip only and project into the same action bank. Future R@1 / R@5 / Seq
+are computed over the predicted future steps; Full R@1 / R@5 / Seq additionally include the observed Start.
+Underlies Figure 5 in the main text.
+H
+Method
+Future R@1 ↑Future R@5 ↑Future Seq ↑Full R@1 ↑Full R@5 ↑Full Seq ↑
+3
+Qwen-ZS
+1.22
+7.24
+1.22
+1.78
+7.41
+0.01
+Qwen-SFT+LLM
+11.79
+14.57
+4.27
+22.68
+25.71
+3.08
+TrajPilot (No-Traj)
+26.20
+38.43
+26.20
+24.98
+37.13
+5.13
+TrajPilot (Scorer)
+30.56
+38.65
+30.56
+26.55
+36.90
+5.71
+TrajPilot (Oracle)
+33.91
+44.31
+33.91
+26.84
+37.32
+5.48
+4
+Qwen-ZS
+1.07
+6.11
+0.07
+1.67
+6.95
+0.00
+Qwen-SFT+LLM
+10.85
+13.40
+1.31
+19.32
+22.11
+1.06
+TrajPilot (No-Traj)
+21.34
+35.33
+9.33
+22.94
+35.83
+2.96
+TrajPilot (Scorer)
+25.93
+33.56
+13.59
+25.15
+34.54
+3.44
+TrajPilot (Oracle)
+33.86
+44.43
+19.83
+28.66
+39.19
+4.69
+5
+Qwen-ZS
+1.38
+5.89
+0.02
+1.59
+7.19
+0.00
+Qwen-SFT+LLM
+10.96
+13.86
+0.68
+17.73
+20.75
+0.57
+TrajPilot (No-Traj)
+18.18
+32.79
+3.74
+20.46
+33.98
+1.78
+TrajPilot (Scorer)
+23.73
+30.79
+7.32
+23.59
+32.25
+2.08
+TrajPilot (Oracle)
+33.89
+44.46
+13.48
+29.63
+40.13
+3.34
+6
+Qwen-ZS
+1.34
+6.50
+0.00
+1.48
+6.99
+0.00
+Qwen-SFT+LLM
+10.44
+13.02
+0.34
+16.17
+18.91
+0.29
+TrajPilot (No-Traj)
+16.37
+31.56
+2.15
+19.13
+33.14
+1.61
+TrajPilot (Scorer)
+22.18
+28.77
+4.85
+22.69
+30.70
+1.96
+TrajPilot (Oracle)
+33.84
+44.35
+9.70
+30.39
+40.91
+2.78
+7
+Qwen-ZS
+1.29
+6.50
+0.00
+1.54
+7.30
+0.00
+Qwen-SFT+LLM
+10.39
+13.20
+0.17
+15.32
+18.24
+0.13
+TrajPilot (No-Traj)
+15.26
+30.64
+1.77
+17.79
+32.18
+1.15
+TrajPilot (Scorer)
+21.23
+27.86
+3.22
+21.91
+29.69
+1.39
+TrajPilot (Oracle)
+33.98
+44.49
+7.33
+31.03
+41.50
+2.37
+8
+Qwen-ZS
+1.39
+6.63
+0.00
+1.52
+7.15
+0.00
+Qwen-SFT+LLM
+11.12
+14.16
+0.21
+15.36
+18.47
+0.18
+TrajPilot (No-Traj)
+14.22
+29.79
+1.53
+16.80
+31.46
+1.25
+TrajPilot (Scorer)
+20.09
+27.19
+2.35
+21.00
+29.04
+1.36
+TrajPilot (Oracle)
+33.87
+44.51
+5.39
+31.30
+41.94
+1.91
+64, lr 3×10−4, weight decay 10−4). The scorer ranks among top-32 retrieved candidate trajectories
+from the basketball train set, with a no-trajectory fallback. We compare four settings (Table 20).
+TrajPilot (No-Traj) receives only the pre-shot context. V-JEPA 2.1 attentive probe uses the same
+context but classifies from full V-JEPA 2.1 visual tokens (4,608 context plus 576 predicted future
+tokens) via an attentive outcome head. TrajPilot (Scorer) adds retrieved future trajectories with the
+scorer selecting between fallback and retrieved candidate. TrajPilot (Oracle) feeds the predictor the
+ground-truth future trajectory of the upcoming shot as an upper bound.
+Findings.
+1) Without trajectory the task collapses. No-Traj predicts “made” on 69 of 74 test shots
+(all 37 made and 32 of 37 missed), reaching only chance Balanced Acc. The pixel-only V-JEPA 2.1
+probe with a more expressive attentive head does better but still leaves a ∼18-pp Balanced Acc.
+gap to the trajectory variants. 2) Retrieved trajectory closes most of the gap. Scorer reaches 81.1%
+Balanced Acc., +24 pp over No-Traj and +18 pp over the visual-only probe, against a 93.2% Oracle
+upper bound. 3) Trajectory carries most of the outcome signal. The Oracle-vs-Scorer gap (+12 pp)
+is the room left for better trajectory selection at test time, the same selection bottleneck identified in
+§4.2. The split is small (ntest=74); margins on the order of 10+ pp are statistically meaningful, but
+individual cell values should be read with that sample size in mind.
+24
+
+[[PAGE 25]]
+Table 17: Goal-dropout comparison under the standard full-goal planning setting. Traj rows receive full goal
+context plus trajectory conditioning; No-Traj rows receive full goal context without trajectory conditioning.
+Entries are Future R@1 / Future R@5 / Future Seq.
+H
+No-dropout Traj
+Goal-dropout Traj
+No-dropout No-Traj
+Goal-dropout No-Traj
+3
+33.0/43.9/33.0
+34.5/45.6/34.5
+29.1/45.1/29.1
+31.6/45.6/31.6
+4
+33.6/44.5/19.5
+34.6/45.5/20.2
+24.0/41.0/10.9
+26.7/41.3/13.6
+5
+34.0/44.7/13.6
+34.7/45.6/13.6
+20.3/37.1/4.3
+22.9/38.4/5.8
+6
+34.1/44.9/10.3
+34.6/45.7/9.9
+17.9/34.7/1.9
+20.2/36.2/2.6
+7
+34.1/45.0/7.8
+34.7/45.7/7.5
+16.4/32.7/1.4
+18.4/35.0/2.0
+8
+34.4/45.2/6.1
+34.7/45.7/5.7
+15.0/31.0/1.2
+17.1/34.0/1.4
+Overall
+33.8/44.7/15.8
+34.6/45.6/16.0
+20.8/37.3/8.8
+23.2/38.7/10.3
+Table 18: Goal-dropout comparison under goal-free action anticipation. No-dropout columns zero the goal
+representation only at inference; goal-dropout columns are trained with per-sample goal dropout and evaluated
+with the same goal-free input. Entries are Future R@1 / Future R@5 / Future Seq.
+H
+No-dropout Traj
+Goal-dropout Traj
+No-dropout No-Traj
+Goal-dropout No-Traj
+3
+29.4/39.7/29.4
+33.9/44.3/33.9
+14.7/25.6/14.7
+26.0/38.2/26.0
+4
+30.3/40.3/16.2
+33.9/44.4/19.8
+12.9/23.9/3.4
+21.1/35.0/9.2
+5
+30.9/40.8/11.0
+33.9/44.5/13.5
+11.1/21.7/1.5
+18.0/32.5/3.7
+6
+31.1/41.0/7.7
+33.8/44.3/9.7
+9.7/20.3/1.3
+16.2/31.3/2.1
+7
+31.3/41.3/5.7
+34.0/44.5/7.3
+9.3/19.7/1.1
+15.1/30.4/1.8
+8
+31.5/41.7/4.2
+33.9/44.5/5.4
+8.5/19.1/1.0
+14.1/29.6/1.5
+Overall
+30.7/40.8/13.0
+33.9/44.4/15.7
+11.2/21.9/4.1
+18.7/33.1/8.0
+F
+Qualitative results
+We complement the quantitative open-vocabulary planning results with representative examples from
+Ego-Exo4D atomic actions. Each example shows the observed start clip on the left, the observed goal
+clip on the right, and three action sequences between them: ground truth, TrajPilot (Scorer), and the
+Qwen-SFT+LLM baseline. The examples are drawn from cases where TrajPilot (Scorer) matches
+the ground-truth action sequence exactly while Qwen-SFT+LLM does not. Qwen-SFT+LLM often
+predicts plausible actions but makes object substitutions or inserts locally reasonable yet procedurally
+wrong intermediate steps, whereas TrajPilot (Scorer) recovers the correct sequence. Results in
+Figure 8.
+G
+Broader impacts
+TrajPilot predicts near-future actions and outcomes from first-person video. Positive applications
+include assistive guidance for skilled procedural tasks (flagging deviations during cooking, assembly,
+or medical procedures before errors compound), training and coaching feedback in sports and crafts,
+and accessibility tools that anticipate user intent from movement. Negative applications follow
+from the same capability: because much of the predictive power comes from head-mounted camera
+trajectory rather than scene content, the method can infer intent and outcome from a relatively
+impoverished signal, raising concerns about workplace surveillance and behavioral inference where
+wearable cameras are deployed without informed consent. The benchmarks used here (Ego-Exo4D,
+Ego4D, EPIC-Kitchens-100, EgoPER) are released for research with documented consent processes;
+deployment outside that setting should preserve those norms. We do not release a foundation model
+or scraped dataset, and the model produces action labels rather than pixels, limiting direct misuse
+pathways but not the inferential ones above.
+25
+
+[[PAGE 26]]
+Table 19: EPIC-Kitchens-100 anticipation, EK100-val. Verb / Noun / Action are mean-class Recall@5 (%) on
+the official 3,568 action-pair label space; Action Acc. is instance accuracy (not reported in the literature). Top:
+numbers reported in prior publications. Bottom: our run, with V-JEPA 2.1 ViT-g features and the V-JEPA 2
+attentive-probe checkpoint, finetuned on EK100. TrajPilot variants inject the predictor’s predicted action-pair
+embedding as one additional token into the probe. Bolding marks the best deployable method per column. The
+hybrid V-JEPA 2.1 features + V-JEPA 2 probe setup is forced by checkpoint availability and explains why our
+visual-only row sits below both V-JEPA 2 ViT-g (39.7) and V-JEPA 2.1 ViT-g (38.4) published Action R@5.
+Method
+Params
+Verb
+Noun
+Action
+Action Acc.
+Reported in the literature
+InAViT [24]
+160M
+51.9
+52.0
+25.8
+—
+Video-LLaMA [33]
+7B
+52.9
+52.0
+26.0
+—
+PlausiVL [19]
+8B
+55.6
+54.2
+27.6
+—
+V-JEPA 2 ViT-g [3]
+1B
+63.6
+57.1
+39.7
+—
+V-JEPA 2.1 ViT-g [20]
+1B
+63.6
+56.2
+38.4
+—
+V-JEPA 2.1 ViT-G [20]
+2B
+64.3
+59.9
+40.8
+—
+Our run: V-JEPA 2.1 features + V-JEPA 2 probe checkpoint, finetuned
+Visual-only attentive probe
+1B
+60.21
+56.39
+37.77
+64.07
+TrajPilot (No-Traj)
+1B
+60.62
+56.70
+38.27
+65.42
+TrajPilot (Scorer)
+1B
+60.74
+57.23
+38.21
+65.41
+TrajPilot (Oracle)
+1B
+61.79
+57.59
+38.55
+65.95
+Table 20: Basketball shot-outcome prediction on a balanced take-disjoint split mined from Ego-Exo4D (74 test
+shots, 37 made / 37 missed). Outcome Acc. is overall accuracy; Balanced Acc. is the mean of made and missed
+recall (equal under a balanced split).
+Method
+Outcome Acc.
+Balanced Acc.
+Made Rec.
+Miss Rec.
+TrajPilot (No-Traj)
+56.76
+56.76
+100.00
+13.51
+V-JEPA 2.1 attentive probe
+63.51
+63.51
+81.08
+45.95
+TrajPilot (Scorer)
+81.08
+81.08
+70.27
+91.89
+TrajPilot (Oracle)
+93.24
+93.24
+91.89
+94.59
+26
+
+[[PAGE 27]]
+hold towel
+hold chain
+turn pedal
+move
+bicycle
+hold towel
+hold chain
+turn pedal
+move
+bicycle
+hold towel
+adjust chain
+adjust cloth
+move
+bicycle
+Ground
+Truth
+TrajPilot 
+(Scorer)
+Qwen
+SFT+LLM
+move bowl
+pick
+container
+remove lid
+add oil
+move bowl
+pick
+container
+remove lid
+add oil
+move bowl
+add milk
+pour milk
+add oil
+Ground
+Truth
+TrajPilot 
+(Scorer)
+Qwen
+SFT+LLM
+pick tomato
+slice tomato
+move knife
+pick tomato
+slice tomato
+move knife
+pick tomato
+place
+tomato
+move knife
+Ground
+Truth
+TrajPilot 
+(Scorer)
+Qwen
+SFT+LLM
+adjust sheet
+play violin
+stop play
+adjust sheet
+play violin
+stop play
+adjust sheet
+adjust violin
+stop play
+Ground
+Truth
+TrajPilot 
+(Scorer)
+Qwen
+SFT+LLM
+Figure 8: Qualitative open-vocabulary planning examples. Each block shows the observed start clip on the
+left, the observed goal clip on the right, and the predicted action sequences. TrajPilot (Scorer) matches the
+ground-truth action sequence in these examples, while the Qwen-SFT+LLM baseline often predicts plausible
+but incorrect intermediate actions (e.g., wrong object/action substitutions or incorrect procedural steps).
+27
+
+[[PAGE 28]]
+NeurIPS Paper Checklist
+1. Claims
+Question: Do the main claims made in the abstract and introduction accurately reflect the
+paper’s contributions and scope?
+Answer: [Yes]
+Justification: The abstract and §1 state two empirical findings (future trajectory dominates
+language as a conditioning signal; trajectory is partially predictable from observed context)
+and the model claims (TrajPilot beats VLM and structured-planner baselines, the trajectory
+advantage widens with horizon, and goal dropout extends the same model to goal-free
+anticipation). §4 reports the supporting results.
+Guidelines:
+• The answer [N/A] means that the abstract and introduction do not include the claims
+made in the paper.
+• The abstract and/or introduction should clearly state the claims made, including the
+contributions made in the paper and important assumptions and limitations. A [No] or
+[N/A] answer to this question will not be perceived well by the reviewers.
+• The claims made should match theoretical and experimental results, and reflect how
+much the results can be expected to generalize to other settings.
+• It is fine to include aspirational goals as motivation as long as it is clear that these goals
+are not attained by the paper.
+2. Limitations
+Question: Does the paper discuss the limitations of the work performed by the authors?
+Answer: [Yes]
+Justification: §5 notes the two main limits: the deployable Scorer trails the Oracle at long
+horizons (selection, not coverage, is the bottleneck), and trajectory adds little on EPIC-
+Kitchens-100, where long-tail object recognition rather than motor disambiguation drives
+the task.
+Guidelines:
+• The answer [N/A] means that the paper has no limitation while the answer [No] means
+that the paper has limitations, but those are not discussed in the paper.
+• The authors are encouraged to create a separate “Limitations” section in their paper.
+• The paper should point out any strong assumptions and how robust the results are to
+violations of these assumptions (e.g., independence assumptions, noiseless settings,
+model well-specification, asymptotic approximations only holding locally). The authors
+should reflect on how these assumptions might be violated in practice and what the
+implications would be.
+• The authors should reflect on the scope of the claims made, e.g., if the approach was
+only tested on a few datasets or with a few runs. In general, empirical results often
+depend on implicit assumptions, which should be articulated.
+• The authors should reflect on the factors that influence the performance of the approach.
+For example, a facial recognition algorithm may perform poorly when image resolution
+is low or images are taken in low lighting. Or a speech-to-text system might not be
+used reliably to provide closed captions for online lectures because it fails to handle
+technical jargon.
+• The authors should discuss the computational efficiency of the proposed algorithms
+and how they scale with dataset size.
+• If applicable, the authors should discuss possible limitations of their approach to
+address problems of privacy and fairness.
+• While the authors might fear that complete honesty about limitations might be used by
+reviewers as grounds for rejection, a worse outcome might be that reviewers discover
+limitations that aren’t acknowledged in the paper. The authors should use their best
+judgment and recognize that individual actions in favor of transparency play an impor-
+tant role in developing norms that preserve the integrity of the community. Reviewers
+will be specifically instructed to not penalize honesty concerning limitations.
+28
+
+[[PAGE 29]]
+3. Theory assumptions and proofs
+Question: For each theoretical result, does the paper provide the full set of assumptions and
+a complete (and correct) proof?
+Answer: [N/A]
+Justification: The paper presents no theorems and includes no formal proofs; the contribu-
+tions are empirical.
+Guidelines:
+• The answer [N/A] means that the paper does not include theoretical results.
+• All the theorems, formulas, and proofs in the paper should be numbered and cross-
+referenced.
+• All assumptions should be clearly stated or referenced in the statement of any theorems.
+• The proofs can either appear in the main paper or the supplemental material, but if
+they appear in the supplemental material, the authors are encouraged to provide a short
+proof sketch to provide intuition.
+• Inversely, any informal proof provided in the core of the paper should be complemented
+by formal proofs provided in appendix or supplemental material.
+• Theorems and Lemmas that the proof relies upon should be properly referenced.
+4. Experimental result reproducibility
+Question: Does the paper fully disclose all the information needed to reproduce the main ex-
+perimental results of the paper to the extent that it affects the main claims and/or conclusions
+of the paper (regardless of whether the code and data are provided or not)?
+Answer: [Yes]
+Justification: §3 fully describes the alignment encoder, predictor architecture, losses, and
+gate-then-rank scorer. Appendix A specifies datasets and splits, baseline configurations
+(including the Qwen-SFT recipe and prompts), and per-benchmark hyperparameters; per-
+horizon detail tables matching every body claim are in Appendix C and successors.
+Guidelines:
+• The answer [N/A] means that the paper does not include experiments.
+• If the paper includes experiments, a [No] answer to this question will not be perceived
+well by the reviewers: Making the paper reproducible is important, regardless of
+whether the code and data are provided or not.
+• If the contribution is a dataset and/or model, the authors should describe the steps taken
+to make their results reproducible or verifiable.
+• Depending on the contribution, reproducibility can be accomplished in various ways.
+For example, if the contribution is a novel architecture, describing the architecture fully
+might suffice, or if the contribution is a specific model and empirical evaluation, it may
+be necessary to either make it possible for others to replicate the model with the same
+dataset, or provide access to the model. In general. releasing code and data is often
+one good way to accomplish this, but reproducibility can also be provided via detailed
+instructions for how to replicate the results, access to a hosted model (e.g., in the case
+of a large language model), releasing of a model checkpoint, or other means that are
+appropriate to the research performed.
+• While NeurIPS does not require releasing code, the conference does require all submis-
+sions to provide some reasonable avenue for reproducibility, which may depend on the
+nature of the contribution. For example
+(a) If the contribution is primarily a new algorithm, the paper should make it clear how
+to reproduce that algorithm.
+(b) If the contribution is primarily a new model architecture, the paper should describe
+the architecture clearly and fully.
+(c) If the contribution is a new model (e.g., a large language model), then there should
+either be a way to access this model for reproducing the results or a way to reproduce
+the model (e.g., with an open-source dataset or instructions for how to construct
+the dataset).
+29
+
+[[PAGE 30]]
+(d) We recognize that reproducibility may be tricky in some cases, in which case
+authors are welcome to describe the particular way they provide for reproducibility.
+In the case of closed-source models, it may be that access to the model is limited in
+some way (e.g., to registered users), but it should be possible for other researchers
+to have some path to reproducing or verifying the results.
+5. Open access to data and code
+Question: Does the paper provide open access to the data and code, with sufficient instruc-
+tions to faithfully reproduce the main experimental results, as described in supplemental
+material?
+Answer: [Yes]
+Justification: Code and trained checkpoints are available from the project page, https://
+farsightlab.github.io/TrajPilot/. The paper itself fully specifies the architecture
+(§3), training recipe and per-benchmark hyperparameters (Appendix A), and uses public
+benchmarks accessible to other researchers under their published terms.
+Guidelines:
+• The answer [N/A] means that paper does not include experiments requiring code.
+• Please see the NeurIPS code and data submission guidelines (https://neurips.cc/
+public/guides/CodeSubmissionPolicy) for more details.
+• While we encourage the release of code and data, we understand that this might not
+be possible, so [No] is an acceptable answer. Papers cannot be rejected simply for not
+including code, unless this is central to the contribution (e.g., for a new open-source
+benchmark).
+• The instructions should contain the exact command and environment needed to run to
+reproduce the results. See the NeurIPS code and data submission guidelines (https:
+//neurips.cc/public/guides/CodeSubmissionPolicy) for more details.
+• The authors should provide instructions on data access and preparation, including how
+to access the raw data, preprocessed data, intermediate data, and generated data, etc.
+• The authors should provide scripts to reproduce all experimental results for the new
+proposed method and baselines. If only a subset of experiments are reproducible, they
+should state which ones are omitted from the script and why.
+• At submission time, to preserve anonymity, the authors should release anonymized
+versions (if applicable).
+• Providing as much information as possible in supplemental material (appended to the
+paper) is recommended, but including URLs to data and code is permitted.
+6. Experimental setting/details
+Question: Does the paper specify all the training and test details (e.g., data splits, hyperpa-
+rameters, how they were chosen, type of optimizer) necessary to understand the results?
+Answer: [Yes]
+Justification: Datasets and take-disjoint splits are documented in Appendix A.1, baseline
+configurations in Appendix A.2 and A.4, and per-benchmark hyperparameters in Table 6.
+Guidelines:
+• The answer [N/A] means that the paper does not include experiments.
+• The experimental setting should be presented in the core of the paper to a level of detail
+that is necessary to appreciate the results and make sense of them.
+• The full details can be provided either with the code, in appendix, or as supplemental
+material.
+7. Experiment statistical significance
+Question: Does the paper report error bars suitably and correctly defined or other appropriate
+information about the statistical significance of the experiments?
+Answer: [Yes]
+30
+
+[[PAGE 31]]
+Justification: Appendix C.1 reports paired, horizon-stratified bootstrap confidence intervals
+(10,000 draws) for the main comparisons, both against the strongest prior planner per
+benchmark and against the no-trajectory ablation per horizon. All methods are scored on
+identical fixed test splits, so resampling is paired.
+Guidelines:
+• The answer [N/A] means that the paper does not include experiments.
+• The authors should answer [Yes] if the results are accompanied by error bars, confidence
+intervals, or statistical significance tests, at least for the experiments that support the
+main claims of the paper.
+• The factors of variability that the error bars are capturing should be clearly stated (for
+example, train/test split, initialization, random drawing of some parameter, or overall
+run with given experimental conditions).
+• The method for calculating the error bars should be explained (closed form formula,
+call to a library function, bootstrap, etc.)
+• The assumptions made should be given (e.g., Normally distributed errors).
+• It should be clear whether the error bar is the standard deviation or the standard error
+of the mean.
+• It is OK to report 1-sigma error bars, but one should state it. The authors should
+preferably report a 2-sigma error bar than state that they have a 96% CI, if the hypothesis
+of Normality of errors is not verified.
+• For asymmetric distributions, the authors should be careful not to show in tables or
+figures symmetric error bars that would yield results that are out of range (e.g., negative
+error rates).
+• If error bars are reported in tables or plots, the authors should explain in the text how
+they were calculated and reference the corresponding figures or tables in the text.
+8. Experiments compute resources
+Question: For each experiment, does the paper provide sufficient information on the com-
+puter resources (type of compute workers, memory, time of execution) needed to reproduce
+the experiments?
+Answer: [Yes]
+Justification: Compute resources for the main TrajPilot training stages (alignment encoder,
+causal predictor, gate-then-rank scorer, closed-vocabulary fine-tuning), the Qwen-SFT
+baseline, and the total project budget are documented in Appendix A.6.
+Guidelines:
+• The answer [N/A] means that the paper does not include experiments.
+• The paper should indicate the type of compute workers CPU or GPU, internal cluster,
+or cloud provider, including relevant memory and storage.
+• The paper should provide the amount of compute required for each of the individual
+experimental runs as well as estimate the total compute.
+• The paper should disclose whether the full research project required more compute
+than the experiments reported in the paper (e.g., preliminary or failed experiments that
+didn’t make it into the paper).
+9. Code of ethics
+Question: Does the research conducted in the paper conform, in every respect, with the
+NeurIPS Code of Ethics https://neurips.cc/public/EthicsGuidelines?
+Answer: [Yes]
+Justification: The authors have reviewed the NeurIPS Code of Ethics, and the work uses
+public benchmarks under their published research-use terms, conducts no new human-
+subjects data collection, and conforms to the Code in every respect.
+Guidelines:
+• The answer [N/A] means that the authors have not reviewed the NeurIPS Code of
+Ethics.
+31
+
+[[PAGE 32]]
+• If the authors answer [No], they should explain the special circumstances that require a
+deviation from the Code of Ethics.
+• The authors should make sure to preserve anonymity (e.g., if there is a special consid-
+eration due to laws or regulations in their jurisdiction).
+10. Broader impacts
+Question: Does the paper discuss both potential positive societal impacts and negative
+societal impacts of the work performed?
+Answer: [Yes]
+Justification: Appendix G discusses positive applications (assistive guidance for skilled
+procedural tasks, training and coaching feedback, accessibility tools that anticipate user
+intent) and negative ones (workplace surveillance and behavioral inference from passively
+recorded wearable-camera trajectory).
+Guidelines:
+• The answer [N/A] means that there is no societal impact of the work performed.
+• If the authors answer [N/A] or [No], they should explain why their work has no societal
+impact or why the paper does not address societal impact.
+• Examples of negative societal impacts include potential malicious or unintended uses
+(e.g., disinformation, generating fake profiles, surveillance), fairness considerations
+(e.g., deployment of technologies that could make decisions that unfairly impact specific
+groups), privacy considerations, and security considerations.
+• The conference expects that many papers will be foundational research and not tied
+to particular applications, let alone deployments. However, if there is a direct path to
+any negative applications, the authors should point it out. For example, it is legitimate
+to point out that an improvement in the quality of generative models could be used to
+generate Deepfakes for disinformation. On the other hand, it is not needed to point out
+that a generic algorithm for optimizing neural networks could enable people to train
+models that generate Deepfakes faster.
+• The authors should consider possible harms that could arise when the technology is
+being used as intended and functioning correctly, harms that could arise when the
+technology is being used as intended but gives incorrect results, and harms following
+from (intentional or unintentional) misuse of the technology.
+• If there are negative societal impacts, the authors could also discuss possible mitigation
+strategies (e.g., gated release of models, providing defenses in addition to attacks,
+mechanisms for monitoring misuse, mechanisms to monitor how a system learns from
+feedback over time, improving the efficiency and accessibility of ML).
+11. Safeguards
+Question: Does the paper describe safeguards that have been put in place for responsible
+release of data or models that have a high risk for misuse (e.g., pre-trained language models,
+image generators, or scraped datasets)?
+Answer: [N/A]
+Justification: The paper releases neither scraped data nor a generative model. The TrajPilot
+predictor outputs action labels from a closed bank or retrieval over a public action bank,
+posing no high misuse risk.
+Guidelines:
+• The answer [N/A] means that the paper poses no such risks.
+• Released models that have a high risk for misuse or dual-use should be released with
+necessary safeguards to allow for controlled use of the model, for example by requiring
+that users adhere to usage guidelines or restrictions to access the model or implementing
+safety filters.
+• Datasets that have been scraped from the Internet could pose safety risks. The authors
+should describe how they avoided releasing unsafe images.
+• We recognize that providing effective safeguards is challenging, and many papers do
+not require this, but we encourage authors to take this into account and make a best
+faith effort.
+32
+
+[[PAGE 33]]
+12. Licenses for existing assets
+Question: Are the creators or original owners of assets (e.g., code, data, models), used in
+the paper, properly credited and are the license and terms of use explicitly mentioned and
+properly respected?
+Answer: [Yes]
+Justification: All datasets and pretrained models used in the paper are cited at their canonical
+sources. License terms for each asset (Ego-Exo4D, Ego4D GoalStep, EgoPER, EPIC-
+Kitchens-100, V-JEPA 2.1, EgoVLPv2, CamFormer, PI3, Qwen3-VL-32B, Qwen3-30B)
+are listed in Appendix A.8, and each is used under its published research-use terms.
+Guidelines:
+• The answer [N/A] means that the paper does not use existing assets.
+• The authors should cite the original paper that produced the code package or dataset.
+• The authors should state which version of the asset is used and, if possible, include a
+URL.
+• The name of the license (e.g., CC-BY 4.0) should be included for each asset.
+• For scraped data from a particular source (e.g., website), the copyright and terms of
+service of that source should be provided.
+• If assets are released, the license, copyright information, and terms of use in the
+package should be provided. For popular datasets, paperswithcode.com/datasets
+has curated licenses for some datasets. Their licensing guide can help determine the
+license of a dataset.
+• For existing datasets that are re-packaged, both the original license and the license of
+the derived asset (if it has changed) should be provided.
+• If this information is not available online, the authors are encouraged to reach out to
+the asset’s creators.
+13. New assets
+Question: Are new assets introduced in the paper well documented and is the documentation
+provided alongside the assets?
+Answer: [Yes]
+Justification: Code and trained checkpoints, with documentation, are released at the project
+page, https://farsightlab.github.io/TrajPilot/.
+Guidelines:
+• The answer [N/A] means that the paper does not release new assets.
+• Researchers should communicate the details of the dataset/code/model as part of their
+submissions via structured templates. This includes details about training, license,
+limitations, etc.
+• The paper should discuss whether and how consent was obtained from people whose
+asset is used.
+• At submission time, remember to anonymize your assets (if applicable). You can either
+create an anonymized URL or include an anonymized zip file.
+14. Crowdsourcing and research with human subjects
+Question: For crowdsourcing experiments and research with human subjects, does the paper
+include the full text of instructions given to participants and screenshots, if applicable, as
+well as details about compensation (if any)?
+Answer: [N/A]
+Justification: The paper does not involve crowdsourcing or new human-subjects research;
+experiments use existing public benchmarks.
+Guidelines:
+• The answer [N/A] means that the paper does not involve crowdsourcing nor research
+with human subjects.
+33
+
+[[PAGE 34]]
+• Including this information in the supplemental material is fine, but if the main contribu-
+tion of the paper involves human subjects, then as much detail as possible should be
+included in the main paper.
+• According to the NeurIPS Code of Ethics, workers involved in data collection, curation,
+or other labor should be paid at least the minimum wage in the country of the data
+collector.
+15. Institutional review board (IRB) approvals or equivalent for research with human
+subjects
+Question: Does the paper describe potential risks incurred by study participants, whether
+such risks were disclosed to the subjects, and whether Institutional Review Board (IRB)
+approvals (or an equivalent approval/review based on the requirements of your country or
+institution) were obtained?
+Answer: [N/A]
+Justification: No new human-subjects research was conducted by the authors; experiments
+use existing public benchmarks whose collection processes are documented by their respec-
+tive publishers.
+Guidelines:
+• The answer [N/A] means that the paper does not involve crowdsourcing nor research
+with human subjects.
+• Depending on the country in which research is conducted, IRB approval (or equivalent)
+may be required for any human subjects research. If you obtained IRB approval, you
+should clearly state this in the paper.
+• We recognize that the procedures for this may vary significantly between institutions
+and locations, and we expect authors to adhere to the NeurIPS Code of Ethics and the
+guidelines for their institution.
+• For initial submissions, do not include any information that would break anonymity (if
+applicable), such as the institution conducting the review.
+16. Declaration of LLM usage
+Question: Does the paper describe the usage of LLMs if it is an important, original, or
+non-standard component of the core methods in this research? Note that if the LLM is used
+only for writing, editing, or formatting purposes and does not impact the core methodology,
+scientific rigor, or originality of the research, declaration is not required.
+Answer: [N/A]
+Justification: LLMs (Qwen3-VL-32B and Qwen3-30B) appear in the paper only as baselines
+being evaluated. The TrajPilot method uses a frozen V-JEPA 2.1 visual encoder and
+EgoVLPv2 text-target embeddings as standard pretrained components, with no LLM in the
+core methodology.
+Guidelines:
+• The answer [N/A] means that the core method development in this research does not
+involve LLMs as any important, original, or non-standard components.
+• Please refer to our LLM policy in the NeurIPS handbook for what should or should not
+be described.
+34

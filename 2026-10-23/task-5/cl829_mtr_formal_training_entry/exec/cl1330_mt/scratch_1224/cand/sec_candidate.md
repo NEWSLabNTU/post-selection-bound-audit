@@ -1,0 +1,3 @@
+- 新候选 `RELEASE_CANDIDATE_MTR_WOMD_20261225_r2.json` {{S first_read_two_kept/RELEASE_CANDIDATE_MTR_WOMD_20261225_r2.json}}，摘要 `330e9b9dd6ca9f34f9369d5ddfa748f1508d3053335350ee1c206b23054c4fe4`。它代替今天 13:24 交付里的那一份 {{S first_read_s_donor/RELEASE_CANDIDATE_MTR_WOMD_20261225.json}}；两份只差上表这七个程序的摘要，别的一格没动。更正件第一节“放行草稿”那一格改填它。
+- 还空着六格 {{E first_read_two_kept/records/CANDIDATE_20261225_r2.txt | still open 6}}：科学锁的路径和摘要（等更正件签字）、负责人批示的路径和摘要、起止时间。有一格空着，放行检查就拒绝。
+- 程序清单另存一份 `PROGRAMS_MTR_WOMD_20261225_r2.json` {{S first_read_two_kept/PROGRAMS_MTR_WOMD_20261225_r2.json}}，它的摘要就是第一节那个清单摘要。

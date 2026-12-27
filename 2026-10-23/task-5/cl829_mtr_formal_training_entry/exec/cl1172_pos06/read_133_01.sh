@@ -1,0 +1,2 @@
+cd /var/tmp/thsxw_mtr_womd_share_pkg_20261212 || exit 3; echo "READ $(date -Iseconds) $(hostname)"; cat keep_share_133.log; tail -n 7 queue.log | cut -c1-260; l=$(ls -t /var/tmp/thsxw_mtr_womd06_133_curves_20261212/logs/sq_*.log | head -n 1); echo "$l"; grep -E '^NOISE_(PROGRESS|END)' "$l" | tail -n 2 | cut -c1-420
+nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv,noheader; df -B1 --output=avail / | tail -n 1; tail -n 2 /var/tmp/*cl1123*/queue.log 2>/dev/null | cut -c1-200; echo READ_END

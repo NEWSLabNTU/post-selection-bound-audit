@@ -1,0 +1,1 @@
+bash --noprofile --norc -s

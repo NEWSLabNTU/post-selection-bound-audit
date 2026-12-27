@@ -1,0 +1,15 @@
+from pathlib import Path
+import hashlib,sys,json
+refs=json.loads(r'''[["cl_mainline_second_use_20261226/MECHANISM_AUDIT_DEEPENING_D_AND_G_20261227.md","a573d4e6cb272e1b732be09bd9fecb303ab7ba806b7e8d70d26bf582d921dd7d"],["cl_mainline_private_20261226/cl_mtr_womd_1227/JUDGEMENT_CODEX_MTR_AND_MECHANISM_R3_20261227.md","9b6465760e901035ce00ac4ec7e1de52d78cbdd46df0f38b03b0406cbbe766c8"],["cl_mainline_second_use_20261226/DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP02_r7_MERGED_FINAL.md","f1304e9730b733fd2f348b4e41981b3b370d28d4b88dec9fac3e9433558a4cec"],["cl_mainline_threeway_20261226/NOTE_TO_COORDINATOR_MTR_SAME_SCOPE_TABLE_20261227_r2.md","cda05daec3f06fc9a05c12d8736c72285211e865aba463a227414f7f5cf5e9cf"],["cl_mainline_private_20261226/mtr_sci_review_1227_01/MTR_MAIN_AND_MECHANISM_REVIEW_20261227_r3.md","25dd9892d50df094b02269286ab532373cebf9e728d99fd8a0f0e0e9acc21658"],["cl_mainline_board_dense_20261222/codex_science_20261226/MAINLINE_BOARD_6_20261226_r6.md","3cfbdde57f7dfade2d2ba19ef901415b99fad9455a28c3747ab02ce72bdc1258"],["cl_mainline_second_use_20261226/DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5.md","437734ff7c761bb9885ffed0dcf5667ec95dd25efc2ce2b08c86283b2561510e"],["cl_mainline_owner_20261226/OWNER_COMPARATOR_SECOND_USE_BOARD_0044_20261226.txt","c3955afd23b0a19e81b046d344823792d56e44f2a735349a089c99e45acc1dbc"],["cl_mainline_consult_deepen_20261225/LEDGER_SNAPSHOT_20261225.txt","d4e86dcc186b25fbb060bd905dcf70edecf62122ce4c559b24bda430947db979"],["cl_mainline_threeway_20261226/NOTE_TO_COORDINATOR_MTR_SAME_SCOPE_TABLE_20261227.md","1fc648936793075863d942373b8b787b73132c29adf77d195dac03417ec750a6"],["cl_mainline_second_use_20261226/DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP02_r6_MERGED_FINAL.md","7f35a79d8884a232ca1487323528b6bec21e67bab3f2084e5cdc51f3de1664a3"],["cl_mainline_private_20261226/cl_mtr_womd_1227/READING_MTR_WOMD_MAIN_AND_CODEX_REVIEW_20261227.md","7e5b2799d9b439439a65051784fecbbb15d2ca70be4f047c31d8e2f2cffb0bf1"],["cl_mainline_private_20261226/mtr_womd_main_held_1227/handoff02/MTR_F_MAIN_PRIVATE.tsv","c40f857ffad0db9efbd6a69c892c5db57cca52cb8bf70e8156d227a3d713573b"],["cl1329_keyan11/b2_1226/b2_item4_03.py","890ca0de8955b2f679be0e73af37fb8b379e0245fa5fe2cd6623893cf788bc30"],["cl1329_keyan11/b2_1226/deliv/B2_BATCH2_K115_FSTAT_ITEM4A_20261226.md","c1ca19d83f10a998501216f0e7c2e99411f741dcef995a60ff2675c4c3e348a9"],["cl_mainline_board_dense_20261222/MAINLINE_EIGHT_RECHECK_20261226.md","c5bed9f5744df776d1138cdca0df4857e7170bc4cc2cb892fc34360c72b9e1af"]]''')
+print(sys.version)
+for i,(fn,pin) in enumerate(refs,1):
+ f=Path(fn)
+ if i<=5:
+  r=f.with_name('CLAIMS_'+f.stem+'.txt')
+  t=r.read_text('utf-8-sig')
+  print(i,r.name,t.splitlines()[-1], 'expected RESULT: PASS','contains digest',pin in t,'expected True','receipt hash',hashlib.sha256(r.read_bytes()).hexdigest())
+  assert pin in t and t.splitlines()[-1]=='RESULT: PASS'
+ h=hashlib.sha256(f.read_bytes()).hexdigest()
+ print(i,f.name,'observed',h,'expected',pin)
+ assert h==pin
+print('RESULT: PASS')

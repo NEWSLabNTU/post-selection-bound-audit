@@ -1,0 +1,13 @@
+# 开发 08 原号行政交班续记范围
+
+原件与回执均已逐个对原派发与本轮指示核过。第 0 步四件的路径和 SHA-256 如下。
+
+cl_mainline_coord_resume_20261226/takeover/CLAIMS_DISPATCH_NUPLAN_RETURN_20261226.txt cc4eef50ff09c5ea19ab612325580eeef4bc047988aee7518cd32df4517a48ca
+cl_mainline_coord_resume_20261226/takeover/DISPATCH_NUPLAN_RETURN_20261226.md 52355b782980b20b9d2a27c150b5396b95d9095969d54483c7db7cd7f1ef44d8
+cl1332_mtr_nuplan_118/return08_20261226_pc01/CLAIMS_HANDOFF_MTR_NUPLAN08_CAUSE_20261226.txt 2f90adb567304bfaafd210348ea8be3ed4a495eedde445e1a6eb449cc2e4898e
+cl1332_mtr_nuplan_118/return08_20261226_pc01/HANDOFF_MTR_NUPLAN08_CAUSE_20261226.md b664ec60cf682320722fd49fee68020255d9ec41034d0c0b510085bb7c1eb004
+
+原交班截止站端 2026-12-26 20:16:02+08:00，文件名序号 26201552。旧交班已核的回执不重开。沿原口行政脚本摘要 990e1095b3395748accaea282134a53c386d444a7ab5fd72cb34a5fd268652ff，原第 3 行为 SCRIPT_SHA256，观察完整时应有 SSH_EXIT 0 和一条 AFTER08_END。仅在原目录顶层按 score_gates_lookc_after08_w 加日期 26 或 27 和六位时分秒取名，读取严格晚于上一序号的本地新回执，取同一缓冲的字节数、摘要和行政行，原片、程序与站点均不触及。按同一片、事件和原报时刻去重，只据逐片退出、合并、查因与接续各自原字段交班。见进程消失不推断退出码，不以观察退出代替原作业退出。未取得观察次数实参，不保证下次有件。
+
+首查台北约 20:38，原通道继续时约每 20 分钟只接新增。无新增、终态、缺报或异常均停。无新增则保留上次时点和观察次数未知边界，无后续探测。无实验验收性质，不增加用例。核对范围仅为行政收件。
+核对脚本 increment08.py，SHA-256 9a7392e3aff7a11abf4a1402123b13cd71a9bdfd972ec36e1818ee5c1a73c3d9，逐次独占新建 records/after_上次序号.txt。

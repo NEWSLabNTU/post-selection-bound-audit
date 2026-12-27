@@ -1,0 +1,156 @@
+PC_START 2026-12-25T18:39:08.665380+08:00
+SCRIPT D:\Codex\2026-10-23\task-5\cl1332_mtr_nuplan_118\exec\score_gates\remote\peek_mapkey2.sh
+SCRIPT_SHA256 923bc5bac0a34929437452d300c65e63cc65420ef97d6d8c818ba3735db280fb
+--- remote output ---
+0, 19007 MiB
+1, 12573 MiB
+c190bd89a2dfbe9f278f4bfbd3b906810d5f37ff4bb8c66ba7ff2fa9de9701d3  /home/thsxw/cl820/cl823/src/unitraj/datasets/base_dataset.py
+        """
+        Args:
+            center_objects (num_center_objects, 10): [cx, cy, cz, dx, dy, dz, heading, vel_x, vel_y, valid]
+            map_infos (dict):
+                all_polylines (num_points, 7): [x, y, z, dir_x, dir_y, dir_z, global_type]
+            center_offset (2):, [offset_x, offset_y]
+        Returns:
+            map_polylines (num_center_objects, num_topk_polylines, num_points_each_polyline, 9): [x, y, z, dir_x, dir_y, dir_z, global_type, pre_x, pre_y]
+            map_polylines_mask (num_center_objects, num_topk_polylines, num_points_each_polyline)
+        """
+        num_center_objects = center_objects.shape[0]
+        center_offset = self.config.get('center_offset_of_map', (30.0, 0))
+
+        # transform object coordinates by center objects
+        def transform_to_center_coordinates(neighboring_polylines, neighboring_polyline_valid_mask):
+            neighboring_polylines[:, :, :, 0:3] -= center_objects[:, None, None, 0:3]
+            neighboring_polylines[:, :, :, 0:2] = common_utils.rotate_points_along_z(
+                points=neighboring_polylines[:, :, :, 0:2].reshape(num_center_objects, -1, 2),
+                angle=-center_objects[:, 6]
+            ).reshape(num_center_objects, -1, batch_polylines.shape[1], 2)
+            neighboring_polylines[:, :, :, 3:5] = common_utils.rotate_points_along_z(
+                points=neighboring_polylines[:, :, :, 3:5].reshape(num_center_objects, -1, 2),
+                angle=-center_objects[:, 6]
+            ).reshape(num_center_objects, -1, batch_polylines.shape[1], 2)
+
+            # use pre points to map
+            # (num_center_objects, num_polylines, num_points_each_polyline, num_feat)
+            xy_pos_pre = neighboring_polylines[:, :, :, 0:3]
+            xy_pos_pre = np.roll(xy_pos_pre, shift=1, axis=-2)
+            xy_pos_pre[:, :, 0, :] = xy_pos_pre[:, :, 1, :]
+            neighboring_polylines = np.concatenate((neighboring_polylines, xy_pos_pre), axis=-1)
+
+            neighboring_polylines[neighboring_polyline_valid_mask == 0] = 0
+            return neighboring_polylines, neighboring_polyline_valid_mask
+
+        polylines = map_infos['all_polylines'].copy()
+        center_objects = center_objects
+
+        point_dim = polylines.shape[-1]
+
+        point_sampled_interval = self.config['point_sampled_interval']
+        vector_break_dist_thresh = self.config['vector_break_dist_thresh']
+        num_points_each_polyline = self.config['num_points_each_polyline']
+
+        sampled_points = polylines[::point_sampled_interval]
+        sampled_points_shift = np.roll(sampled_points, shift=1, axis=0)
+        buffer_points = np.concatenate((sampled_points[:, 0:2], sampled_points_shift[:, 0:2]),
+                                       axis=-1)  # [ed_x, ed_y, st_x, st_y]
+        buffer_points[0, 2:4] = buffer_points[0, 0:2]
+
+        break_idxs = \
+            (np.linalg.norm(buffer_points[:, 0:2] - buffer_points[:, 2:4],
+                            axis=-1) > vector_break_dist_thresh).nonzero()[0]
+        polyline_list = np.array_split(sampled_points, break_idxs, axis=0)
+        ret_polylines = []
+        ret_polylines_mask = []
+
+        def append_single_polyline(new_polyline):
+            cur_polyline = np.zeros((num_points_each_polyline, point_dim), dtype=np.float32)
+            cur_valid_mask = np.zeros((num_points_each_polyline), dtype=np.int32)
+            cur_polyline[:len(new_polyline)] = new_polyline
+            cur_valid_mask[:len(new_polyline)] = 1
+            ret_polylines.append(cur_polyline)
+            ret_polylines_mask.append(cur_valid_mask)
+
+        for k in range(len(polyline_list)):
+            if polyline_list[k].__len__() <= 0:
+                continue
+            for idx in range(0, len(polyline_list[k]), num_points_each_polyline):
+                append_single_polyline(polyline_list[k][idx: idx + num_points_each_polyline])
+
+        batch_polylines = np.stack(ret_polylines, axis=0)
+        batch_polylines_mask = np.stack(ret_polylines_mask, axis=0)
+
+        # collect a number of closest polylines for each center objects
+        num_of_src_polylines = self.config['max_num_roads']
+
+        if len(batch_polylines) > num_of_src_polylines:
+            # Sum along a specific axis and divide by the minimum clamped sum
+            polyline_center = np.sum(batch_polylines[:, :, 0:2], axis=1) / np.clip(
+                np.sum(batch_polylines_mask, axis=1)[:, None].astype(float), a_min=1.0, a_max=None)
+            # Convert the center_offset to a numpy array and repeat it for each object
+            center_offset_rot = np.tile(np.array(center_offset, dtype=np.float32)[None, :], (num_center_objects, 1))
+
+            center_offset_rot = common_utils.rotate_points_along_z(
+                points=center_offset_rot[:, None, :],
+                angle=center_objects[:, 6]
+            )
+
+            pos_of_map_centers = center_objects[:, 0:2] + center_offset_rot[:, 0]
+
+            dist = np.linalg.norm(pos_of_map_centers[:, None, :] - polyline_center[None, :, :], axis=-1)
+
+            # Getting the top-k smallest distances and their indices
+            topk_idxs = np.argsort(dist, axis=1)[:, :num_of_src_polylines]
+            map_polylines = batch_polylines[
+                topk_idxs]  # (num_center_objects, num_topk_polylines, num_points_each_polyline, 7)
+            map_polylines_mask = batch_polylines_mask[
+                topk_idxs]  # (num_center_objects, num_topk_polylines, num_points_each_polyline)
+
+        else:
+            map_polylines = batch_polylines[None, :, :, :].repeat(num_center_objects, 0)
+            map_polylines_mask = batch_polylines_mask[None, :, :].repeat(num_center_objects, 0)
+
+            map_polylines = np.pad(map_polylines,
+                                   ((0, 0), (0, num_of_src_polylines - map_polylines.shape[1]), (0, 0), (0, 0)))
+            map_polylines_mask = np.pad(map_polylines_mask,
+                                        ((0, 0), (0, num_of_src_polylines - map_polylines_mask.shape[1]), (0, 0)))
+
+        map_polylines, map_polylines_mask = transform_to_center_coordinates(
+            neighboring_polylines=map_polylines,
+            neighboring_polyline_valid_mask=map_polylines_mask
+        )
+
+        temp_sum = (map_polylines[:, :, :, 0:3] * map_polylines_mask[:, :, :, None].astype(np.float32)).sum(
+            axis=-2)  # (num_center_objects, num_polylines, 3)
+        map_polylines_center = temp_sum / np.clip(map_polylines_mask.sum(axis=-1)[:, :, np.newaxis].astype(float),
+                                                  a_min=1.0, a_max=None)
+
+        map_types = map_polylines[:, :, :, 6]
+        xy_pos_pre = map_polylines[:, :, :, 7:]
+        map_polylines = map_polylines[:, :, :, :6]
+        # one-hot encoding for map types, 14 types in total, use 20 for reserved types
+        map_types = np.eye(20)[map_types.astype(int)]
+
+        map_polylines = np.concatenate((map_polylines, xy_pos_pre, map_types), axis=-1)
+
+        return map_polylines, map_polylines_mask, map_polylines_center
+
+    def sample_from_distribution(self, original_array, m=100):
+        distribution = [
+            ("-10,0", 0),
+            ("0,10", 23.952629169758517),
+            ("10,20", 24.611144221251667),
+            ("20,30.0", 21.142773679220554),
+            ("30,40.0", 15.996653629820514),
+            ("40,50.0", 9.446714336574939),
+            ("50,60.0", 3.7812939732733786),
+            ("60,70", 0.8821063091988663),
+411:        if self.config.manually_split_lane:
+412:            map_polylines_data, map_polylines_mask, map_polylines_center = self.get_manually_split_map_data(
+415:            map_polylines_data, map_polylines_mask, map_polylines_center = self.get_map_data(
+710:    def get_map_data(self, center_objects, map_infos):
+821:    def get_manually_split_map_data(self, center_objects, map_infos):
+MAPKEY2_END
+
+--- end ---
+SSH_EXIT 0
+PC_END 2026-12-25T18:39:09.290981+08:00

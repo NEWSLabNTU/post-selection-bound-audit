@@ -1,0 +1,372 @@
+[[PAGE 1]]
+TECHNICAL REPORT
+17 December 2026
+CareDrive-V2
+Single-Trajectory Refinement Across Driving Planners
+Xiao Ma†
+Yijun Chen†
+Zhiquan Hu
+Jicheng Zhao
+Lin Zhang
+Ran Ji
+Jie Huang
+Changwang Zhang
+Chuang Dai
+† Xiao Ma and Yijun Chen contributed equally and share first authorship.
+Abstract
+Building on CARE-Drive v1, we introduce CareDrive-V2, a new refinement strategy that lets a
+single set of experts improve trajectories from different driving planners. The experts start from the
+planner’s chosen trajectory and iteratively refine its waypoints and headings. In each round, they compare
+candidate corrections with the original plan and select an update based on predicted progress and risk.
+With the same weights and decision rule, CareDrive-V2 improves all nine planners on both evaluation
+splits, including one planner held out throughout development. Gains average +2.35 PDMS points
+on NAVTEST and +1.21 points on the confirmation split. CareDrive-V2 achieved 97.278 PDMS on
+NAVSIM v1, ranking third on the public leaderboard in December 2026.
+1 Introduction
+The geometry of a turn and the speed at which a vehicle takes it are closely linked. A planner can choose
+a plausible path yet brake early enough to leave much of the turn unfinished. Simply moving its endpoint
+forward risks cutting across the bend. A useful correction must account for how the vehicle will execute the
+entire plan.
+The trajectory passed to the controller gives us a common interface across driving systems. CareDrive-V2
+uses recent observations to generate and rank alternatives around that trajectory. The same experts refine
+outputs from both proposal-ranking systems and vision-language-action models.
+Inference-time scaling. One planner call supports multiple rounds of refinement. Each additional round
+reuses the encoded scene and searches around the previous winner. In Figure 1, the first round changes the
+turn geometry and later rounds adjust the timing.
+0
+5
+10
+15
+20
+Forward (m)
+0
+-5
+-10
+-15
+Left (m)
+0
+5
+10
+15
+Forward (m)
+0
+-5
+-10
+-15
+Left (m)
+0
+1
+2
+3
+4
+Time (s)
+0
+5
+10
+15
+20
+25
+Arc length (m)
+a   Initial proposals
+b   Selected paths
+c   Planned distance
+Proposals
+Planner output
+Round 1
+Round 6
+Figure 1. Refining a right turn in NAVTEST. The refiner generates alternatives around one input (a) and selects a
+path after each round (b). Markers are 0.5 s apart. In this example, planned travel over four seconds increases from
+17.2 to 21.2 to 26.3 m (c). Each curve connects the eight commanded poses to the current ego position.
+1
+arXiv:2612.30189v1  [cs.RO]  18 Dec 2026
+
+[[PAGE 2]]
+CareDrive-V2
+Single-trajectory refinement for autonomous driving
+2 Refinement from a single plan
+CARE-Drive [1] separates waypoint correction from heading generation and conditions the experts on a
+planner’s predictive features. Other planners learn to score alternatives [2, 3], and TOAD [4] initializes test-
+time search from a planner’s proposals. CareDrive-V2 starts from the trajectory that survives the planner’s
+selection step. A separate scoring model learns to compare edits to that trajectory, using the same observation
+and motion features for each planner.
+2.1 What the refiner observes
+The input plan p = (pt)8
+t=1 contains positions rt = (xt, yt) in meters and headings ψt in radians, sampled
+every 0.5 s in the current ego frame. The output has the same shape and timing. The ego state contains four
+recent poses, current velocity and acceleration in two axes, and a four-way navigation command. These
+inputs and the sensor history form a common interface for all nine planners.
+At times −1.5, −1.0, −0.5 and 0 s, we align LiDAR sweeps to the current pose and rasterize them at 0.5 m
+resolution. Each sweep contributes two height-binned point counts, maximum height, and intensity to a
+16 × 160 × 128 tensor. A separate frozen visual encoder [5] processes the front, front-left, and front-right
+views at each time. It produces 48 feature vectors of dimension 256 per time step. The refiner encodes each
+scene once and reuses the resulting features in every round. Trajectory queries attend to image features
+through four attention heads.
+2.2 Generating alternatives
+We vary progress along the path, lateral offset, and heading. For example, a local edit to a reference pose
+uses the local forward and lateral unit vectors et = (cos ψt, sin ψt) and nt = (−sin ψt, cos ψt),
+r′
+t = rt + atet + btnt,
+ψ′
+t = ψt + ht.
+(1)
+Here at, bt, and ht are longitudinal, lateral, and angular changes. On a bend, a forward translation can cut
+across the turn. We therefore also resample the path at perturbed arc lengths. Smooth time profiles let the
+vehicle make progress early and slow down near the endpoint. Other candidates pair a lateral displacement
+with a heading change derived from its rate along the path.
+The first round evaluates 171 candidates, including the original. The second round scales the winning edit,
+varies its timing, mixes high-ranked alternatives, and retains runners-up. Rounds three through six progres-
+sively reduce the perturbation scale around the current winner, using factors of 0.66, 0.46, 0.32, and 0.22.
+Every later round compares 144 candidates, including the unmodified input and the previous winner. With
+one planner output and a single scene encoding, K rounds require 171 + 144(K −1) candidate evaluations,
+or 891 for six rounds, counting repeats.
+2.3 From commanded poses to vehicle motion
+Identical waypoint offsets can have different effects at different speeds. For each proposal we interpolate
+the poses at 0.1 s intervals and simulate a tracking controller with a kinematic bicycle model. We sample
+its predicted position, heading, and speed at the eight plan times. Every alternative starts from the measured
+velocity and acceleration. The discrepancy between a commanded pose and its tracked counterpart provides
+a direct cue to the ranker. For example, a sharp lateral edit may place a commanded waypoint inside the lane
+even as the tracked front corner approaches the boundary.
+2
+
+[[PAGE 3]]
+CareDrive-V2
+Single-trajectory refinement for autonomous driving
+3 Learning when to change the plan
+3.1 Estimating gain and risk
+One set of networks predicts losses for individual driving metrics from scene features, motion, and the
+candidate path. A second set examines the vehicle footprint. For each predicted pose (˜rt, ˜ψt) with speed vt,
+it samples the LiDAR feature map at 12 locations of the form
+ztj = ˜rt + (dj + τjvt) ˜et + bj ˜nt.
+(2)
+The unit vectors ˜et and ˜nt follow the tracked heading. Fixed offsets (dj, bj) cover the body and front corners.
+Positive look-ahead times τj extend the queries forward by up to 1.3 s of travel. A faster approach therefore
+changes which parts of the scene the model examines, even at the same pose.
+We combine predictions, disagreement across networks, and motion features in two groups of residual multi-
+layer perceptrons. The first group uses 12 decision heads to rank edits from trajectory and scene predictions.
+The second uses 16 heads and incorporates the footprint features. For a proposed path q, let s(q) be its nor-
+malized training score, g(q) = s(q) −s(p) its paired gain, and g−(q) = max{−g(q), 0}. The heads learn
+to predict both the component losses and the consequences of changing p, including g−and the event that
+an edit reduces a positive score to zero.
+3.2 Training and selection
+We obtain supervision by scoring each proposal separately against the benchmark reference. Offline labels
+capture progress, compliance, comfort, and collision risk along the simulated motion. Alongside pointwise
+prediction and pairwise ranking losses, we minimize a listwise regret term. For candidate set C, temperature
+T, and learned training utility u, this term is
+Lregret =
+∑︂
+q∈C
+exp(u(q)/T)
+∑︁
+v∈C exp(u(v)/T)
+[︃
+max
+v∈C s(v) −s(q)
+]︃
+.
+(3)
+The loss assigns each candidate a cost equal to its score gap from the best member of the set. An additional
+penalty emphasizes severe losses. We fit the final decision heads for 30 epochs using AdamW, an effective
+batch of 2,048, and base learning rates of 0.0023 and 0.0021 for the two groups. We apply a short warm-up
+followed by cosine decay.
+At inference, each group averages its logits before converting them into predicted losses. Let E, R, P, and D
+denote predicted total loss, a weighted combination of collision, road, time-to-collision and comfort losses,
+a weighted progress deficit, and expected downside g−, respectively. Write δX = X(p)−X(q) within each
+group. We use
+Uk(q) = αkδE + βkδR + γkδP + 4δD,
+q⋆= arg max
+q∈C
+1
+2
+[︁U1(q) + U2(q)
+]︁.
+(4)
+The weights (αk, βk, γk) for the two groups are (0.5, 0.5, 1.0) and (0.8, 0.2, 0.2). Here R adds collision and
+drivable-area losses to time-to-collision and comfort losses weighted by 5/12 and 2/12. The progress term
+P weights the predicted progress deficit on positive-score outcomes by 5/12. The original plan has zero
+relative utility by construction and wins ties. Each round compares every candidate to that same plan, so a
+later round can reverse an earlier edit.
+3
+
+[[PAGE 4]]
+CareDrive-V2
+Single-trajectory refinement for autonomous driving
+4 Experiments
+4.1 Paired evaluation on NAVSIM v1
+NAVSIM [6] evaluates a submitted plan by simulating the ego vehicle against logged traffic. We use the
+Predictive Driver Model Score (PDMS) and pair every refined trajectory with the exact planner output that
+seeded it. For planner m and a split of N scenes, the gain in PDMS points is
+∆m = 100
+N
+N
+∑︂
+i=1
+[︁si(q⋆
+im) −si(pim)
+]︁,
+(5)
+where si is the normalized evaluator score in scene i. The macro-average gives each planner equal weight.
+The official ranking comes from the December 2026 public leaderboard [7].
+Data and model selection. We partition driving logs into five disjoint sets. We train the prediction networks
+on 52,829 scenes, fit the decision heads on 13,329 calibration scenes, and select the refinement rule on
+13,189 development scenes. Eight of the nine planners in Table 1 contribute trajectories to these stages. We
+reserve DriveSTA-Scale for transfer evaluation. We freeze the rule before scoring the two evaluation sets
+used in our earlier experiments, NAVTEST and a confirmation split drawn from separate NAVTRAIN logs.
+Uncertainty. We resample whole driving logs with replacement 10,000 times within each split. The boot-
+strap keeps all planners and all versions of each trajectory together, preserving correlations between nearby
+scenes. We compute scene-weighted gains in each draw and report the 2.5th and 97.5th percentiles.
+Table 1. Inference-time scaling across nine planners. Each planner runs once per scene. The 6 vs. 1 columns give
+the additional PDMS points from five more rounds, calculated before rounding. Other gains use the original plan as
+the baseline. Paired 95% intervals cover six-round gains over 136 logs per split.
+NAVTEST (12,146 scenes)
+Confirmation (9,171 scenes)
+Planner
+1 round
+6 rounds
+6 vs. 1
+95% CI
+1 round
+6 rounds
+6 vs. 1
+95% CI
+ChainFlow-VLA [8]
++2.15
++2.31
++0.17
+[1.93, 2.71]
++0.94
++1.09
++0.15
+[0.92, 1.24]
+CLOVER [2]
++1.79
++2.11
++0.32
+[1.79, 2.46]
++0.48
++0.61
++0.14
+[0.49, 0.74]
+DriveSTA-Base [3]
++1.69
++1.87
++0.19
+[1.49, 2.26]
++0.70
++0.78
++0.08
+[0.58, 0.99]
+DriveSTA-Scale† [3]
++1.39
++1.64
++0.26
+[1.28, 2.02]
++0.56
++0.66
++0.10
+[0.51, 0.83]
+DrivoR [9]
++1.81
++2.08
++0.27
+[1.72, 2.43]
++1.11
++1.25
++0.13
+[1.07, 1.42]
+FPD-Drive [5]
++1.82
++2.02
++0.20
+[1.66, 2.40]
++0.95
++1.07
++0.12
+[0.92, 1.21]
+FPD-Drive-Pro [5]
++1.17
++1.40
++0.23
+[1.11, 1.66]
++0.89
++0.93
++0.05
+[0.78, 1.06]
+Qwen-Drive [10]
++5.34
++5.77
++0.44
+[4.95, 6.66]
++3.29
++3.57
++0.28
+[3.17, 4.03]
+TOAD [4]
++1.61
++1.94
++0.33
+[1.60, 2.31]
++0.84
++0.94
++0.10
+[0.79, 1.08]
+Macro-average
++2.08
++2.35
++0.27
+[2.03, 2.67]
++1.08
++1.21
++0.13
+[1.09, 1.33]
+† We withhold this planner’s outputs throughout training, calibration, and development.
+4.2 Transfer across planners
+The shared refiner improves all nine planners on both splits (Table 1). On NAVTEST, gains range from +1.40
+to +5.77 points. Qwen-Drive sees the largest gain, and the other eight planners average +1.92 points. The
+held-out DriveSTA-Scale gains +1.64 on NAVTEST and +0.66 on the confirmation split.
+4
+
+[[PAGE 5]]
+CareDrive-V2
+Single-trajectory refinement for autonomous driving
+5 Inference-Time Scaling
+One planner call, two search budgets. Each base planner runs once per scene. We keep all model weights,
+sensor inputs, and the ranking rule fixed. Only the number of refinement rounds changes. We compare the
+first-round output (171 candidate evaluations) with the sixth-round output (891 evaluations) for the same
+initial plan.
+Consistent gains across planners. Six rounds outperform one for all nine planners on both splits (Table 1).
+The extra rounds add 0.17 to 0.44 PDMS points per planner on NAVTEST and 0.05 to 0.28 on the confirma-
+tion split. The mean increases are +0.27 points (paired 95% CI [0.19, 0.34]) and +0.13 points ([0.10, 0.16]),
+respectively. For the held-out DriveSTA-Scale, the gains are +0.26 and +0.10 points.
+Timing through a turn. Figure 1 shows a right turn from the held-out planner. The first round changes
+the terminal heading by 16.6◦and extends the planned path by 4.0 m. Five more rounds add 5.1 m while
+changing the terminal heading by just 0.2◦. After the first round selects the turn geometry, the later rounds
+adjust how far the vehicle travels within the same horizon.
+Computation. We time individual requests on one Ascend 910C after four warm-up calls, with three earlier
+image feature sets cached. Across 100 calls, median processing time is 252 ms for one round and 641 ms for
+six. These measurements cover LiDAR processing, encoding the current camera views, and all refinement
+steps. The first round captures 89% of the six-round mean gain on NAVTEST.
+6 Conclusion
+CareDrive-V2 uses a single trajectory as the interface between a driving planner and a shared set of refine-
+ment experts. With all weights fixed, extending refinement from one to six rounds improves every evaluated
+planner on both splits. The refiner absorbs all additional computation while the planner runs once.
+Writing tools. OpenAI Codex assisted with drafting, plotting, and checking the reported gains against archived results.
+References
+[1] X. Ma, Y. Chen, Z. Hu, J. Zhao, R. Ji, Y. Li, and C. Dai. CARE-Drive: Coupled alternating refinement for
+ego-trajectories. arXiv:2611.15360, 2026.
+[2] S. Ang, Y. Yang, C. Chen, and Y. Wang. CLOVER: Closed-loop value estimation and ranking for end-to-end
+autonomous driving planning. arXiv:2605.15120, 2026.
+[3] X. Rao, Z. Tang, L. Sun, Z. Lai, M. Yu, X. Cao, and W. Li. Beyond a single human demonstration: Learning
+from scored trajectory alternatives for end-to-end driving. arXiv:2611.27515, 2026.
+[4] Y. Xu, E. Zablocki, Y. Yin, E. Ramzi, E. Kirby, A. Boulch, and M. Cord. Test-time trajectory optimization for
+autonomous driving. arXiv:2606.07170, 2026.
+[5] L.-H. Chen, Q. Chen, C. Wu, Y. Zhang, S. Yang, H. Fu, and S. Ren. FPD-Drive: Future policy distillation for
+end-to-end autonomous driving. arXiv:2610.13232, 2026.
+[6] D. Dauner, M. Hallgarten, T. Li, et al. NAVSIM: Data-driven non-reactive autonomous vehicle simulation and
+benchmarking. NeurIPS, Datasets and Benchmarks Track, 2024. arXiv:2406.15349.
+[7] AGC2024-P. NAVSIM v1 end-to-end driving, NAVTEST public leaderboard. December 2026.
+[8] X. Wang, X. Wang, T. Zhou, et al. ChainFlow-VLA: Causal flow planning with vision-language models.
+arXiv:2605.23270, 2026.
+[9] E. Kirby, A. Boulch, Y. Xu, et al. Driving on registers. arXiv:2601.05083, 2026.
+[10] X. Zhou, Z. Zhao, Z. Yang, et al. Qwen-Drive-1.0: An initial step towards a vision-language foundation model
+for autonomous driving. arXiv:2609.00111, 2026.
+5

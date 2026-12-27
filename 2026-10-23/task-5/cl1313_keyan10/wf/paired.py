@@ -1,0 +1,58 @@
+"""Within approved scope only. Hold no truth, trajectories, residuals or decisions across workers."""
+import numpy as np
+from math import fsum
+from types import SimpleNamespace as NS
+def need(x):
+    if not x:raise ValueError("hold pair")
+class Scalars:
+    def __init__(self,native,ids,eps):
+        self.native,self.ids,self.eps=native,tuple(ids),eps
+        self.data=[]
+    def view(self,seq):
+        for i,(m,f,y,cv) in enumerate(seq):
+            keys=tuple(m.physical)
+            need(self.ids[i]==m.sid and len(set(keys))==len(keys))
+            o=self.native.decode('WF',m.slots,m.outs,keys,f)
+            loss=self.native.losses(o,y).J
+            ref=np.asarray([1000*fsum(np.hypot(*(q-y).T))/30 for q in o.Y])
+            need(np.allclose(loss,ref,atol=self.eps,rtol=0))
+            self.data.append((m.sid,tuple(m.slots),tuple(m.outs),keys,loss.copy()))
+            yield m,f,y,cv
+    def finish(self,passed):
+        need(type(passed)==bool and len(self.data)==len(self.ids))
+        data,self.data=self.data,None
+        return data if passed else None
+
+def ordinary(m,target,donor,idx,eps):
+    # Caller binds two distinct passing seeds, same support and independent worker receipts.
+    need(target.seed!=donor.seed and all(x.seed in m.three.SEEDS and x.passed is True for x in (target,donor)))
+    need(target.ids==donor.ids and len(target.ids)==len(set(target.ids))==len(target.rows)==len(donor.rows))
+    n=len(target.ids)
+    m.core.independent.compare_indices(idx,n)
+    def winner(row,kind):
+        sid,slots,outs,k,J=row
+        need(list(k)==m.core.native.menu(slots,outs))
+        need(len(k)==len(J) and np.isfinite(J).all() and min(J)>=0)
+        candidates=(i for i,x in enumerate(k) if x[0]==kind)
+        j=min(candidates,key=lambda i:(J[i],k[i][1],(k[i][4] or '').encode()),default=0)
+        return j if J[j]<J[0] else 0
+    rows=[]
+    for sid,a,b in zip(target.ids,target.rows,donor.rows):
+        need(a[:4]==b[:4] and a[0]==sid)
+        J=a[-1]
+        r=[]
+        for kind in (2,1):
+            j=winner(a,kind)
+            k=winner(b,kind)
+            r.extend([J[0]-J[j],J[0]-J[k]])
+        rows.append(r)
+    x=np.asarray(rows)
+    need(x.shape==(n,4) and np.isfinite(x).all())
+    H,D,h,d=(fsum(z)/n for z in x.T)
+    need(H>0 and h>0)
+    # Preserve scene multiplicity for the exact #10 cross-check, ratios are point-only for #7.
+    def run(a):
+        den,num=a[:,:2].sum(axis=0)
+        return num/den if den else np.nan
+    prefix=np.asarray([run(x[r]) for r in idx[:2000]])
+    return NS(source=donor.seed,target=target.seed,swap=D/H,deletion=d/h,prefix=prefix)

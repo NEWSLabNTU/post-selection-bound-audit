@@ -1,0 +1,4 @@
+Supplementary PC packaging and final space observation, CL1118 B.
+N-5 space.sh 68542a72d6fea3a20551516d237126c3f6ad379fc5408afeebf61679f6fa9501. Three source paths per launch, measure available bytes now, no new capacity threshold. Missing one mount is incomplete.
+N-1 through N-5 bundle.py 1596145f166f039c07374d3c6bb4e978707c0569d2866bf623b56078b3b7e8d7. Compare PC files with verified facts and raw outputs. All pins equal, fail on one flipped gzip byte. Show observation times independently. Store the existing user grant and the reason for auto-review retry.
+Session inventory audit.py dba89aacf15dc627994026fdf8fb9d864b36aa8975de98a776ded914210cb8c6. Re-scan after final export, compare requests to saved LF scripts and stdout/stderr to wrapper metadata, reject different request digest. Earlier scan is retained. Scope ends at scan, report and gate follow locally.

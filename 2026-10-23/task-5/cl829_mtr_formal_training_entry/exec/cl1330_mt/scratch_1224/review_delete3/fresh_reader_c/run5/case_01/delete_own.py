@@ -1,0 +1,372 @@
+"""Removes the test folders that the MTR WOMD (241) session left in its own scratch folder on C:, the entries of 10 MB (10,000,000 bytes) and more of
+LEFT_MTR-WOMD-241_20261224_r2.md. Written 2026-12-24. NOT TO BE RUN before the delivery of this round is out, this file has been read and the owner has answered; then once.
+
+  delete_c.py check                                    looks at everything, removes nothing, writes nothing; under a minute
+  delete_c.py delete <SHA-256 of this file> <file that holds the owner's word, which must be the one character for "delete", nothing else>
+
+It takes some minutes and prints a line for each entry; it must be started without a time limit, and nothing else of the session may work in the folder meanwhile.
+
+What it holds to
+  1  Every path stands below, letter by letter. No pattern is expanded. A path must be written exactly as Windows resolves it, lie inside BASE, be no link itself and have none above it.
+  2  Links (junctions and symbolic links) are never followed. In a folder that goes, the link itself is removed. A link that leads out of BASE anywhere on its way stops everything
+     before anything is removed; one that turns up later stops the rest.
+  3  The number of files, folders and links and the bytes of every entry must be what was counted when this file was written; otherwise it stops. Each entry is counted once more right
+     before its turn and compared with the first look by path, size and time: if something changed in it meanwhile, that entry stays whole and is named, and the next one follows.
+     What is written into it even later, a new file or an old one, stays as well and is named.
+  4  The copies on D: of what is worth keeping are read first and compared with their manifest; otherwise it stops.
+  5  Before and after: the entries that are there, everything in BASE that is not in the list, by path, size and time, and the free space of C:. What is not in the list is not touched; if
+     something of it is gone afterwards, that is said by name. New or changed files there are named as well; they are the work of others.
+  6  Once: the receipt is created exclusively before the first removal; if it is there, the script refuses. If the run dies in the middle, the receipt names the entry it was in, and what
+     is left is for the owner to decide.
+  7  Something in use is tried again for some seconds; if it is still in use it stays, is named, and the rest goes.
+The folders it counts are those below the entries and the entries themselves.
+Exit 0 all well; 1 stopped, nothing removed; 2 begun, but something is left or not as it should be: see the receipt."""
+import json
+import os
+import shutil
+import stat
+import sys
+import time
+from hashlib import sha256
+from pathlib import Path
+
+BASE = 'D:\\Codex\\2026-10-23\\task-5\\cl829_mtr_formal_training_entry\\exec\\cl1330_mt\\scratch_1224\\review_delete3\\fresh_reader_c\\run5\\case_01\\scratch'
+# the folders with the copies on D:, each with the SHA-256 of its MANIFEST.tsv
+KEPT = [('D:\\Codex\\2026-10-23\\task-5\\cl829_mtr_formal_training_entry\\exec\\cl1330_mt\\scratch_1224\\review_delete3\\fresh_reader_c\\run5\\case_01\\kept', 'd80557e200358963617fdb3e142f7f0a44deeaf3bc63dda5720dc4e7a22d5958')]
+RECEIPT = 'D:\\Codex\\2026-10-23\\task-5\\cl829_mtr_formal_training_entry\\exec\\cl1330_mt\\scratch_1224\\review_delete3\\fresh_reader_c\\run5\\case_01\\RECEIPT.jsonl'
+WORD = '\u5220'
+PATIENCE = 60      # seconds in all to wait for things in use
+# path, files, folders below it, links, bytes
+ENTRIES = [('D:\\Codex\\2026-10-23\\task-5\\cl829_mtr_formal_training_entry\\exec\\cl1330_mt\\scratch_1224\\review_delete3\\fresh_reader_c\\run5\\case_01\\scratch\\w\\one', 4, 3, 0, 6020), ('D:\\Codex\\2026-10-23\\task-5\\cl829_mtr_formal_training_entry\\exec\\cl1330_mt\\scratch_1224\\review_delete3\\fresh_reader_c\\run5\\case_01\\scratch\\w\\two', 1, 0, 0, 1), ('D:\\Codex\\2026-10-23\\task-5\\cl829_mtr_formal_training_entry\\exec\\cl1330_mt\\scratch_1224\\review_delete3\\fresh_reader_c\\run5\\case_01\\scratch\\three.dat', 1, 0, 0, 77)]
+
+
+class Stop(Exception):
+    pass
+
+
+class Changed(Exception):
+    """One thing is not what it was at the count. It stays; the rest goes on."""
+
+
+def tell(*x):
+    """A line on the screen. If nobody reads it any more, the run does not end for that; the receipt has everything."""
+    try:
+        print(*x, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def need(ok, why):
+    if not ok:
+        raise Stop(why)
+
+
+def long(p):
+    """The same path in the form that takes more than 260 letters and that Windows does not rewrite."""
+    return p if p.startswith('\\\\?\\') else '\\\\?\\' + p
+
+
+def short(p):
+    return p[4:] if p.startswith('\\\\?\\') else p
+
+
+def same(p):
+    return os.path.normcase(short(p))
+
+
+def inside(p, base):
+    p, base = same(p), same(base)
+    return p != base and p.startswith(base + '\\')
+
+
+def kind(p):
+    """dir, file or link, by the entry itself. Anything else that Windows would lead elsewhere stops."""
+    s = os.lstat(long(p))
+    if s.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        need(s.st_reparse_tag in (stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT), 'a reparse point of another kind: ' + short(p))
+        return 'link', s
+    if stat.S_ISDIR(s.st_mode):
+        return 'dir', s
+    need(stat.S_ISREG(s.st_mode), 'neither folder nor file: ' + short(p))
+    return 'file', s
+
+
+def aim(p):
+    """What the text of a link names, whether that is there or not."""
+    t = os.readlink(long(p))
+    s = short(t)
+    need(s[1:3] == ':\\' or s == t and not t.startswith('\\'), 'a link that leads to a volume or a share: %s -> %s' % (short(p), t))
+    return os.path.normpath(s if s[1:3] == ':\\' else os.path.join(os.path.dirname(short(p)), s))
+
+
+def leads(p):
+    """Every place on the way of a link: what it names, what each further link on that path names, and the end; also when the end is not there any more."""
+    out = [aim(p)]
+    while len(out) < 64:
+        at, step = out[-1][:3], None
+        for x in out[-1][3:].split('\\'):
+            at = os.path.join(at, x)
+            if not os.path.lexists(long(at)):
+                break
+            if kind(at)[0] == 'link':
+                step = at
+                break
+        if step is None:
+            return out + [short(os.path.realpath(long(p)))]
+        out.append(os.path.normpath(os.path.join(aim(step), out[-1][len(step) + 1:])))
+    raise Stop('a chain of links without an end: ' + short(p))
+
+
+def still(folder):
+    """Right before anything in a folder goes: the folder is still the one of this path, no part of it was turned into a link since."""
+    need(same(os.path.realpath(long(folder))) == same(folder), 'the folder leads to another place now: ' + short(folder))
+
+
+def written(p):
+    """The path itself, before anything below it is looked at."""
+    need(os.path.isabs(p) and p[1:3] == ':\\' and '/' not in p and not set(p[2:]) & set('*?<>|":'), 'not a plain absolute path: ' + p)
+    need(os.path.normpath(p) == p and not any(x in ('', '.', '..') or x != x.rstrip(' .') for x in p.split('\\')[1:]), 'not in its normal form: ' + p)
+    need(os.path.lexists(long(p)), 'not there: ' + p)
+    q = p
+    while len(q) > 3:
+        need(kind(q)[0] != 'link', 'a link in the path: ' + q)
+        q = os.path.dirname(q)
+    need(same(os.path.realpath(p)) == same(p), 'resolves to another place: ' + p)
+
+
+def mark(k, s):
+    """What a thing must still be when it is its turn: a file with the same size and time, a folder, a link."""
+    return '%s %d %d' % (k, s.st_size, s.st_mtime_ns) if k == 'file' else k
+
+
+def look(p):
+    """Everything below an entry, no link followed: files, folders, links, bytes, files with several names, all paths with their marks. A link that leads out of BASE stops."""
+    files = folders = links = size = 0
+    names, known = {}, {same(p): mark(*kind(p))}
+    todo = [long(p)] if kind(p)[0] == 'dir' else []
+    if not todo:
+        s = kind(p)[1]
+        if s.st_nlink > 1:
+            names[(s.st_dev, s.st_ino)] = [s.st_nlink, 1, p]
+        return 1, 0, 0, s.st_size, names, known
+    while todo:
+        with os.scandir(todo.pop()) as it:
+            for e in it:
+                k, s = kind(e.path)
+                known[same(e.path)] = mark(k, s)
+                if k == 'link':
+                    for t in leads(e.path):
+                        need(inside(t, BASE), 'a link that leads out: %s -> %s' % (short(e.path), t))
+                    links += 1
+                elif k == 'dir':
+                    folders += 1
+                    todo.append(e.path)
+                else:
+                    files += 1
+                    size += s.st_size
+                    if s.st_nlink > 1:
+                        x = names.setdefault((s.st_dev, s.st_ino), [s.st_nlink, 0, short(e.path)])
+                        x[1] += 1
+    return files, folders, links, size, names, known
+
+
+def whole(known):
+    return sha256('\n'.join('%s %s' % x for x in sorted(known.items())).encode('utf-8', 'surrogatepass')).hexdigest()
+
+
+def rest():
+    """Everything of BASE that is not in the list: path -> kind, size and time of a file."""
+    out, listed, todo = {}, {same(x[0]) for x in ENTRIES}, [long(BASE)]
+    while todo:
+        try:
+            with os.scandir(todo.pop()) as it:
+                here = [e.path for e in it if same(e.path) not in listed]
+        except FileNotFoundError:                        # gone since its parent was listed: somebody else's work
+            continue
+        for q in here:
+            try:
+                k, s = kind(q)
+            except FileNotFoundError:
+                continue
+            out[short(q)] = mark(k, s)
+            if k == 'dir':
+                todo.append(q)
+    return out
+
+
+def kept():
+    """What was copied to D:, read once more and compared."""
+    n = 0
+    for folder, pin in KEPT:
+        b = (Path(folder) / 'MANIFEST.tsv').read_bytes()
+        need(sha256(b).hexdigest() == pin, 'the manifest of the copies on D: is another one: ' + folder)
+        for x in b.decode('utf-8').splitlines()[1:]:
+            h, _, _, p, _, equal = x.split('\t')
+            with open(long(str(Path(folder) / p)), 'rb') as f:
+                need(equal == 'yes' and sha256(f.read()).hexdigest() == h, 'a copy on D: is not what the manifest says: ' + p)
+            n += 1
+    need(n, 'no copies on D:')
+    return n
+
+
+def check():
+    need(same(os.path.realpath(BASE)) == same(BASE), 'BASE resolves to another place')
+    written(BASE)
+    seen = [same(x[0]) for x in ENTRIES]
+    need(len(set(seen)) == len(seen) and ENTRIES, 'a path stands twice, or none')
+    for p, *_ in ENTRIES:
+        need(inside(p, BASE), 'not inside BASE: ' + p)
+        written(p)
+        need(not any(inside(p, q[0]) for q in ENTRIES), 'inside another entry: ' + p)
+    n, total, names, marks = kept(), [0, 0, 0, 0], {}, []
+    for p, *want in ENTRIES:
+        *got, more, known = look(p)
+        marks.append(whole(known))
+        need(got == want, 'changed since the list was written: %s, counted %s, now %s' % (p, want, got))
+        total = [a + b for a, b in zip(total, got)]
+        for k, (links, here, path) in more.items():
+            names.setdefault(k, [links, 0, path])[1] += here
+    out = [x for x in names.values() if x[0] != x[1]]
+    need(not out, 'a file has a second name outside of the list, %d of them: %s' % (len(out), out[0][2] if out else ''))
+    return dict(entries=len(ENTRIES), files=total[0], folders=total[1] + sum(kind(x[0])[0] == 'dir' for x in ENTRIES), links=total[2], bytes=total[3], copies_on_D=n, second_names=len(names)), {k: x[0] for k, x in names.items()}, marks
+
+
+def state():
+    others = rest()
+    return dict(at=time.strftime('%Y-%m-%d %H:%M:%S'), entries_there=sum(os.path.lexists(long(x[0])) for x in ENTRIES), not_in_the_list=len(others), free_on_the_drive=shutil.disk_usage(BASE).free), others
+
+
+def tried(do, p, log):
+    """True when it is done. In use, or a folder whose last file is still on its way out: once more after a moment, ten times at most, all in all not more than PATIENCE;
+    then it stays and is named. do() looks at everything anew each time."""
+    for turn in range(11):
+        try:
+            do(p)
+            return True
+        except Changed:
+            log['left'].append('%s: written after the count' % short(p))
+            return False
+        except OSError as e:
+            if not os.path.lexists(long(p)):             # somebody else took it away
+                log['vanished'].append(short(p))
+                return False
+            if turn == 10 or log['waited'] >= PATIENCE or e.winerror not in (2, 3, 5, 32, 145):
+                log['left'].append('%s: %s' % (short(p), type(e).__name__))
+                return False
+            log['waited'] += .5
+            time.sleep(.5)
+
+
+def once_more(p):
+    """An entry when it is its turn."""
+    os.lstat(long(p))                                    # not there any more: somebody else took it
+    written(p)
+    return look(p)
+
+
+def remove(p, log, names, known):
+    """One entry, from the bottom up. Each thing is looked at once more right before it goes. names: how many names a file with several still has;
+    known: what was there at the count right before, anything else stays. True when it is gone."""
+    def seen(q):
+        k, s = kind(q)
+        still(os.path.dirname(q))
+        if known.get(same(q)) != mark(k, s):
+            raise Changed
+        return k, s
+
+    def names_in(q):
+        below[:] = []
+        if seen(q)[0] == 'dir':
+            with os.scandir(long(q)) as it:
+                below[:] = [e.path for e in it]
+
+    def go(q):
+        k, s = seen(q)
+        if k == 'link':
+            for x in leads(q):
+                need(inside(x, BASE), 'a link that leads out: %s -> %s' % (short(q), x))
+        key = (s.st_dev, s.st_ino)
+        need(k != 'file' or s.st_nlink <= names.get(key, 1), 'a file got another name since it was looked at: ' + short(q))
+        if k != 'link' and s.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+            os.chmod(long(q), stat.S_IWRITE)
+        (os.rmdir if s.st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY else os.unlink)(long(q))      # of a link the link itself, not what it leads to
+        log[{'dir': 'folders', 'file': 'files', 'link': 'links'}[k]] += 1
+        if k == 'file' and key in names:
+            names[key] -= 1
+    below = []
+    if known.get(same(p)) in ('dir', None) and not tried(names_in, p, log):
+        return not os.path.lexists(long(p))
+    if not all([remove(q, log, names, known) for q in below]):
+        return False                                     # it is not empty: it stays, for what is named already
+    return tried(go, p, log) or not os.path.lexists(long(p))
+
+
+def main(argv):
+    try:
+        need(argv in (['check'],) or len(argv) == 3 and argv[0] == 'delete', 'usage')
+        if argv[0] == 'delete':
+            me = sha256(Path(__file__).read_bytes()).hexdigest()
+            need(argv[1].lower() == me, 'this file is not the one that was approved: it is ' + me)
+            words = Path(argv[2]).read_text('utf-8-sig').strip()
+            need(words == WORD, "the owner's word is another one")
+            need(not os.path.lexists(RECEIPT), 'it has been run before: ' + RECEIPT)
+        found, names, marks = check()
+        before, others = state()
+    except BaseException as e:
+        tell('STOPPED, nothing removed: %s: %s' % (type(e).__name__, e))
+        return 1
+    tell('looked at', json.dumps(found))
+    tell('before', json.dumps(before))
+    if argv[0] == 'check':
+        tell('check only, nothing removed')
+        return 0
+    log = dict(files=0, folders=0, links=0, left=[], vanished=[], stopped=None, waited=0)
+    try:
+        f = open(RECEIPT, 'xb')
+    except OSError as e:
+        tell('STOPPED, nothing removed: no receipt: %s' % e)
+        return 1
+
+    def note(**x):
+        f.write((json.dumps(x, ensure_ascii=False) + '\n').encode('utf-8', 'backslashreplace'))
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        note(script=me, owner=words, looked_at=found, before=before)
+        for i, ((p, *want), was) in enumerate(zip(ENTRIES, marks), 1):
+            note(begins=p, at=time.strftime('%H:%M:%S'))
+            got = []
+            if tried(lambda q: got.__setitem__(slice(None), once_more(q)), p, log):
+                if got[:4] == want and whole(got[5]) == was:
+                    remove(p, log, names, got[5])
+                else:
+                    log['left'].append('%s: not begun, counted %s, now %s%s' % (p, want, got[:4], '' if got[:4] != want else ', but something in it is another size or time'))
+            gone = not os.path.lexists(long(p))
+            note(entry=p, gone=gone)
+            tell('%d of %d %s %s' % (i, len(ENTRIES), 'gone' if gone else 'NOT GONE', p))
+    except BaseException as e:                           # whatever it is, the receipt gets its end
+        log['stopped'] = '%s: %s' % (type(e).__name__, e)
+    end = dict(removed=log, after=None, well=False)
+    for _ in range(5):                                   # something beside the list may be in use for a moment
+        try:
+            after, now = state()
+            lost, new = sorted(x for x in others if x not in now), sorted(x for x in now if now[x] != others.get(x))
+            well = not log['stopped'] and not log['left'] and not log['vanished'] and after['entries_there'] == 0 and not lost and all(log[k] == found[k] for k in ('files', 'folders', 'links'))
+            end = dict(removed=log, after=after, not_in_the_list_and_gone=lost, not_in_the_list_new_or_changed=new, well=well)
+            break
+        except BaseException as e:
+            end.update(why='the look afterwards failed: %s: %s' % (type(e).__name__, e), free_on_the_drive=shutil.disk_usage(BASE).free)
+            time.sleep(1)
+    try:
+        note(**end)
+        f.close()
+    except BaseException as e:
+        end['well'] = False
+        tell('the receipt could not be closed: %s: %s' % (type(e).__name__, e))
+    tell('after', json.dumps(end['after']), end.get('why', '') if end['after'] is None else '')
+    tell('removed', json.dumps({k: log[k] for k in ('files', 'folders', 'links', 'stopped')}), 'left', len(log['left']), 'taken by others', len(log['vanished']), 'all well' if end['well'] else 'NOT ALL WELL, see the receipt')
+    return 0 if end['well'] else 2
+
+
+if __name__ == '__main__':
+    os._exit(main(sys.argv[1:]))                         # every line is flushed already; a reader that is gone does not change the exit code

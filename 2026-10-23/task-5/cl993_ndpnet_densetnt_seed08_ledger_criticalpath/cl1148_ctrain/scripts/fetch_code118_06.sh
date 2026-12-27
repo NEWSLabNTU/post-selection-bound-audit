@@ -1,0 +1,3 @@
+nvidia-smi --query-gpu=index,uuid,memory.used,utilization.gpu --format=csv,noheader
+# CL1148 on 118, read only: do map features depend on the horizon or on future frames, and which fields does the model read?
+N=/home/thsxw/ndpnet_womd_prep_20261202/ndpnet/executor/native; F=$N/datasets/waymo_dataset.py; grep -n "num_steps\|dynamic_map\|num_historical\|stop_point\|traffic\|light" $F; echo "##### uses in the model"; grep -rn "stop_point\|traffic\|light\|stop_sign" --include=*.py $N/modules $N/predictors $N/layers 2>/dev/null | cut -c1-220; echo "##### return of the map"; sed -n '/map_data = {/,/return map_data/p' $F; ls $N

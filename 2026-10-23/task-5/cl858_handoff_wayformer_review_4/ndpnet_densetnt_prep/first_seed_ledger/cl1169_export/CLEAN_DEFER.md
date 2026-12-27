@@ -1,0 +1,1 @@
+Repeated sharing violation on 07 #8254, verified first 211 missing. Defer locked items, finish the rest, then re-verify any remaining paths against the unchanged approved receipt before retry. Never force an unlock, never truncate or change a file held by another process. Mark success only when all 435 paths are absent. Same procedure for 08 if necessary.

@@ -1,0 +1,1 @@
+PLAN_V60.md e70b495de045f4b4f3c35e34d423695ba23a3e597a63950b695236f0d495e11d 全部 V-1 至 V-3 内容沿用，核验脚本因 PC 3.9 语法兼容替换为 verify60_r2.py 073c41a6a6ab9e30e2aeb4e5d12f357172d4a4e8d59583c921ef9f24003f10c0。改动说明见 records/change60.txt。

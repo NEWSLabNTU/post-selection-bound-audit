@@ -1,0 +1,3 @@
+nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv,noheader
+# CL1187 section 3: the small file with the S0 rows of the formal NDPNet ledger of seed 07 (made under CL1180), read only, printed as base64 for the package of 118. No labels.
+D=/mnt/disk1/thsxw/cl1180_ndpnet_n1zero243/s0; cat $D/formal_s0_20261007.json; echo; sha256sum $D/formal_s0_20261007.npz $D/formal_s0_20261007.json; stat -c %s $D/formal_s0_20261007.npz; echo B64_START; base64 -w 1000000 $D/formal_s0_20261007.npz; echo B64_END; tail -4 /mnt/disk1/thsxw/cl1180_ndpnet_n1zero243/job_N1.log | cut -c1-300; date -Is

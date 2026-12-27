@@ -1,0 +1,19 @@
+from pathlib import Path
+from hashlib import sha256
+from difflib import unified_diff
+import sys
+print(sys.version,sys.argv)
+srcs=[["cl_mainline_owner_20261227/OWNER_SIGN_SUPP02_R9_1146_20261227.txt","fbf5c6ece160403d48274cbf0902ed2a1df71f76e690a443dbc40a3f8d758227"],["cl_mainline_second_use_20261226/DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP02_r9_MERGED_FINAL.md","f999b832ea3dc0e5b8d2e737be3fb065ad46001a0da3b0e88b0cc69d5e9d7519"],["cl_mainline_second_use_20261226/DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP03_r2_THREE_TABLES.md","8de2e651cba8241ae64c1069569b0bf2fb149373884e60ca018f3584cd414c48"],["cl_mainline_private_20261226/cl_dg_1227/JUDGEMENT_CODEX_MENU_SCALE_20261227.md","3b5772584271e876c9e96e381934cd275f0f4fc939d31abd3ec1fb9192827c23"],["cl_mainline_private_20261226/dg_revisit_1227_a1/MENU_SCALE_REVIEW_20261227.md","09cc5e28d4cf53d3489feb25b29de25b301194b3c6ccb8da49865715f9ea4c7f"],["cl_mainline_second_use_20261226/DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5.md","437734ff7c761bb9885ffed0dcf5667ec95dd25efc2ce2b08c86283b2561510e"],["cl_mainline_second_use_20261226/DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP02_r8_MERGED_FINAL.md","3383d392790f93f9e19f37b171481d7ec0b84e7505d0ff9070ba870f0c9702d2"],["cl_mainline_second_use_20261226/DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP03_THREE_TABLES.md","beaa5ec03db9c55361724e53c7e043ec0d54a51ef938d297db7a41801e3877ba"],["cl_mainline_second_use_20261226/MECHANISM_AUDIT_DEEPENING_D_AND_G_20261227.md","a573d4e6cb272e1b732be09bd9fecb303ab7ba806b7e8d70d26bf582d921dd7d"],["cl_mainline_owner_20261226/OWNER_COMPARATOR_SECOND_USE_BOARD_0044_20261226.txt","c3955afd23b0a19e81b046d344823792d56e44f2a735349a089c99e45acc1dbc"],["cl_mainline_board_dense_20261222/codex_science_20261226/MAINLINE_BOARD_6_20261226_r6.md","3cfbdde57f7dfade2d2ba19ef901415b99fad9455a28c3747ab02ce72bdc1258"],["cl_mainline_consult_deepen_20261225/LEDGER_SNAPSHOT_20261225.txt","d4e86dcc186b25fbb060bd905dcf70edecf62122ce4c559b24bda430947db979"],["cl1329_keyan11/b2_1226/deliv/B2_BATCH1_NULL_SEC2_ANSWERS_20261226.md","b37f7d35c815eee92b291cdba9d053735224c3f2de0f3fe47ba6fa5ab6282dd1"],["cl1329_keyan11/b2_1226/deliv/B2_BATCH2_K115_FSTAT_ITEM4A_20261226.md","c1ca19d83f10a998501216f0e7c2e99411f741dcef995a60ff2675c4c3e348a9"],["cl1329_keyan11/b2_1226/null_core.py","0cdba311b797362a43d70110a53c72cf0468a1aaecf999078e4c6a4380b3ebe6"],["cl1329_keyan11/da29/r2/collect_01/fit29/cl298_core.py","9fd6ea7099520865658a11ed7e69f6f1ea9faf876ed0be0392ec96b2d83a4468"],["cl_mainline_private_20261226/dg_revisit_1227_a1/records/compression.txt","ea30106bf1cb38fc5711c2381059fe5172a882ad45f4007c6f6ad413062d038d"],["cl_mainline_private_20261226/dg_revisit_1227_a1/records/weights.txt","d3075245749fb4f3bae69b7174c494e0119753c0024616fdbc213fff48a37a4e"],["cl_mainline_private_20261226/dg_revisit_1227_a1/records/oracle.txt","65fd56b4ee7f2b718a20dce5e0e80abedb31a68c69a3fa18a28a7efa85ab7249"]]
+for i,(p,h) in enumerate(srcs,1):
+    path=Path(p)
+    got=sha256(path.read_bytes()).hexdigest()
+    print(i,p,'saw',got,'expected',h); assert got==h
+def txt(k): return Path(srcs[k-1][0]).read_text(encoding='utf-8-sig').splitlines()
+def law(k):return txt(k)[:txt(k).index('```claims')]
+print('Supplied R9 vs R8 before versions')
+for line in unified_diff(law(7),law(2),n=0,lineterm=''):
+    if 'SUPERSEDED-OK' not in line:print(line)
+q=Path('cl474_projection_sign_deletion_minade6/PROMPT_CL474_projection_sign_deletion_minade6.md');b=q.read_bytes();l=b.decode('utf-8-sig').splitlines()[34]
+print('Pointer to PT-1',q,sha256(b).hexdigest())
+print('received note line 35 fragment','PT-1 秩相关中位数 0.9999' in l,'expected True');assert 'PT-1 秩相关中位数 0.9999' in l
+print('RESULT: PASS')

@@ -1,0 +1,4 @@
+nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader
+# CL1185 section 5 step 1 on 118, read only: the 36 result files of DenseTNT's zero N1, the NAS mount and its free space, who else is moving data
+Z=/home/thsxw/dense_n1zero118_20261213; L=/home/thsxw/labdrive_home/ndpnet_densetnt_evalprep_20261203; echo "NOW $(date -Is)"; ls $Z; ls $Z/done | head -3; cat $Z/done/* 2>/dev/null | head -3; find $Z -name '*.sqlite' -printf '%s %TY-%Tm-%TdT%TH:%TM %p\n' | sort -k3 | awk '{n++; s+=$1; print} END {print "TOTAL", n, s}'
+timeout 20 df -B1 --output=size,avail,target $L; timeout 20 ls -la $L | sed 's/[^ ]*@[^ ]*/(account)/g'; timeout 20 ls -la $L/cl1156_recv_relay | sed 's/[^ ]*@[^ ]*/(account)/g'; df -B1 --output=avail,target / /mnt/renegade; cat /proc/loadavg; id -un | sed 's/.*/(me)/'; ls $Z/checks | head -5

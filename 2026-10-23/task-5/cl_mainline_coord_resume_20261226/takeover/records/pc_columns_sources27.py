@@ -1,0 +1,44 @@
+# Administrative signatures and source lines only. No program is imported.
+from pathlib import Path
+import hashlib,sys,json
+def sha(b):return hashlib.sha256(b).hexdigest()
+def check(k,a,b):
+    print(k,'observed',a,'expected',b)
+    if a!=b:raise SystemExit(2)
+def own():return sha(Path(__file__).read_bytes())
+check('before',own(),sys.argv[1])
+pins={"13":["cl_mainline_coord_resume_20261226\\takeover\\OWNER_1308_20261226.txt","e34f0cf9e8b47067a833482453165a66d11e18ac4a7a7d80835c97f396405a0c"],"19":["cl1329_keyan11\\b2_1226\\b2_item4b_01.py","b4cf4d6da6b1320af4d25abffe690fb9a405b0b86d74334db26d4e5cace3c683"],"20":["cl1329_keyan11\\da29\\r2\\collect_01\\fit29\\cl298_core.py","9fd6ea7099520865658a11ed7e69f6f1ea9faf876ed0be0392ec96b2d83a4468"],"21":["cl1329_keyan11\\da29\\r2\\collect_01\\fit29\\cl259_core.py","cbd7725a2a193e5c922b9d16951b07b9d937097992de75c05d666c466d319bae"],"27":["cl_mainline_operations_20261222\\REVIEW_RELEASE_07.tsv","36fc431684cd438b7fb9f5c3fb77fdb5952229055c80b4f627df288c56577c6b"],"1800":["cl635_skills_release_active\\DISPATCH_CHECK_DISCIPLINE_v4.md","32c8f793190bff5e4130a0aaa5a7db752058df03c5a4b7c2397db01b887e53cd"],"1801":["cl_mainline_coord_resume_20261226\\takeover\\OWNER_WOMD_FOUR_FIELDS_20261227.json","81e57fa9121a4758fbcda4570e678cd25a3470165367d641d64ac430564b553f"],"1802":["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP03_r10_THREE_TABLES.md","3f840ce0e47efcffb85c73ddaa187c6d02b0dd4bd1080fc9e08a1a646b7c468e"],"1803":["cl_mainline_second_use_20261226\\CLAIMS_DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP03_r10_THREE_TABLES.txt","42980a9c0fa39502fdd3dbf72b5e51034113706cbc993eedc20db8c7cb1653bd"],"1804":["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5.md","437734ff7c761bb9885ffed0dcf5667ec95dd25efc2ce2b08c86283b2561510e"],"1805":["cl_mainline_second_use_20261226\\CLAIMS_DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5.txt","8db9a3c9abd6028a2d90b7e9de2ed6f5b81afbcc9cb52b41e152c3b3d6705a2c"],"1806":["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP02_r9_MERGED_FINAL.md","f999b832ea3dc0e5b8d2e737be3fb065ad46001a0da3b0e88b0cc69d5e9d7519"],"1807":["cl_mainline_second_use_20261226\\CLAIMS_DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP02_r9_MERGED_FINAL.txt","e5cc1661b790058f460bb18bcc7f2a32d0affc3b4508a524e7f2dd8c91d48fd4"],"1808":["cl1329_keyan11\\b2_1226\\pc_handover_1226_01\\STEP1_WOMD_R5_20261226.md","ec87f7ca30353ac57e4e168922694e7312d3892ccd23a53150124ecd7b8f4e8f"],"1809":["cl1329_keyan11\\b2_1226\\pc_handover_1226_01\\CLAIMS_STEP1_WOMD_R5_20261226.txt","783bea99242a19a63297bb0ef17e00c8b006c40123beafb26b8bb33c33a2619b"],"1810":["cl1329_keyan11\\b2_1226\\pc_fallback_stage2_1226\\FALLBACK_COLUMNS_HANDOFF_20261226.md","7bf6445eae0e9946925370f1f0950eca45cb212d729bfe9849a7dd870025dd22"],"1811":["cl1329_keyan11\\b2_1226\\pc_fallback_stage2_1226\\CLAIMS_FALLBACK_COLUMNS_HANDOFF_20261226.txt","b6b4ab10bfe2c4a1fb35a5757be04e6208ae675406c908f0a1100885a76c2574"],"1812":["cl1329_keyan11\\b2_1226\\pc_fallback_custody_1227\\HANDOFF_CUSTODY_PC_20261227.md","c64b245ad5f1bc61af86e673df630cb70f268285e68d2ecd02305dd47a119769"],"1813":["cl1329_keyan11\\b2_1226\\pc_fallback_custody_1227\\CLAIMS_HANDOFF_CUSTODY_PC_20261227.txt","f96e137f52463518117e43833dcfba41262bf57c5b570eba4d715921418ff37d"],"1814":["cl1329_keyan11\\b2_1226\\pc_ndp_first_binding_1227\\HANDOFF_NDP_FIRST_BINDING_PC_20261227.md","a3edc87c3987c263240ef1a98ee72253184fdb6ea88b756ebf00d1d543be3d5a"],"1815":["cl1329_keyan11\\b2_1226\\pc_ndp_first_binding_1227\\CLAIMS_HANDOFF_NDP_FIRST_BINDING_PC_20261227.txt","e090d231d3c02ac56d9c771284b45d4b3f29636c490f3f640ac4aecffed17ecc"],"1816":["cl_mainline_coord_resume_20261226\\takeover\\CLOSE_CUSTODY_PC_20261227.md","b42f4407444af6473106ddd39dee520ed2a590001177a92d1b2a49475c3802fc"],"1817":["cl_mainline_coord_resume_20261226\\takeover\\CLAIMS_CLOSE_CUSTODY_PC_20261227.txt","2ad1e58f082c64b67cfc8de11421c87ae810a62750830d95941b4015104603a5"],"1818":["cl_mainline_coord_resume_20261226\\takeover\\DISPATCH_NDP_FIRST_BINDING_PC_20261227.md","20dd18416efa7cd12e81b108c5fd5ad0745f79500e36504f0c84a8dc24fc0560"],"1819":["cl_mainline_coord_resume_20261226\\takeover\\CLAIMS_DISPATCH_NDP_FIRST_BINDING_PC_20261227.txt","467c938f56000bf3a449d9554b5e74ff4fb3ddbd5119a832e4adbd038fa14777"],"1821":["cl_mainline_coord_resume_20261226\\takeover\\DISPATCH_WOMD_FOUR_FIELDS_PC_20261227.md","d8a3c643781cbd3e06669b2147f6bb9ea42314d9104a1131a4e1a020a91931f6"],"1822":["cl_mainline_coord_resume_20261226\\takeover\\CLAIMS_DISPATCH_WOMD_FOUR_FIELDS_PC_20261227.txt","10061f52143297c279d459be5430ad90d612c05c81e835c8c31249b92709e301"],"1823":["cl_mainline_coord_resume_20261226\\takeover\\records\\womd_four_fields_sent27.json","1a36250737fb98affbec5880fa254952efb991d48068ded3c62b9e2854f8db20"],"1830":["cl_mainline_operations_20261222\\DENSE_SUPPLEMENT_SCOPE_20261222_r3.md","56752c07dbf8e4dffceaf275bed3b4d1428b16cd07aba2c15033c64820250b0b"],"1831":["cl_mainline_operations_20261222\\CLAIMS_DENSE_SUPPLEMENT_SCOPE_20261222_r3.txt","7c71ffe571b0a47542cd47d5d701177a12c2591d269758834e828de30f421795"],"1835":["cl993_ndpnet_densetnt_seed08_ledger_criticalpath\\cl1330_dense\\join30\\tree\\cl436_womd_reader_implementation\\k31_cl1027\\cl1257_main\\main_candidate_CL1318.py","76f42e625658c69535c9ed8fdc28584e843221fd9e3da1945c3e0dffd8e36968"],"1837":["cl993_ndpnet_densetnt_seed08_ledger_criticalpath\\cl1330_dense\\join30\\tree\\cl436_womd_reader_implementation\\k31_cl1027\\cl1084_g\\candidate\\reader_r2.py","520f92d4f31bf653d0872ed0b2630c73815e634de444cbfebb7ae8f64d48ca5e"],"1839":["cl993_ndpnet_densetnt_seed08_ledger_criticalpath\\cl1330_dense\\join30\\tree\\cl436_womd_reader_implementation\\s12\\records\\cl885_candidate_and_A\\candidate\\dev35\\womdr\\common.py","01b2b80b24dc0d1bfb981467c123847af9479d42db87cd63c4cc9db2284fb4f4"],"1842":["cl1329_keyan11\\ndp_s5_port\\nl04\\code\\tree\\cl436_womd_reader_implementation\\k31_cl1027\\cl1114_h\\policies\\policies.py","23fa02647aa2c3fc865d7d3c90c65d8f9f347d82ad8f598907323a9829b4b455"],"1843":["cl1329_keyan11\\ndp_s5_port\\nl04\\code\\tree\\cl436_womd_reader_implementation\\k31_cl1027\\cl1084_g\\candidate\\reader_r2.py","520f92d4f31bf653d0872ed0b2630c73815e634de444cbfebb7ae8f64d48ca5e"],"1844":["cl993_ndpnet_densetnt_seed08_ledger_criticalpath\\cl1330_dense\\join30\\tree\\cl436_womd_reader_implementation\\k31_cl1027\\cl1114_h\\policies\\policies.py","23fa02647aa2c3fc865d7d3c90c65d8f9f347d82ad8f598907323a9829b4b455"],"13098":["cl1329_keyan11\\ndp_s5_port\\nl04\\code\\tree\\cl436_womd_reader_implementation\\k31_cl1027\\cl1257_main\\main.py","267040b9982aa3a2ed48eb5225f96023666e97c41abd241f13a9a7b59d922d6e"],"13152":["cl1329_keyan11\\b2_1226\\pc_fallback_same_windows_1226\\columns.py","c225a753c9062980b575fd9a45f5b1a1dde5dea8d08fff480291b34b9f94f976"]}
+buf={}
+for i,(f,h) in pins.items():
+    b=Path(f).read_bytes()
+    check(i,sha(b),h)
+    buf[int(i)]=b
+def lines(k):
+    return buf[k].decode('utf-8-sig').strip().splitlines()
+def rc(k):
+    s=lines(k+1)
+    check('receipt:'+str(k),s[1].split()[-1],pins[str(k)][1])
+    check('result:'+str(k),s[-2:],['flags: 0','RESULT: PASS'])
+def mark(i,l,term):
+    check(str(i)+':'+str(l)+' '+term,term in buf[i].decode('utf-8-sig').splitlines()[l-1],True)
+for i in [1802,1804,1806,1808,1810,1812,1814,1816,1818,1821,1830]:rc(i)
+a=json.loads(buf[1801])
+check("owner",a["userMessage"],"01a2b791-fdf8-7881-978c-3f2e71447608")
+check("owner scope",json.loads(a["raw"].splitlines()[1])[0]["answer"],"同意，现在代转只读清点")
+st=json.loads(buf[1823])
+check("dispatch",st["dispatch"],pins["1821"])
+check("receipt",st["receipt"],pins["1822"])
+check("receiver",json.loads(st["sent"][0]["text"])["threadId"],"01a279ce-2ada-7b43-a86a-dfd5b1985e6f")
+check("same local reader only", buf[1837]==buf[1843],True)
+check("same local auxiliary only",buf[1842]==buf[1844],True)
+for i,l,x in [
+(1835,15,'F0-29'),(1835,203,'r.fit('),(1835,211,'S_abstain=j<0'),(1835,213,'policies.run'),(1835,309,'donor_indices'),
+(13098,235,'S_abstain=j<0'),(13098,237,'policies.run'),(13098,333,'donor_indices'),
+(1837,116,'29 if v == "geometry" else 36'),(1837,150,'@ rot'),(1837,167,'common.fold_of'),(1837,219,'repl=lengths>=1'),(1837,222,'first_donor'),(1837,317,'donor_indices'),
+(1842,179,'acted='),(1842,294,'else fit'),(1842,295,'second(scenes, r)'),(1839,92,'fold_of'),
+(20,121,'base_of(k)'),(20,127,"acts[d]['Y']"),(20,167,"'P10'"),(20,204,'pred(frozenset({a})'),(20,224,'select_lam_alpha(cC)'),(20,226,'select_joint3(cG'),(20,292,'np.isfinite'),(20,300,"s_arm('donor'"),(20,303,'del SS'),(20,374,'c6_out[te]'),
+(21,94,'linalg.svd'),(21,124,'np.sign(ip)'),(21,254,'pools[j][0]'),
+(13152,176,'C|F0'),(13152,219,'S_F0_action_row'),(13152,233,'[1,2,3,12]'),
+(19,303,'n6seen'),(19,365,"'per_fold'"),(19,475,'zip(wrows, b7)')]:mark(i,l,x)
+check('after',own(),sys.argv[1])
+print('RESULT: PASS')

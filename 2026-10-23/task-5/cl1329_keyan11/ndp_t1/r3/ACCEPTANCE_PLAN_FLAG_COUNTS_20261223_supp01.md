@@ -1,0 +1,9 @@
+# 验收计划补充件 01：工具摘要（第一次运行前记）
+
+计划：ACCEPTANCE_PLAN_FLAG_COUNTS_20261223.md 568754d3052da197e33ab961a1e8c32899edeb194abbaebddf59bcf670864e7b
+
+- 14dc5f634e53f464cdd05e38d68cbe7e2ecf16f62f01afe5d9780a0f0d639484 *t1_judge_r2.py
+- 8d80493ea055b3c36113493fc5aca4bb2fc7d28c9de4fe23b6579e0bd0581a0f *check_judge_r2.py
+- 13e1512714575c936e41b7e9677856a27a6447d88da46be1795386afd4d1a816 *../t1_judge.py
+
+记录时刻：2026-12-23 02:19:15

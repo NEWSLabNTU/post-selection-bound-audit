@@ -1,0 +1,2 @@
+nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader
+O=/home/thsxw/dense_main118_20261214/cl1185_copy; echo "NOW $(date -Is)"; grep -c COPIED $O/copy.log; grep -c READ_BACK $O/copy.log; grep -v "recorded [0-9]" $O/copy.log | grep -v "SAME" | tail -5; tail -2 $O/copy.log | cut -c1-200; tail -2 /home/thsxw/dense_main118_20261214/job.log 2>/dev/null | cut -c1-200; df -B1 --output=avail,target / /mnt/renegade | tail -2

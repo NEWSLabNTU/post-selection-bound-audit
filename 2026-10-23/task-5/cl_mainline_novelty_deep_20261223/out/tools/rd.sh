@@ -1,0 +1,3 @@
+# usage: . tools/rd.sh ; r KEY FROM,TO   -> prints that line range of the saved original, joined
+r(){ local f=/d/Codex/2026-10-23/task-5/cl_mainline_novelty_deep_20261223/out/fulltext/$1/text.txt; [ -f "$f" ] || f=${f%text.txt}html.txt; echo "<<$1 $2>>"; sed -n "$2p" "$f" | tr -d '\000' | tr '\n' ' ' | sed 's/  */ /g' | fold -s -w 600; echo; }
+h(){ local f=/d/Codex/2026-10-23/task-5/cl_mainline_novelty_deep_20261223/out/fulltext/$1/text.txt; [ -f "$f" ] || f=${f%text.txt}html.txt; echo "<<$1>> $(wc -l < "$f") lines"; grep -anE "${2:-^(Table|Figure|Fig\.|TABLE) ?[0-9IVX]+|^[0-9IVX]+\.?[0-9.]* +[A-Z][A-Za-z:, -]{3,60}\$|^\[\[PAGE}" "$f" | tr -d '\000' | cut -c1-${3:-140}; }

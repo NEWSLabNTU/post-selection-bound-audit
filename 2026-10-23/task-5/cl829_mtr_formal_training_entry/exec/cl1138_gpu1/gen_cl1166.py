@@ -1,0 +1,62 @@
+"""Fills the CL1166 report with its claims block.   usage: python -I -B gen_cl1166.py BODY OUT"""
+import re
+import sys
+from pathlib import Path
+H = Path(__file__).resolve().parent
+src = (H / "gen_cl1154.py").read_text(encoding="utf-8")
+exec(compile(src[:src.index('digest("C01"')], "helpers", "exec"))
+G, L = E + "mtr_133_gap_20261211/records/", "cl131_post_seed2_tools/phase_b/ssh_log/%d_10.4.42.241/stdout.txt"
+S2, S3, P1 = R + "SUM_LOOK_02.txt", R + "SUM_LOOK_03.txt", R + "PLAN_ROWS_CL1166_01.txt"
+REG = "cl275_noise_controls_v0_2/NOISE_CONTROLS_REGISTRATION_ADDENDUM_01_FROZEN.md"
+digest("C01", "cl1166_status_all_hosts_after_net_drop_and_rearm/RULING_CL1166_r2_STATUS_1103_AND_REARM_241_133_243.md")
+line("C02", X + "plan_cl1166/keep_share_133.sh", "One pause of PAUSE s after such a stop. Two such stops without a normal segment between them")
+line("C03", L % 7665, "ZQ_STOP 06_cert32 ended with 3 without a result: NOISE_REFUSED unknown seed")
+line("C04", X + "fix_cert32_01/cert_check.py", "argv, sys.argv = sys.argv, sys.argv[:1]")
+line("C05", X + "fix_cert32_01/send_241_r2.sh", "The old cert_check.py is renamed, nothing is deleted")
+line("C06", R + "TEST_REAL_ARGV_PC_02.txt", "TEST_REAL_ARGV_PC 8 of 8 ALL_PASS")
+line("C07", L % 7725, "2026-12-14T11:23:06+0800 ZQ_STEP 06_cert32 log 06_cert32_02.log")
+line("C08", R + "ssh133_FIX_CERT32_01.txt", "FIX_OK a44ebe58")
+line("C09", R + "ssh139_FIX_CERT32_01.txt", "FIX_OK a44ebe58")
+line("C10", L % 7725, "ZQ_STOP_ALL STOP_WRITTEN")
+line("C11", S3, "STOPPED segment: ordinal 760, rows 1054, rows above 1e-4 m 30, six modes 0.000991 m, all 64 0.009981 m, Top-1 differs 0 ; V PASS")
+line("C12", S3, "STOPPED window 760: 9 batches, equal to S0 bit for bit in x and y: 8, others")
+line("C13", REG, "6 个模态全部 60 帧 x、y 的最大绝对差 ≤ 1e-3 m，Top-1 相同")
+line("C14", X + "build_03/pkg_241/zero_share.py", "for all 64 queries; full-64 Top-1; mode probabilities")
+line("C15", S3, "S0 in batches of 112 to 128 rows, 5 forwards: six modes differ from S0 by 0.000000 to 0.000000 m")
+line("C16", S3, "S0 in batches of 1 to 100 rows, 27 forwards: six modes differ from S0 by 0.000000 to 0.001354 m")
+line("C17", S3, "30 rows forwarded twice: the same numbers True")
+line("C18", S2, "last batch equal to S0 in every trajectory value: 66 of 106 windows")
+line("C19", S2, "above 1e-3 m (registered limit): 17 of 106 windows, largest 0.00344 m")
+line("C20", S2, "Top-1 differs in 0 windows")
+line("C21", S2, "last batch of 96 to 111 rows: 4 windows, six modes above 1e-3 m in 0, any trajectory difference in 0")
+line("C22", S2, "last batch of 112 to 128 rows: 22 windows, six modes above 1e-3 m in 0, any trajectory difference in 0")
+line("C23", S2, "rows in the batches above the registered limit: 734 of 83142 N1 rows (0.88 %)")
+line("C24", L % 7725, "ZQ_HOLD paused by the file HOLD")
+line("C25", X + "build_03/pkg_139/zero_queue.py", "waits until the running queue (share_queue_r1.sh) of this host has logged SQ_NONE_LEFT and after it SQ_DONE")
+line("C26", G + "ssh133_99_share_000.txt", "SQ_NAS_SLOW writing held the card up in 06__amp1_0p3m__seg_1500_2250: no further claim on this host: report")
+line("C27", G + "ssh133_99_share_000.txt", "SQ_DONE computed and checked on this host: 55 segments, claimed 35")
+line("C28", G + "ssh133_99_share_000.txt", "loop_seconds: 1350.5740937469527 rows_per_s: 587.0051881422658 write_drain_s: 18.463148158974946 write_wait_s: 129.57897578075062")
+line("C29", R + "ssh139_READ_1135.txt", "CLAIM_TABLE 35 of 80")
+line("C30", R + "ssh133_READ_1135.txt", "18912 MiB, 13200 MiB, 6 %")
+line("C31", G + "PROJECTION_SHARE_04.txt", "SPEED 133 curves 638.6 rows/s from 24 segments")
+line("C32", R + "ssh139_READ_1135.txt", "SQ_COMPUTED own 07 reg_0p1m seg_0000_0750 loop_seconds: 5202.520632412285 rows_per_s: 250.5")
+for c, v in (("C33", "133 at 640, 139 at 500, 241 at 200 rows/s with 1 places"), ("C34", "133 at 450, 139 at 300, 241 at 150 rows/s with 1 places"), ("C35", "133 at 640, 139 at 500, 241 at 200 rows/s with 2 places"), ("C36", "133 at 450, 139 at 300, 241 at 150 rows/s with 2 places"),
+             ("C37", "133 stays stopped, 139 at 500, 241 at 200 rows/s with 1 places"), ("C38", "133 stays stopped, 139 at 300, 241 at 150 rows/s with 1 places"), ("C39", "133 stays stopped, 139 at 500, 241 at 200 rows/s with 2 places"), ("C40", "133 stays stopped, 139 at 300, 241 at 150 rows/s with 2 places")):
+    got = next(x for x in (T5 / P1).read_text(encoding="utf-8").splitlines() if v in x)
+    line(c, P1, got[got.index(v):got.index(" ; start")])
+line("C41", L % 7725, "HOST_CHECK PASS")
+line("C42", R + "ssh139_READ_1135.txt", "FLAGGED 0")
+line("C43", R + "ssh139_READ_1135.txt", "9194 MiB, 22917 MiB, 97 %")
+line("C44", G + "ssh139_100_look.txt", "noise_share K_ALL PASS")
+line("C45", G + "ssh139_100_look.txt", "EXTRA_WAIT nobody has claimed order__08")
+line("C46", L % 7665, "ZQ_STEP_END 06_order_formal rc 0 ORDER_END")
+line("C47", L % 7665, "ZQ_LEFT 06_verify_order rc 0 ORDER_VERIFIED")
+line("C48", L % 7667, "0cfb4a0050b2c400d03726acdd4e194541a50a863431e3da63b9c95bbedd3ce5")
+line("C49", L % 7667, "b39cc3cd62c2758f0a97fe0a611659838e1decf5bf1d9dbc4d729b0eacb66293")
+line("C50", L % 7667, "6f545de941c15ba991f1bec5dca84a8afa4165b7d2d0e27ecd8b5d3fe2f6797b")
+line("C51", R + "TEST_KEEP_PC_02.txt", "TEST_KEEP_PC 8 of 8 ALL_PASS")
+line("C52", L % 7725, "windows 23 pass 23")
+line("C53", L % 7725, "CERT32_RATE actions 7186 of 11603 seconds 1236.6 actions_per_s 5.81")
+CERT = "11:45 核了 32 窗里的 23 窗，全部逐位一致 [C52]。速度 5.8 个动作每秒，正午前后核完，接着算证书孪生，约 6 至 7 小时 [C53]。"
+tail = src[src.index("body, k = Path("):].replace('read_text(encoding="utf-8"), [60]', 'read_text(encoding="utf-8").replace("{{CERT}}", CERT), [60]')
+exec(compile(tail, "tail", "exec"))

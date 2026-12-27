@@ -1,0 +1,35 @@
+# 验收计划：Wayformer nuPlan 142 走查（W1–W5）
+
+写成时间：2026-12-22 20:36:59（UTC+08:00）。本计划在走查的第一步之前落盘。
+
+| 项 | 检查脚本与步骤 | 期望值与来源 | 必须通过的例子 | 必须失败的例子 |
+|---|---|---|---|---|
+| W1 收到的文件与发出的逐个相等 | accept.py walk → side.py members（两端各自重算每个文件的摘要与长度）；accept.py neg_channel | 两端文件表摘要、文件数、字节数相等（派发 W1） | 去程 1 份、回程 3 份；neg_channel intact | flip：第 4 个密文文件改 1 位；missing：第 4 个密文文件不落盘；文件表少一行 |
+| W2 与已封开发正式账逐位相等 | side.py dev：三颗各 100 个窗口，轨迹、概率、最可能一条逐数组比字节 | 没有任何一位不同（派发 W2）；对照账 INDEX 摘要前八位 0010142d、e1ff1f45、23f2999d | 三颗全部窗口 | 内存副本里一个坐标的最末一位翻转 |
+| W3 每个阶段只做一次，前一步不成后一步不起 | accept.py neg_w3 → neg_w3_142.py（真实运行器）、neg_w3_241.py（绑定的 check_chain） | 被拒时退出码 2，没有 access、没有 done；链条判定依次为真、假、假、假 | 完整前序 | 前序摘要改 1 个字符；放一份 stop；退出码记成 2；完成记录摘要改 1 个字符 |
+| W4 窗口数、动作数齐全，两端回执一致 | side.py shapes，两端各跑一次，逐分片读出 | 走查 100 个窗口、动作数取自 walk01/expect.json（由窗口的占用槽数和候选数算出）；正式 4,817 与 4,975,485（派发 W4） | 三颗、两端 | 少一个窗口 |
+| W5 没碰标签、H5 未来段、留出原始场景 | 每个阶段进程用 Python 审计钩子记下打开过的全部路径；side.py opens 按禁止规则筛 | 命中 0 条，h5py 未载入（派发 W5） | 全部 11 个阶段 | 留出构建目录、native、任意 .h5 三条探针路径必须命中 |
+
+说明：
+- W2 只比预测和动作，不比控制记录，因为已封开发账用的是较早的控制记录格式。
+- W5 的钩子只看得到 Python 层面的打开；C 库自己打开的文件看不到，所以同时记录 h5py 有没有被载入。
+- 走查的授权字段全部写明 WALK，不构成任何正式授权。
+
+```text
+de912a37d52d15d41d0d40ca400780479cbe260b631501e6a6b9e3e9cabe4dd6  exec/prog/drive.py
+c0c986a5a79076fd10e8a49f5ce664aea55c9a95fc7261bcfed83ea4f4dea5b1  exec/prog/svc.py
+e092d3f9758d6a0b19bcea84463de764f09dcac59dd1d2617c2adaf8499351de  exec/prog/phase142.py
+0b385b404af369b2443788adfdf4c50710c67e937e1259a8bf62931e7c41ac2d  exec/prog/cards.py
+d7d39f19b4a5a69c6fc384ea8ae4275677e2b5bd70a24806a3facb719359e38a  exec/prog/retire.py
+aa79e788ed215df7a5fbf2dc96d526c30b05a526a2623cf943f13ae39f4fed62  exec/prog/pump.py
+b94de833ae248a4159df511c8d3fc16bd0be4151e7a20229f03dbf558ec8bc64  exec/checks/accept.py
+bc3199af5ce85d77506e60944f10ad9aca51c6a3ff4c31f54542651f41863ac7  exec/checks/side.py
+bde2d7890b81e860855029bef9b6484d638c95f086d141038efb0f2ca9641427  exec/checks/neg_channel.py
+59497355c72de8dc7a6e700aa3f56209eb23980ddb4be7cc28d9ba782123b482  exec/checks/neg_w3_142.py
+00d69d03e69df6d4991580782eeb83c965c87bbdd739c24f145f4c503b7362b8  exec/checks/neg_w3_241.py
+0b4fffcf69a7400bc5fe480074cbfbe96605324ecfe1a9504b4cf4c7afc240a1  exec/walk/make_config.py
+0403c7c03861133a4d529189b765f9f368e9b9b39b24a0c485f5dc31a067a390  exec/walk/seal142.py
+cc1a1b97c592119b64d2ce570adb91e9adf2738f7630e76e0c923a34e65c1880  exec/walk/build241.py
+34af50ef37230eb569618334a305c91a74c8207794184fe73c03c94e7385a09f  exec/walk/walk01/inventory.json
+f60207b99ed7aab423dfe387262abf652cd348f4e9e6c90d257c3473b4fcd3c9  exec/walk/walk01/release.json
+```

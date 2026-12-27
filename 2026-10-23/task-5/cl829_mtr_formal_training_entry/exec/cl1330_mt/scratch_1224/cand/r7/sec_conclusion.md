@@ -1,0 +1,6 @@
+- **合并那一处改好了。** 补充表算不出，主表照写，字节与不出错时相同；合并验收点名补充表。
+- **两份新记录都留下了**，没有动 `fit29`：`F_gain`（件里的第 1 样，每个合法替换相对 C-eval 的增量）和 `F_pick`（第 2 样，第 12a 项供体那一格的赢家编号）。有它们没它们，其余记录逐字节相同 {{E first_read_two_kept/records/final36_tk4/with_without50.txt | checks=46 failed=0}}。
+- **新程序清单摘要**：`@LIST@` {{E first_read_two_kept/records/PROGRAMS_OLD_NEW_20261225_r3.txt | new 81 files, list digest @LIST@}}，81 个文件 {{S first_read_two_kept/PROGRAMS_MTR_WOMD_20261225_r3.json}}。
+- **首读最早**：更正件和首读批示两份都签好以后，约四个半小时起 06（第七节）。
+- @OPEN@
+- **没有要裁的。** 有一处照件里的字面可以有别的做法，我选了一种，写在第四节“怎么处置”那一条；不同意请在写更正件以前说，因为改了清单摘要会变。

@@ -1,0 +1,5 @@
+nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader
+# CL1187 section 2 item 2 on 118: production start (or start again) of the all-window checks against entry r7, CPU only, lowest priority. Refuses while a MISMATCH or a YIELD file is there. Deletes nothing.
+set -eu; J=/home/thsxw/dense_checks118_20261214/round03; test -e $J/MISMATCH && { echo REFUSED_MISMATCH; cat $J/MISMATCH; exit 1; }; test -e $J/YIELD && { echo REFUSED_YIELD; exit 1; }; tmux has-session -t "=cl1187_checks03" 2>/dev/null && { echo REFUSED_running; exit 1; }
+echo "5dcff914ef87731b427ebac91c9e21dd1bd4077998ff51e1b2b95496f5953235  $J/config.json" | sha256sum -c; echo "62f810b8640c127a33141354cb1f065dd757410e3804bfc26ec4d43e94517467  $J/code/run_checks_02.py" | sha256sum -c
+tmux new-session -d -s cl1187_checks03 "/home/thsxw/cl820/cl823/venv/bin/python -B $J/code/run_checks_02.py $J/config.json >> $J/job.log 2>&1"; sleep 45; cut -c1-220 $J/job.log; tmux ls; free -g | head -2; df -B1 --output=avail / | tail -1

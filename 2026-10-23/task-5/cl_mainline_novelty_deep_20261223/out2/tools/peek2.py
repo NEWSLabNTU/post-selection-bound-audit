@@ -1,0 +1,5 @@
+import collections, json, os, sys
+sys.stdout.reconfigure(encoding="utf-8"); H = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); J = lambda f: json.load(open(H + "/records/" + f, encoding="utf-8")); W = J("items_dom.json"); print({k: str(v)[:120] for k, v in W[0].items()}); print(collections.Counter((str(w["dom"]), bool(w.get("merged_key")), w.get("note", "")) for w in W)); print([ (k, sum(1 for w in W if w.get(k))) for k in W[0]])
+why = J("open_why.json"); print(collections.Counter(why.values())); C = J("screen_codes.json"); print(len(C["code"]), len(C["outside"])); D = {w["uid"]: w for w in W}; print(collections.Counter(str(D[u]["dom"]) for u in why)); print("opened although outside:", [(u, D[u]["dom"], D[u]["title"][:50]) for u in why if D[u]["dom"] is not True][:40])
+for n in ("retromotion", "earefiner", "eadtr", "dsbtr", "11800751", "23009640", "forecast-peft", "154766", "2505.20414", "2407.19564"): print(n, [(w["uid"], w["dom"], w["title"][:60], w["ids"][:2]) for w in W if n in (w["title"] + " ".join(w["ids"])).lower()])
+print(J("read_same.json"))

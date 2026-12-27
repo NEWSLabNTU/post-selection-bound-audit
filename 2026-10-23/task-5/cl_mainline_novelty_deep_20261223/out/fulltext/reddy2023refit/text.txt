@@ -1,0 +1,1867 @@
+[[PAGE 1]]
+ReFIT: Relevance Feedback from a Reranker during Inference
+Revanth Gangi Reddy1 Pradeep Dasigi2 Md Arafat Sultan3 Arman Cohan2,4
+Avirup Sil3 Heng Ji1 Hannaneh Hajishirzi2,5
+1University of Illinois at Urbana-Champaign
+2Allen Institute for AI
+3IBM Research AI
+4Yale University
+5University of Washington
+{revanth3,hengji}@illinois.edu
+{pradeepd,armanc,hannah}@allenai.org
+arafat.sultan@ibm.com avi@us.ibm.com
+ABSTRACT
+Retrieve-and-rerank is a prevalent framework in neural information
+retrieval, wherein a bi-encoder network initially retrieves a pre-
+defined number of candidates (e.g., 𝐾=100), which are then reranked
+by a more powerful cross-encoder model. While the reranker often
+yields improved candidate scores compared to the retriever, its
+scope is confined to only the top 𝐾retrieved candidates. As a result,
+the reranker cannot improve retrieval performance in terms of
+Recall@K. In this work, we propose to leverage the reranker to
+improve recall by making it provide relevance feedback to the
+retriever at inference-time. Specifically, given a test instance during
+inference, we distill the reranker’s predictions for that instance
+into the retriever’s query representation using a lightweight update
+mechanism. The aim of the distillation loss is to align the retriever’s
+candidate scores more closely with those produced by the reranker.
+The algorithm then proceeds by executing a second retrieval step
+using the updated query vector. We empirically demonstrate that
+this method, applicable to various retrieve-and-rerank frameworks,
+substantially enhances the retrieval recall across multiple domains,
+languages, and modalities.
+1
+INTRODUCTION
+Information Retrieval (IR) involves retrieving a set of candidates
+from a large document collection given a user query. The retrieved
+candidates may be further reranked to bring the most relevant ones
+to the top, constituting a typical retrieve-and-rerank (R&R) frame-
+work [16, 48]. Reranking generally improves the ranks of relevant
+candidates among those retrieved, thus improving on metrics such
+as Mean Reciprocal Rank (MRR) [8] and Normalized Discounted
+Cumulative Gain (nDCG) [19], which assign better scores when
+relevant results are ranked higher. However, retrieval metrics like
+Recall@K, which mainly evaluate the presence of relevant candi-
+dates in the top 𝐾retrieved results, remain unaffected. Increasing
+Recall@K can be key, especially when the retrieved results are
+used in downstream knowledge-intensive tasks [35] such as open-
+domain question answering [3, 4, 12], fact-checking [47], entity
+linking [13, 43, 44] and dialog generation [10, 23].
+Most existing neural IR methods use a dual-encoder retriever [21,
+22] and a subsequent cross-encoder reranker [34]. Dual-encoder1
+models leverage separate query and passage encoders and perform
+a late interaction between the query and passage output represen-
+tations. This enables them to perform inference at scale as passage
+representations can be pre-computed. Cross-encoder models, on
+the other hand, accept the query and the passage together as input,
+1We use the terms bi-encoder and dual-encoder interchangeably in this paper.
+Figure 1: ReFIT: The proposed method for reranker relevance
+feedback. We introduce an inference-time distillation process
+(step 3) into the traditional retrieve-and-rerank framework
+(steps 1 and 2) to compute a new query vector, which improves
+recall when used for a second retrieval step (step 4).
+leaving out scope for pre-computation. The cross-encoder typically
+provides better ranking than the dual-encoder—thanks to its more
+elaborate computation of query-passage similarity informed by
+cross-attention—but is limited to seeing only the retrieved candi-
+dates in an R&R framework.
+Since the more sophisticated reranker often generalizes better
+at passage scoring than the simpler, but more efficient retriever,
+here we propose to use relevance feedback from the former to im-
+prove the quality of query representations for the latter directly at
+inference. Concretely, after the R&R pipeline is invoked for a test
+instance, we update the retriever’s corresponding query vector by
+minimizing a distillation loss that brings its score distribution over
+the retrieved passages closer to that of the reranker. The new query
+vector is then used to retrieve documents for the second time. This
+process effectively teaches the retriever how to rank passages like
+arXiv:2305.11744v2  [cs.IR]  28 May 2024
+
+[[PAGE 2]]
+the reranker—a stronger model—for the given test instance. Our ap-
+proach, ReFIT2, is lightweight as only the output query vectors (and
+no model parameters) are updated, ensuring comparable inference-
+time latency when incorporated into the R&R framework. Figure
+1 shows a schematic diagram of our approach, which introduces
+a distillation and a second retrieval step into the R&R framework.
+By operating exclusively in the representation space—as we only
+update the query vectors—our framework yields a parameter-free
+and architecture-agnostic solution, thereby providing flexibility
+along important application dimensions, e.g., the language, domain,
+and modality of retrieval. We empirically demonstrate this effect by
+showing improvements in retrieval on multiple English domains,
+across 26 languages in multilingual and cross-lingual settings, and
+in different modalities such as text and video retrieval.
+Our main contributions are as follows:
+• We propose ReFIT, an inference-time mechanism to improve
+the recall of retrieval in IR using relevance feedback from a
+reranker.
+• Empirically, ReFIT improves retrieval performance in multi-
+domain, multilingual, cross-lingual and multi-modal evalua-
+tion.
+• The proposed distillation step is fast, considerably increas-
+ing recall without any loss in ranking performance over a
+standard R&R pipeline with comparable latency.
+2
+RELATED WORK
+Pseudo-relevance feedback: Our method has similarities with
+Pseudo-Relevance Feedback (PRF) [26, 32, 40] in IR: Bendersky et al.
+[1], Xu and Croft [51] use the retrieved documents to improve
+sparse approaches via query expansion or query term reweighting,
+Li et al. [25], Zheng et al. [55] score similarity between a target
+document and a top-ranked feedback document, while Yu et al. [53]
+train a separate query encoder that computes a new query embed-
+ding using the retrieved documents as additional input. In contrast,
+our approach does not require customized training feedback models
+or availability of explicit feedback data, as we improve the query
+vector by directly distilling from the reranker’s output within an
+R&R framework.
+Further, previous approaches to PRF have been dependent on
+the choice of retriever architecture and language; Yu et al. [53]’s
+PRF model is tied to the retriever used, Chandradevan et al. [2]
+explore cross-lingual relevance feedback, but require feedback doc-
+uments in target language and thereby could only apply to three
+languages, while Li et al. [27] explore interpolating relevance feed-
+back between dense and sparse approaches. On the other hand, our
+approach is independent of the choice of the retriever and reranker
+architecture, and can be used for neural retrieval in any domain,
+language or modality.
+Distillation in Neural IR: Existing approaches primarily leverage
+reranker feedback during training of the dual-encoder retriever, to
+sample better negatives [36], for standard knowledge distillation of
+the cross-attention scores [17], to train smaller and more efficient
+rankers by distilling larger models [14], or to align the geometry
+of dual-encoder embeddings with that from cross-encoders [49].
+2ReFIT stands for Reranker Feedback at Inference Time
+Instead, we leverage distillation at inference time, updating only the
+query representation to replicate the cross-encoder’s scores for the
+corresponding test instance. A key implication of this design choice
+is that unlike existing methods, we keep the retriever parameters
+unchanged, meaning ReFIT can be incorporated out-of-the-box
+into any neural R&R framework. In contrast, extending training-
+time distillation to new languages or modalities would require
+re-training the bi-encoder.
+More recently, TouR [45] has proposed test-time optimization of
+query representations with two variants: TouRhard and TouRsoft.
+TouRhard optimizes the marginal likelihood of a small set of (pseudo)
+positive contexts. ReFIT shares similarities with TouRsoft, which
+uses the normalized scores of a cross-encoder over the retrieved
+results as soft labels. Crucially, TouR relies on multiple iterations of
+relevance feedback via distillation, where each iteration runs until
+the top-1 retrieval result has the highest reranker score (in TouRsoft)
+or is a pseudo-positive (in TouRhard). This makes inference highly
+computationally expensive, as each additional iteration involves
+labeling top-𝐾retrieval results with a reranker and then retrieving
+again. ReFIT improves efficiency over TouR by requiring only a
+single iteration of feedback that simply updates the query vector
+for longer, foregoing additional retrieval and reranking steps. More
+specifics on the inference process of the two methods can be found
+in §5.4. TouR was evaluated only on English phrase and passage
+retrieval tasks, while we demonstrate ReFIT’s effectiveness in mul-
+tidomain, multilingual and multimodal settings, with an empirical
+comparison with TouR in §5.4.
+3
+METHOD
+Here we discuss the standard retrieve-and-rerank (R&R) framework
+for IR (§3.1) and how our proposal fits into it (§3.2). While our
+approach can be applied to any R&R framework, we consider a
+text-based retriever and reranker for simplicity while elaborating
+our method. A multi-modal R&R framework is described in §5.3.
+3.1
+Retrieve-and-Rerank
+R&R for IR consists of a first-stage retriever and a second-stage
+reranker. Modern neural approaches typically use a dual-encoder
+model as the retriever and a cross-encoder for reranking.
+The Retriever: The dual-encoder retriever model is based on a
+Siamese neural network [5], containing separate Bert-based [9] en-
+coders 𝐸𝑄(.) and 𝐸𝑃(.) for the query and the passage, respectively.
+Given a query 𝑞and a passage 𝑝, a separate representation is ob-
+tained for each, such as the cls output or a pooled representation of
+the individual token outputs from 𝐸𝑄(𝑞) and 𝐸𝑃(𝑝). The question-
+passage similarity 𝑠𝑖𝑚(𝑞, 𝑝) is computed as the dot product of their
+corresponding representations:
+𝑄𝑞= 𝑃𝑜𝑜𝑙(𝐸𝑄(𝑞))
+(1)
+𝑃𝑝= 𝑃𝑜𝑜𝑙(𝐸𝑃(𝑝))
+(2)
+𝑠𝑖𝑚(𝑞, 𝑝) = 𝑆(𝑄𝑞, 𝑃𝑝) = 𝑄𝑇
+𝑞𝑃𝑝
+(3)
+Since Eq. 3 is decomposable, the representations of all passages
+in the retrieval corpus can be pre-computed and stored in a dense
+index [20]. During inference, given a new query, the top 𝐾most
+2
+
+[[PAGE 3]]
+Algorithm 1 ReFIT
+Input: Query 𝑞and its representation 𝑄𝑞, retrieved passages 𝑃
+and their representations ˆ𝑃.
+Output: Updated query representation 𝑄𝑞,𝑛
+1: Initialize query vector 𝑄𝑞,0 = 𝑄𝑞
+2: Compute reranker distribution 𝐷𝐶𝐸(𝑞, 𝑃) (Eq. 5)
+3: for i in 0 to n do
+4:
+Compute retriever distribution 𝐷𝑄𝑞,𝑖( ˆ𝑃) (Eq. 6)
+5:
+Compute loss L (Eq. 7)
+6:
+Update 𝑄𝑞,𝑖+1 = 𝑄𝑞,𝑖−𝛼
+𝜕
+𝜕𝑄𝑞,𝑖L
+7: end for
+8: return 𝑄𝑞,𝑛
+relevant passages are retrieved from the index via approximate
+nearest-neighbor search.
+The Reranker: The cross-encoder reranker model uses a Bert-
+based encoder 𝐸𝑅(.), which takes the query 𝑞and a corresponding
+retrieved passage 𝑝together as input and outputs a similarity score.
+A feed-forward layer 𝐹is used on top of the cls output from 𝐸𝑅(.)
+to compute a single logit, which is used as the final reranker score
+𝑅(𝑞, 𝑝). The top 𝐾retrieved passages are then ranked based on
+their corresponding reranker scores.
+𝑅(𝑞, 𝑝) = 𝐹(𝐶𝐿𝑆(𝐸𝑅(𝑞, 𝑝))
+(4)
+3.2
+Reranker Relevance Feedback
+The main idea underlying our proposal is to compute an improved
+query representation for the retriever using feedback from the more
+powerful reranker. More specifically, we perform a lightweight
+inference-time distillation of the reranker’s knowledge into a new
+query vector.
+Given an input query 𝑞during inference, we use the following
+output provided by the R&R pipeline:
+• Query representation 𝑄𝑞from the retriever.
+• Retrieved passages 𝑃= {𝑝1, 𝑝2, ..., 𝑝𝐾} and their representa-
+tions ˆ𝑃= [𝑃𝑝1, 𝑃𝑝1, ..., 𝑃𝑝𝐾] from the retriever.
+• The reranking scores 𝑅(𝑞, 𝑃) = [𝑅(𝑞, 𝑝1), ..., 𝑅(𝑞, 𝑝𝐾)].
+Note that ˆ𝑃above is directly obtained from the passage index and
+is not computed during inference.
+The proposed reranker feedback mechanism begins with using
+the reranking scores 𝑅(𝑞, 𝑃) to compute a cross-encoder ranking
+distribution 𝐷𝐶𝐸(𝑞, 𝑃) over passages 𝑃as follows:
+𝐷𝐶𝐸(𝑞, 𝑃) = softmax([𝑅(𝑞, 𝑝1), ..., 𝑅(𝑞, 𝑝𝐾)])
+(5)
+The query and passage representations from the retriever are
+used to compute a similar distribution 𝐷𝑄𝑞( ˆ𝑃) over 𝑃:
+𝐷𝑄𝑞( ˆ𝑃) = softmax([𝑄𝑇
+𝑞𝑃𝑝1, ...,𝑄𝑇
+𝑞𝑃𝑝𝐾])
+(6)
+Next, we compute the loss as the KL-divergence between the
+retriever and reranker distributions:
+L = 𝐷𝐾𝐿(𝐷𝐶𝐸(𝑞, 𝑃)||𝐷𝑄𝑞( ˆ𝑃))
+(7)
+Step (Device)
+Retrieve & Rerank
+ReFIT
+(K=100)
+K=100
+K=125
+1st Retrieval (CPU)
+40ms
+40ms
+40ms
+Rerank (CPU)
+1540ms
+1925ms
+1540ms
+Rerank (GPU)
+360ms
+450ms
+360ms
+Distillation (CPU)
+-
+-
+30ms
+2nd Retrieval (CPU)
+-
+-
+40ms
+Total (CPU)
+1580ms
+1965ms
+1650ms
+Total (GPU)
+400ms
+490ms
+470ms
+Table 1: Comparison of inference times (in milliseconds)
+for different approaches, utilizing both CPU-only and GPU
+configurations (when reranking 𝐾passages).
+which is then used to update the query vector via gradient de-
+scent. The query vector update process is repeated for 𝑛times,
+where 𝑛is a hyper-parameter. A schematic description of the pro-
+cess can be found in Algorithm 1.
+Finally, the updated query vector 𝑄𝑞,𝑛is used for a second-stage
+retrieval from the passage index. From dual-encoder retrieval with
+the updated 𝑄𝑞,𝑛, we aim to achieve better recall than with the ini-
+tial 𝑄𝑞, while obtaining a ranking performance that is comparable
+with that of the reranker.
+4
+EXPERIMENTAL SETUP
+4.1
+Distillation Process
+We observe that the output scores from the dual-encoder and the
+cross-encoder models are not bounded to specific intervals. Hence,
+we do min-max normalization separately on the query vector’s
+scores 𝑄𝑇𝑞ˆ𝑃(from the dual-encoder) and the cross encoder’s scores
+𝑅(𝑞, 𝑃) to bring the two scoring distributions closer. Further, the
+cross-encoder tends to have peaky scoring distributions, hence
+we use a temperature 𝑇(= 2 after hyperparameter-tuning) while
+computing the softmax 𝐷𝐶𝐸(𝑞, 𝑃) over the cross-encoder scores.
+After tuning on the MS Marco dev set, we set the number of updates
+𝑛=100 with learning rate 𝛼=0.005.
+4.2
+Rerank Baseline
+ReFIT introduces the additional overhead of distillation and a sec-
+ond retrieval step into the R&R framework. We note that distillation
+latency (in Algorithm 1) in linear in the number of updates 𝑛. Ta-
+ble 1 compares the inference latency of our method with that of
+standard R&R, assuming 𝐾=100 passages are to be reranked and
+𝑛=100 updates are used during distillation. We highlight that our
+distillation process is lightweight and takes just 30ms on a CPU. We
+see that the additional distillation and retrieval steps increase the la-
+tency of inference by roughly 17.5% when using a GPU (or 4.4% for
+CPU);3 in that same amount of time, vanilla R&R can process a total
+of 125 passages on the GPU (see Table 1), to potentially increase
+Recall@100. In view of this observation, and for fair comparison,
+we evaluate against a Rerank baseline that is allowed to retrieve
+and rerank 125 passages. We note that both ReFIT and the Rerank
+324-core AMD EPYC 7352 CPU and 80GB A100 GPU.
+3
+
+[[PAGE 4]]
+BM25
+ANCE
+RocketQAv1
+RocketQAv2
+RocketQAv1
+RocketQAv1
+Contriever
+Contriever
+Contriever
++ Rerank
++ ReFIT
++ Rerank
++ ReFIT
+MS MARCO
+65.8
+85.2
+88.4
+88.7
+89.4
+90.0*
+89.1
+89.9
+90.5*
+Trec-COVID
+49.8
+45.7
+48.5
+46.4
+52.0
+52.9
+40.7
+43.8
+51.5*
+NFCorpus
+25.0
+23.2
+26.9
+25.9
+27.4
+29.2*
+30.0
+29.5
+31.9*
+NQ
+76.0
+83.6
+91.1
+89.8
+91.8
+92.7*
+92.5
+93.3
+94.2*
+HotpotQA
+74.0
+57.8
+69.8
+67.7
+71.4
+73.3*
+77.7
+78.6
+80.4*
+FiQA
+53.9
+58.1
+63.6
+61.2
+64.3
+63.8
+65.6
+65.9
+65.6
+DBPedia
+39.8
+31.9
+45.7
+43.4
+47.6
+50.2*
+54.1
+56.0
+57.3*
+Scidocs
+35.6
+26.9
+31.8
+29.3
+33.1
+35.5*
+37.8
+38.3
+40.1*
+FEVER
+93.1
+90.0
+92.6
+92.5
+92.8
+93.7*
+94.9
+95.3
+95.5*
+Climate-FEVER
+43.6
+44.5
+47.4
+48.7
+49.3
+53.6*
+57.4
+59.0
+59.5
+Scifact
+90.8
+81.6
+88.1
+85.4
+89.0
+89.9*
+94.7
+94.4
+95.2*
+Average
+58.9
+57.1
+63.1
+61.7
+64.4
+65.9*
+66.8
+67.6
+69.0*
+Table 2: Recall@100 (in %) on the English BEIR benchmark. Performance of ReFIT is shown for different choices of underlying
+retrievers. RocketQAv2 [38] corresponds to a training-time distillation baseline. Improvements marked with * are statistically
+significant at 𝑝< 0.05 as per paired t-test.
+baseline use the same retriever and reranker, and are evaluated on
+Recall@100.
+4.3
+Retriever and Reranker
+We use Contriever [18] as the underlying retriever (unless otherwise
+mentioned), which has been pre-trained with an unsupervised con-
+trastive learning objective on a large-scale collection of Wikipedia
+and CCNet documents. Contriever is a SOTA dual-encoder retriever
+that outperforms traditional term-matching methods, BM25 and re-
+cent dense approaches e.g. DPR [21], ANCE [50] and ColBERT [22].
+For retrieval in both English and other languages, we use the pub-
+licly available version of Contriever, fine-tuned on MS MARCO [33].
+Our English4 and multilingual5 rerankers are based on sentence
+transformers.
+5
+RESULTS
+5.1
+English Retrieval in Multiple Domains
+We evaluate English retrieval performance on the BEIR benchmark
+[46], comprising training and in-domain test instances from MS
+MARCO and out-of-domain evaluation data from a number of scien-
+tific, biomedical, financial, and Wikipedia-based retrieval datasets6.
+Firstly, we compare our inference-time distillation approach
+against a training-time distillation method. We use RocketQAv1 [37]
+as the underlying retrieval model and RocketQAv2 [39] as the re-
+triever distilled at training time from the cross-encoder. We also
+compare with a Rerank (K=125) baseline, which improves Recall@100
+by reranking the top 125 passages (retrieved by RocketQAv1). More-
+over, we also demonstrate the effectiveness of ReFIT with a different
+underlying retrieval model, in this case, Contriever. We refer to Ap-
+pendix §B for discussion on experiments with other PRF baselines.
+4cross-encoder/ms-marco-MiniLM-L-6-v2
+5cross-encoder/mmarco-mMiniLMv2-L12-H384-v1
+6We omit some datasets due to license & versioning issues.
+mBERT XLM-R
+Contriever Rerank
+ReFIT
+Arabic
+81.1
+79.9
+88.7
+89.5
+90.9*
+Bengali
+88.7
+84.2
+91.4
+91.4
+95.9*
+English
+77.8
+73.1
+77.2
+78.7
+81.8*
+Finnish
+74.2
+81.6
+88.1
+88.9
+91.0*
+Indonesian
+81.0
+87.4
+89.8
+90.5
+93.7*
+Japanese
+76.1
+70.9
+81.7
+82.5
+85.2*
+Korean
+66.7
+71.1
+78.2
+81.0
+80.2
+Russian
+77.6
+74.1
+83.8
+85.7
+87.3
+Swahili
+74.1
+73.9
+91.4
+92.0
+90.5
+Telugu
+89.5
+91.2
+96.6
+97.0
+97.5
+Thai
+57.8
+89.5
+90.5
+91.6
+93.3*
+Average
+76.8
+79.7
+87.0
+88.1
+89.7*
+Table 3: Recall@100 (in %) on the multilingual Mr.TyDi bench-
+mark. Rerank and ReFIT use Contriever as the underlying
+retriever. Improvements with * are significant at 𝑝< 0.05
+according to the paired t-test.
+Table 2 shows Recall@100 results on the BEIR benchmark. Firstly,
+we see that ReFIT consistently outperforms all baselines. Next, Rock-
+etQAv2 shows improvement over RocketQAv1 on MS MARCO,
+which is the dataset used for training-time distillation of Rock-
+etQAv2. However, RocketQAv2’s performance degrades on out-of-
+domain datasets from the BEIR benchmark. This is unsurprising7,
+since the training-time distillation approach is limited to the bi-
+encoder seeing the cross-encoder’s relevance labels only in the
+source domain, i.e. the domain used for training (MS MARCO in
+this case). As a result, the training-time distillation approach may
+not generalize well to unseen domains (BEIR in this case). In con-
+trast, ReFIT offers the key advantage of learning from target-domain
+7As a sanity check, we verified our reproduction of RocketQAv2 by comparing with
+other works (Table 11 in appendix)
+4
+
+[[PAGE 5]]
+avg
+en
+ar
+fi
+ja
+ko
+ru
+es
+sv
+he
+th
+da
+de
+fr
+mBERT
+57.9
+74.2
+44.0
+51.7
+55.7
+48.2
+57.4
+63.9
+62.7
+46.8
+51.7
+63.7
+59.6
+65.2
+XLM-R
+59.2
+73.4
+42.4
+57.7
+53.1
+48.6
+58.5
+62.9
+67.5
+46.9
+61.5
+66.9
+60.9
+62.4
+Contriever
+65.6
+75.6
+53.3
+66.6
+60.4
+55.4
+64.7
+70.0
+70.8
+59.6
+63.5
+72.0
+66.6
+70.1
+Rerank
+66.4
+76.0
+54.5
+67.5
+61.5
+56.7
+65.8
+70.5
+71.6
+60.8
+64.9
+72.7
+67.5
+70.6
+ReFIT
+68.2
+76.6
+58.0
+68.8
+64.7
+59.3
+68.4
+72.5
+73.1
+62.9
+66.5
+74.1
+70.1
+72.5
+it
+nl
+pl
+pt
+hu
+vi
+ms
+km
+no
+tr
+zh-cn
+zh-hk
+zh-tw
+mBERT
+64.1
+66.7
+59.0
+61.9
+57.5
+58.6
+62.8
+32.9
+63.2
+56.0
+58.4
+59.3
+59.3
+XLM-R
+58.1
+66.4
+61.0
+62.0
+60.1
+62.4
+66.1
+46.6
+65.9
+60.6
+55.8
+55.5
+55.7
+Contriever
+70.3
+71.4
+68.8
+68.5
+66.7
+67.8
+71.6
+37.8
+71.5
+68.7
+64.1
+64.5
+64.3
+Rerank
+70.8
+72.0
+69.9
+69.3
+67.5
+68.7
+72.0
+38.6
+72.3
+69.3
+65.1
+65.4
+65.2
+ReFIT
+72.4
+73.6
+71.1
+71.5
+68.9
+70.5
+73.3
+39.9
+73.3
+70.7
+67.5
+67.4
+66.9
+Table 4: Recall@100 (in %) on the cross-lingual MKQA benchmark. Rerank and ReFIT use Contriever as the underlying retriever.
+All improvements are statistically significant at 𝑝< 0.05 as per paired t-test.
+pseudo labels provided by the reranker at inference, which yields
+improved out-of-domain generalization.
+5.2
+Retrieval in More Languages
+5.2.1
+Multilingual Retrieval. We also evaluate on Mr. TyDi [54], a
+multilingual IR benchmark derived from TyDi QA [6], where given
+a question in one of 11 languages, the goal is to retrieve candidates
+from a pool of Wikipedia documents in the same language. Our
+underlying retriever is the multilingual version of Contriever. Other
+baseline retrieval models are mBERT and XLM-R [7], in addition
+to the Rerank (K=125) baseline. Table 3 shows Recall@100 for the
+different systems on Mr.TyDi. Here again, ReFIT yields significant
+improvement over all baselines on most languages.
+5.2.2
+Cross-lingual Retrieval. For our cross-lingual experiments,
+we used the MKQA benchmark [31]. MKQA involves retrieving
+passages from the English Wikipedia corpus for questions that
+are posed in 26 different languages. Following [18], we discard
+unanswerable questions and questions with a yes/no answer or a
+long answer, leaving 6,619 queries per language in the final test
+set. Table 4 compares Recall@100 of different models on MKQA.
+ReFIT again outperforms, leading the nearest baseline (Rerank) by
+about 2 points on average, and with improvements on all 26 MKQA
+languages.
+5.3
+Multi-modal Retrieval
+A key advantage of ReFIT is that it can operate independently of the
+choice of architecture for the bi-encoder and the cross-encoder, and
+is therefore not limited to working on only text input. To demon-
+strate this, we apply our method to retrieval in a multi-modal setting.
+Specifically, we consider text-to-video retrieval, which involves re-
+trieving videos that are relevant to a given textual query.
+The retriever and reranker for this experiment are based on
+BLIP [29], a state-of-the-art vision-language model that comprises
+two unimodal encoders and an image-grounded text encoder. The
+Method
+R@10
+R@100
+MIL-NCE
+32.4
+-
+VideoCLIP
+30.0
+-
+FiT
+51.6
+-
+BLIP𝐼𝑇𝐶
+69.0
+92.1
+Rerank (BLIP𝐼𝑇𝑀)
+74.6
+92.3
+ReFIT
+74.7
+92.9*
+Table 5: Recall of text-to-video retrieval methods on the
+MSRVTT benchmark. Rerank and ReFIT use BLIP𝐼𝑇𝐶as the
+underlying retriever. Improvements with * are significant at
+𝑝< 0.1 as per the paired t-test.
+unimodal encoders encode image and text separately, akin to dual-
+encoders in text-to-text retrieval, and are trained with an Image-
+Text Contrastive (ITC) loss. The image-grounded text encoder in-
+jects visual information into the text encoder by incorporating a
+cross-attention layer, similar to a text-to-text cross-encoder, and
+is trained with an Image-Text Matching (ITM) loss. We refer the
+reader to [29] for a more detailed description of BLIP’s architecture
+and the pre-training objectives. BLIP can thus be used for retrieval
+with the unimodal encoders (which we refer to as BLIP𝐼𝑇𝐶), and for
+reranking with the image-grounded text encoder (which we refer
+to as BLIP𝐼𝑇𝑀). We use the output from BLIP𝐼𝑇𝑀as the reranker
+distribution, which is then used to compute the distillation loss for
+updating the query representation that is output by BLIP𝐼𝑇𝐶.
+We evaluate using Recall@100 on the MSRVTT [52] text-to-video
+retrieval dataset, with BLIP𝐼𝑇𝐶[29] being our primary retrieval-
+only baseline along with other baselines taken from [29]. The
+Rerank baseline uses BLIP𝐼𝑇𝑀to rerank 𝐾=125 videos retrieved
+by BLIP𝐼𝑇𝐶. Table 5 compares performance on the 1k test split of
+MSRVTT. We see that BLIP𝐼𝑇𝑀yields better ranking (as evident
+from higher Recall@10) than BLIP𝐼𝑇𝐶as expected, but shows only
+minor gains in Recall@100. Crucially, ReFIT improves Recall@100
+over the already strong BLIP𝐼𝑇𝐶retriever, without a noticeable
+drop in Recall@10 compared to the BLIP𝐼𝑇𝑀reranker.
+5
+
+[[PAGE 6]]
+NQ
+EntityQ
+BEIR
+Mr.TyDi
+Retrieve
+86.1
+70.1
+66.8
+87.0
+Rerank
+86.8
+71.2
+67.6
+88.1
+TouRhard
+87.0+
+71.9+
+68.4
+88.7
+TouRsoft
+87.2+
+72.5+
+68.1
+88.1
+ReFIT
+87.6
+72.6
+69.2*
+89.7*
+Table 6: Recall@100 numbers for comparison of ReFIT with
+both variants of TouR. + corresponds to numbers directly
+taken from Sung et al. [45]. Improvements with * are signifi-
+cant at 𝑝< 0.05 according to the paired t-test.
+5.4
+Comparison with TouR
+In this section, we compare the performance of ReFIT with TouR on
+the passage retrieval benchmarks used in Sung et al. [45], NQ [24]
+and EntityQuestions [42] as well as the multidomain BEIR and
+multilingual Mr.TyDi benchmarks. For NQ and EntityQuestions,
+we use the same retriever [21] and reranker [11] as in Sung et al.
+[45]. The retriever and the reranker for BEIR and Mr.TyDi are the
+same as described in §4.3. In Table 6, we can see that ReFIT con-
+sistently outperforms both TouR variants across various datasets.
+We believe that the lower performance of TouR can be attributed
+to its early stopping criterion for distillation updates. Specifically,
+TouR performs relevance feedback for 3 iterations, wherein in each
+iteration, distillation into the query vector continues until the top-1
+retrieval result has the highest reranker score (for TouRsoft) or is a
+pseudo-positive (for TouRhard). In contrast, ReFIT makes more dis-
+tillation updates but for only one iteration (we do 𝑛= 100 updates,
+which has been tuned). This makes it also considerably faster than
+TouR, as each additional iteration of relevance feedback in TouR
+comes with a high computational overhead (§2). We show in §6.5
+that ReFIT can further benefit from multiple rounds of relevance
+feedback with continuous improvements over the course of three
+iterations.
+6
+DISCUSSION AND ANALYSIS
+This section describes additional experiments, providing further
+insights into ReFIT.
+6.1
+Query vectors: the original and the new
+To better understand how the updated query vector after reranker
+relevance feedback improves recall, we take a closer look at the
+query and passage vectors computed for a set of BEIR examples.
+Figure 2 shows t-SNE plots for four such examples, where each dot
+represents a vector, and the distance between any two points is their
+cosine distance. As the figure clearly suggests, the reranker feedback
+brings the query vector in each case closer to the corresponding
+positive passage vectors, making the query align with an increased
+number of relevant passages and consequently improving recall.
+Across different datasets in BEIR, we observed that the new query
+vector is also closer to the initially retrieved positives by 5-16%.
+We observe that the new positives discovered by the updated
+query vector are closest to a passage in the reranker’s top 5 in
+26% of the cases (38% for top 10; 55% for top 20), confirming an
+Figure 2: t-SNE plots for some examples from BEIR, with the
+query vectors shown alongside the corresponding positive
+passages. The updated query vectors after ReFIT are now
+closer to the positive passages (in green).
+Figure 3: Plot showing the variation of ReFIT performance
+(R@100) with the number of distillation updates 𝑛(where Δ
+is % increase in latency on CPU).
+effective transfer of the reranker’s knowledge into the query vec-
+tor. Table 7 provides some examples, showing how specific words
+and phrases in a passage within the reranker top-5 help retrieve
+additional candidates with lexical/semantic overlap (highlighted in
+green) via relevance feedback. Interestingly, in the fourth example,
+an incorrect passage highly scored by the reranker leads to the
+subsequent retrieval of an actual positive candidate.
+6.2
+How much additional latency does our
+approach introduce?
+Our proposed method introduces a distillation and an additional
+retrieval step into the standard R&R framework. While retrieval
+takes constant time with respect to the number of updates 𝑛in
+Algorithm 1, the latency of distillation is directly proportional to 𝑛.
+6
+
+[[PAGE 7]]
+Query
+Initial Retrieval (within Reranker Top-5)
+Newly Retrieved Positive
+what mark of punc-
+tuation might indi-
+cate that more infor-
+mation is to come?
+A colon is the only punctuation mark that indicates
+that more information is to come. An ellipsis , which is
+used when you are quoting from another written source,
+indicates that something has been omitted .
+More answers. A dash actually indicates more information to come.
+An ellipsis is used usually to indicate that you’re leaving out a
+part of a quote or other source. Parentheses or commas can also
+serve the same purpose, if used to insert an adjective clause.
+treating
+tension
+headaches without
+medication
+Most intermittent
+tension-type headaches
+are easily
+treated with over-the-counter medications, including: 1
+Aspirin. 2 Ibuprofen (Advil, Motrin IB, others) 3 Ac-
+etaminophen (Tylenol, others)
+Instead of popping a pill when you get a headache, toss some al-
+monds. For everyday tension-type headaches , almonds can be a
+natural remedy and a healthier alternative to other medicine.
+who drives the num-
+ber 95 car in nascar
+On October 2013, it was announced that McDowell would
+be moving to Leavine Family Racing’s No. 95 Ford for the
+2014 NASCAR Sprint Cup Series season. McDowell failed
+to qualify for the Daytona 500.
+Michael Christopher McDowell is an American professional
+stock car racing driver.
+He currently competes full-time
+in the Monster Energy
+NASCAR Cup Series , driving the
+No. 95 Chevrolet SS for Leavine Family Racing .
+who plays addison
+shepherd on grey’s
+anatomy
+In 2005, she was cast in her breakout role in the
+ABC series Grey’s Anatomy, as Dr. Addison Montgomery ,
+the estranged spouse of Derek Shepherd.
+Kathleen Erin Walsh is an American actress and business-
+woman. Her roles include Dr. Addison Montgomery on the ABC
+television dramas Grey’s Anatomy and Private Practice.
+Table 7: Examples of how initial retrievals highly ranked (top-5) by the reranker (middle) helps retrieve new positives (right)
+via the updated query vector, due to important lexical and semantic overlap (highlighted in green). The text that contains the
+answer to the query is shown in red.
+Figure 4: Plot showing the variation of ReFIT performance
+(R@100) with the number of reranked passages 𝐾used for
+distillation supervision.
+Figure 3 demonstrates the effect of varying 𝑛on both the latency
+and performance of our approach. The extra latency is computed
+with respect to a standard R&R framework that runs with 𝐾=100.
+With a mere 4.4% increase in latency (for when 𝑛=100), our method
+produces a gain that is significantly larger than a more computa-
+tionally expensive reranking of 𝐾=125 candidates which in turn
+corresponds to 24.3% increase in latency on a CPU. Thereby, we
+demonstrate that, under latency constraints, our approach can be
+made faster by simply lowering the number of updates, while still
+surpassing the conventional strategy of reranking a larger pool of
+candidates for improving recall.
+6.3
+How do smaller 𝐾values affect results?
+Our experiments described thus far are run in the standard setting of
+𝐾=100: 100 passages are retrieved, reranked and subsequently used
+to distill the reranker score distribution into the new query. Here we
+investigate how ReFIT performs as we vary 𝐾. Smaller values of 𝐾
+correspond to a faster R&R pipeline (as lower number of candidates
+are reranked), but it comes at the expense of the target teacher
+distribution now providing lesser supervision. Figure 4 shows Re-
+call@100 of the post-relevance feedback retrieval step on BEIR for
+different values of 𝐾. While a higher 𝐾expectedly leads to a higher
+recall in general, we observe performance improvements over di-
+rectly reranking 125 passages, even when considerably smaller
+number of passages are used for distillation. Our approach can
+thus be easily tuned to achieve different accuracy-speed trade-offs
+depending on the requirements of the target application.
+6.4
+ReFIT for multi-vector dense retrieval
+Our experiments thus far have been focused on single-vector dense
+retrieval, where queries and passages are encoded as individual
+vectors. Multi-vector retrieval models like ColBERT [22, 41], on the
+other hand, compute token-level query and passage representations,
+subsequently employing a late-interaction mechanism for scoring.
+This section explores the application of ReFIT to multi-vector re-
+trieval, specifically, ColBERTv2 [41]. In this case, distillation (Step 3
+in Figure 1) updates embeddings of individual tokens in the query.
+We present results in Table 8 on a subset8 of the BEIR dataset,
+which clearly show that ReFIT can be effectively extended to multi-
+vector dense retrieval, as it consistently surpasses the performance
+of the ColBERTv2 retriever and outperforms the Rerank baseline
+(with 𝐾= 125) in most cases. Notably, the training of ColBERTv2
+by Santhanam et al. [41] involved the use of a reranker’s scores for
+supervision; our results in this section thus reinforce the finding
+of §5.1 that ReFIT’s inference-time distillation can be superior to
+ordinary knowledge distillation during training.
+8Owing to the substantially larger index size inherent to multi-vector dense retrieval,
+we restrict this study to subsets of BEIR with < 100𝑘passages in the retrieval corpus.
+7
+
+[[PAGE 8]]
+ColBERTv2
+Rerank
+ReFIT
+NFCorpus
+27.7
+28.0
+28.8
+FiQA
+62.8
+63.7
+64.3
+Scidocs
+35.8
+36.6
+38.5
+Scifact
+89.4
+90.2
+90.1
+Table 8: Recall@100 (in %) on a subset of the English BEIR
+benchmark, with Rerank and ReFIT using ColBERTv2 as the
+underlying retriever.
+6.5
+Can multiple iterations of relevance
+feedback further improve results?
+Our relevance feedback approach improves recall when the updated
+query vector is used for a second retrieval step. Here we examine if
+further improvements are possible from more iterations of relevance
+feedback, i.e., running the following operations in a loop: (1) rerank
+the retrieval results from the previous iteration, (2) update the
+query vector via distillation from the reranker distribution, and
+(3) retrieve again. We note that this experiment operates under
+the assumption of a relaxed time budget, as the entire pipeline
+including the computationally expensive reranker must be executed
+𝑁times. Table 9 shows performance on BEIR from 𝑁iterations of
+relevance feedback, with 𝑁= 0 corresponding to baseline retrieval
+(Contriever). We can see that recall improves with each additional
+round of relevance feedback; the biggest gain comes in the first
+round (𝑁= 1) and performance starts to saturate after 𝑁= 2.
+N=0
+N=1
+N=2
+N=3
+MS MARCO
+89.1
+90.5
+90.8
+91.1
+Trec-COVID
+40.7
+51.5
+54.5
+55.8
+NFCorpus
+30.0
+31.9
+31.7
+32.0
+NQ
+92.5
+94.2
+94.6
+94.8
+HotpotQA
+77.7
+80.4
+81.4
+81.9
+FiQA
+65.6
+65.6
+66.3
+66.9
+DBPedia
+54.1
+57.3
+58.7
+58.8
+Scidocs
+37.8
+40.1
+40.0
+40.4
+FEVER
+94.9
+95.5
+95.6
+95.7
+Climate-FEVER
+57.4
+59.5
+59.3
+58.9
+Scifact
+94.2
+95.2
+95.1
+93.7
+Average
+66.8
+69.2
+69.8
+70.0
+Table 9: Recall@100 (in %) on the English BEIR benchmark
+after 𝑁iterations of ReFIT. 𝑁=0 corresponds to the baseline
+Contriever model.
+6.6
+Further Discussion
+6.6.1
+The curious case of zero initial positives: In §6.1, we presented
+an example where our method leverages a close negative among
+the initially retrieved candidates to later retrieve a positive passage.
+We find that in 24% of the cases where the first-stage retriever
+retrieves no positive passages, our method can improve recall in a
+similar fashion. Among all cases where recall improves, however,
+75% have at least one positive in the top retrieved results. These
+results indicate that while the presence of positive candidates in
+the initial retrieval is useful, our relevance feedback approach can
+also generally leverage informative negatives to update the query
+vector in the right direction.
+6.6.2
+Choice of Reranker: In the experiments comparing our ap-
+proach to the R&R framework, we used an efficient (yet high-
+performing) reranker both in the baseline model and as the teacher
+model for distillation. Would the results have been different if we
+used a more powerful (but computationally expensive) reranker
+instead? To find an answer, it is essential to note that the final
+recall of an R&R engine is inherently limited by the underlying
+retriever. For instance, the Recall@100 of an R&R pipeline with
+𝐾=125 cannot exceed the Recall@125 of the underlying retriever,
+irrespective of the quality of the reranker. The Recall@100 of Re-
+FIT (BEIR: 69.2, Mr. TyDi: 89.7, MKQA: 68.2 and MSRVTT: 92.9) is
+consistently higher than the Recall@125 of the baseline retriever
+(BEIR: 68.9, Mr. TyDi: 88.2, MKQA: 66.9 and MSRVTT: 92.8). These
+results clearly suggest that even the best reranker baseline would
+fail to attain the recall of our method. Further, we can safely expect
+a better reranker to improve the recall of ReFIT since leveraging a
+stronger teacher model (reranker) for distillation should lead to a
+better student (retriever query vector).
+7
+CONCLUSION AND FUTURE WORK
+We demonstrate that query representations can be improved using
+feedback from a cross-encoder reranker at inference time for better
+performance of dual-encoder retrieval. This work proposes for dis-
+tillation using relevance feedback from the reranker as a better and
+faster alternative to the traditional strategy of reranking a larger
+pool of candidates for improving recall. ReFIT is lightweight and
+improves retrieval accuracy across different domains, languages
+and modalities over a state-of-the-art retrieve-and-rerank pipeline
+with comparable latency. Future work will focus on the potential
+integration of textual relevance feedback from large language mod-
+els (LLMs). Additionally, a promising area of exploration lies in
+enhancing the interpretability by examining how relevance feed-
+back influences the significance of individual query terms within
+the query representation.
+8
+LIMITATIONS
+ReFIT introduces an additional latency into a traditional retrieve-
+and-rerank framework. The distillation time is only dependent on
+the number of updates, and is unaffected by the model architecture
+and number of retrieved passages; the overall additional latency
+(30ms when𝑛=100 for distillation plus 40ms for the second retrieval)
+amounts to an extra 17.5% on GPU (or 4.4% on CPU) when the
+number of retrieved passages 𝐾=100. However, it is noteworthy that
+ReFIT remains faster and exhibits superior performance compared
+to the standard approach of reranking a larger pool of candidates
+for improving recall. Moreover, the efficacy of our approach is
+contingent upon the reranker providing a better ranking than the
+retriever. We anticipate that our method might provide minimal
+gains in situations where the performance of the retriever is close
+that of the reranker.
+8
+
+[[PAGE 9]]
+APPENDIX
+A
+RECALL IMPROVES, BUT HOW GOOD IS
+THE RANKING?
+In §5, we demonstrated that ReFIT improves Recall@100 over ex-
+isting retrieval-only and reranking baselines. In many applications
+including web search, the ranks of the retrieved results matter too.
+One important question for our method, therefore, is whether its
+output scores translate to an accurate ranking of the retrieved re-
+sults; a failure to do so may necessitate a second expensive call to
+the reranker. We evaluate ReFIT for ranking on BEIR, Mr. TyDi and
+MKQA using the respective official ranking metrics. We note that
+MKQA contains judgments in the form of answer spans, and prior
+work only reports recall-based metrics. Hence, we use Recall@20
+as a pseudo-measure of ranking quality in case of MKQA. Table 10
+shows the results: while Rerank expectedly yields big gains over
+Contriever, our approach is able to match Rerank on ranking perfor-
+mance. Combined with its improved recall of retrieval as reported
+in §5, this result indicates that our proposed method is suitable for
+both retrieval and ranking-oriented applications.
+B
+EXPERIMENTS WITH PRF BASELINES
+We also evaluated ANCE-PRF [53] as a Pseudo-Relevance Feedback
+(PRF) baseline. ANCE-PRF trains a new PRF query encoder to output
+the query embedding by taking the query and top K (=5) documents
+retrieved by ANCE (concatenated with separator tokens) as input. In
+our experiments, we trained a PRF query encoder that takes the top
+K documents from our baseline retriever model, Contriever, as input.
+However, we found that the query embedding produced by the new
+PRF encoder did not improve upon the baseline Contriever model.
+This finding aligns with a previous study [28] that investigated the
+applicability of the ANCE-PRF method using dense retrievers other
+than ANCE. According to Li et al. [28], improvement from the PRF
+query encoder was minimal once dense retrievers stronger than
+ANCE were considered. Further, Li et al. [28] considered dense
+retrievers [15] which were even weaker compared to the more
+powerful and recent Contriever model that we use as our retriever.
+Domain
+Published
+Our Reproduction
+Trec-Covid
+67.5
+68.6
+NFCorpus
+29.3
+29.4
+NQ
+50.5
+50.2
+HotpotQA
+53.3
+53.6
+FiQA
+30.2
+30.4
+DBPedia
+35.6
+35.8
+Scidocs
+13.1
+12.8
+FEVER
+67.6
+69.0
+Climate-FEVER
+18.0
+19.1
+Scifact
+56.8
+55.1
+Average
+42.2
+42.4
+Table 11: nDCG@10 scores from our reproduction of Rock-
+etQAv2 compared those in prior work [30, 41].
+BM25
+ANCE
+Contriever
+Rerank
+ReFIT
+MS MARCO
+22.8
+38.8
+40.7
+47.0
+47.0
+Trec-COVID
+65.6
+65.4
+59.6
+71.0
+72.3
+NFCorpus
+32.5
+23.7
+32.8
+34.5
+35.1
+NQ
+32.9
+44.6
+49.8
+57.6
+57.7
+HotpotQA
+60.3
+45.6
+63.8
+71.8
+71.6
+FiQA
+23.6
+29.5
+32.9
+35.6
+36.7
+DBPedia
+31.3
+28.1
+41.3
+47.0
+47.1
+Scidocs
+15.8
+12.2
+16.5
+17.0
+17.1
+FEVER
+75.3
+66.9
+75.8
+81.9
+81.9
+Cli.-FEVER
+21.3
+19.8
+23.7
+25.5
+25.7
+Scifact
+66.5
+50.7
+67.7
+69.1
+69.3
+Average
+40.7
+38.7
+45.9
+50.7
+51.0
+(a) nDCG@10 on the English BEIR benchmark.
+mBERT
+XLM-R
+Contriever
+Rerank
+ReFIT
+Arabic
+34.8
+36.5
+43.4
+63.1
+62.9
+Bengali
+35.1
+41.7
+42.3
+62.4
+62.9
+English
+25.7
+23.0
+27.1
+37.7
+37.9
+Finnish
+29.6
+32.7
+35.1
+50.0
+50.2
+Indonesian
+36.3
+39.2
+42.6
+60.8
+61.0
+Japanese
+27.1
+24.8
+32.4
+51.0
+50.9
+Korean
+28.1
+32.2
+34.2
+49.2
+48.8
+Russian
+30.0
+29.3
+36.1
+55.1
+55.0
+Swahili
+37.4
+35.1
+51.2
+64.0
+64.1
+Telugu
+39.6
+54.7
+37.4
+76.1
+76.1
+Thai
+20.3
+38.5
+40.2
+67.1
+67.0
+Average
+31.3
+35.2
+38.4
+57.9
+57.9
+(b) MRR@100 on the multilingual Mr.TyDi benchmark.
+avg
+en
+ar
+fi
+ja
+ko
+ru
+es
+sv
+he
+th
+da
+de
+fr
+mBERT
+45.3
+65.5
+30.2
+38.9
+41.7
+34.5
+44.3
+52.4
+50.5
+32.6
+38.5
+52.5
+46.6
+53.8
+XLM-R
+46.7
+64.5
+29.0
+45.1
+39.7
+34.9
+45.9
+51.4
+56.1
+32.5
+49.4
+55.8
+48.3
+50.5
+Contriever
+53.9
+67.2
+40.1
+55.1
+46.2
+41.7
+52.3
+59.3
+60.0
+45.6
+52.0
+62.0
+54.8
+59.3
+Rerank
+59.6
+70.7
+47.0
+59.9
+54.6
+49.1
+59.3
+64.7
+65.5
+53.2
+57.9
+66.1
+61.5
+64.3
+ReFIT
+59.6
+70.6
+46.9
+59.8
+54.7
+49.2
+59.3
+64.9
+65.4
+53.3
+57.9
+65.8
+61.7
+64.5
+it
+nl
+pl
+pt
+hu
+vi
+ms
+km
+no
+tr
+cn
+hk
+tw
+mBERT
+52.1
+55.3
+45.6
+49.5
+44.6
+46.9
+49.9
+21.5
+51.3
+42.7
+44.6
+45.3
+45.5
+XLM-R
+45.4
+54.5
+48.5
+49.6
+47.3
+49.7
+54.0
+33.4
+53.7
+48.7
+42.4
+42.4
+42.0
+Contriever
+59.4
+60.9
+58.1
+56.9
+55.2
+55.9
+60.9
+26.2
+61.0
+56.7
+50.9
+51.9
+51.2
+Rerank
+64.9
+66.1
+62.8
+63.0
+59.9
+62.6
+65.4
+30.5
+65.9
+61.9
+57.8
+59.2
+57.5
+ReFIT
+64.8
+66.0
+63.0
+63.4
+59.7
+62.3
+65.3
+30.7
+65.3
+62.1
+60.0
+58.3
+57.5
+(c) Recall@20 as a pseudo-measure of ranking for different approaches on the cross-lingual MKQA benchmark.
+Table 10: Comparison of the ranking performance on the BEIR, Mr. TyDi and MKQA benchmarks.
+9
+
+[[PAGE 10]]
+REFERENCES
+[1] Michael Bendersky, Donald Metzler, and W Bruce Croft. 2011. Parameterized
+concept weighting in verbose queries. In Proceedings of the 34th international ACM
+SIGIR conference on Research and development in Information Retrieval. 605–614.
+[2] Ramraj Chandradevan, Eugene Yang, Mahsa Yarmohammadi, and Eugene
+Agichtein. 2022. Learning to Enrich Query Representation with Pseudo-Relevance
+Feedback for Cross-lingual Retrieval. In Proceedings of the 45th International ACM
+SIGIR Conference on Research and Development in Information Retrieval. 1790–
+1795.
+[3] Danqi Chen, Adam Fisch, Jason Weston, and Antoine Bordes. 2017. Reading
+Wikipedia to Answer Open-Domain Questions. In Proceedings of the 55th Annual
+Meeting of the Association for Computational Linguistics (Volume 1: Long Papers).
+1870–1879.
+[4] Danqi Chen and Wen-tau Yih. 2020. Open-domain question answering. In Pro-
+ceedings of the 58th annual meeting of the association for computational linguistics:
+tutorial abstracts. 34–37.
+[5] Davide Chicco. 2021. Siamese neural networks: An overview. Artificial Neural
+Networks (2021), 73–94.
+[6] Jonathan H Clark, Eunsol Choi, Michael Collins, Dan Garrette, Tom Kwiatkowski,
+Vitaly Nikolaev, and Jennimaria Palomaki. 2020. TyDi QA: A Benchmark for
+Information-Seeking Question Answering in Typologically Diverse Languages.
+Transactions of the Association for Computational Linguistics 8 (2020), 454–470.
+[7] Alexis Conneau, Kartikay Khandelwal, Naman Goyal, Vishrav Chaudhary, Guil-
+laume Wenzek, Francisco Guzmán, Édouard Grave, Myle Ott, Luke Zettlemoyer,
+and Veselin Stoyanov. 2020. Unsupervised Cross-lingual Representation Learn-
+ing at Scale. In Proceedings of the 58th Annual Meeting of the Association for
+Computational Linguistics. 8440–8451.
+[8] Nick Craswell. 2009. Mean Reciprocal Rank. Springer US, Boston, MA, 1703–1703.
+https://doi.org/10.1007/978-0-387-39940-9_488
+[9] Jacob Devlin, Ming-Wei Chang, Kenton Lee, and Kristina Toutanova. 2019. BERT:
+Pre-training of Deep Bidirectional Transformers for Language Understanding. In
+Proceedings of the 2019 Conference of the North American Chapter of the Association
+for Computational Linguistics: Human Language Technologies, Volume 1 (Long and
+Short Papers). 4171–4186.
+[10] Emily Dinan, Stephen Roller, Kurt Shuster, Angela Fan, Michael Auli, and Jason
+Weston. 2018. Wizard of Wikipedia: Knowledge-Powered Conversational Agents.
+In International Conference on Learning Representations.
+[11] Martin Fajcik, Martin Docekal, Karel Ondrej, and Pavel Smrz. 2021. R2-D2: A
+Modular Baseline for Open-Domain Question Answering. In Findings of the
+Association for Computational Linguistics: EMNLP 2021. Association for Com-
+putational Linguistics, Punta Cana, Dominican Republic, 854–870.
+https:
+//doi.org/10.18653/v1/2021.findings-emnlp.73
+[12] Revanth Gangi Reddy, Bhavani Iyer, Md Arafat Sultan, Rong Zhang, Avirup Sil,
+Vittorio Castelli, Radu Florian, and Salim Roukos. 2021. Synthetic Target Domain
+Supervision for Open Retrieval QA. In Proceedings of the 44th International ACM
+SIGIR Conference on Research and Development in Information Retrieval. 1793–
+1797.
+[13] Johannes Hoffart, Mohamed Amir Yosef, Ilaria Bordino, Hagen Fürstenau, Man-
+fred Pinkal, Marc Spaniol, Bilyana Taneva, Stefan Thater, and Gerhard Weikum.
+2011. Robust disambiguation of named entities in text. In Proceedings of the 2011
+conference on empirical methods in natural language processing. 782–792.
+[14] Sebastian Hofstätter, Sophia Althammer, Michael Schröder, Mete Sertkan, and
+Allan Hanbury. 2020. Improving efficient neural ranking models with cross-
+architecture knowledge distillation. arXiv preprint arXiv:2010.02666 (2020).
+[15] Sebastian Hofstätter, Sheng-Chieh Lin, Jheng-Hong Yang, Jimmy Lin, and Allan
+Hanbury. 2021. Efficiently teaching an effective dense retriever with balanced
+topic aware sampling. In Proceedings of the 44th International ACM SIGIR Confer-
+ence on Research and Development in Information Retrieval. 113–122.
+[16] Minghao Hu, Yuxing Peng, Zhen Huang, and Dongsheng Li. 2019. Retrieve,
+Read, Rerank: Towards End-to-End Multi-Document Reading Comprehension.
+In Proceedings of the 57th Annual Meeting of the Association for Computational
+Linguistics. 2285–2295.
+[17] Gautier Izacard and Edouard Grave. 2020. Distilling Knowledge from Reader
+to Retriever for Question Answering. In International Conference on Learning
+Representations.
+[18] Gautier Izacard, Lucas Hosseini, Sebastian Riedel, Piotr Bojanowski, Armand
+Joulin, and Edouard Grave. 2021. Unsupervised dense information retrieval with
+contrastive learning. arXiv preprint arXiv:2112.09118 (2021).
+[19] Kalervo Järvelin and Jaana Kekäläinen. 2002. Cumulated gain-based evaluation
+of IR techniques. ACM Transactions on Information Systems (TOIS) 20, 4 (2002),
+422–446.
+[20] Jeff Johnson, Matthijs Douze, and Hervé Jégou. 2019. Billion-scale similarity
+search with gpus. IEEE Transactions on Big Data 7, 3 (2019), 535–547.
+[21] Vladimir Karpukhin, Barlas Oguz, Sewon Min, Patrick Lewis, Ledell Wu, Sergey
+Edunov, Danqi Chen, and Wen-tau Yih. 2020. Dense Passage Retrieval for Open-
+Domain Question Answering. In Proceedings of the 2020 Conference on Empirical
+Methods in Natural Language Processing (EMNLP). 6769–6781.
+[22] Omar Khattab and Matei Zaharia. 2020. Colbert: Efficient and effective passage
+search via contextualized late interaction over bert. In Proceedings of the 43rd
+International ACM SIGIR conference on research and development in Information
+Retrieval. 39–48.
+[23] Mojtaba Komeili, Kurt Shuster, and Jason Weston. 2022. Internet-Augmented
+Dialogue Generation. In Proceedings of the 60th Annual Meeting of the Association
+for Computational Linguistics (Volume 1: Long Papers). 8460–8478.
+[24] Tom Kwiatkowski, Jennimaria Palomaki, Olivia Redfield, Michael Collins, Ankur
+Parikh, Chris Alberti, Danielle Epstein, Illia Polosukhin, Jacob Devlin, Kenton
+Lee, et al. 2019. Natural questions: a benchmark for question answering research.
+Transactions of the Association for Computational Linguistics 7 (2019), 453–466.
+[25] Canjia Li, Yingfei Sun, Ben He, Le Wang, Kai Hui, Andrew Yates, Le Sun, and
+Jungang Xu. 2018. NPRF: A Neural Pseudo Relevance Feedback Framework for
+Ad-hoc Information Retrieval. In Proceedings of the 2018 Conference on Empirical
+Methods in Natural Language Processing. 4482–4491.
+[26] Hang Li, Ahmed Mourad, Bevan Koopman, and Guido Zuccon. 2022. How does
+Feedback Signal Quality Impact Effectiveness of Pseudo Relevance Feedback for
+Passage Retrieval? arXiv preprint arXiv:2205.05888 (2022).
+[27] Hang Li, Shuai Wang, Shengyao Zhuang, Ahmed Mourad, Xueguang Ma, Jimmy
+Lin, and Guido Zuccon. 2022. To Interpolate or not to Interpolate: PRF, Dense
+and Sparse Retrievers. arXiv preprint arXiv:2205.00235 (2022).
+[28] Hang Li, Shengyao Zhuang, Ahmed Mourad, Xueguang Ma, Jimmy Lin, and
+Guido Zuccon. 2022. Improving Query Representations for Dense Retrieval with
+Pseudo Relevance Feedback: A Reproducibility Study. In European Conference on
+Information Retrieval. 599–612.
+[29] Junnan Li, Dongxu Li, Caiming Xiong, and Steven Hoi. 2022. BLIP: Bootstrapping
+Language-Image Pre-training for Unified Vision-Language Understanding and
+Generation. In ICML.
+[30] Sheng-Chieh Lin, Akari Asai, Minghan Li, Barlas Oguz, Jimmy Lin, Yashar
+Mehdad, Wen-tau Yih, and Xilun Chen. 2023. How to Train Your DRAGON:
+Diverse Augmentation Towards Generalizable Dense Retrieval. arXiv preprint
+arXiv:2302.07452 (2023).
+[31] Shayne Longpre, Yi Lu, and Joachim Daiber. 2021. MKQA: A Linguistically Diverse
+Benchmark for Multilingual Open Domain Question Answering. Transactions of
+the Association for Computational Linguistics 9 (2021), 1389–1406.
+[32] Yuanhua Lv and ChengXiang Zhai. 2009. Adaptive relevance feedback in infor-
+mation retrieval. In Proceedings of the 18th ACM conference on Information and
+knowledge management. 255–264.
+[33] Tri Nguyen, Mir Rosenberg, Xia Song, Jianfeng Gao, Saurabh Tiwary, Rangan
+Majumder, and Li Deng. 2016. MS MARCO: A human generated machine reading
+comprehension dataset. In CoCo@ NIPs.
+[34] Rodrigo Nogueira and Kyunghyun Cho. 2019. Passage Re-ranking with BERT.
+arXiv preprint arXiv:1901.04085 (2019).
+[35] Fabio Petroni, Aleksandra Piktus, Angela Fan, Patrick Lewis, Majid Yazdani,
+Nicola De Cao, James Thorne, Yacine Jernite, Vladimir Karpukhin, Jean Maillard,
+et al. 2021. KILT: a Benchmark for Knowledge Intensive Language Tasks. In
+Proceedings of the 2021 Conference of the North American Chapter of the Association
+for Computational Linguistics: Human Language Technologies. 2523–2544.
+[36] Yingqi Qu, Yuchen Ding, Jing Liu, Kai Liu, Ruiyang Ren, Wayne Xin Zhao, Daxi-
+ang Dong, Hua Wu, and Haifeng Wang. 2021. RocketQA: An Optimized Training
+Approach to Dense Passage Retrieval for Open-Domain Question Answering. In
+Proceedings of the 2021 Conference of the North American Chapter of the Association
+for Computational Linguistics: Human Language Technologies. 5835–5847.
+[37] Yingqi Qu, Yuchen Ding, Jing Liu, Kai Liu, Ruiyang Ren, Wayne Xin Zhao,
+Daxiang Dong, Hua Wu, and Haifeng Wang. 2021. RocketQA: An Optimized
+Training Approach to Dense Passage Retrieval for Open-Domain Question An-
+swering. In Proceedings of the 2021 Conference of the North American Chapter
+of the Association for Computational Linguistics: Human Language Technologies,
+Kristina Toutanova, Anna Rumshisky, Luke Zettlemoyer, Dilek Hakkani-Tur,
+Iz Beltagy, Steven Bethard, Ryan Cotterell, Tanmoy Chakraborty, and Yichao
+Zhou (Eds.). Association for Computational Linguistics, Online, 5835–5847.
+https://doi.org/10.18653/v1/2021.naacl-main.466
+[38] Ruiyang Ren, Yingqi Qu, Jing Liu, Wayne Xin Zhao, Qiaoqiao She, Hua Wu,
+Haifeng Wang, and Ji-Rong Wen. 2021. RocketQAv2: A Joint Training Method
+for Dense Passage Retrieval and Passage Re-ranking. In Proceedings of the 2021
+Conference on Empirical Methods in Natural Language Processing. 2825–2835.
+[39] Ruiyang Ren, Yingqi Qu, Jing Liu, Wayne Xin Zhao, QiaoQiao She, Hua Wu,
+Haifeng Wang, and Ji-Rong Wen. 2021. RocketQAv2: A Joint Training Method
+for Dense Passage Retrieval and Passage Re-ranking. In Proceedings of the 2021
+Conference on Empirical Methods in Natural Language Processing, Marie-Francine
+Moens, Xuanjing Huang, Lucia Specia, and Scott Wen-tau Yih (Eds.). Association
+for Computational Linguistics, Online and Punta Cana, Dominican Republic,
+2825–2835. https://doi.org/10.18653/v1/2021.emnlp-main.224
+[40] Joseph Rocchio. 1971. Relevance feedback in information retrieval. The Smart
+retrieval system-experiments in automatic document processing (1971), 313–323.
+[41] Keshav Santhanam, Omar Khattab, Jon Saad-Falcon, Christopher Potts, and Matei
+Zaharia. 2022. ColBERTv2: Effective and Efficient Retrieval via Lightweight Late
+Interaction. In Proceedings of the 2022 Conference of the North American Chapter
+10
+
+[[PAGE 11]]
+of the Association for Computational Linguistics: Human Language Technologies,
+Marine Carpuat, Marie-Catherine de Marneffe, and Ivan Vladimir Meza Ruiz
+(Eds.). Association for Computational Linguistics, Seattle, United States, 3715–
+3734. https://doi.org/10.18653/v1/2022.naacl-main.272
+[42] Christopher Sciavolino, Zexuan Zhong, Jinhyuk Lee, and Danqi Chen. 2021.
+Simple Entity-Centric Questions Challenge Dense Retrievers. In Proceedings
+of the 2021 Conference on Empirical Methods in Natural Language Processing.
+Association for Computational Linguistics, Online and Punta Cana, Dominican
+Republic, 6138–6148. https://doi.org/10.18653/v1/2021.emnlp-main.496
+[43] Avirup Sil, Gourab Kundu, Radu Florian, and Wael Hamza. 2018. Neural cross-
+lingual entity linking. In Proceedings of the AAAI Conference on Artificial Intelli-
+gence, Vol. 32.
+[44] Avirup Sil and Alexander Yates. 2013. Re-ranking for joint named-entity recog-
+nition and linking. In Proceedings of the 22nd ACM international conference on
+Information & Knowledge Management. 2369–2374.
+[45] Mujeen Sung, Jungsoo Park, Jaewoo Kang, Danqi Chen, and Jinhyuk Lee. 2023. Op-
+timizing Test-Time Query Representations for Dense Retrieval. In Findings of the
+Association for Computational Linguistics: ACL 2023, Anna Rogers, Jordan Boyd-
+Graber, and Naoaki Okazaki (Eds.). Association for Computational Linguistics,
+Toronto, Canada, 5731–5746. https://doi.org/10.18653/v1/2023.findings-acl.354
+[46] Nandan Thakur, Nils Reimers, Andreas Rücklé, Abhishek Srivastava, and Iryna
+Gurevych. 2021. BEIR: A Heterogeneous Benchmark for Zero-shot Evaluation of
+Information Retrieval Models. In Thirty-fifth Conference on Neural Information
+Processing Systems Datasets and Benchmarks Track (Round 2). https://openreview.
+net/forum?id=wCu6T5xFjeJ
+[47] James Thorne, Andreas Vlachos, Christos Christodoulopoulos, and Arpit Mittal.
+2018. FEVER: a Large-scale Dataset for Fact Extraction and VERification. In
+Proceedings of the 2018 Conference of the North American Chapter of the Association
+for Computational Linguistics: Human Language Technologies, Volume 1 (Long
+Papers). 809–819.
+[48] Shuohang WANG, Mo YU, Jing JIANG, Wei ZHANG, Xiaoxiao GUO, Shiyu
+CHANG, Zhiguo WANG, Tim KLINGER, Gerald TESAURO, and Murray CAMP-
+BELL. [n. d.]. Evidence aggregation for answer re-ranking in open-domain
+question answering.(2018). In Proceedings of the 6th International Conference on
+Learning Representation, Vancouver, Canada, 2018 April 30-May, Vol. 3. 1–14.
+[49] Yanmeng Wang, Jun Bai, Ye Wang, Jianfei Zhang, Wenge Rong, Zongcheng Ji,
+Shaojun Wang, and Jing Xiao. 2021. Enhancing Dual-Encoders with Question and
+Answer Cross-Embeddings for Answer Retrieval. In Findings of the Association
+for Computational Linguistics: EMNLP 2021. 2306–2315.
+[50] Lee Xiong, Chenyan Xiong, Ye Li, Kwok-Fung Tang, Jialin Liu, Paul N Bennett,
+Junaid Ahmed, and Arnold Overwijk. 2020. Approximate Nearest Neighbor Neg-
+ative Contrastive Learning for Dense Text Retrieval. In International Conference
+on Learning Representations.
+[51] Jinxi Xu and W Bruce Croft. 2017. Quary expansion using local and global
+document analysis. In Acm sigir forum, Vol. 51. ACM New York, NY, USA, 168–
+175.
+[52] Jun Xu, Tao Mei, Ting Yao, and Yong Rui. 2016. Msr-vtt: A large video description
+dataset for bridging video and language. In Proceedings of the IEEE conference on
+computer vision and pattern recognition. 5288–5296.
+[53] HongChien Yu, Chenyan Xiong, and Jamie Callan. 2021. Improving Query Repre-
+sentations for Dense Retrieval with Pseudo Relevance Feedback. In Proceedings of
+the 30th ACM International Conference on Information & Knowledge Management.
+3592–3596.
+[54] Xinyu Zhang, Xueguang Ma, Peng Shi, and Jimmy Lin. 2021. Mr. TyDi: A Multi-
+lingual Benchmark for Dense Retrieval. In Proceedings of the 1st Workshop on
+Multilingual Representation Learning. 127–137.
+[55] Zhi Zheng, Kai Hui, Ben He, Xianpei Han, Le Sun, and Andrew Yates. 2020. BERT-
+QE: Contextualized Query Expansion for Document Re-ranking. In Findings of
+the Association for Computational Linguistics: EMNLP 2020. 4718–4728.
+11

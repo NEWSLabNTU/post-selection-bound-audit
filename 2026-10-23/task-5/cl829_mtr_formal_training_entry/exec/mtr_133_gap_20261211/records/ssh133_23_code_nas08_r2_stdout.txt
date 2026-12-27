@@ -1,0 +1,128 @@
+PC_START 2026-12-12T00:11:50+08:00
+SCRIPT_SHA256 23d4a0a57a03b2a2ec11bd566eb9e79b0843a4adeb37a5ef48bb14445beb782e
+2026-12-12T00:11:52+08:00
+ENTRY /var/tmp/thsxw_mtr_womd07_133_20261211/shared/code/cl858_handoff_wayformer_review_4/nuplan_142_short/posttraining_consult/label_free_entry/work/entry.py
+3ac8dca533cb1f5c
+def readback(out_dir):
+    out_dir = Path(out_dir)
+    header = json.loads((out_dir / 'HEADER.json').read_text(encoding='utf-8'))
+    rows = [json.loads(x) for x in (out_dir / 'LEDGER.jsonl').read_text(encoding='utf-8').splitlines()]
+    if [r['window_id'] for r in rows] != header['window_order']:
+        raise ValueError('Ledger window order differs')
+    summaries = []
+    for row in rows:
+        arrays, side = upstream_ledger.load_shard(str(out_dir), row)
+        view = prediction_view(arrays, side)
+        sample = [int(np.flatnonzero(arrays['a_type'] == k)[0]) for k in (A_S0, A_DEL, A_REP) if np.any(arrays['a_type'] == k)]
+        summaries.append({'window_id': side['window_id'], 'actions': side['n_actions'],
+                          'batches': side['batches'], 'raw_shape': list(view['raw_xy_metres'].shape),
+                          'probability_shape': list(view['raw_probabilities'].shape),
+                          'kept_shape': list(view['minade6_xy_metres'].shape),
+                          'examples': [{'action_key': view['action_keys'][j], 'post_ids': side['post_ids'][j],
+                                        'top1': int(arrays['top1'][j]), 'actual_kept_ids': arrays['kept_ids'][j].tolist(),
+                                        'input_tensor_sha256': side['tensor_sha256'][j]} for j in sample]})
+    return {'packing': header['packing'], 'model': header['model'], 'windows': summaries,
+            'readback': 'cl131.ledger.load_shard/action_table + prediction_view', 'labels_read': False}
+
+
+def create_demo(directory):
+    directory.mkdir(parents=True, exist_ok=False)
+    ids = ['ego'] + ['native-%02d' % i for i in range(1, 32)]
+    candidates = ['outside-A', 'outside-B', 'outside-C', 'outside-D']
+    arrays = {}
+    for prefix, count, offset in [('s0_', 32, 0), ('cand_', 4, 100)]:
+        pos = np.zeros((count, 21, 3), dtype=np.float32)
+        pos[:, :, 0] = np.arange(count)[:, None] + offset
+        x = np.zeros((count, 21, 38), dtype=np.float32)
+        x[..., :3] = pos
+        arrays.update({prefix + 'obj_trajs': x, prefix + 'obj_trajs_mask': np.ones((count, 21), dtype=bool),
+                       prefix + 'obj_trajs_pos': pos, prefix + 'obj_trajs_last_pos': pos[:, -1].copy()})
+    arrays.update(w_map_polylines=np.zeros((2, 20, 29), dtype=np.float32),
+                  w_map_polylines_mask=np.ones((2, 20), dtype=bool), w_map_polylines_center=np.zeros((2, 3), dtype=np.float32),
+                  w_track_index_to_predict=np.array(0, dtype=np.int64),
+                  w_center_objects_world=np.zeros(10, dtype=np.float32), w_map_center=np.zeros(3, dtype=np.float32))
+    meta = {'window_id': 'synthetic-recording|2000000|ego', 'target_id': 'ego', 'slot_ids': ids,
+            'cand_ids': candidates, 'center_objects_type': 1, 'dataset_name': 'nuplan', 'frame': FRAME}
+    np.savez(directory / 'history.npz', **arrays)
+    manifest = {'version': 'mtr-history-membership-1', 'producer': 'create_demo: synthetic history/map, no raw scenes',
+                'windows': [{'file': 'history.npz', 'sha256': sha256_file(str(directory / 'history.npz')), 'meta': meta}]}
+    digest = atomic_write_json(str(directory / 'INPUT.json'), manifest)
+    return directory / 'INPUT.json', digest
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest='command', required=True)
+    demo = sub.add_parser('demo'); demo.add_argument('--out', required=True)
+    read = sub.add_parser('readback'); read.add_argument('--ledger', required=True)
+    predict = sub.add_parser('predict')
+    for name in ('input', 'input-sha256', 'out', 'checkpoint', 'checkpoint-sha256', 'config', 'config-sha256', 'unitraj-root'):
+        predict.add_argument('--' + name, required=True)
+    predict.add_argument('--seed', type=int, required=True, choices=(20261006, 20261007, 20261008))
+    predict.add_argument('--packing', choices=('formal', 'certificate'), required=True)
+    predict.add_argument('--device', required=True)
+    predict.add_argument('--matmul-precision', choices=('highest', 'high', 'medium'), required=True)
+    a = ap.parse_args()
+    if a.command == 'readback':
+        result = readback(a.ledger)
+    elif a.command == 'predict':
+        adapter = make_adapter(ROOT, 'real', a.seed, a.checkpoint, a.checkpoint_sha256, a.config,
+                               a.config_sha256, a.unitraj_root, a.device, a.matmul_precision)
+        result = write_ledger(a.input, a.input_sha256, a.out, adapter, a.packing)
+    else:
+        out = Path(a.out); out.mkdir(parents=True, exist_ok=False)
+        inp, sha = create_demo(out / 'input')
+        results = []
+        for packing in ('formal', 'certificate'):
+            adapter = make_adapter(ROOT, 'synthetic', 20261007)
+            results.append(write_ledger(inp, sha, out / packing, adapter, packing))
+        aligned = upstream_ledger.align([str(out / p) for p in ('formal', 'certificate')])
+        result = {'invocation': sys.argv, 'input_manifest_sha256': sha, 'execution': 'CPU synthetic decoder + actual bound NMS',
+                  'real_MTR_forward': False, 'results': results, 'alignment': aligned}
+        atomic_write_json(str(out / 'READBACK.json'), result)
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == '__main__':
+    main()
+26:FRAME = {'coordinates': 'native_center_local_xy', 'units': 'metres', 'history_frames': 21,
+30:def validate_window(meta, arrays):
+72:def load_input(path, expected_sha):
+101:def run_window(adapter, meta, arrays, batch_size):
+138:def write_ledger(input_path, input_sha, out_dir, adapter, packing):
+164:def prediction_view(arrays, side):
+182:def readback(out_dir):
+204:def create_demo(directory):
+229:def main():
+RECEIPT_KEYS ['checkpoint', 'components', 'identity', 'observed_at', 'replica']
+RECEIPT_IDENTITY cl829-mtr-womd-s20261007
+RECEIPT_TOP_TYPES {'checkpoint': 'str', 'components': 'dict', 'identity': 'str', 'observed_at': 'str', 'replica': 'str'}
+RECEIPT_SCALAR checkpoint /home/thsxw/mtr_formal_241/runs/cl829-mtr-womd-s20261007-a0008/checkpoints/epoch=040-bc707b8aed7014791.ckpt
+RECEIPT_SCALAR identity cl829-mtr-womd-s20261007
+RECEIPT_SCALAR observed_at 2026-12-10T05:01:41.621337+00:00
+RECEIPT_SCALAR replica /home/thsxw/labdrive_home/mtr_formal/womd_241_20261205/20261007/epoch=040-bc707b8aed7014791.ckpt.replica
+-rwxrwxrwx 1 thsxw users 783998557 12-11_11:34 epoch=018-b64570f3069774677.ckpt.replica
+-rwxrwxrwx 1 thsxw users    591399 12-11_11:34 epoch=018-b64570f3069774677.ckpt.replica.tensor_digests.json
+-rwxrwxrwx 1 thsxw users 783998557 12-11_12:37 epoch=019-b64570f3069774677.ckpt.replica
+-rwxrwxrwx 1 thsxw users    591399 12-11_12:37 epoch=019-b64570f3069774677.ckpt.replica.tensor_digests.json
+-rwxrwxrwx 1 thsxw users 783998557 12-11_13:42 epoch=020-b64570f3069774677.ckpt.replica
+-rwxrwxrwx 1 thsxw users    591399 12-11_13:43 epoch=020-b64570f3069774677.ckpt.replica.tensor_digests.json
+-rwxrwxrwx 1 thsxw users 783998557 12-11_14:47 epoch=021-b64570f3069774677.ckpt.replica
+-rwxrwxrwx 1 thsxw users    591399 12-11_14:47 epoch=021-b64570f3069774677.ckpt.replica.tensor_digests.json
+-rwxrwxrwx 1 thsxw users 783998557 12-11_15:56 epoch=022-b64570f3069774677.ckpt.replica
+-rwxrwxrwx 1 thsxw users    591399 12-11_15:57 epoch=022-b64570f3069774677.ckpt.replica.tensor_digests.json
+-rwxrwxrwx 1 thsxw users 783998557 12-11_18:43 epoch=023-b080d319b88f4434c.ckpt.replica
+-rwxrwxrwx 1 thsxw users    591399 12-11_18:43 epoch=023-b080d319b88f4434c.ckpt.replica.tensor_digests.json
+-rwxrwxrwx 1 thsxw users 783998557 12-11_19:45 epoch=024-b080d319b88f4434c.ckpt.replica
+-rwxrwxrwx 1 thsxw users    591399 12-11_19:45 epoch=024-b080d319b88f4434c.ckpt.replica.tensor_digests.json
+-rwxrwxrwx 1 thsxw users 783998557 12-11_20:46 epoch=025-b080d319b88f4434c.ckpt.replica
+-rwxrwxrwx 1 thsxw users    591399 12-11_20:46 epoch=025-b080d319b88f4434c.ckpt.replica.tensor_digests.json
+-rwxrwxrwx 1 thsxw users 783998557 12-11_21:43 epoch=026-b080d319b88f4434c.ckpt.replica
+-rwxrwxrwx 1 thsxw users    591399 12-11_21:43 epoch=026-b080d319b88f4434c.ckpt.replica.tensor_digests.json
+-rwxrwxrwx 1 thsxw users 783998557 12-11_22:41 epoch=027-b080d319b88f4434c.ckpt.replica
+-rwxrwxrwx 1 thsxw users    591399 12-11_22:42 epoch=027-b080d319b88f4434c.ckpt.replica.tensor_digests.json
+-rwxrwxrwx 1 thsxw users 783998557 12-11_23:48 epoch=028-b080d319b88f4434c.ckpt.replica
+-rwxrwxrwx 1 thsxw users    591399 12-11_23:49 epoch=028-b080d319b88f4434c.ckpt.replica.tensor_digests.json
+CL1017_17_READ_CODE_END
+SSH_RC 0
+PC_END 2026-12-12T00:11:53+08:00

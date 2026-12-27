@@ -1,0 +1,184 @@
+"""CL1301 handoff draft. Control protocol stays at revision 1. Amendment 04, section 2. Both domains use the same admission path."""
+from pathlib import Path
+from contextlib import contextmanager
+import copy
+import json
+import math
+import numpy as np
+from wfledger.history import SLOTS, load_window, load_cache_index, build_action
+from wfledger.storage import array_sha, digest, file_sha, json_new, json_verified
+from prechecks_r2 import batch_for, repeat_check, registered_id, sorted_permutations
+from r6_scope import control_windows
+
+
+def need(ok, detail):
+    if not ok:
+        raise ValueError(detail)
+
+
+def bitwise(x, y):
+    return x.shape == y.shape and x.dtype == y.dtype and x.tobytes() == y.tobytes()
+
+
+def order_plan(selected):
+    jobs = []
+    for row in selected:
+        n = sum(x is not None for x in row['slot_ids']) - 1
+        # actions_for enumerates S0, then D in occupied slot order. No R.
+        for q in range(n + 1):
+            k = n - int(q != 0)
+            if k >= 2:
+                jobs.append([row['window_id'], q, sorted_permutations(k)])
+    return jobs
+
+
+def lock_orders(rows, speed, cache_sha, speed_sha, destination):
+    by_id = {registered_id(r['key']):r for r in rows}
+    need(len(by_id) == len(rows) and len(speed) == len({r['id'] for r in speed}) == 100,
+         'speed roster is not the complete unique 4 x 25 list')
+    selected = [by_id[r['id']] for r in speed]
+    doc = dict(cache_sha256=cache_sha, speed_sha256=speed_sha,
+               module_sha256=file_sha(Path(__file__)), jobs=order_plan(selected))
+    path = Path(destination) / 'B10_ORDERS.json'
+    json_new(path, doc)
+    return file_sha(path)
+
+
+def bound_orders(proof, cache_sha, selected):
+    pre = json_verified(proof['path'], proof['sha256'])
+    need(pre['checks'] == 'pass' and pre['scope'] == 'full' and pre['cache_sha256'] == cache_sha
+         and len(selected) == len({r['window_id'] for r in selected}) == 100, 'precheck identity')
+    plan = json_verified(Path(proof['path']).with_name('B10_ORDERS.json'), pre['orders_sha256'])
+    need(plan == dict(cache_sha256=cache_sha, speed_sha256=pre['speed_sha256'],
+                      module_sha256=file_sha(Path(__file__)), jobs=order_plan(selected)), 'changed B10 order plan')
+    return pre, plan['jobs']
+
+
+def check_repeat(row):
+    m, p = row['max_xy_m'], row['max_probability']
+    need(0 <= m <= 1e-5 and 0 <= p <= 1e-6 and row['same_top1'] is True, 'T5')
+
+
+def order_axes(order, k):
+    need(sorted(order) == list(range(1, k+1)), 'B10 invalid occupied-slot order')
+    slots = [0, *order, *range(k+1, SLOTS)]
+    return slots, [0, *(i+1 for i in slots)]
+
+
+@contextmanager
+def forwarded_history(adapter):
+    """Capture the tensors that actually reach the model forward."""
+    model = adapter.model
+    native = model._forward
+    from_instance = '_forward' in model.__dict__
+    seen = []
+
+    def witness(history):
+        seen.append({k: v.detach().cpu().numpy().copy(order='C') for k, v in history.items()})
+        return native(history)
+
+    model._forward = witness
+    try:
+        yield seen
+    finally:
+        if from_instance:
+            model._forward = native
+        else:
+            delattr(model, '_forward')
+
+
+def compare_witness(base, alone, sync, expected, original_position, copied_position, axis):
+    import torch
+    observed = tuple(array_sha(x) for x in (base, alone, sync, expected))
+    need(observed[1] == observed[2] == observed[3] and observed[1] != observed[0], 'B10 actual forwarded input witness differs')
+    expected_position = original_position.index_select(2, torch.tensor(axis, device=original_position.device))
+    need(bitwise(expected_position.detach().cpu().numpy(), copied_position.detach().cpu().numpy()),
+         'B10 synchronised position parameter differs before forward')
+    return observed
+
+
+def check_evidence(report, selected, jobs, ck):
+    need(report['original_unchanged'] is True and report['independent_storage'] is True
+         and report['checkpoint_before'] == report['checkpoint_after'] == ck, 'checkpoint isolation')
+    need([row['wid'] for row in report['repeat']] == [r['window_id'] for r in selected], 'T5 list')
+    for row in report['repeat']:
+        check_repeat(row)
+    expected = [(wid, q, order) for wid, q, orders in jobs for order in orders]
+    need(len(expected) == len(report['details']), 'B10 coverage')
+    count = 0
+    for (wid, q, order), row in zip(expected, report['details']):
+        active = order != list(range(1, len(order)+1))
+        need((row['wid'],row['q'],row['order']) == (wid,q,order) and row['informative'] is active,
+             'B10 order or action')
+        if not active:
+            continue
+        count += 1
+        a,b,c,d = row['input_sha256s']
+        need(a != b == c == d and row['position_verified'] is True and row['detectable'] is True,
+             'B10 execution witness')
+        need(math.isfinite(row['input_only_m']) and row['input_only_m'] >= 0
+             and type(row['input_only_top1_same']) is bool, 'missing descriptive record')
+        need(0 <= row['sync_m'] <= 1e-3 and row['sync_top1_same'] is True, 'synchronised B10')
+    need(count > 0, 'no informative order')
+
+
+def gap(x, y):
+    d = x[0][:,:,:30,:2].astype(np.float64) - y[0][:,:,:30,:2].astype(np.float64)
+    return float(np.hypot(d[...,0], d[...,1]).max()), bitwise(x[2], y[2])
+
+
+def run04(cache, cache_sha, adapter, proof, destination, checkpoint, measure=lambda a:a):
+    import torch
+    from wfledger.adapter import WayformerAdapter
+    rec = dict(protocol='04r5-r1', status='STOP', cache_sha256=cache_sha, model=adapter.identity,
+               input_preflight_sha256=proof['sha256'], repeat=[], details=[])
+    try:
+        selected = control_windows(dict(input_preflight=proof), load_cache_index(cache, cache_sha)['windows'])
+        pre, jobs = bound_orders(proof, cache_sha, selected)
+        rec.update(speed_sha256=pre['speed_sha256'], orders_sha256=pre['orders_sha256'])
+        ck = adapter.identity['checkpoint_sha256']
+        rec['checkpoint_before'] = file_sha(checkpoint)
+8/full02_20261130_r6/seed_20261007:
+
+users    4096 2026-12-06 22:45:34.919422157 +0800 ..
+users    4096 2026-12-06 11:10:37.453726043 +0800 .
+users    4975 2026-12-06 11:10:37.453726043 +0800 DELIVERY.json
+users    4096 2026-12-06 11:10:35.653716706 +0800 certificate_r7_a01
+users    3011 2026-12-06 02:03:36.693891296 +0800 S07_SCOPE.stdout.txt
+users     518 2026-12-06 02:03:36.661891190 +0800 S07_SCOPE.stderr.txt
+users     755 2026-12-06 02:03:36.661891190 +0800 S07_SCOPE.terminal.json
+users    1446 2026-12-05 15:43:19.531638130 +0800 S07_FORMAL_READY.json
+users    8737 2026-12-05 15:43:17.319627707 +0800 initial.runner.stdout.txt
+users     119 2026-12-05 15:43:17.227627274 +0800 initial.terminal.json
+users    2823 2026-12-05 15:43:16.863625559 +0800 formal.step.json
+users 2499159 2026-12-05 15:42:56.223528308 +0800 formal.gpu.json
+users  667648 2026-12-05 15:42:55.723525952 +0800 formal
+users     278 2026-12-05 14:01:01.371881319 +0800 formal.gpu.before.json
+users       0 2026-12-05 14:00:59.623870311 +0800 formal.stderr.txt
+users       0 2026-12-05 14:00:59.623870311 +0800 formal.stdout.txt
+users     396 2026-12-05 14:00:59.427869076 +0800 formal.release.json
+users     949 2026-12-05 14:00:59.219867766 +0800 formal.request.json
+users       0 2026-12-05 14:00:59.071866834 +0800 formal.preflight.stderr.txt
+users     936 2026-12-05 14:00:58.967866179 +0800 formal.preflight.txt
+users    1575 2026-12-05 14:00:58.611863937 +0800 model_check.step.json
+users     839 2026-12-05 14:00:51.411818593 +0800 model_check.stderr.txt
+users  109699 2026-12-05 14:00:51.267817686 +0800 model_check.gpu.json
+users   81421 2026-12-05 14:00:50.791814688 +0800 model_check.json
+users     283 2026-12-05 13:58:41.374999649 +0800 model_check.gpu.before.json
+users       0 2026-12-05 13:58:39.538988087 +0800 model_check.stdout.txt
+users     401 2026-12-05 13:58:39.490987784 +0800 model_check.release.json
+users     788 2026-12-05 13:58:39.310986651 +0800 model_check.request.json
+users       0 2026-12-05 13:58:39.150985643 +0800 model_check.preflight.stderr.txt
+users     936 2026-12-05 13:58:38.938984308 +0800 model_check.preflight.txt
+users     626 2026-12-05 13:58:38.570981990 +0800 final_checkpoint.json
+users    1474 2026-12-05 13:58:38.142979295 +0800 initial.launch.json
+users       0 2026-12-05 13:58:38.142979295 +0800 initial.runner.stderr.txt
+users    1492 2026-12-05 13:58:36.498968941 +0800 S07_SCOPE.launch.json
+users    2599 2026-12-05 13:58:08.390791922 +0800 PAIR_INPUT_BINDINGS.json
+users    3312 2026-12-05 13:58:08.338791595 +0800 SUPPLEMENT_08_CL788_GPU1_RELEASED_TO_MTR.md
+users    3174 2026-12-05 13:58:08.254791066 +0800 DISPATCH_S07_MISSING_LEDGERS_20261205.md
+users    6498 2026-12-05 13:58:08.158790461 +0800 run_s07_missing_20261205.py
+-rw------- 1 thsxw users       118 2026-12-05 15:42:55.723525952 +0800 COMPLETE.json
+-rw------- 1 thsxw users     87151 2026-12-05 14:01:13.171955633 +0800 HEADER.json
+
+[ssh_log] #3395 host=10.2.15.142 rc=0
