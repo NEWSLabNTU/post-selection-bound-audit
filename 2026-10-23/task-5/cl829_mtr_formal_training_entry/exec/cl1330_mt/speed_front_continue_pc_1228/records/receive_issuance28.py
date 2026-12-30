@@ -1,0 +1,46 @@
+from pathlib import Path
+import sys,hashlib,json,re,os,traceback
+src=Path(__file__).resolve()
+home=src.parent.parent
+root=Path(r'D:\Codex\2026-10-23\task-5')
+rec=home/'records'
+tc=root/'cl_mainline_coord_resume_20261226/takeover'
+d='RESOURCE_RULE_PARALLEL_20261228'
+out=(rec/(src.stem+'.txt')).open('x',encoding='utf8')
+sys.excepthook=lambda t,e,b:traceback.print_exception(t,e,b,file=out)
+def say(*x):print(*x,file=out,flush=True)
+def sha(x):return hashlib.sha256(x).hexdigest()
+def ck(name,a,b):
+    say(name,'observed',a,'expected',b)
+    if a!=b:raise SystemExit(2)
+ck('script',sha(src.read_bytes()),sys.argv[1])
+from datetime import datetime,timezone,timedelta
+say('PC',datetime.now(timezone(timedelta(hours=8))).isoformat())
+mt=home.parent
+def bind(f,h,r,rh):
+    ck(str(r),r.is_file(),True)
+    b=r.read_bytes();ck('claims sha',sha(b),rh)
+    v=b.decode('utf-8-sig').splitlines()
+    ck('last',v[-1],'RESULT: PASS')
+    ck('bound',[x.split()[-1] for x in v if x.lower().startswith('draft sha256 after fill:')],[h])
+    ck(str(f),f.is_file(),True)
+    a=f.read_bytes();ck('body sha',sha(a),h)
+    return a.decode('utf-8-sig').splitlines()
+def order(k,h,rh):return bind(tc/(k+'.md'),h,tc/('CLAIMS_'+k+'.txt'),rh)
+
+
+o=["MT241_ISSUANCE_AND_CHECKPOINT_PC_20261228","029141929ed4619c60b17e59a42274c6a8c8a79ddd25872e3d2ec50a9c28ed7b","d7de77cfd9a31ef12b6f6c04e20b250982cb9887c81fe6648c4dcd9998230945"]
+ds=order(*o)
+tab={p[0]:(root/p[2][3:],p[3]) for p in (l.split(' | ') for l in ds) if len(p)==4 and p[1]=='sha' and p[2].startswith('T5'+chr(92))}
+def known(k):
+    f,h=tab[k]
+    raw=f.read_bytes()
+    ck(k+' '+f.name,sha(raw),h)
+    return raw
+
+for i,line in enumerate(ds,1):
+    if line.startswith(chr(96)*3+'claims'):break
+    say('order',i,line)
+for key,(f,h) in tab.items():
+    say(key,f.name,h)
+ck('after',sha(src.read_bytes()),sys.argv[1])

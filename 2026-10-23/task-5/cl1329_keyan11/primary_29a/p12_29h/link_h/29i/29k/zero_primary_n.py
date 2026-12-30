@@ -1,0 +1,49 @@
+from pathlib import Path
+import hashlib
+D=Path(__file__).resolve().parent
+T=D.parents[5]
+R=D/'records'
+def ck(k,x,y):
+    print(k,'observed',x,'expected',y,flush=True)
+    if x!=y: raise SystemExit(1)
+def read(p,h):
+    ck('present '+str(p.name),p.is_file(),True)
+    b=p.read_bytes()
+    ck(p.name,hashlib.sha256(b).hexdigest(),h)
+    return b.decode('utf-8-sig').splitlines()
+def pair(p,h,c):
+    r=read(p.with_name('CLAIMS_'+p.stem+'.txt'),c)
+    ck('tail',r[-1],'RESULT: PASS')
+    ck('binding',r[1],'draft sha256 after fill: '+h)
+    return read(p,h)
+ref={
+ "27": [
+  "cl_mainline_operations_20261222/REVIEW_RELEASE_07.tsv",
+  "36fc431684cd438b7fb9f5c3fb77fdb5952229055c80b4f627df288c56577c6b"
+ ],
+ "1800": [
+  "cl635_skills_release_active/DISPATCH_CHECK_DISCIPLINE_v4.md",
+  "32c8f793190bff5e4130a0aaa5a7db752058df03c5a4b7c2397db01b887e53cd"
+ ],
+ "4100": [
+  "cl_mainline_coord_resume_20261226/takeover/DISPATCH_PRIMARY_29N.md",
+  "c27f1f6785e34ca5b1bd9f371be454b132a0632693ab8001eb074aba9c734a37"
+ ],
+ "4101": [
+  "cl_mainline_coord_resume_20261226/takeover/CLAIMS_DISPATCH_PRIMARY_29N.txt",
+  "e09818b63f423a9aae2fd28e11c3f34ccc4c061bba4de6fefebdd4fe20139e64"
+ ]
+}
+def raw(i):
+    p,h=ref[str(i)]
+    return read(T/p,h)
+p,h=ref['4100']
+v=pair(T/p,h,ref['4101'][1])
+raw(1800)
+for row in raw(27):
+    if row.strip():
+        name,h=row.split()
+        if name in ('research-core','research-analysis'):
+            read(Path('C:/Users/12254/.codex/skills')/name/'SKILL.md',h)
+print('lines',len(v),'expected valid dispatch per receipt')
+print('RESULT: PASS')

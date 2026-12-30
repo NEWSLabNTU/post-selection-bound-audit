@@ -1,0 +1,2 @@
+$ErrorActionPreference='Stop'
+Get-Content -LiteralPath "cl820_labdrive_loader/exec/transport.py" -Encoding utf8 |Select-Object -Index ((32..44)+(99..121)) | ForEach-Object {$_ -replace '"/[^"]+"','"<bound_literal>"' -replace '\d+\.\d+\.\d+\.\d+','<host>'}

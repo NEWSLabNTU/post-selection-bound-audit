@@ -1,0 +1,15 @@
+from pathlib import Path
+from hashlib import sha256
+import datetime,sys
+pins=[["cl_mainline_private_20261226\\prior_and_menu_r14_1228_01\\PRIOR_AND_MENU_20261228.md","8c826fd93ad082d75c32e20207a2c8131bc3db6ef9862646b9b1cd8469b6327a"],["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP02_r9_MERGED_FINAL.md","f999b832ea3dc0e5b8d2e737be3fb065ad46001a0da3b0e88b0cc69d5e9d7519"],["cl_mainline_owner_20261227\\OWNER_SIGN_SUPP02_R9_1146_20261227.txt","fbf5c6ece160403d48274cbf0902ed2a1df71f76e690a443dbc40a3f8d758227"],["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP03_r14_THREE_TABLES.md","cd2d3c04c8f7997c6a75c987c56f45bbe5f7e233abe789ccfb7900744907e3e1"],["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5.md","437734ff7c761bb9885ffed0dcf5667ec95dd25efc2ce2b08c86283b2561510e"],["cl_mainline_private_20261226\\prior_and_menu_r14_1228_01\\geometry.py","d64dbf19a3682296308f4621b63ead55adccefed1b0586e371c7307088c02adc"],["cl_mainline_private_20261226\\prior_and_menu_r14_1228_01\\records\\geometry.txt","fe5f71581cd28c6e2678da6d2647faf1639ed5ead2218bab43a31341597b03f8"],["cl_mainline_private_20261226\\prior_and_menu_r14_1228_01\\student_pair.py","f4610463df1e577b4c4ba887b188c193039f47186499893e79e5b2c464675fbc"],["cl_mainline_private_20261226\\prior_and_menu_r14_1228_01\\records\\student_pair.txt","c84c510a9de0a0561b6579552a4afcad13f06c3c80b7b475fd23726692318953"],["cl_mainline_private_20261226\\prior_and_menu_r14_1228_01\\axis.py","79b8258a01a391c708345ddc6886b788ff4e29f441fa9a0cd5ba6cdf3b453a29"],["cl_mainline_private_20261226\\prior_and_menu_r14_1228_01\\records\\axis.txt","d8687a95f80b1ec8ca8b5d7324156aace67d4b5b94fece92c7b47bfbda249cc2"],["cl_mainline_board_dense_20261222\\codex_science_20261226\\MAINLINE_BOARD_6_20261226_r6.md","3cfbdde57f7dfade2d2ba19ef901415b99fad9455a28c3747ab02ce72bdc1258"],["cl_mainline_consult_deepen_20261225\\LEDGER_SNAPSHOT_20261225.txt","d4e86dcc186b25fbb060bd905dcf70edecf62122ce4c559b24bda430947db979"],["cl635_skills_release_active\\DISPATCH_CHECK_DISCIPLINE_v4.md","32c8f793190bff5e4130a0aaa5a7db752058df03c5a4b7c2397db01b887e53cd"],["cl958_reviewer_tools_v6\\r3\\gate_all.py","9524f93ead4df66a3d5192bc10c8dd373b52763812d21c19dc0d4c66a8fc17b6"]]
+def h(f):return sha256(f.read_bytes()).hexdigest()
+print(datetime.datetime.now().astimezone().isoformat(),sys.version)
+for i,(name,sh) in enumerate(pins,1):
+    f=Path(name)
+    if i in (1,4):
+        rec=f.with_name('CLAIMS_'+f.stem+('_6' if i==4 else '')+'.txt')
+        raw=rec.read_text(encoding='utf-8-sig')
+        print('receipt',rec.name,h(rec),'expect correct SHA & PASS, observed',sh in raw.lower(),raw.strip().splitlines()[-1])
+        assert sh in raw.lower() and raw.strip().splitlines()[-1]=='RESULT: PASS'
+    act=h(f);print('input',i,f.name,'expected',sh,'actual',act);assert act==sh
+print('RESULT: PASS')

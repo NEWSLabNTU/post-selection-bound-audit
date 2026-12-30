@@ -1,0 +1,10 @@
+from pathlib import Path
+from hashlib import sha256
+import sys
+root=Path.cwd()
+for p,b in [["cl_mainline_private_20261226\\cl_dg_1227\\last_edition_check.txt","7dafa7b69a3dfe8ffaf6744db642eba53a624d661be1494cb2df6e7bf51ab891"],["cl_mainline_private_20261226\\cl_dg_1227\\last_edition_check.py","8dcb45999635ca0d8be4b2c5b346dc829e2cdfe3fd3b0d99ef7a452a81483195"],["cl_mainline_private_20261226\\cl_dg_1227\\feasible_direction_check.py","6b4dcae77fa78abf454023de94acb63bee7143b563815cb0926017a11106a1db"],["cl_mainline_private_20261226\\cl_dg_1227\\feasible_direction_check.txt",""],["cl1332_mtr_nuplan_118\\exec\\score_gates\\ACCEPTANCE_PLAN_B10_CAUSE.md","8b57812aff49ed1850e4bbde1c179a37f431f22d36a11d164a18a002f2b0f693"],["cl1332_mtr_nuplan_118\\exec\\score_gates\\ACCEPTANCE_PLAN_NEIGHBOURS.md","9158ee71e1fb35dd4e1e4d05b5105a2990115c1f04ccca5aa94cf259fa4ce8f5"],["cl1332_mtr_nuplan_118\\pc_b01_scope_1228\\scope02\\REPORT_B01_SCOPE_02.md","936b5a0db9244843970ca23f538025a00708f5cddefe53200373fa370faaf08e"],["cl_mainline_private_20261226\\cl_dg_1227\\debt_ledger_check.py","79c955638cb7a64270003dda26d36866c8ea08425157595bc13e6087045f0f4f"],["cl_mainline_private_20261226\\cl_dg_1227\\menu_worlds.py","79160a0b0346d3e4376ed6dedcd704b9588fa21dd7cd615c15093601f7a56c46"],["cl_mainline_private_20261226\\cl_dg_1227\\prior_share.py","8aeea4cbc2e547be0352558ef03d806376a212edbcb1ce05a09b130c5cadb866"],["cl_mainline_private_20261226\\cl_dg_1227\\prior_share_exact.txt",""],["cl_mainline_private_20261226\\cl_dg_1227\\prior_share_exact.py","34a9c936a8c7268a7a6bd54b63ccb1cf33ce4c66997c429c91cf3f380e1b3b46"],["cl1329_keyan11\\da29\\r2\\collect_01\\fit29\\cl253_core.py",""],["cl1329_keyan11\\da29\\r2\\collect_01\\fit29\\cl240_core.py",""]]:
+    h=sha256((root/p).read_bytes()).hexdigest()
+    print('expected',b or '(locally read, unpinned by owner)')
+    print('bind',p,h)
+    if b:assert h==b
+print('RESULT: PASS')

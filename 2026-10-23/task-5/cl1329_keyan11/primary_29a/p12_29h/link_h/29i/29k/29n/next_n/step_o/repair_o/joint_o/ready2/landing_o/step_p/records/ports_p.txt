@@ -1,0 +1,635 @@
+before observed 0a542e32c63ed11a2af94f597ba490d80c14c992c61588da1089613c47977186 expected 0a542e32c63ed11a2af94f597ba490d80c14c992c61588da1089613c47977186
+local interpreter 3.9.13 (tags/v3.9.13:6de2ca5, May 17 2022, 16:36:42) [MSC v.1929 64 bit (AMD64)] win32
+present issuer_candidate.py observed True expected True
+issuer_candidate.py observed 4b219499e111cf62e043918208f0f68441683cef0d4bf4a33d503b6a8e2f1d23 expected 4b219499e111cf62e043918208f0f68441683cef0d4bf4a33d503b6a8e2f1d23
+1227 1 """Private controller projection only. No signer, model access at import, or CLI.
+1227 2 Authenticated, independent allocation and observer remain outside this worker."""
+1227 3 from contextlib import contextmanager
+1227 4 from hashlib import sha256
+1227 5 from pathlib import Path
+1227 6 import os,json,time,stat,atexit
+1227 7 from threading import Lock
+1227 8 REQUEST='3db4d3e369672f315718adff067c7be4e26fe4baeef24a0e9a051656d395b494'
+1227 9 TRUST=None
+1227 10 ONCE=Lock()
+1227 11 ROLES=('native','cache','features')+tuple(r+'/'+s for s in
+1227 12         ('20261006','20261007','20261008') for r in ('manifest','stream'))
+1227 13 def need(v,e):
+1227 14     if not v:raise ValueError(e)
+1227 15 def h(b):return sha256(b).hexdigest()
+1227 16 def unique(pairs):
+1227 17     d=dict(pairs)
+1227 18     need(len(d)==len(pairs),'duplicate')
+1227 19     return d
+1227 20 def parse(b):return json.loads(b.decode('utf8'),object_pairs_hook=unique)
+1227 21 def name(n):
+1227 22     p=Path(n)
+1227 23     need(p.is_absolute() and str(p)==n and '..' not in p.parts,'path')
+1227 24     return p
+1227 25 def fd_open(n):
+1227 26     p=name(n)
+1227 27     need(p.resolve()==p,'alias')
+1227 28     fl=os.O_RDONLY|getattr(os,'O_BINARY',0)|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_NONBLOCK',0)
+1227 29     return os.fdopen(os.open(p,fl),'rb')
+1227 30 def identity(fd):
+1227 31     s=os.fstat(fd.fileno())
+1227 32     need(stat.S_ISREG(s.st_mode),'regular')
+1227 33     return [s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns]
+1227 34 def admin(n,pin):
+1227 35     with fd_open(n) as f:
+1227 36         before=identity(f)
+1227 37         raw=f.read()
+1227 38         need(identity(f)==before and h(raw)==pin,'admin')
+1227 39         return raw
+1227 40 def authorize(g,request,epoch,now):
+1227 41     need(g['request_sha']==request==REQUEST and g['purpose']=='P12-NDPNet-F0-29'
+1227 42          and g['epoch']==epoch and type(epoch) is str and epoch,'scope')
+1227 43     need(g['confirmed_row'][:3]==['NDPNet',86400,34359738368] and len(g['confirmed_row'])==5,'budget')
+1227 44     start,end=g['confirmed_row'][3:]
+1227 45     used=g['admitted_ns']
+1227 46     need(all(type(x) is int for x in (start,end,used,now,g['valid_from_ns'],g['valid_until_ns']))
+1227 47          and g['valid_from_ns']<=used and start<=used<end and used<=now
+1227 48          and used+86400*10**9<=g['valid_until_ns'] and now<min(g['valid_until_ns'],used+86400*10**9),'time')
+1227 49     need(set(g['files'])==set(g['proofs'])==set(ROLES),'roles')
+1227 50     paths=[str(name(g['files'][r]['path'])) for r in ROLES]
+1227 51     ids=[tuple(g['files'][r]['id'][:2]) for r in ROLES]
+1227 52     need(all(len(g['files'][r]['id'])==4 and all(type(x) is int for x in g['files'][r]['id']) for r in ROLES)
+1227 53          and len(set(ids))==9 and len(set(paths+[str(name(g[k])) for k in
+1227 54              ('reference','landing','observer')]))==12,'alias')
+1227 55     for r in ROLES:
+1227 56         proof=g['proofs'][r]
+1227 57         need(proof['epoch']==epoch and proof['isolated_no_label'] is True and
+1227 58              g['files'][r]['sha256']==proof['sha256'],'member')
+1227 59         expected={'source','readback','receipt'} if r.startswith('manifest/') else set()
+1227 60         need(set(proof['embedded'])==expected and all(v['isolated_no_label'] is True
+1227 61              for v in proof['embedded'].values()),'nested')
+1227 62 
+1227 63 class Issued:
+1227 64     def __init__(self,g):
+1227 65         self.g=g
+1227 66         self.request_sha=g['request_sha']
+1227 67         self.epoch=g['epoch']
+1227 68         self.proofs=g['proofs']
+1227 69         self.used=set()
+1227 70         self.pending=None
+1227 71         self.seq=-1
+1227 72         self.active=True
+1227 73         obs=self.snapshot()
+1227 74         need(obs['members']==obs['closed']=={} and all(type(obs[k]) is int and obs[k]==0 for k in
+1227 75              ('unlisted','label_calls','reservations','usage_delta')),'initial-audit')
+1227 76         self.reference_bytes=admin(g['reference'],g['reference_sha'])
+1227 77         self.landing_bytes=admin(g['landing'],g['landing_sha'])
+1227 78     def snapshot(self):
+1227 79         # Atomic per-attempt external projection. Never derive external counts
+1227 80         # from requests made in this object. Stale or incomplete evidence stops.
+1227 81         need(self.active,'closed')
+1227 82         with fd_open(self.g['observer']) as f:
+1227 83             s=os.fstat(f.fileno())
+1227 84             need(stat.S_ISREG(s.st_mode) and s.st_nlink==1 and s.st_size<=65536,'observer-file')
+1227 85             if os.name=='posix':need(s.st_uid==os.getuid() and not s.st_mode&0o077,'observer-mode')
+1227 86             ob=parse(f.read(65537))
+1227 87         now=time.time_ns()
+1227 88         need(ob['epoch']==self.epoch and ob['current'] is True and ob['includes_children'] is True
+1227 89              and ob['request_sha']==REQUEST and ob['pid']==os.getpid()
+1227 90              and type(ob['sequence']) is int and ob['sequence']>=self.seq
+1227 91              and self.g['admitted_ns']<=ob['at_ns']<=now<ob['expires_ns']<=self.g['valid_until_ns']
+1227 92              and now<self.g['admitted_ns']+86400*10**9,'observer')
+1227 93         self.seq=ob['sequence']
+1227 94         return ob
+1227 95     @contextmanager
+1227 96     def open_readonly(self,role,pin):
+1227 97         need(self.active and role not in self.used and role in ROLES,'once')
+1227 98         rec=self.g['files'][role]
+1227 99         need(pin==rec['sha256']==self.proofs[role]['sha256'],'pin')
+1227 100         self.used.add(role)
+1227 101         with fd_open(rec['path']) as f:
+1227 102             need(identity(f)==rec['id'],'identity')
+1227 103             yield f
+1227 104             need(identity(f)==rec['id'],'changed')
+1227 105     def retain_in_domain(self,result):
+1227 106         need(self.active and self.pending is None and self.used==set(ROLES)
+1227 107              and tuple(result)==('AB','none','A','B'),'retain')
+1227 108         self.pending=result
+1227 109 
+1227 110 def release(held):
+1227 111     held.clear()
+1227 112 
+1227 113 @contextmanager
+1227 114 def lease(request):
+1227 115     need(ONCE.acquire(False) and TRUST is not None,'unissued')
+1227 116     path,pin,epoch=TRUST
+1227 117     g=parse(admin(path,pin))
+1227 118     authorize(g,request,epoch,time.time_ns())
+1227 119     cap=Issued(g)
+1227 120     try:
+1227 121         yield cap
+1227 122         need(cap.pending is not None,'retention')
+1227 123         # Private memory only, until this worker exits. Never export a result.
+1227 124         atexit.register(release,[cap.pending])
+1227 125     finally:
+1227 126         cap.active=False
+1227 127         cap.pending=None
+present observer.py observed True expected True
+observer.py observed 68a366336a44d47c74c0bed6ad95b591e508f6bee6ff93488256895945655d7b expected 68a366336a44d47c74c0bed6ad95b591e508f6bee6ff93488256895945655d7b
+1321 1 """Run only in the already trusted external observer's publication callback.
+1321 2 Does not originate facts, sign, open files or run any new process."""
+1321 3 import json
+1321 4 KEYS=('unlisted','label_calls','reservations','usage_delta')
+1321 5 def need(v,k):
+1321 6     if not v:raise ValueError(k)
+1321 7 class Projection:
+1321 8     def __init__(self,grant,pid,authenticate,publish_atomic):
+1321 9         self.g=grant
+1321 10         self.pid=pid
+1321 11         self.authenticate=authenticate
+1321 12         self.publish=publish_atomic
+1321 13         self.roles=set(grant['files'])
+1321 14         need(len(self.roles)==9 and type(pid) is int and pid>0,'scope')
+1321 15         self.seq=-1
+1321 16         self.opened=set()
+1321 17         self.closed=set()
+1321 18         self.done=False
+1321 19 
+1321 20     def push(self,record,now,final=False):
+1321 21         # The original observer owns the signed complete snapshot, per-process
+1321 22         # tree and actual event sequence. Never infer zero or synthesize a count.
+1321 23         need(not self.done,'closed')
+1321 24         x=self.authenticate(record)
+1321 25         need(type(x) is dict,'source')
+1321 26         need(x['epoch']==self.g['epoch'] and x['request_sha']==self.g['request_sha']
+1321 27              and x['pid']==self.pid and x['current'] is True and x['includes_children'] is True,'scope')
+1321 28         need(type(x['sequence']) is int and x['sequence']>self.seq and
+1321 29              self.g['admitted_ns']<=x['at_ns']<=now<x['expires_ns']<=self.g['valid_until_ns'],'fresh')
+1321 30         for k in KEYS:
+1321 31             need(type(x.get(k)) is int and x[k]==0,k)
+1321 32         for k in ('members','closed'):
+1321 33             need(type(x[k]) is dict and all(type(v) is int and v==1 for v in x[k].values()),'count')
+1321 34         a,b=set(x['members']),set(x['closed'])
+1321 35         need(self.opened<=a<=self.roles and self.closed<=b<=a,'coverage')
+1321 36         if self.seq<0:need(not a,'baseline')
+1321 37         if final:need(a==b==self.roles,'incomplete')
+1321 38         keys=('epoch','request_sha','pid','current','includes_children','sequence','at_ns',
+1321 39               'expires_ns','members','closed')+KEYS
+1321 40         payload=json.dumps({k:x[k] for k in keys},sort_keys=True,allow_nan=False,separators=(',',':')).encode()
+1321 41         need(len(payload)<=65536,'size')
+1321 42         self.done=True
+1321 43         need(self.publish(payload) is True,'publication')
+1321 44         self.seq=x['sequence']
+1321 45         self.opened,self.closed=a,b
+1321 46         self.done=final
+present run_approved.py observed True expected True
+run_approved.py observed 4a561096b09eb1c331e96dd81d6f9fb022101423d68febe9a510787064fa8b66 expected 4a561096b09eb1c331e96dd81d6f9fb022101423d68febe9a510787064fa8b66
+6282 1 """One original custodian process, same relative tree. Not a credential issuer or CLI."""
+6282 2 from pathlib import Path
+6282 3 from hashlib import sha256
+6282 4 import importlib.util
+6282 5 import time
+6282 6 import json
+6282 7 import sys
+6282 8 from dataclasses import replace
+6282 9 
+6282 10 P=Path(__file__).resolve().with_name('foreground_29n.py')
+6282 11 if sha256(P.read_bytes()).hexdigest()!='ac586a02ae007b992277673645a4faa110a360d4b79fffe7f7b2c09ac5fd3164':
+6282 12     raise ValueError('engine-version')
+6282 13 _spec=importlib.util.spec_from_file_location('_p12_foreground',P)
+6282 14 f=importlib.util.module_from_spec(_spec)
+6282 15 _spec.loader.exec_module(f)
+6282 16 b=f.budget
+6282 17 check=f.check
+6282 18 GiB=1<<30
+6282 19 TREE=32*GiB
+6282 20 SYSTEM=8*GiB
+6282 21 SECONDS=86400
+6282 22 DENSE='DenseTNT'
+6282 23 ND='NDPNet'
+6282 24 
+6282 25 def request(cell,source,other,fit_retained,overhead,*,scratch,inodes,tasks,minimum_margin,
+6282 26             cpu_seconds=None,wall_estimate=None):
+6282 27     values=(source,other,fit_retained,overhead,minimum_margin)
+6282 28     check(cell in f.CELLS and all(type(x) is int and x>0 for x in values),'costs')
+6282 29     check(all(type(x) is int and x>=0 for x in (scratch,inodes)) and type(tasks) is int and tasks>=3,'charges')
+6282 30     if cell==DENSE:check(source>=b.DENSE_BASE,'source-floor')
+6282 31     work=sum(values[:4])
+6282 32     check(work+minimum_margin<=TREE,'reprice')
+6282 33     return b.Need(cell,source,other,fit_retained,overhead,TREE-work,SECONDS,
+6282 34                   cpu_seconds,wall_estimate,tasks,scratch,inodes)
+6282 35 
+6282 36 def options(sample,scope,ready,now_ns):
+6282 37     check(scope.reserve>=SYSTEM,'reserve')
+6282 38     check(all(v.rss_limit==TREE and v.wall_limit_s==SECONDS for v in ready),'approved-budget')
+6282 39     return b.assessment(sample,scope,ready,now_ns)
+6282 40 
+6282 41 def reserve_rows(sample,scope,chosen,now_ns):
+6282 42     # Pure calculation under original operator's same-generation allocation lock.
+6282 43     # A later separate single-cell offer must already account for previous reservations.
+6282 44     options(sample,scope,chosen,now_ns)
+6282 45     return b.proposal(sample,scope,chosen,now_ns)
+6282 46 
+6282 47 def _valid(name,row):
+6282 48     check(type(row) is tuple and len(row)==5 and name in f.CELLS and row[0]==name
+6282 49           and all(type(x) is int for x in row[1:]) and row[1:3]==(SECONDS,TREE)
+6282 50           and 0<row[3]<row[4],'grant')
+6282 51 
+6282 52 def _overrun(row,clock_ns,receipt,child_peak):
+6282 53     # Whole call and measured worker tree. Do not claim instantaneous whole-tree enforcement.
+6282 54     return dict(elapsed_over=clock_ns>row[1]*10**9,
+6282 55                 observed_rss_over=max(child_peak,receipt['stages']['total']['tree_peak_rss_bytes'])>row[2])
+6282 56 
+6282 57 def parent(name,owner,args,attempt,sample,scope,chosen,confirmed_row,*,mode='29K',applied=None):
+6282 58     """In an authenticated dedicated parent, before its single original supervise() call.
+6282 59     owner=(module, approved absolute software path, digest). NDP args=(entry,entry_digest).
+6282 60     Dense owner=meter_r3 binding, args=(parent_capability,). No second reservation of resources.
+6282 61     """
+6282 62     _valid(name,confirmed_row)
+6282 63     options(sample,scope,chosen,time.time_ns())
+6282 64     receipt=f.foreground(name,owner,args,attempt,sample,scope,chosen,confirmed_row,mode,applied)
+6282 65     folder=Path(attempt)
+6282 66     end=json.loads((folder/'end.json').read_bytes())
+6282 67     check(end['report']==receipt,'admin-readback')
+6282 68     flags=_overrun(confirmed_row,end['elapsed_ns'],receipt,end['max_child_rss_bytes'])
+6282 69     f._save(folder,'limits',flags)
+6282 70     check(not any(flags.values()),'over-budget')
+6282 71     return receipt
+6282 72 
+6282 73 def _dispatch(name,api,handle,row,batch):
+6282 74     _valid(name,row)
+6282 75     if name==DENSE:
+6282 76         check(batch is not None,'batch-required')
+6282 77         return batch.worker(handle,api)
+6282 78     check(batch is None,'wrong-batch')
+6282 79     return f._child(name,api,handle,row)
+6282 80 
+6282 81 def worker(name,owner,handle,confirmed_row,*,dense_batch=None):
+6282 82     """Only in the original reviewed child script. No receipt or provider via argv."""
+6282 83     f._runtime()
+6282 84     check(sys.argv[1:]==['--p12-meter-worker',name],'worker-argv')
+6282 85     api=f._which(name,owner)
+6282 86     batch=f._which(name,dense_batch) if dense_batch is not None else None
+6282 87     return _dispatch(name,api,handle,confirmed_row,batch)
+present P12_AUDIT_29O.md observed True expected True
+P12_AUDIT_29O.md observed a50a4ce6db4d5acfd6ac6085fae9cdbdc2e576f13bd6addf68499d784da97c13 expected a50a4ce6db4d5acfd6ac6085fae9cdbdc2e576f13bd6addf68499d784da97c13
+6340 1 # P12 两格专属审计　29O 工程决定 [C13][C4038][C5800]
+6340 2 Tier 1 - 既有权限下只准备独享审计，未发现场令 [C13][C6196]。
+6340 3 Action: none
+6340 4 台北 2026-12-29 14:09。沿两技能第 07 版和 v4 全文，先核第零步。并入 DenseTNT 及 NDPNet 本轮软件准备，先交既有候选，控制和审计并行。仅沿用既有保管做法，旧确认令与旧私有实例均不使用 [C13][C27][C1800][C4038][C5800][C6196][C6321][C6322][C6333][C6334][C6336][C6337][C6338][C6339]。
+present keeper_n.py observed True expected True
+keeper_n.py observed a6db6c096278135490d5f0cc44ba473e92680b0c5163aa355442c65d0d79b626 expected a6db6c096278135490d5f0cc44ba473e92680b0c5163aa355442c65d0d79b626
+6363 1 """P12 only. The released controller owns admission, immutable handles, observer
+6363 2 and sink. Only assemble.py may bind the reviewed software and citation locks."""
+6363 3 from contextlib import contextmanager
+6363 4 from hashlib import sha256
+6363 5 from pathlib import Path
+6363 6 import io,json,sys
+6363 7 from threading import Lock
+6363 8 
+6363 9 _BIND=None
+6363 10 _once=Lock()
+6363 11 KEYS=('20261006','20261007','20261008')
+6363 12 TABLES={'native':'roster','cache':'cache_sha','features':'features_sha'}
+6363 13 ORDER=('AB','none','A','B')
+6363 14 REQUEST='3db4d3e369672f315718adff067c7be4e26fe4baeef24a0e9a051656d395b494'
+6363 15 
+6363 16 def need(t,k):
+6363 17     if not t:raise ValueError(k)
+6363 18 
+6363 19 def digest(raw):
+6363 20     need(type(raw) is bytes,'bytes')
+6363 21     return sha256(raw).hexdigest()
+6363 22 
+6363 23 def unique(pairs):
+6363 24     d=dict(pairs)
+6363 25     need(len(d)==len(pairs),'duplicates')
+6363 26     return d
+6363 27 
+6363 28 def parse(raw):
+6363 29     return json.loads(raw.decode('utf8'),object_pairs_hook=unique)
+6363 30 
+6363 31 def check_manifest(raw,k,entry,ref,cp,locks):
+6363 32     need(len(raw)==entry['manifest_bytes'],'length')
+6363 33     m=parse(raw)
+6363 34     need(m['model']=='ndpnet' and type(m['seed']) is int and m['seed']==int(k)
+6363 35          and m['status']=='PASS' and m['rows']==ref['rows'] and m['row_bytes']==2933
+6363 36          and m['verified_windows']==ref['windows']
+6363 37          and all(m[x]==entry[x] for x in ('file','bytes','sha256')),'envelope')
+6363 38     f=m['source']
+6363 39     need(m['scripts']==locks['scripts'] and f['seed']==k and f['checkpoint_sha256']==cp
+6363 40          and int(f['rows'])==ref['rows'],'source')
+6363 41     state=[int(f['size']),f['sha256'],f['receipt_sha256']]
+6363 42     need(m['source_before']==state==m['source_after'],'state')
+6363 43     for name in ('receipt','readback'):
+6363 44         blob=m['origin_'+name+'_utf8'].encode('utf8')
+6363 45         need(digest(blob)==locks[k][name]==f[name+'_sha256'],name+'-bytes')
+6363 46         x=parse(blob)
+6363 47         need(x['model']=='ndpnet' and type(x['seed']) is int and x['seed']==int(k)
+6363 48              and x['checkpoint_sha256']==cp and x['predictions']==ref['rows']
+6363 49              and x['sqlite_bytes']==state[0],name+'-identity')
+6363 50         if name=='receipt':
+6363 51             need(x['rehearsal'] is False and x['prediction_sha256']==state[1],'receipt-state')
+6363 52         else:
+6363 53             need(x['result']=='PASS' and x['sample'] is False and x['windows']==ref['windows']
+6363 54                  and x['sqlite_sha256']==state[1] and x['index_sha256']==f['index_sha256'],'readback-state')
+6363 55 
+6363 56 class Custody:
+6363 57     def __init__(self,cap,o,locks):
+6363 58         self.cap=cap
+6363 59         self.epoch=cap.epoch
+6363 60         need(type(self.epoch) is str and self.epoch and cap.request_sha==REQUEST,'scope')
+6363 61         self.active=True
+6363 62         self.failed=False
+6363 63         self.saved=False
+6363 64         self.started=set()
+6363 65         self.closed=set()
+6363 66         self.locks=locks
+6363 67         self.ref=o.REF
+6363 68         self.reference_bytes=cap.reference_bytes
+6363 69         self.landing_bytes=cap.landing_bytes
+6363 70         need(digest(self.reference_bytes)==o.REF['REF_SHA'],'reference-pin')
+6363 71         need(digest(self.landing_bytes)==locks['landing']==o.PIN,'landing-pin')
+6363 72         refs,entries=o.pair(self.reference_bytes,self.landing_bytes,o.PIN,o.REF)
+6363 73         self.entries=dict(zip(KEYS,entries))
+6363 74         self.pins={role:o.REF['INPUTS'][key] for role,key in TABLES.items()}
+6363 75         nested={}
+6363 76         for k in KEYS:
+6363 77             role='manifest/'+k
+6363 78             need(refs[k]['manifest_sha']==locks[k]['manifest'],'manifest-pin')
+6363 79             self.pins[role]=locks[k]['manifest']
+6363 80             self.pins['stream/'+k]=refs[k]['payload']
+6363 81             # The source row is covered by the whole manifest and the independent
+6363 82             # FACTS table pin. This does not claim a separate row digest.
+6363 83             nested[role]={'source':locks['scripts']['FACTS.tsv'],
+6363 84                           'receipt':locks[k]['receipt'],'readback':locks[k]['readback']}
+6363 85         need(len(self.pins)==9 and set(cap.proofs)==set(self.pins),'roles')
+6363 86         self.members={}
+6363 87         for role,h in self.pins.items():
+6363 88             a=cap.proofs[role]
+6363 89             need(a['epoch']==self.epoch and a['sha256']==h and a['isolated_no_label'] is True,'proof')
+6363 90             pieces=nested.get(role,{})
+6363 91             need(set(a['embedded'])==set(pieces),'embedded-list')
+6363 92             for name,pin in pieces.items():
+6363 93                 e=a['embedded'][name]
+6363 94                 need(e['sha256']==pin and e['isolated_no_label'] is True,'embedded-proof')
+6363 95             self.members[role]={'sha256':a['sha256'],'isolated_no_label':a['isolated_no_label']}
+6363 96         self.audit()
+6363 97 
+6363 98     def audit(self):
+6363 99         need(self.active and not self.failed,'inactive')
+6363 100         obs=self.cap.snapshot()
+6363 101         need(obs['epoch']==self.epoch and obs['current'] is True and obs['includes_children'] is True,'generation')
+6363 102         for key,roles in (('members',self.started),('closed',self.closed)):
+6363 103             m=obs[key]
+6363 104             need(set(m)==roles and all(type(v) is int and v==1 for v in m.values()),key)
+6363 105         for key in ('unlisted','label_calls','reservations','usage_delta'):
+6363 106             need(type(obs[key]) is int and obs[key]==0,key)
+6363 107         return obs
+6363 108 
+6363 109     @contextmanager
+6363 110     def open_member(self,role,pin):
+6363 111         try:
+6363 112             self.audit()
+6363 113             need(not self.saved and role in self.pins and self.pins[role]==pin
+6363 114                  and role not in self.started,'take')
+6363 115             self.started.add(role)
+6363 116             with self.cap.open_readonly(role,pin) as fd:
+6363 117                 need(fd.readable() and fd.seekable() and not fd.writable() and fd.tell()==0,'mode')
+6363 118                 if role.startswith('stream/'):
+6363 119                     # owner_bridge.Intake hashes and rewinds this same descriptor.
+6363 120                     yield fd
+6363 121                 else:
+6363 122                     raw=fd.read()
+6363 123                     need(digest(raw)==pin,'content')
+6363 124                     if role.startswith('manifest/'):
+6363 125                         k=role.split('/')[1]
+6363 126                         check_manifest(raw,k,self.entries[k],self.ref,self.ref['CP'][KEYS.index(k)],self.locks)
+6363 127                     with io.BufferedReader(io.BytesIO(raw)) as view:
+6363 128                         yield view
+6363 129             need(fd.closed,'unclosed')
+6363 130             self.closed.add(role)
+6363 131             self.audit()
+6363 132         except BaseException:
+6363 133             self.failed=True
+6363 134             raise
+6363 135 
+6363 136     def counts(self):
+6363 137         need(self.closed==self.started==set(self.pins),'incomplete')
+6363 138         return self.audit()
+6363 139 
+6363 140     def retain_in_domain(self,result):
+6363 141         self.counts()
+6363 142         need(not self.saved and tuple(result)==ORDER,'retention')
+6363 143         self.saved=True
+6363 144         self.cap.retain_in_domain(result)
+6363 145         self.audit()
+6363 146 
+6363 147 def authority(pin):
+6363 148     p=Path(__file__).resolve().with_name('issuer_n.py')
+6363 149     need(p.resolve()==p,'issuer-origin')
+6363 150     raw=p.read_bytes()
+6363 151     need(digest(raw)==pin,'issuer-pin')
+6363 152     scope={'__name__':'issuer_n','__file__':str(p)}
+6363 153     exec(compile(raw,str(p),'exec'),scope)
+6363 154     return scope['lease']
+6363 155 
+6363 156 @contextmanager
+6363 157 def acquire():
+6363 158     need(_once.acquire(False),'spent')
+6363 159     need(_BIND is not None,'unissued')
+6363 160     need(sys.flags.isolated and sys.dont_write_bytecode
+6363 161          and sys.argv[1:]==['--p12-meter-worker','NDPNet'],'worker')
+6363 162     issuer,locks=_BIND
+6363 163     o=sys.modules['owner_n2']
+6363 164     o.load_n2.origin()
+6363 165     ok=False
+6363 166     with authority(issuer)(REQUEST) as cap:
+6363 167         c=Custody(cap,o,locks)
+6363 168         try:
+6363 169             yield c
+6363 170             c.counts()
+6363 171             need(c.saved,'no-retention')
+6363 172             ok=True
+6363 173         finally:
+6363 174             c.active=False
+6363 175     need(ok,'aborted')
+present WIRE.txt observed True expected True
+WIRE.txt observed c91c6b46e02d1958c8a5b73a25426dddbcf7e2c4f54b34bde9c54d886aaaf380 expected c91c6b46e02d1958c8a5b73a25426dddbcf7e2c4f54b34bde9c54d886aaaf380
+6429 1 P12 NDPNet only. Not an execution order. No external service is called by this preparation.
+6429 2 
+6429 3 1. Software-only installation candidate
+6429 4 Authenticate the three public inputs separately (software.py, SOFTWARE.tsv and software.zip). Call software.install(blob, bill, approved_zip_sha) only under a distinct authorized installation. The fixed new home child is exclusive. Verify exact relative files under t5 with no path rewriting. Owner-only directories 0700 and regular files 0600. No overwrite or cleanup on error. Confirm Linux parent protection, no additional ACL access, isolation and the original CPU environment independently. The control-side installer is outside the worker tree. Do not put the software archive, installer or grant in the worker import path. No shell command or old ticket supplied.
+6429 5 
+6429 6 2. Private control candidate
+6429 7 At the original protected boundary independently authenticate C6250 and the immutable authority projection. The allocator, purpose, machine, authenticated originals, code, one-time consumption, admission and release are trusted external facts. No signature verification is inferred from a digest. No independent master copy, key, credentials or issuer record is included. Use a protected mapping to transport the following information, never worker argv or unprotected logs.
+6429 8 grant_path, grant_sha, epoch are externally authenticated immutable release location, exact byte SHA and unique attempt identifier. Epoch is a nonempty string. The record is UTF-8 JSON, keys unique. Issue only after same-generation allocation. Bind actual entry and protected environment separately after assembly to avoid signing a self-referential hash.
+6429 9 request_sha = C6250 digest. purpose = P12-NDPNet-F0-29. epoch as above.
+6429 10 confirmed_row = ["NDPNet",86400,34359738368,sampled_ns,expires_ns]. Use Unix ns for admitted_ns and valid_from_ns, valid_until_ns. The admitted instant must precede the admission expiry. The authority interval must cover that admission and its entire wall budget. Maintain the external wall guard. Do not check an already consumed grant as a new admission.
+6429 11 reference, reference_sha, landing, landing_sha identify the original immutable administrative bytes. No reserialization. files and proofs each use the nine exact CHECKLIST roles. Each files value has path, id [device,inode,size,mtime_ns] from prior independent evidence and sha256. No probing to obtain these values. Each proof has epoch, sha256, isolated_no_label true and embedded as in ISSUER_INTERFACE. No independent approval is implied by a matching source record.
+6429 12 observer is an independently protected atomic projection of the original attempt observer. An equivalent projection must be available in the same invocation without another supervisor. Snapshot fields are epoch, request_sha, pid of this worker, current and includes_children true, integer nondecreasing sequence, at_ns and expires_ns, sparse members and closed role counts, integer unlisted, label_calls, reservations, usage_delta. The external observer must start before access and account for the entire process tree. Publish before each reconciliation, including before the first open and after each close. No waiting, no retry. Missing, stale or lagging evidence stops completion. Administrative projections are outside the nine business handles. The original controller must protect the file and directories against substitution. No external observer was established here.
+6429 13 The controller calls control.render(grant_path,grant_sha,epoch) in the original protected software source tree. Independently review that exact issuer version and approve its hash before control.assemble_private(approved_issuer_sha,grant_path,grant_sha,epoch). Inputs are local pinned ordinary admin citations and software only. Never log returned bytes. Obtain original_pair with the two original private software files from their keeper. Independent five-file map uses exact relative names in SOFTWARE.tsv. Verify control.overlay on those inputs. Only under later authority, control.complete_tree with the same parameters verifies installed base and adds five files exclusively. Run the control functions from a separate trusted context with reviewed control.py and software.py. Original assembly remains off the worker host. Never stage authority secrets in software.
+6429 14 
+6429 15 3. Single supervision
+6429 16 After original allocation and approval, the common parent contract C6304 section 2 uses the pinned runtime_n and exact (entry,entry_digest). That route already reaches single_r3.supervise. Do not also invoke start_n.parent. The generated entry calls owner_bridge.install(start_n,keeper_n.acquire), start_n.child then engine.worker(acquire). This is the owner's alternate same-batch worker allowed by C6304 section 3. Have the coordinator confirm that exact API and pin. Do not pass it to runtime_n.worker(acquire,budget). No inherited model objects, no extra worker launch. Same-role opening inside the original measured read. Results remain in private worker memory until exit. No persistent output. Only the original six administrative fields leave the boundary.
+6429 17 
+6429 18 4. Audit binding
+6429 19 Use a fresh local interpreter and verified hold.ps1. Invoke-HeldAudit retains ancestor and instance handles and an exclusive file throughout the protected operation. The approved callback must keep both wrapper output streams private. Recheck independent baseline and original wrapper identity at use. No script here starts it. Link cell, purpose, attempt, private audit domain alias and actual instance sequence between protected local evidence and coordination index. No sequence consumed here. Use control.reconcile on all five complete wrapper records in the private domain, including raw streams and the full index. Compare actual wrapper rc and separate job status. Never treat wrapper process success as proof of job completion. Unknown outcome means no resend. No private location, identity or grant is included.
+present parent_inproc.py observed True expected True
+parent_inproc.py observed f40ee86a8363daf6f8d7d79afeba238dc5effb6869d71f5d520026fe7b41381d expected f40ee86a8363daf6f8d7d79afeba238dc5effb6869d71f5d520026fe7b41381d
+6676 1 """Body for the reviewed three-member controller image. No command-line action.
+6676 2 _MEMBERS and _BILL are supplied only in the sealed build. The original trusted
+6676 3 holder must authenticate that entire image before loading. Never take business
+6676 4 input, software paths, role grants or pins from environment or argv.
+6676 5 """
+6676 6 from base64 import b64decode
+6676 7 import builtins
+6676 8 from hashlib import sha256
+6676 9 from importlib import util
+6676 10 from inspect import signature
+6676 11 from pathlib import Path, PurePosixPath
+6676 12 import sys
+6676 13 from types import MappingProxyType, SimpleNamespace
+6676 14 import re
+6676 15 
+6676 16 def _need(ok,name):
+6676 17     if not ok:
+6676 18         raise ValueError(name)
+6676 19 
+6676 20 def _decode(encoded):
+6676 21     _need(type(encoded) is tuple and len(encoded)==len(_BILL)==3,'members')
+6676 22     blobs={}
+6676 23     for (rel,size,digest),text in zip(_BILL,encoded):
+6676 24         b=b64decode(text,validate=True)
+6676 25         _need(len(b)==size and sha256(b).hexdigest()==digest,'source-pin')
+6676 26         blobs[PurePosixPath(rel)]=b
+6676 27     _need(len(blobs)==3,'duplicate')
+6676 28     return MappingProxyType(blobs)
+6676 29 
+6676 30 def _load():
+6676 31     """Load the exact original sources from a closed, verified read-only tree.
+6676 32     No path emulation is active for owner, worker, budget records or run files.
+6676 33     """
+6676 34     blobs=_decode(_MEMBERS)
+6676 35     keys=tuple(blobs)
+6676 36     deps={keys[0]:('_p12_foreground',keys[1]),keys[1]:('_p12_existing_joint_budget',keys[2])}
+6676 37     loaded=[]
+6676 38 
+6676 39     class Source(PurePosixPath):
+6676 40         def read_bytes(self):
+6676 41             return blobs[PurePosixPath(self)]
+6676 42         def resolve(self):
+6676 43             _need(self in blobs,'source-name')
+6676 44             return self
+6676 45 
+6676 46     class Loader:
+6676 47         def __init__(self,key):
+6676 48             self.key=key
+6676 49         def create_module(self,spec):
+6676 50             return None
+6676 51         def exec_module(self,m):
+6676 52             key=self.key
+6676 53             _need(len(loaded)<3 and key==keys[len(loaded)],'order')
+6676 54             loaded.append(key)
+6676 55             origin=Source(key)
+6676 56             def module_path(value,*parts):
+6676 57                 if value is origin and initializing:
+6676 58                     _need(not parts,'source-args')
+6676 59                     return origin
+6676 60                 return Path(value,*parts)
+6676 61             def spec_at(name,location):
+6676 62                 _need(initializing and type(location) is Source and
+6676 63                       deps.get(key)==(name,PurePosixPath(location)),'nonmember')
+6676 64                 return util.spec_from_loader(name,Loader(PurePosixPath(location)))
+6676 65             def source_import(name,globals=None,locals=None,fromlist=(),level=0):
+6676 66                 if initializing and not level and key in deps:
+6676 67                     if name=='pathlib' and fromlist==('Path',):
+6676 68                         return SimpleNamespace(Path=module_path)
+6676 69                     if name=='importlib.util' and not fromlist:
+6676 70                         return SimpleNamespace(util=SimpleNamespace(
+6676 71                             spec_from_file_location=spec_at,module_from_spec=util.module_from_spec))
+6676 72                 return builtins.__import__(name,globals,locals,fromlist,level)
+6676 73             initializing=True
+6676 74             m.__file__=origin
+6676 75             m.__dict__['__builtins__']=dict(vars(builtins),__import__=source_import)
+6676 76             try:
+6676 77                 code=compile(blobs[key],'<controller/'+str(key)+'>','exec',dont_inherit=True)
+6676 78                 exec(code,m.__dict__)
+6676 79             finally:
+6676 80                 initializing=False
+6676 81 
+6676 82     spec=util.spec_from_loader('_p12_controller_29o',Loader(keys[0]))
+6676 83     module=util.module_from_spec(spec)
+6676 84     spec.loader.exec_module(module)
+6676 85     _need(tuple(loaded)==keys and module.f.budget is module.b,'load-chain')
+6676 86     return module
+6676 87 
+6676 88 def _pin(d):
+6676 89     return type(d) is str and d!='0'*64 and re.fullmatch('[0-9a-f]{64}',d) is not None
+6676 90 
+6676 91 def _bind(U,runtime_binding,entry_pair,attempt,terms,now_ns):
+6676 92     _need(type(runtime_binding) is tuple and len(runtime_binding)==3 and
+6676 93           _pin(runtime_binding[2]) and callable(getattr(runtime_binding[0],'supervise',None)),
+6676 94           'runtime-binding')
+6676 95     _need(type(entry_pair) is tuple and len(entry_pair)==2 and _pin(entry_pair[1])
+6676 96           and type(entry_pair[0]) is str and PurePosixPath(entry_pair[0]).is_absolute()
+6676 97           and PurePosixPath(entry_pair[0]).suffix=='.py','entry-pair')
+6676 98     _need(type(terms) is dict and set(terms)=={'sample','scope','chosen','confirmed_row'}
+6676 99           and type(terms['chosen']) is tuple,'terms')
+6676 100     sample=terms['sample']
+6676 101     scope=U.b.Envelope(**terms['scope'])
+6676 102     chosen=tuple(U.b.Need(**v) for v in terms['chosen'])
+6676 103     row=terms['confirmed_row']
+6676 104     U._valid(U.ND,row)
+6676 105     _need(U.f.row_for(U.ND,sample,scope,chosen,now_ns)==row,'confirmed')
+6676 106     args=(U.ND,runtime_binding,entry_pair,attempt,sample,scope,chosen,row)
+6676 107     signature(U.parent).bind(*args)
+6676 108     return args
+6676 109 
+6676 110 def enter(runtime_binding,entry_pair,attempt,terms):
+6676 111     """Only in the original authenticated fresh parent after independent issuance."""
+6676 112     import time
+6676 113     _need(sys.flags.isolated and sys.dont_write_bytecode and __debug__,'boot')
+6676 114     U=_load()
+6676 115     args=_bind(U,runtime_binding,entry_pair,attempt,terms,time.time_ns())
+6676 116     return U.parent(*args)
+6676 117 
+present HANDOFF_ND_READY2.md observed True expected True
+HANDOFF_ND_READY2.md observed 0983a3ae023033d7871246f6ca70226d66064eac10b703b57389f602a29eb412 expected 0983a3ae023033d7871246f6ca70226d66064eac10b703b57389f602a29eb412
+6696 1 # NDPNet P12 当次控制准备与交接 [C1510][C1511]
+6696 2 Tier 1 - 本机普通接口与人工验收。尚不能核发业务 [C1510][C1519]。
+6696 3 Action: none
+6696 4 2026-12-29 14:52 台北。普通安装已真实退出并交口。原号已用，业务必须另号。此次未接站、未开实物、未签发或预占，未变更原工作者树 [C1514][C1515][C1517][C1521][C1525]。
+6696 5 
+6696 6 ## 0 第零步 [C1512][C1513]
+6696 7 相邻回执、填时全文、两技能 07、纪律 v4、本岗二十二件依据和安装行政核回相符。旧申请的直接父与本次单层父有别，已由新令第 2 项及共用岗对应授权明确选后者。保留旧申请原字节，仅接 C6429 第 16 行，未见相反证据 [C13][C27][C1800][C4038][C5800][C1510][C1513][C6250][C6429][C6585][C6586][C6587][C6588][C6615][C6627]。
+6696 8 保留真值过滤前登记序列、缓存顺序、自车第 20 帧与原姿态，同一计量内读一次，使用完整模拟有效位做 30 帧演练。历史首读签收不作等待项 [C6250][C1510]。
+6696 9 
+6696 10 ## 1 九角色原锁及缺证 [C1244][C1246][C1247][C1248][C1249]
+6696 11 各行左为已具备的核对出处。右为本岗现有普通依据未能证明的当次项。独立身份每件均需原域位置、设备号、文件号、长度、纳秒修改时刻、整件摘要及同代整件无标签签收。先对独立来源，不得开件反取。下列六个非清单角色的内嵌证明为空 [C6250][C1227][C1246][C1248][C1517]。
+6696 12 - native 用首读 roster，缺本件独立身份和整件签收 [C1248]。
+6696 13 - cache 用首读 cache_sha，缺本件独立身份和整件签收 [C1248]。
+6696 14 - features 用首读 features_sha，缺本件独立身份和整件签收 [C1248]。
+6696 15 - manifest/20261006 用原导出第 30 项及该颗 manifest_sha，缺本件独立身份、整件与内嵌三项签收，内嵌沿来源第 1、32、29 项 [C1247][C1248]。
+6696 16 - stream/20261006 用该颗 payload 与落地第 0 项，缺本件独立身份和整件签收 [C1248]。
+6696 17 - manifest/20261007 用原导出第 31 项及该颗 manifest_sha，缺本件独立身份、整件与内嵌三项签收，内嵌沿来源第 1、33、30 项 [C1247][C1248]。
+6696 18 - stream/20261007 用该颗 payload 与落地第 1 项，缺本件独立身份和整件签收 [C1248]。
+6696 19 - manifest/20261008 用原导出第 32 项及该颗 manifest_sha，缺本件独立身份、整件与内嵌三项签收，内嵌沿来源第 1、34、31 项 [C1247][C1248]。
+6696 20 - stream/20261008 用该颗 payload 与落地第 2 项，缺本件独立身份和整件签收 [C1248]。
+6696 21 内嵌顺序为 source、receipt、readback。首项是原来源表锁，行由整个清单覆盖。两份行政原字节和位置由原保管人独立核定，摘要不替代签收。join2.members 比较外给独立投影与控制对象、原请求、时钟和分配行，原签发与保管检查照常保留 [C1227][C1246][C1247][C1249][C1517]。
+6696 22 
+6696 23 ## 2 原岗实际接点 [C1517][C6429][C6615]
+6696 24 - 先由受托端鉴别独立来源。控制原件按 C6429 的位置、摘要、尝试代号三参，以 C1228 的 render 取得签发软件。独立审定后由 join2.five 接原 assemble_private 与 overlay。原保管人给 reference_n、landing_pin 两件原绑定，另三件为 issuer_n、keeper_n、entry_n。五件按 C1211 相对名逐件独立核锁。未拿候选给自身签权。原 complete_tree 涉及新写入，未经另令不调用 [C1211][C1227][C1228][C1247][C1510][C1517]。
+6696 25 - 科研（十一）保管 run_approved、foreground_29n、joint_budget 三件，独立控制端按 C6626 原三行逐件核，不并入工作者。join2.route 接三件外部读回、五件原锁与安装身份投影，绑定真实入口和已核预算上限。原版五件覆盖和三件部署仍待原岗证明 [C6281][C6282][C6294][C6626][C1517][C6627]。
+6696 26 - 原分配锁下按 C6615 和 desk_o.choose 取得同一代，原位提交后用 desk_o.nd_terms。已独核的运行模块、绝对位置和摘要组成 runtime 三元组。由原父一次调用 U.parent(*join2.parent_args(U,terms,runtime,entry,attempt))。只经 runtime_n.supervise 至原子入口，再经 owner_bridge.install、start_n.child、engine.worker 和 keeper_n.acquire。禁叠加旧直接父或另开工作者 [C810][C6281][C6282][C6283][C6284][C6304][C6429][C6614][C6615][C1517]。
+6696 27 - 独立观察端接既有 observer.Projection 的 authenticate 与 publish_atomic。必须从开件前就绑定本代、请求、实际工作者和完整进程树，在每次对账前同步发布真实开启与关闭映射、时效和序号。另核未列件、标签调用、预留和用量增量四项。最终全闭后还要覆盖交存尾核。缺独立事件产生方、鉴别权和同步发布部署证据。资源监督不提供这些计数，禁止以工作者自报、预填或迟到的快照补证 [C1321][C1323][C1227][C1246][C6429]。
+6696 28 - 仅在新令核准的原 Invoke-HeldAudit 回调内接原独享实例，受理时按新用途和唯一序号核空及核销。退出后先在原保护中核真实关联、原始请求和双流语义、完整标记、观察及父子状态。join2.close 复用 control.reconcile、desk_o.nd_limits 和 close_index。包装器、父与工作者分别取真实返回。核回只给五元行政关联，未核或超额保留停点，不重等、不重发 [C6340][C6341][C6425][C6435][C1228][C6614][C6615][C1517]。
+6696 29 
+6696 30 ## 3 增量与待签 [C6196][C6250][C4535][C1517]
+6696 31 原工作者临时磁盘和新增节点均为零。结果仅留内存。原树预算 34359738368 字节、墙钟 86400 秒，至少三个任务槽，单工作者、单监督、单数学线程、无卡。既安装普通件按当前用量反映，不再扣第二次 [C6250][C1227][C4535][C6615]。
+6696 32 本机给出条件上界。按同卷分配单位逐件向上取整，分别加上未反映五件的独立长度上限、一个未反映控制原件上限和三个各 65536 字节的观察版本。仅当单发布者串行原子替换、单读者最多持有一个旧版且没有历史积压时，三个版本可覆盖旧、现、临时三个位置。此部分新增至多九个文件节点，五件全部已反映时为四个。单位 4096 时观察部分为 196608 字节。临时目录、元数据、其他卷、部署与日志额外增长均须另计 [C1227][C1228][C1516][C1517][C1519]。
+6696 33 join2.charge 接单位、五个上限、控制上限及另计的字节和节点。join2.route 复核实际大小。该算法要求五件同卷且同一反映状态，若已部分反映或分卷，应由原岗据实逐卷拆账。未取得五件和控制上限、实际计费单位、原独享全流与其他增长上限，不能给出无条件总额，人工算例不得入实账 [C1517][C1519][C6615]。
+6696 34 统筹可先固定原申请、用途、登记范围、单层入口、三件控制端清单、原预算及审核角色。待签的有独立保管和观察权源、五锁及真实部署版本、同代机位和配额净余、已占项、可分配核与任务、增量、唯一尝试与索引。临发还需独立分配回显、采样与受理截止、受理时刻、授权起止和最晚启动核时，授权须覆盖最晚核时之后整个墙钟。软件单不延用 [C1510][C6250][C6429][C6612][C6614][C6615][C6626][C6627]。
+6696 35 
+6696 36 ## 4 验收计划、前提及扫描 [C1516][C1518][C1519][C1525]
+6696 37 四组新增合成核验通过，十五个单错按预期拒绝。核独立投影、清单与原父参数、容量及关联退出。未调用真实装配、监督、观察和退出，未复测旧件。完整五件装配与退出包装函数仅作代码衔接，未实跑 [C1516][C1517][C1518][C1519]。
+6696 38 本会话自扫 24 条，含新脚本、前提分组、工具和补记，原样输出见 C1525。本单无远端调用 [C1520][C1521][C1522][C1523][C1524][C1525]。
+6696 39 
+RESULT: PASS
+after observed 0a542e32c63ed11a2af94f597ba490d80c14c992c61588da1089613c47977186 expected 0a542e32c63ed11a2af94f597ba490d80c14c992c61588da1089613c47977186
+exit observed 0 expected 0

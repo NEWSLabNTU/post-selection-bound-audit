@@ -1,0 +1,5 @@
+# B3 entry for Plan C
+
+Use run_c.py ee42b69297db584a10c88beb8f226b4d335bfe9792781e991e4836de6066729b with Plan C 6d24ef3b654e56d2a8685568b1aa57449c2bf73cee349851cc392f3a193e28ac. The twelve property rows, their references and counterexamples remain unchanged. No property 38 run. The entry injects paired_b3.py da01e83ee6ec089343ef617c8a6c91de05d62dd49d8f25f29c176d9a60cb708c, uses the existing counterexamples and prints the hand values before the original comparison. Local CPU. Start only after the full-cell timing checkpoint and reporting missing evidence.
+
+The full-cell extension of the same 46 and 49 checks consumes the B3 synthetic output in records/b3/timed.npz and timed.json. Compare every window and draw of the two decompositions, limits, and the shared PCG64 draw digest. Recalculate the draws by explicit indexing and recompute the percentile bands using Plan C arithmetic precision. Counterexamples for these identities are the single-draw changes in the four-world arm of Plan C. A separate output text file captures the complete invocation. Do not substitute partial timer output, B2 evidence or real inputs.

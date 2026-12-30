@@ -1,0 +1,1 @@
+text(load('actualP').split('C280 rehearse_mtr.py').slice(1).join('').split('C228')[0]);text(load('interfacesP').split("C201 dev08_entry.py")[1]);text(load('resP').split('C202 f3_inputs.py').pop().slice(-1400));text(load('ops').slice(-3).map(e=>e.cmd.slice(0,180)))

@@ -1,0 +1,40 @@
+from pathlib import Path
+from hashlib import sha256
+import sys,json,re,ast
+def sha(b): return sha256(b).hexdigest()
+def check(key,actual,expected):
+    print(key, 'observed',actual,'expected',expected,flush=True)
+    if type(actual)!=type(expected) or actual!=expected:raise SystemExit(1)
+script=Path(__file__)
+check("self",sha(script.read_bytes()),sys.argv[1])
+pins={"553":["cl_mainline_coord_resume_20261226\\takeover\\records/scan_coord28c.jsonl","1aac51f4a4619ea0a4bc1b73b134a907784024e22e72d254cd7fe38c96b53fd0"]}
+v={}
+for k,(file,h) in pins.items():
+    data=Path(file).read_bytes()
+    check("C"+k,sha(data),h)
+    v[int(k)]=data.decode('utf-8-sig').replace('\r\n','\n')
+def pair(i):
+    lines=v[i+1].strip().splitlines()
+    check('filled C'+str(i),lines[1],'draft sha256 after fill: '+pins[str(i)][1])
+    check('pass C'+str(i),lines[-1],'RESULT: PASS')
+
+import collections
+ops=[json.loads(s) for s in v[next(iter(v))].splitlines()]
+terms=re.compile(r'(?i)(?<![\w.-])(?:rm|del|rmdir|remove-item|move-item|erase|unlink|rmtree|git\s+(?:push|reset|clean)|kill|stop-process|truncate|ssh|scp|curl|wget|sudo)(?![\w.-])')
+found=[]
+for j,(i,k,rc,op) in enumerate(ops,1):
+    body=op if k=='commandExecution' else str(op)
+    words=terms.findall(body)
+    if words:found.append((j,i,words))
+    role='工具'
+    trail=[]
+    for pat,section in [('student_28c','前提 1'),('owner_student28c','前提 1'),('aux_parent','前提 2'),('aux_w05','前提 2'),('aux_w10','前提 2'),('AUX_BOARD','前提 3'),('AUX_REGISTER','前提 3'),('AUX_PC_RECEIPT','前提 2'),('review_student','前提 1'),('review_provenance','前提 1'),('check_index_and_order','前提 2'),('DISPATCH_COMMON','前提 1'),('CLAIMS_','前提 文证'),('TALLY.md','背景'),('SKILL.md','前提 规则')]:
+        if pat in body:trail.append(section)
+    print(j,i,k,rc,words,sorted(set(trail)) or [role],sorted(set(re.findall(r'[\w.-]+\.(?:py|md|txt|sh|tsv|jsonl?|html)\b',body,re.I))))
+print('types',collections.Counter(r[1] for r in ops))
+print('nonzero',[(j[0],j[2]) for j in ops if j[1]=='commandExecution' and j[2]])
+print('terms',found)
+check('unique',len(set(r[0] for r in ops)),len(ops))
+check('post',sha(script.read_bytes()),sys.argv[1])
+
+check("source records",len(ops),137)

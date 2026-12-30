@@ -1,0 +1,346 @@
+before observed 8ff1ff21884399db35653663c883126fdeeda31d0fa5ad4bdcb52e71fda24647 expected 8ff1ff21884399db35653663c883126fdeeda31d0fa5ad4bdcb52e71fda24647
+present source_ab_29k.py observed True expected True
+source_ab_29k.py observed 1f5e2de3f049f1781804e69cd0e39f7c33d375b4b65d05dfb76d3ee8dccf55cf expected 1f5e2de3f049f1781804e69cd0e39f7c33d375b4b65d05dfb76d3ee8dccf55cf
+4904 1 """29K AutoBot admission derived only from the issued label-free source chain."""
+4904 2 
+4904 3 import io
+4904 4 import json
+4904 5 import platform
+4904 6 import zipfile
+4904 7 
+4904 8 import numpy as np
+4904 9 
+4904 10 from autobot_p12 import (
+4904 11     FEATURE_WRITER, FORWARD, HISTORY, SEEDS, SHARD_COLUMNS, VIEWS,
+4904 12     Permit, _csv, _json, _menu, _shard_name, need, original_fold,
+4904 13 )
+4904 14 from autobot_source_29i_r2 import (
+4904 15     CACHE_MEMBER, ISSUED_CODE_MANIFEST, ISSUED_CONFIG, REBUILT_MEMBER,
+4904 16     checked_axis, digest, enrolled, is_digest, load_cell, member_map, read_regular,
+4904 17 )
+4904 18 from rebuild_s0_29i import bind_s0_writer
+4904 19 
+4904 20 CACHE_WRITER = '9265474637ccda3cdd702de644c0b7108b54938a7cdd481488cc7f194c738da4'
+4904 21 TOOLS_SHA = '914a27ae8607fa77b99972dede32da1370560b8acd0aa15d06750fd5967d6c26'
+4904 22 TOOLS = dict.fromkeys(SEEDS, TOOLS_SHA)
+4904 23 CACHE_FIELDS = {
+4904 24     'window_id', 'scenario_id', 'superset_index', 'status', 'meta_file', 'npz_file',
+4904 25     'meta_sha256', 'npz_sha256', 'native', 'deletion', 'replacement', 'order',
+4904 26 }
+4904 27 INDEX_FIELDS = {'scenario_id', 'superset_index', 'file', 'sha256', 'actions'}
+4904 28 IDENTITY_FIELDS = {'scenario_id', 'superset_index', 'slot_ids', 'candidate_ids', 'action_ids', 'order_slots'}
+4904 29 
+4904 30 
+4904 31 def sha_checked(raw, expected, reason):
+4904 32     need(type(raw) is bytes and is_digest(expected) and digest(raw) == expected, reason)
+4904 33     return raw
+4904 34 
+4904 35 
+4904 36 def origin_axis(raw, expected_n):
+4904 37     rows = [_json(line) for line in raw.splitlines() if line.strip()]
+4904 38     need(all(type(r) is dict and set(r) == CACHE_FIELDS and r['status'] == 'cached'
+4904 39              for r in rows), 'cache-roster-fields')
+4904 40     axis, indices = checked_axis(raw, expected_n)
+4904 41     return tuple(zip(axis, indices))
+4904 42 
+4904 43 
+4904 44 def native_window_pins(keys):
+4904 45     return tuple(json.dumps([name, at], ensure_ascii=True, separators=(',', ':')) for name, at in keys)
+4904 46 
+4904 47 
+4904 48 def seed_members(seed, cfg, static, names, root):
+4904 49     header = _json(static[seed, 'HEADER.json'])
+4904 50     need((header['seed'], header['store'], header['cache_index_sha256'], header['tools_sha256'])
+4904 51          == (seed, 'xy30', cfg['cache']['index_sha256'], TOOLS_SHA), 'issued-header')
+4904 52     index = _json(static[seed, 'INDEX.json'])
+4904 53     actions = [_json(line) for line in static[seed, 'ACTION_IDENTITIES.jsonl'].splitlines()]
+4904 54     need(type(index) is list and all(type(r) is dict and set(r) == INDEX_FIELDS for r in index)
+4904 55          and all(type(r) is dict and set(r) == IDENTITY_FIELDS for r in actions), 'ledger-roster-fields')
+4904 56     for rows in (index, actions):
+4904 57         need(tuple((r['scenario_id'], r['superset_index']) for r in rows) == names, 'original-ledger-axis')
+4904 58     for row, identity in zip(index, actions):
+4904 59         _, _, menu, _, controls = _menu(identity)
+4904 60         need(type(row['actions']) is int and row['actions'] == len(menu) + controls, 'ledger-menu-size')
+4904 61         rel = _shard_name(row['file'])
+4904 62         sha = row['sha256']
+4904 63         need(is_digest(sha), 'index-shard-identity')
+4904 64         yield (seed, rel), root + '/' + rel, Permit('shard', sha, sha, FORWARD[seed], True)
+4904 65 
+4904 66 
+4904 67 def expanded_cell(cfg, s0_writer, bound_view, trace, read_once=read_regular):
+4904 68     """Build the permitted member set before any shard opens, then reuse the original parser."""
+4904 69     expected_n = cfg['cache']['expected_n']
+4904 70     need(type(expected_n) is int and expected_n > 0, 'issued-cache-count')
+4904 71     members = member_map(cfg)
+4904 72     del members[REBUILT_MEMBER]
+4904 73     physical = set()
+4904 74 
+4904 75     def opening(path, role, seed):
+4904 76         need(path not in physical, 'second-physical-open')
+4904 77         physical.add(path)
+4904 78         trace(seed, role, 'attempt')
+4904 79         raw = read_once(path)
+4904 80         trace(seed, role, 'opened')
+4904 81         return raw
+4904 82 
+4904 83     buffers = {}
+4904 84     paths, permits = {}, {}
+4904 85     for key, member in members.items():
+4904 86         buffers[key] = sha_checked(opening(member.path, member.role, key[0]), member.sha, 'issued-member-digest')
+4904 87         paths[key] = member.path
+4904 88         permits[key] = Permit(member.role, member.sha, member.sha, member.producer or CACHE_WRITER, True)
+4904 89 
+4904 90     names = origin_axis(buffers[CACHE_MEMBER], expected_n)
+4904 91     axis = tuple(key for key, _ in names)
+4904 92     fold = tuple(_csv(buffers[None, 'FOLDS_WOMD.csv'], ('scenario_id', 'superset_index', 'fold')))
+4904 93     need(tuple((r['scenario_id'], int(r['superset_index'])) for r in fold) == names
+4904 94          and all(int(r['fold']) == original_fold(r['scenario_id']) for r in fold), 'independent-fold-axis')
+4904 95     history = tuple(_csv(buffers[None, 'FEATURES_WOMD_HISTORY.csv'], HISTORY))
+4904 96     need(tuple(row['scenario_id'] for row in history) == axis, 'independent-history-axis')
+4904 97 
+4904 98     for seed in SEEDS:
+4904 99         for key, path, permit in seed_members(seed, cfg, buffers, names, cfg['ledgers'][str(seed)]['dir']):
+4904 100             need(key not in paths, 'duplicate-index-shard')
+4904 101             paths[key], permits[key] = path, permit
+4904 102 
+4904 103     by_path = {path: key for key, path in paths.items()}
+4904 104     need(len(by_path) == len(paths), 'shared-physical-path')
+4904 105 
+4904 106     def pass_bytes(path):
+4904 107         key = by_path[path]
+4904 108         if key in buffers:
+4904 109             return buffers.pop(key)
+4904 110         permit = permits[key]
+4904 111         raw = sha_checked(opening(path, permit.role, key[0]), permit.sha256, 'issued-shard-digest')
+4904 112         with zipfile.ZipFile(io.BytesIO(raw)) as pack:
+4904 113             need(sorted(pack.namelist()) == sorted(f'{field}.npy' for field in SHARD_COLUMNS), 'shard-columns')
+4904 114         return raw
+4904 115 
+4904 116     data, rep = load_cell(cfg, paths, permits, TOOLS, pass_bytes, s0_writer=s0_writer)
+4904 117     need(data['axis'] == axis and data['columns'] == VIEWS['all'] and not buffers
+4904 118          and physical == set(by_path), 'final-original-support')
+4904 119     view = bound_view('AutoBot', 'F0', VIEWS['all'], axis, native_window_pins(names))
+4904 120     return data, view, rep
+4904 121 
+4904 122 
+4904 123 def bind(config_raw, manifest_raw, frozen_cl298, bound_view, trace):
+4904 124     cfg = enrolled(config_raw, ISSUED_CONFIG, 'issued-config')
+4904 125     manifest = enrolled(manifest_raw, ISSUED_CODE_MANIFEST, 'issued-code-manifest')
+4904 126     refs = {f'/s0_features/{seed}': cfg['s0_features'][str(seed)][1] for seed in SEEDS}
+4904 127     refs.update({f'/{role}': cfg[role][1] for role in ('folds', 'history')})
+4904 128     need(all(manifest['inputs'].get(k) == sha for k, sha in refs.items()), 'issued-feature-inputs')
+4904 129     need(manifest['versions'].get('python') == platform.python_version()
+4904 130          and manifest['versions'].get('numpy') == np.__version__, 'issued-s0-runtime')
+4904 131     s0_writer = bind_s0_writer(frozen_cl298)
+4904 132     spent = False
+4904 133 
+4904 134     def take():
+4904 135         nonlocal spent
+4904 136         need(not spent, 'read-ab-already-consumed')
+4904 137         spent = True
+4904 138         return expanded_cell(cfg, s0_writer, bound_view, trace)
+4904 139 
+4904 140     return take
+present worker_ab_29k.py observed True expected True
+worker_ab_29k.py observed 513545139d439a27785d9e62c109e9c4c700d6c68fd09c0d467a220d65438b1a expected 513545139d439a27785d9e62c109e9c4c700d6c68fd09c0d467a220d65438b1a
+4905 1 """AutoBot 29K fixed overlay. C4513 controls the actual worker and meter."""
+4905 2 
+4905 3 import hashlib
+4905 4 import importlib
+4905 5 import importlib.util
+4905 6 import json
+4905 7 import os
+4905 8 import re
+4905 9 import sys
+4905 10 from collections import Counter
+4905 11 from pathlib import Path
+4905 12 
+4905 13 HERE = Path(__file__).resolve().parent
+4905 14 SITE = Path('/home/thsxw/cl436_womd_reader/p12_29j')
+4905 15 STAGE = SITE / 't5'
+4905 16 WORKER = 'worker_ab_29k.py'
+4905 17 SOURCE = 'source_ab_29k.py'
+4905 18 LAUNCHER = 'launch_ab_29k.sh'
+4905 19 BASE_REL = 'cl436_womd_reader_implementation/s12/records/p12_29h/fit_h/29i/29j/worker_ab_29j.py'
+4905 20 BASE_SHA = '92250e76597923fbf8649d81b53c5066b4c2315b2d21dae6d1fef65bf0a84ff3'
+4905 21 STAGE_SHA = '3b2d530a3a4b5de812673d130f4851c4314c541a7681bf33423e7c2ccc84d776'
+4905 22 CONFIG_SHA = '1eca6e2d8678da943eb76a801c85d4291fc2e419567f540f05cb1fb78b8bc8e1'
+4905 23 MANIFEST_SHA = 'c5b0a5cacfd94e18d1373f7d57d777783b05312c3140e1c4f0c87b9f39d25987'
+4905 24 ATTEMPT = 'AB29K01'
+4905 25 ADMIN_NAME = 'CL436_INPUT_ADMIN.json'
+4905 26 PURPOSE = 'P12 AutoBot label-free full-cell rehearsal'
+4905 27 ENV = 'CL436_AB_29K_RELEASE_SHA256'
+4905 28 FLAG = ('--p12-meter-worker', 'AutoBot')
+4905 29 SAFE_CODES = {
+4905 30     'issued-config', 'issued-code-manifest', 'issued-feature-inputs', 'issued-s0-runtime',
+4905 31     'issued-cache-count', 'issued-member-digest', 'cache-roster-fields', 'independent-fold-axis',
+4905 32     'independent-history-axis', 'issued-header', 'ledger-roster-fields', 'original-ledger-axis',
+4905 33     'ledger-menu-size', 'index-shard-identity', 'duplicate-index-shard', 'shared-physical-path',
+4905 34     'second-physical-open', 'issued-shard-digest', 'shard-columns', 'final-original-support',
+4905 35     'read-ab-already-consumed', 'custody-result', 'member_changed_during_read', 'member_not_regular',
+4905 36     's0_full_digest', 's0_full_order', 's0_full_coverage', 's0_native_layout', 'member_digest',
+4905 37     'shard_name', 'cache_identity', 'fold_cache_index', 'physical', 'fit-order',
+4905 38     'axis-pins', 'anchor', 'anchor-order', 'no-replacement',
+4905 39 }
+4905 40 
+4905 41 
+4905 42 def need(condition, code):
+4905 43     if not condition:
+4905 44         raise ValueError(code)
+4905 45 
+4905 46 
+4905 47 def is_sha(value):
+4905 48     return type(value) is str and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+4905 49 
+4905 50 
+4905 51 def sha(raw):
+4905 52     return hashlib.sha256(raw).hexdigest()
+4905 53 
+4905 54 
+4905 55 def fixed(path, expected):
+4905 56     need(is_sha(expected) and path.resolve(strict=True) == path and path.is_file(), 'release-file')
+4905 57     raw = path.read_bytes()
+4905 58     need(sha(raw) == expected, 'release-digest')
+4905 59     return raw
+4905 60 
+4905 61 
+4905 62 def unique(pairs):
+4905 63     fields = dict(pairs)
+4905 64     need(len(fields) == len(pairs), 'release-duplicate')
+4905 65     return fields
+4905 66 
+4905 67 
+4905 68 def release_record(raw, expected):
+4905 69     need(is_sha(expected) and sha(raw) == expected, 'external-release-digest')
+4905 70     doc = json.loads(raw, object_pairs_hook=unique)
+4905 71     pins = {'worker_sha256', 'source_sha256', 'launcher_sha256', 'stage_manifest_sha256',
+4905 72             'config_sha256', 'code_manifest_sha256'}
+4905 73     need(type(doc) is dict and set(doc) == {'purpose', 'cell', 'site', 'attempt', *pins}
+4905 74          and tuple(doc[k] for k in ('purpose', 'cell', 'site', 'attempt'))
+4905 75          == (PURPOSE, 'AutoBot', '241', ATTEMPT)
+4905 76          and all(is_sha(doc[k]) for k in pins)
+4905 77          and (doc['stage_manifest_sha256'], doc['config_sha256'], doc['code_manifest_sha256'])
+4905 78          == (STAGE_SHA, CONFIG_SHA, MANIFEST_SHA), 'release-scope')
+4905 79     return doc
+4905 80 
+4905 81 
+4905 82 def import_bound(path, want):
+4905 83     fixed(path, want)
+4905 84     sys.path.insert(0, str(path.parent))
+4905 85     spec = importlib.util.find_spec(path.stem)
+4905 86     need(spec is not None and Path(spec.origin).resolve() == path, 'overlay-import')
+4905 87     return importlib.import_module(path.stem)
+4905 88 
+4905 89 
+4905 90 def bootstrap():
+4905 91     need(HERE == SITE / '29k', 'overlay-location')
+4905 92     expected = os.environ.get(ENV)
+4905 93     release = release_record(fixed(HERE / 'AB_29K_RELEASE.json', expected), expected)
+4905 94     fixed(HERE / WORKER, release['worker_sha256'])
+4905 95     fixed(HERE / SOURCE, release['source_sha256'])
+4905 96     fixed(HERE / LAUNCHER, release['launcher_sha256'])
+4905 97     base = import_bound(STAGE / BASE_REL, BASE_SHA)
+4905 98     need(Path(sys.executable).resolve() == base.PYTHON.resolve(strict=True), 'interpreter')
+4905 99     base.check_stage(fixed(SITE / 'admission/AB_29J_STAGE.tsv', STAGE_SHA), STAGE)
+4905 100     owner_module = base.bind_owner()
+4905 101     return base, owner_module, owner_module.bind_supervisor(), release
+4905 102 
+4905 103 
+4905 104 def reason(exc):
+4905 105     if isinstance(exc, OSError):
+4905 106         return 'input-or-output-io'
+4905 107     value = str(exc) if isinstance(exc, ValueError) else ''
+4905 108     return value if value in SAFE_CODES else 'engine-or-input-error'
+4905 109 
+4905 110 
+4905 111 def install_audit(base, attempt, admin_file):
+4905 112     original = base.audit_attempt(attempt)
+4905 113 
+4905 114     def audit(event, args):
+4905 115         if event == 'open':
+4905 116             path, _, flags = args
+4905 117             if (path == os.fspath(admin_file) and flags is not None
+4905 118                     and flags & base.CREATE_EXCLUSIVE == base.CREATE_EXCLUSIVE):
+4905 119                 return
+4905 120         original(event, args)
+4905 121 
+4905 122     sys.addaudithook(audit)
+4905 123 
+4905 124 
+4905 125 def custody(base, owner_module, release):
+4905 126     attempt = SITE / 'attempts' / ATTEMPT
+4905 127     admin_file = SITE / f'admin_{ATTEMPT}' / ADMIN_NAME
+4905 128     retained = base.DomainResult()
+4905 129 
+4905 130     def owner(run):
+4905 131         need(attempt.parent.resolve(strict=True) == attempt.parent
+4905 132              and admin_file.parent.resolve(strict=True) == admin_file.parent
+4905 133              and not admin_file.exists() and not admin_file.is_symlink(), 'attempt-layout')
+4905 134         install_audit(base, attempt, admin_file)
+4905 135         attempt.mkdir(mode=0o700)
+4905 136         owner_module.write_mark(attempt, 'START.json', 'reading-not-yet-entered')
+4905 137         counts = Counter()
+4905 138         stage = 'source-bind'
+4905 139         code = 'interrupted'
+4905 140         disposition = 'failed'
+4905 141 
+4905 142         def trace(seed, role, status):
+4905 143             counts[(seed if seed is not None else 'shared', role, status)] += 1
+4905 144 
+4905 145         try:
+4905 146             sys.path.insert(0, str(owner_module.HERE.parent.parent.parent))
+4905 147             sys.path.insert(0, str(owner_module.HERE))
+4905 148             source = import_bound(HERE / SOURCE, release['source_sha256'])
+4905 149             config = fixed(base.APP / 'config.json', CONFIG_SHA)
+4905 150             manifest = fixed(base.APP / 'CODE_MANIFEST.json', MANIFEST_SHA)
+4905 151             original = source.bind(config, manifest, base.FROZEN, owner_module.BoundView, trace)
+4905 152 
+4905 153             def read_ab():
+4905 154                 nonlocal stage
+4905 155                 stage = 'label-free-read'
+4905 156                 ready = original()
+4905 157                 stage = 'common-cpu'
+4905 158                 return ready
+4905 159 
+4905 160             retained.retain(run(read_ab))
+4905 161             stage, code, disposition = 'owner-return', 'ok', 'retained-awaiting-worker-exit'
+4905 162         except Exception as exc:
+4905 163             code = reason(exc)
+4905 164             raise
+4905 165         finally:
+4905 166             owner_module.write_mark(attempt, 'OWNER_RETURN.json', disposition)
+4905 167             rows = [{'seed': seed, 'role': role, 'status': state, 'count': count}
+4905 168                     for (seed, role, state), count in sorted(counts.items(), key=lambda i: str(i[0]))]
+4905 169             with admin_file.open('x', encoding='utf-8', newline='\n') as out:
+4905 170                 json.dump({'cell': 'AutoBot', 'stage': stage, 'code': code, 'open_roles': rows},
+4905 171                           out, separators=(',', ':'), sort_keys=True)
+4905 172                 out.write('\n')
+4905 173                 out.flush()
+4905 174                 os.fsync(out.fileno())
+4905 175 
+4905 176     return owner
+4905 177 
+4905 178 
+4905 179 def main():
+4905 180     args = tuple(sys.argv[1:])
+4905 181     if args not in (('--supervise',), FLAG):
+4905 182         return 1
+4905 183     try:
+4905 184         base, owner_module, control, release = bootstrap()
+4905 185     except (OSError, ValueError, ImportError, RuntimeError):
+4905 186         if args == ('--supervise',):
+4905 187             print(json.dumps(dict(terminal='incomplete', worker_exit=None, stages={},
+4905 188                                   sample_misses=None, unmeasured=[], failed_stages=[])))
+4905 189         return 1
+4905 190     if args == FLAG:
+4905 191         return control.worker('AutoBot', custody(base, owner_module, release))
+4905 192     report = control.supervise('AutoBot', str(HERE / WORKER))
+4905 193     print(json.dumps(report, sort_keys=True, allow_nan=False, separators=(',', ':')))
+4905 194     return 0 if report['terminal'] == 'ok' else 1
+4905 195 
+4905 196 
+4905 197 if __name__ == '__main__':
+4905 198     raise SystemExit(main())
+RESULT: PASS
+after observed 8ff1ff21884399db35653663c883126fdeeda31d0fa5ad4bdcb52e71fda24647 expected 8ff1ff21884399db35653663c883126fdeeda31d0fa5ad4bdcb52e71fda24647
+exit observed 0 expected 0

@@ -1,0 +1,7 @@
+# P12 static source review
+
+Use source_review.py 13d19b3171a19c8950a7943e9ba685b2ce2af04e8bf106558d63c2415bf62263. Preserve the first two streams and exit in records. No imports of the inspected sources, no deployment or receipt replay, no research files. Compare source constants in memory without disclosing any input pin.
+
+1. Compare only the three ordinary-code path and digest pairs as defined by the NDPNet reference input keys and Dense static declarations. The two old feature consumers and CL279 provide independent comparison points. Equality and difference are both reportable. A pair of identical manufactured 64-character pins must match. A one-character change must not. Malformed reference or mismatched dispatch receipt stops the review.
+2. Identify what a new index row can contain. The CL250 writer at lines 194–197 passes twelve explicit arguments to dict and serializes the result. The separate earlier CL250 stage constructs a different row at line 179. Check explicit construction on the source AST. A small named argument alone must pass. Adding an arbitrary expansion must fail. A reader accessing selected fields is insufficient.
+3. Distinguish code-level equivalence from production history. Mark a row schema reusable only for the same artifact format. The custodian still verifies binding to the authorized complete object independently. No full-body claims about unavailable producers.

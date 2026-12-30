@@ -1,0 +1,161 @@
+"""Check only the fixed ordinary administrative sources and code, not old tests."""
+from pathlib import Path
+from hashlib import sha256
+import stat
+import re
+root=Path(__file__).resolve().parents[2]
+pins=[
+ [
+  "cl_mainline_coord_resume_20261226/takeover/DISPATCH_AUX_28I.md",
+  "545c7e658b59d579ca583bed67e24c4856bfd437b484f0f47519f9e633de35d7"
+ ],
+ [
+  "cl_mainline_coord_resume_20261226/takeover/CLAIMS_DISPATCH_AUX_28I.txt",
+  "6033627b9ab50031366808a267c5d776c710843f36be120eae1652221046c77c"
+ ],
+ [
+  "cl_mainline_coord_resume_20261226/takeover/RECEIPT_AUX_28H_r2.md",
+  "e387d046e643b515263bd5f7622bf96a6e66f66ab7a11a8e4fcb46eff3a6a899"
+ ],
+ [
+  "cl_mainline_coord_resume_20261226/takeover/CLAIMS_RECEIPT_AUX_28H_r2.txt",
+  "ea42cc7232e3e47aa08c3c6d1a2e7a554d946a6d51f19ed463fc371c7291db50"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/aux_W10_28h/HANDOFF_W10_PORT_28H.md",
+  "0a26731a18b69ba1b540d4f02200587323366dd3c012e42bf5675e84c641af4c"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/aux_W10_28h/CLAIMS_HANDOFF_W10_PORT_28H.txt",
+  "a1a66254a10620f65ddd7bad2ea10a144675fa32c30d2f61b25a73a735568bd3"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/range_a04_28h/HANDOFF_DENSE_PORT_28H.md",
+  "ac4096d403be29d16357b3bddac7b416ea63f8d14e180ec36e88410254277b6a"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/range_a04_28h/CLAIMS_HANDOFF_DENSE_PORT_28H.txt",
+  "58a6e21a5dc4816bf19663c90dcf3d1030de793d67910b95c647ff0eeed1eefd"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/aux_w09_origin28/W09_W12_HANDOFF_28C_r3.md",
+  "aa3d37ff3ceec5c1c82b0d05024c4d5495d91100c2073fef1a048622c53a81ca"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/aux_w09_origin28/CLAIMS_W09_W12_HANDOFF_28C_r3.txt",
+  "25586006f5414f86766c5f615fd526c513680a296062c91f829134970f6affd3"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/range_a04_28d/A04_DENSE_28D.md",
+  "f1cbd54bf12fa994e8191180198b8ed708ec1e2328994665f05a02e0094cd155"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/range_a04_28d/CLAIMS_A04_DENSE_28D.txt",
+  "31134d65d3825efd62f0f6b68e34d27dab3917db51081a5aaf24cb35e61973be"
+ ],
+ [
+  "cl_mainline_coord_resume_20261226/takeover/AUX_BOARD_20261228_r11.html",
+  "42bced69bb4984845086581b01b7bc67cd8f6580cb637bb75166f995299aae42"
+ ],
+ [
+  "cl_mainline_coord_resume_20261226/takeover/records/owner_aux_28i.json",
+  "86636aace6cd0e95c5e64c4581c778e8724eac8490e4b810dfcf2b29fa299311"
+ ],
+ [
+  "cl635_skills_release_active/DISPATCH_CHECK_DISCIPLINE_v4.md",
+  "32c8f793190bff5e4130a0aaa5a7db752058df03c5a4b7c2397db01b887e53cd"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/aux_W10_28h/route10.py",
+  "c5eebc09487dbfbea37bb8473b4559d1043c8d4d67edea7f0c4e43985bafe5f9"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/aux_ad2_pc28/ad2_join.py",
+  "739ae52ed738d84f5a3231ec5b1ee8feac35796f721293b6f3c3a1b1af0b464a"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/aux_w10_index28/index10.py",
+  "242f0ecd16412a5dd5e3ae18aba413283dbb495d6913cb93b6f610b6ba4432a6"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/contract_r3_frozen/WOMD_ANALYSIS_CONTRACT_R3_FROZEN.md",
+  "e5b17e97242db6b9184eb07a8018fd7eaac306f9a5d82a79c7b6e90ad01f2cbd"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/contract_r3_frozen/R1_READER_SPEC_R3_FROZEN.md",
+  "90ad43223f3cf6929a3a87b98578a967018438bb89a9c2fcecddb95f0001b166"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/aux_W10_28h/check10.py",
+  "7e2fc1cde8bcbf5aa44909b71ca88960a0267d098ab177d28c9adccfe00e3b0d"
+ ],
+ [
+  "cl1330_keyan10/t1/REQUEST_r4.md",
+  "8c9b02032ac90c6bda062a7ed012996f49eec9acced6e15ceb388037fba31946"
+ ],
+ [
+  "cl_mainline_operations_20261222/DENSE_FOUR_AUTH_REFERENCE_20261222_r4.md",
+  "483a4ea880a9685177ffeb9f6c6f8eb408796fd45d5c2eb7d5f9a86ed2e21bb8"
+ ],
+ [
+  "cl_mainline_operations_20261222/DENSE_SUPPLEMENT_SCOPE_20261222_r3.md",
+  "56752c07dbf8e4dffceaf275bed3b4d1428b16cd07aba2c15033c64820250b0b"
+ ],
+ [
+  "cl_mainline_operations_20261222/DENSE_FOUR_ISSUE_20261222_r3.md",
+  "39d81b837c55532952d9324467adae14c6a81d161bc7e9bbca4097f14406d38e"
+ ],
+ [
+  "cl_mainline_operations_20261222/EIGHT_READINGS_20261222_r4.md",
+  "8bea71fd27e56259c955ec8508f6478a047afb78be377697923bcf902e659f64"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/cl1330_dense/join30/tree/registrar24.py",
+  "45f4110fb50b269e19a414a6cfe2342debe140025fec8f2cd94500ee62ab7c03"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/cl1330_dense/join30/tree/executed29.py",
+  "c7856e4c379aa5dc64baa1cc48ebfcd9a9d68704820507e5eaf7c33fd6840278"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/cl1330_dense/join30/tree/tables29.py",
+  "90c58528991b51d9b8f7d821ce297c0d9af9aa1718035abbd157a677e7bf0827"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/cl1330_dense/join30/outer30_r2/summary30.py",
+  "16f6c8e833527202c158fbc595e1b4fad443e5027d87d9ce23faf32df94a5dac"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/cl1330_dense/join30/tree/cl436_womd_reader_implementation/k31_cl1027/cl1257_main/main_candidate_CL1318.py",
+  "76f42e625658c69535c9ed8fdc28584e843221fd9e3da1945c3e0dffd8e36968"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/cl1330_dense/join30/tree/cl436_womd_reader_implementation/k31_cl1027/cl1257_main/r9_input.py",
+  "f1f19dbf0a33db89cd7f1d5eeb80161b122938149b7c5f2b7e4d281552782bb1"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/cl1330_dense/join30/tree/bridge/reader.py",
+  "8f2c53e73df5139130c93025d1262664d3deb7ce97e4af0fe7d2b322f74a08c8"
+ ],
+ [
+  "cl993_ndpnet_densetnt_seed08_ledger_criticalpath/cl1330_dense/join30/outer30_r2/worker24.py",
+  "758a3cc314b2ce863f9bab6e84d8f7dd8a7e917b71f30c137d8c802470700f40"
+ ]
+]
+def check(k,obs,want):
+    print(k,'observed=',obs,'expected=',want,flush=True)
+    if obs!=want:raise SystemExit(1)
+for i,(name,expected) in enumerate(pins,1):
+    f=root/name
+    z=f.lstat()
+    check(('file',i),stat.S_ISREG(z.st_mode) and f.resolve()==f and not getattr(z,'st_file_attributes',0)&1024,True)
+    data=f.read_bytes()
+    check(i,sha256(data).hexdigest(),expected)
+    if i<=12 and i%2==0:
+        lines=data.decode('utf-8-sig').splitlines()
+        check(('filled',i),lines[1],'draft sha256 after fill: '+pins[i-2][1])
+        check(('end',i),lines[-1],'RESULT: PASS')
+    if i==13:
+        for flag in ('W09','W10','W11','W12','W13','A04','A14','A22'):
+            check(('board',flag),len(re.findall(r'\["'+flag+'","',data.decode('utf8'))),1)
+print('ordinary bindings checked',len(pins))

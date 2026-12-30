@@ -1,0 +1,1 @@
+text(load("nHist").map(a=>a.cmd.slice(0,110)));text(load("zT0")?.slice(5100,6450));text(load('nPorts')?.slice(0,1300));text(load("nModules")?.slice(0,870));text(load("nExtra")?.slice(0,800));text(load("kMod")?.slice(0,620));text(load("nStep"))

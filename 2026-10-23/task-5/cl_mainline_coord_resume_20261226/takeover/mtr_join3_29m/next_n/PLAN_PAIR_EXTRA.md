@@ -1,0 +1,3 @@
+29N supplement before first pair execution, see PLAN_N.md. No new research items.
+1. Supplement 04 §2 and property 42, use independent first-order certificate ≤0.001 mm. Three equilateral directions replicated 67 times have zero centre by symmetry, accept coordinates within 0.001 mm. Identical duplicates return the same point. A split vehicle-day must reject.
+2. CG §3. In a complete two-packing synthetic fixture the first replacement has shift −1 and selected row 32, calibrated shift −0.5. Pair correction 201 on that row is −0.5 + 0.25. Compare both packings using their own inputs. Suppress exactly one 101 correction write and require the independent 201 and CG results to remain available.

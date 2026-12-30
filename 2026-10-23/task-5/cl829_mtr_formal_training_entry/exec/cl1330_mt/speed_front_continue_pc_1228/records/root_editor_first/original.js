@@ -1,0 +1,1 @@
+text(load('dC3101').split('def _case')[1].split('def _support')[0]);text(load('dcustody28').split('\n').filter(l=>/ROUTE|PIN|CODE\s*=|speed_remaining|front|\.py/.test(l)));text(load('droute28').split('\n').filter(l=>/root|speed_|route28|/mnt|/home|\.py|__file__/.test(l)).slice(0,22));text(load("dfront").split('\n').filter(l=>/speed_remaining|LIB|custody28/.test(l)))

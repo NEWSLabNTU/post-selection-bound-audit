@@ -1,0 +1,1 @@
+let o=load("origin");for(let k of ['28h','28d','C2','I1']){let key="b:"+o[k][0],s=load(key);text([key,typeof s,s?.length])};text([load("m"),load("e"),load('c')?.C4,load('sk'),load("line")]);text(load("b:"+o.C1800[0])?.slice(-1930))

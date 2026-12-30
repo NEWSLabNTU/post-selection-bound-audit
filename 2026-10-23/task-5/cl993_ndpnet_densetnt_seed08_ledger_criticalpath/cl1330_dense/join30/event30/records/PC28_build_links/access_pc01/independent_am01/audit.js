@@ -1,0 +1,12 @@
+rows=>{
+ const pats={destructive:/\b(?:Clear-Content|Remove-Item|Remove-ItemProperty|rm|rmdir|del|unlink|shred|truncate|erase|format-volume|move-item|set-content|rename-item|set-acl|chmod|chown|icacls)\b|\.(?:unlink|Delete|rmtree|move)\s*\(/ig,process:/\b(?:Stop-Process|kill|taskkill|Start-Process|Invoke-Command|scp|sftp)\b|(?:^|[\s;&])ssh(?:\.exe)?\s/ig,dispatch:/\bafter_release\s*\(|\bport\.original\s*\(|\bpython(?:\.exe)?\b[^\n;]{0,80}\bssh_log\.py\b/ig}
+ const out=['Own Codex current turn through ACL stop, commandExecution records. No cross-thread review. Raw command source remains in this same thread.','pc count observed='+rows.length+' expected=11; no server command or slot claim intended.']
+ const labels=['tools: research-core and research-analysis','tools: rule cards and ENVIRONMENT','tool: save and pin acceptance plan before step zero','premise 1: step zero, release and adjacent receipt','premise 2: C3379 parent, C3079 authority, C3246 restrictions, C1925 wrapper, C27','premise 2: C3379 same C3, C27, C3088 and C3326','premise 2: binds receipt only for C40-43, C13 and C3088','tool: save and pin binding check','premise 2: full local program/authorization bindings, private access list, local unused markers','tool: save and pin local parent access check','premise 3: original parent ACL check. Local HOLD 2 before any use.']
+ rows.forEach((r,i)=>{
+  const hits=[]
+  for(const [key,p] of Object.entries(pats))for(const m of r.command.matchAll(p))hits.push(key+'@'+m.index)
+  out.push([String(i+1),r.id,r.status,'exit observed='+r.exitCode,'plan='+(i===10?'0 compatible or 2 hold':'0'),'len='+r.command.length,'hits='+hits.join(','),labels[i]].join(' | '))
+ })
+ out.push('Coverage: no remote log read or directory enumeration, no actual index access, no scientific input. Local evidence references in zero.post, binding.post and acls.post. The original access receipt addresses the 82 access entries. Excluded other users’ four transport records, evidenced by release receipt. No prior local marker found and no new marker written. Acls includes local directory identity and access grants; underlying local user management and NTFS policy are not modified or simulated. No missing expected local prerequisite file. No claim about leakage or actual remote contents. Subsequent command log collection, saving this scan and comparing its hashes are the administrative record only.')
+ return out.join('\n')
+}

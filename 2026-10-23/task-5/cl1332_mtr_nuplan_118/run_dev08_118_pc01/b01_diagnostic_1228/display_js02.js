@@ -1,0 +1,2 @@
+await eval(load("literalR"))(load("eq").C2591,false)
+let q=load('cq');text(load("body_"+q.C2905).split(/\r?\n/).filter(l=>/entry_tp|editor\.py|HEADER|REPORT_MTR|entry_dir|EVAL_/i.test(l)).map(l=>l.slice(0,140)).slice(0,15));text(load("body_"+q.C2620).split(/\r?\n/).slice(148,176));text(load('body_'+load("eq").C2591).split("```claims")[0].slice(0,1200));text(load('S2920').slice(30,40));text(load("we"));text(load('body_'+load("e118")).slice(0,950))

@@ -1,0 +1,1 @@
+let o=load("origin");for(let k of ['28h','28d']){let s=load("b:"+o[k][0]);text(eval(load('line'))(s,1,24))};text(eval(load("line"))(load('b:'+o.C2[0]),1,34,/MTR 开发|MTR nuPlan|A04/));text(load("b:"+o.I1[0])?.slice(0,450));text([load("m"),load("e"),load('c')?.C4,load('sk')])

@@ -1,0 +1,1 @@
+async (opt)=>{let rr=await tools.mcp__codex_app__read_thread({threadId:load('ownid'),includeOutputs:false,includeTurns:true,turnLimit:10,itemLimit:100,maxOutputCharsPerItem:160,...opt});if(rr.isError)throw Error("read failure");let x=JSON.parse(rr.content[0].text);if(x.thread.id!==load('ownid')||x.thread.hostId!=='local')throw Error("custody");return x;}

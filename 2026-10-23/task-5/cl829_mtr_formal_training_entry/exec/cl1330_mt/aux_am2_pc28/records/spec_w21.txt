@@ -1,0 +1,1044 @@
+script observed 5df27a7a0b6ae7199a372ebdcdf1c4ccfd7d2d67e20ad2567c5027ce170ce1c0 expected 5df27a7a0b6ae7199a372ebdcdf1c4ccfd7d2d67e20ad2567c5027ce170ce1c0
+PC 2026-12-28T10:36:34.416558+08:00
+static Z zero_share.py observed a7ab12e58225c8ea84c5903cf1e8dab4b8c10a3b8e55ef0b54439ee9797a6fff expected a7ab12e58225c8ea84c5903cf1e8dab4b8c10a3b8e55ef0b54439ee9797a6fff
+Z 1 """CL1123 section A: the zero-amplitude ledgers of one segment, N2 (check V) and N1 (check R), one seed. Made from noise_share.py
+Z 2 (a6ec922a), the program of the positive arms, by build_zero_share_r1.py: same inputs, model build, production functions
+Z 3 noise_n2_window and noise_try_window, batches, shard bytes, ledger lines, writer. Only differences: both amplitude tables hold 0 while
+Z 4 those functions run, and each window is checked as soon as it is forwarded:
+Z 5 inputs  the N2 arrays of the window and the first N1 batch equal the stored input bit for bit
+Z 6 V       the complete output of the N2 ledger call, written with the formal writer's own lines, has the SHA-256 that the formal
+Z 7 LEDGER.jsonl of the seed records for the window, so every stored field of every action is bitwise equal
+Z 8 R       every N1 row against the window's S0 (action 0 of that N2 ledger): x and y of the 30 stored steps, for the six modes the S0
+Z 9 forward returned and for all 64 queries; full-64 Top-1; mode probabilities
+Z 10 A window that fails V, or whose Top-1 differs in a full batch of 128 rows, is written and then the program ends with exit 4. Every other result of R, also another Top-1 in the last batch, is recorded for
+Z 11 each window and the program goes on: R passes a window when Top-1 is the same and the six returned modes differ by <= 1e-3 m (registration addendum 01);
+Z 12 the 64 queries are recorded only.
+Z 13 Usage (from the runtime directory; PYTHONPATH and process env as the driver sets them; ZERO_FORMAL_LEDGER = the seed's formal LEDGER.jsonl):
+Z 14 runtime/bin/python -Bu zero_share.py RUNTIME SEG_DIR SEED zero 0 LO HI STOP_FILE LEDGER_DIR [synthetic]
+Z 15 CHECK.jsonl in LEDGER_DIR (copied to SEG_DIR when complete) has one line per window. No labels, no scoring. Exit 0 done or stopped at a
+Z 16 boundary, 3 refused, 4 a check failed, 5 a file could not be written or read (resumable).
+Z 17 """
+Z 18 import io
+Z 19 import json
+Z 20 import os
+Z 21 import platform
+Z 22 import queue
+Z 23 import sys
+Z 24 import threading
+Z 25 import time
+Z 26 from concurrent.futures import ThreadPoolExecutor
+Z 27 from pathlib import Path
+Z 29 import noise_reg as r
+Z 31 b, z, c, np = r.b, r.z, r.c, r.np
+Z 32 WAITING, THREADS = 16, 6
+Z 35 FORMAL_LEDGER_SHA = {"06": "[id]",
+Z 36 "07": "[id]",
+Z 37 "08": "[id]"}
+Z 38 LIMIT_M, CAUSE_M = 1e-3, 1e-4
+Z 39 FULL = {}   # complete output of the last ledger_window call
+Z 40 _ledger_window = b.ledger_window
+Z 43 def keep_full(*args):
+Z 44 out, side = _ledger_window(*args)
+Z 45 FULL.update(out=out, side=side)
+Z 46 return out, side
+Z 49 b.ledger_window = keep_full
+Z 52 def zero_window(adapter, kind, meta, arrays, idx, budget, rec):
+Z 53 """The production function of this kind with both amplitude tables at 0, after comparing its input with the stored input."""
+Z 54 keep = b.N1_AMPLITUDES, b.N2_EPSILONS
+Z 55 b.N1_AMPLITUDES, b.N2_EPSILONS = (0.0,) * len(keep[0]), (0.0,) * len(keep[1])
+Z 56 try:
+Z 57 if kind == "n2":
+Z 58 moved, _ = b.n2_perturb(meta, arrays, idx, 0.0)
+Z 59 same = set(moved) == set(arrays) and all(b.bitwise_equal(moved[k], arrays[k]) for k in arrays)
+Z 60 else:
+Z 61 table = b.noise_tries(kind, meta, idx)
+Z 62 n = min(128, len(table["try_index"]))
+Z 63 x, _, _ = b.build_noise_batch(kind, {f: arrays["s0_" + f] for f in b.AGENT_FIELDS}, table, 0, n, 0.0)
+Z 64 same = all(b.bitwise_equal(x[f], np.repeat(arrays["s0_" + f][None], n, axis=0)) for f in b.AGENT_FIELDS)
+Z 65 if not same:
+Z 66 raise b.Refused("%s input of window %s at amplitude 0 is not the stored input" % (kind, meta["window_id"]))
+Z 67 fn = b.noise_n2_window if kind == "n2" else lambda *a: b.noise_try_window(a[0], kind, *a[1:])
+Z 68 return fn(adapter, meta, arrays, idx, budget, rec)
+Z 69 finally:
+Z 70 b.N1_AMPLITUDES, b.N2_EPSILONS = keep
+Z 73 def formal_sha(out, side, digest):
+Z 74 """SHA-256 of the shard the formal writer makes of this output (womd_production_s06.py, same lines for 07 and 08)."""
+Z 75 side = dict(side, input_sha256=digest, seed=b.SEED, packing="formal", checkpoint_sha256=z.CKPT_SHA)
+Z 76 buf = io.BytesIO()
+Z 77 np.savez(buf, side_json=np.frombuffer(b.canonical_json(side).encode(), dtype=np.uint8), **out)
+Z 78 return b.sha_bytes(buf.getvalue())
+Z 81 def against_s0(out, s0):
+Z 82 """Every N1 row against the window's S0."""
+Z 83 six = [int(v) for v in s0["kept_ids"]]
+Z 84 res = {"rows": len(out["top1"]), "max_six_m": 0.0, "max_64_m": 0.0, "max_prob": 0.0, "rows_six_above_1e-4": 0, "rows_64_above_1e-4": 0,
+Z 85 "top1_differs": int((out["top1"] != s0["top1"]).sum()), "kept_ids_or_order_differ": int((out["kept_ids"] != s0["kept_ids"]).any(axis=1).sum())}
+Z 86 for lo in range(0, res["rows"], 512):
+Z 87 d = np.abs(out["traj"][lo:lo + 512].astype(np.float64) - s0["traj"]).reshape(-1, 64, s0["traj"][0].size).max(axis=2)
+Z 88 res["max_64_m"], res["max_six_m"] = max(res["max_64_m"], float(d.max())), max(res["max_six_m"], float(d[:, six].max()))
+Z 89 res["rows_six_above_1e-4"] += int((d[:, six].max(axis=1) > CAUSE_M).sum())
+Z 90 res["rows_64_above_1e-4"] += int((d.max(axis=1) > CAUSE_M).sum())
+Z 91 res["max_prob"] = max(res["max_prob"], float(np.abs(out["probs"][lo:lo + 512].astype(np.float64) - s0["probs"]).max()))
+Z 92 res.update({"last_batch_rows": res["rows"] % 128 or 128, "above_1e-4": res["max_six_m"] > CAUSE_M, "above_1e-3": res["max_six_m"] > LIMIT_M, "top1_same": res["top1_differs"] == 0})
+Z 93 res["pass"] = res["top1_same"] and not res["above_1e-3"]
+Z 94 p = np.sort(np.asarray(s0["probs"], dtype=np.float64).ravel())
+Z 95 res.update({"full_batches_top1_differs": int((out["top1"][:res["rows"] - res["last_batch_rows"]] != s0["top1"]).sum()), "s0_gap_first_second": float(p[-1] - p[-2])})
+Z 96 return res
+Z 99 def load_formal(seed, mode):
+Z 100 path = os.environ["ZERO_FORMAL_LEDGER"]
+Z 101 if mode == "real" and b.sha256_file(path) != FORMAL_LEDGER_SHA[seed]:
+Z 102 raise b.Refused("formal ledger index of seed %s has another digest" % seed)
+Z 103 return {x["window_id"]: x for x in map(json.loads, Path(path).read_text().splitlines())}
+Z 106 def plan_of(name, text):
+Z 107 """Registered pair or refusal; returns the kinds with their amplitude index and the receipt fields of the sister program."""
+Z 108 if name in ("1", "2", "3"):
+Z 109 c.check_amplitude(int(name), text)
+Z 110 return (("n1", int(name)), ("n1b", int(name))), {"amp_idx": int(name)}
+Z 111 if name == "zero":
+Z 112 r.check_set("0p1m", "0.1")   # the entry still holds the registered amplitudes, seed word and experiment numbers
+Z 113 if text != "0":
+Z 114 raise b.Refused("amplitude %r is not 0" % text)
+Z 115 return (("n2", 0), ("n1", 0)), {"set": name}
+Z 116 if name != "n2_0p01m":
+Z 117 raise b.Refused("set %r is not computed by this program" % name)
+Z 118 r.check_set(name, text)
+Z 119 return r.SETS[name][1], {"set": name}
+Z 191 def main():
+Z 192 runtime, seg, seed, name, amp_text = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+Z 193 lo, hi, stop_file, ledgers = int(sys.argv[6]), int(sys.argv[7]), Path(sys.argv[8]), Path(sys.argv[9])
+Z 194 mode = sys.argv[10] if len(sys.argv) > 10 else "real"
+Z 195 plan, label = plan_of(name, amp_text)
+Z 196 kinds = tuple(k for k, _ in plan)
+Z 197 if str(b.SEED) != "202610" + seed:
+Z 198 raise b.Refused("seed module does not belong to seed " + seed)
+Z 199 if mode not in ("real", "synthetic") or (mode == "synthetic" and hi - lo > 8):
+Z 200 raise b.Refused("mode is real, or synthetic on at most 8 windows (mechanics smoke on CPU)")
+Z 201 t0 = time.monotonic()
+Z 202 inputs = runtime / "full_inputs"
+Z 203 if json.loads((runtime / "FULL_INPUTS_VERIFIED_133.json").read_text())["verdict"] != "pass":
+Z 204 raise b.Refused("full inputs were not verified")
+Z 205 if [b.sha256_file(str(inputs / "INPUT.json")), b.sha256_file(str(inputs / "SELECTION.json"))] != [z.INPUT_SHA, z.SELECTION_SHA]:
+Z 206 raise b.Refused("input manifest or selection digest differs")
+Z 207 items = json.loads((inputs / "INPUT.json").read_text())["windows"]
+Z 208 if not 0 <= lo < hi <= len(items):
+Z 209 raise b.Refused("window range outside the manifest")
+Z 210 order = {w: k for k, w in enumerate(sorted((i["meta"]["window_id"] for i in items), key=lambda s: s.encode("utf-8")))}
+Z 211 if len(order) != 5858 or any(i["meta"]["noise_window_index"] != order[i["meta"]["window_id"]] for i in items):
+Z 212 raise b.Refused("window numbers are not the byte order of all 5858 window ids")
+Z 213 this = dict({"seed": b.SEED, "amplitude_m": float(amp_text), "range": [lo, hi], "mode": mode}, **label)
+Z 214 resumed = seg.is_dir()
+Z 215 if resumed:
+Z 216 for p in seg.glob("START_*.json"):
+Z 217 old = json.loads(p.read_text())
+Z 218 if {k: old.get(k) for k in this} != this:
+Z 219 raise b.Refused("%s in this folder belongs to another seed, set, amplitude, range or mode" % p.name)
+Z 220 for kind in kinds:
+Z 221 if not resumed and (ledgers / kind).exists():
+Z 222 raise b.Refused("a local ledger exists but the segment folder does not: %s" % (ledgers / kind))
+Z 223 (ledgers / kind).mkdir(parents=True, exist_ok=True)
+Z 224 (seg / kind / "w").mkdir(parents=True, exist_ok=True)
+Z 225 formal = load_formal(seed, mode)
+Z 226 done = load_done(seg, ledgers, kinds)
+Z 227 complete = lambda item: r.needed(item, kinds) <= done.get(item["meta"]["window_id"], set())
+Z 228 adapter, ident, entry_code = (z.build_real if mode == "real" else z.build_synthetic)(runtime)
+Z 229 m0, a0, _, _ = b.load_window(inputs, items[0])
+Z 230 s4b = b.s4b_check(adapter, m0, a0)
+Z 231 if mode == "real" and s4b["verdict"] != "pass":
+Z 232 raise b.Refused("existing S4b equivalence check did not pass")
+Z 233 first = items[lo:hi]
+Z 234 checks = {}
+Z 235 for kind, idx in plan:
+Z 236 cand = [i for i in first if i["meta"]["cand_ids"]] if kind != "n2" else first
+Z 237 if cand:
+Z 238 m, a, _, _ = b.load_window(inputs, cand[0])
+Z 239 checks[kind] = b.construction_check(kind, m, a, idx)
+Z 240 if not all(v["pass"] for v in checks.values()):
+Z 241 raise b.Refused("construction check failed: %r" % checks)
+Z 242 code = {p.name: b.sha256_file(str(p)) for p in (Path(__file__), Path(r.__file__), Path(c.__file__), Path(z.__file__), Path(b.__file__),
+Z 243 b.WORK / "entry.py", b.WORK / "editor.py", b.WORK / "mtr_adapter.py")}
+Z 244 start = dict(this, plan=[list(p) for p in plan], resumed=resumed, windows_already_done=sum(1 for i in first if complete(i)),
+Z 245 identity=ident, training_entry=entry_code, code=code, s4b=s4b["verdict"], construction_checks=checks,
+Z 247 displacement="float64 sum, one cast (noise registration addendum 01 section 3)")
+Z 248 b.atomic_write_json(str(seg / ("START_%s.json" % time.strftime("%Y%m%dT%H%M%S"))), start)
+Z 249 print("NOISE_START", json.dumps(dict(this, resumed=resumed, windows_already_done=start["windows_already_done"], s4b=s4b["verdict"],
+Z 250 init_s=start["init_s"])), flush=True)
+Z 251 budget = b.Budget(1e12, 1e12)
+Z 252 stats = {"windows": 0, "rows": {k: 0 for k in kinds}, "bytes": 0, "forward_s": 0.0, "r_not_passed": 0}
+Z 253 reason, t_loop, writer = "range done", time.monotonic(), Writer(ledgers)
+Z 254 for k, item in enumerate(first, start=lo):
+Z 255 if stop_file.exists():
+Z 256 reason = "stop file present"
+Z 257 break
+Z 258 if complete(item):
+Z 259 continue
+Z 260 meta, arrays, digest, _ = b.load_window(inputs, item)
+Z 261 job, s0, check = [], None, {"ordinal": k, "window_id": meta["window_id"]}
+Z 262 if "n2" in done.get(meta["window_id"], set()):   # a run that ended between the two ledger lines of a window
+Z 263 with np.load(seg / "n2" / ("w/" + b.shard_key(meta["window_id"]) + ".npz"), allow_pickle=False) as x:
+Z 264 s0 = {f: x[f][0] for f in ("traj", "probs", "kept_ids", "top1")}
+Z 265 for kind, idx in plan:
+Z 266 if kind not in r.needed(item, kinds) - done.get(meta["window_id"], set()):
+Z 267 continue
+Z 268 rec = {"edit_s": 0.0, "forward_s": 0.0}
+Z 269 out, side = zero_window(adapter, kind, meta, arrays, idx, budget, rec)
+Z 270 if kind == "n2":
+Z 271 s0, row = {f: out[f][0] for f in ("traj", "probs", "kept_ids", "top1")}, formal[meta["window_id"]]
+Z 272 got = formal_sha(FULL["out"], FULL["side"], digest)
+Z 273 check["V"] = {"actions": int(side["n_rows"]), "formal_sha256": row["sha256"], "rebuilt_sha256": got,
+Z 274 "pass": got == row["sha256"] and row["n_actions"] == side["n_rows"]}
+Z 275 else:
+Z 276 check["R"] = against_s0(out, s0)
+Z 277 side.update(input_sha256=digest, seed=b.SEED, checkpoint_sha256=z.CKPT_SHA, manifest_ordinal=k)
+Z 278 buf = io.BytesIO()
+Z 279 np.savez(buf, side_json=np.frombuffer(b.canonical_json(side).encode("utf-8"), dtype=np.uint8), **out)
+Z 280 data = buf.getvalue()
+Z 281 rel = "w/" + b.shard_key(meta["window_id"]) + ".npz"
+Z 282 job.append((kind, data, {"window_id": meta["window_id"], "ordinal": k, "file": rel, "n_rows": int(side["n_rows"])}))
+Z 283 stats["forward_s"] += rec["forward_s"]
+Z 284 stats["rows"][kind] += int(side["n_rows"])
+Z 285 stats["bytes"] += len(data)
+Z 286 if job:
+Z 287 writer.put(seg, job)
+Z 288 with open(ledgers / "CHECK.jsonl", "a", encoding="utf-8") as f:
+Z 289 f.write(b.canonical_json(check) + "\n")
+Z 290 failed = ["V"] * (not check.get("V", {"pass": True})["pass"]) + ["R Top-1"] * (check.get("R", {"full_batches_top1_differs": 0})["full_batches_top1_differs"] > 0)
+Z 291 stats["r_not_passed"] += not check.get("R", {"pass": True})["pass"]
+Z 292 done[meta["window_id"]] = done.get(meta["window_id"], set()) | {j[0] for j in job}
+Z 293 stats["windows"] += 1
+Z 294 if failed and mode == "real":
+Z 295 reason = "check failed: " + " ".join(failed)
+Z 296 print("ZERO_CHECK_FAILED", json.dumps(check, sort_keys=True), flush=True)
+Z 297 break
+Z 298 if stats["windows"] == 1 or stats["windows"] % 100 == 0:
+Z 299 el = time.monotonic() - t_loop
+Z 300 print("NOISE_PROGRESS", json.dumps({"ordinal": k, "windows": stats["windows"], "rows": stats["rows"],
+Z 301 "rows_per_s": sum(stats["rows"].values()) / el if el else None, "bytes": stats["bytes"],
+Z 302 "write_wait_s": writer.wait_s, "utc": b.utc()}), flush=True)
+Z 303 writer.close()
+Z 304 el = time.monotonic() - t_loop
+Z 305 n_done = sum(1 for i in first if complete(i))
+Z 306 if n_done == len(first):
+Z 307 for kind in kinds:
+Z 308 text = (ledgers / kind / "LEDGER.jsonl").read_bytes() if (ledgers / kind / "LEDGER.jsonl").is_file() else b""
+Z 309 b.atomic_write_bytes(str(seg / kind / "LEDGER.jsonl"), text)
+Z 310 b.atomic_write_bytes(str(seg / "CHECK.jsonl"), (ledgers / "CHECK.jsonl").read_bytes())
+Z 311 shard_s = sorted(writer.shard_s) or [0.0]
+Z 312 summary = dict(this, stop_reason=reason, windows_this_process=stats["windows"], windows_complete_in_range=n_done,
+Z 313 range_complete=n_done == len(first), r_windows_not_passed_this_process=stats["r_not_passed"], rows=stats["rows"], bytes=stats["bytes"], tries_rechecked=c.COUNT["tries_rechecked"],
+Z 314 n2_objects_rechecked=r.CALLS["n2_objects_rechecked"], loop_seconds=el, forward_s=stats["forward_s"],
+Z 315 write_wait_s=writer.wait_s, write_drain_s=writer.drain_s,
+Z 316 shard_write_p50_s=shard_s[len(shard_s) // 2], shard_write_max_s=shard_s[-1], rows_per_s=sum(stats["rows"].values()) / el if el else None, ended_utc=b.utc())
+Z 317 b.atomic_write_json(str(seg / ("END_%s.json" % time.strftime("%Y%m%dT%H%M%S"))), summary)
+Z 318 print("NOISE_END", json.dumps(summary, sort_keys=True), flush=True)
+Z 319 return 4 if reason.startswith("check failed") else 0
+Z 322 if __name__ == "__main__":
+Z 323 try:
+Z 324 sys.exit(main())
+Z 325 except b.Refused as exc:
+Z 326 print("NOISE_REFUSED", str(exc), flush=True)
+Z 327 sys.exit(3)
+Z 328 except (WriteFailed, OSError) as exc:
+Z 329 print("NOISE_FILE_ERROR", repr(exc), flush=True)
+Z 330 sys.exit(5)
+static V verify_zero_seg.py observed b81af91e817fb2526499fd6b8d0b29d0bc1c331bed6cedd2116688ebc99b4f12 expected b81af91e817fb2526499fd6b8d0b29d0bc1c331bed6cedd2116688ebc99b4f12
+V 1 """CL1123 properties Z-1, Z-2, Z-3, Z-4 on one finished segment of zero_share.py, from the stored files alone (numpy and json; imports
+V 2 nothing of the production code; structure of verify_reg_seg.py).
+V 3 Usage: runtime/bin/python -I -B verify_zero_seg.py INPUTS SEG_DIR SEED FORMAL_LEDGER
+V 4 Z-2  per window the stored keys (a_type, o_slot, i_index) are S0, D(1..nv-1), then R(o, i) for every o and candidate, once each, and
+V 5 the stored rows and actions per window are those of the formal index; windows are the range's, each once
+V 6 Z-1  the formal shard of the window is rebuilt from the stored N2 shard (traj, probs, kept ids, Top-1, action keys, input digests), the
+V 7 input shard and the registered action list; its SHA-256 equals the one the formal LEDGER.jsonl records: every byte is equal
+V 8 Z-3  every stored N1 row against the S0 row of that N2 shard: x and y of the 30 stored steps for the six returned modes and for all 64
+V 9 queries; full-64 Top-1. A Top-1 that differs in a full batch of 128 rows fails the segment; in the last batch it is counted. R passes a window when Top-1 is the same and the six modes differ by <= 1e-3 m; any other window does
+V 10 not stop the check, it is counted and stands in R_WINDOWS.jsonl (one line per window: rows of the last batch, differences, flags, differences of the full batches)
+V 11 Z-4  batches of 128 and the tail, amplitude 0, checkpoint of the formal ledger, code digests of the START receipt equal those of EXPECT_CODE
+V 12 Writes R_WINDOWS.jsonl, SHA256SUMS.txt and SEG_VERIFIED.json; refuses when SEG_VERIFIED.json exists. Exit 0 pass, 3 refused or failed.
+V 13 """
+V 14 import hashlib
+V 15 import io
+V 16 import json
+V 17 import os
+V 18 import sys
+V 19 import time
+V 20 from pathlib import Path
+V 22 import numpy as np
+V 24 FORMAL = {"06": "[id]", "07": "[id]",
+V 25 "08": "[id]"}
+V 26 INPUT_SHA = "[id]"
+V 27 # the files that computed the positive arms (E\\mtr_133_gap_20261211\\reg_s35 and curves_s28) and the entry of the formal ledgers
+V 28 EXPECT_CODE = {"noise_reg.py": "[id]", "noise_curve.py": "[id]",
+V 29 "womd_throughput_gpu0.py": "[id]", "entry.py": "[id]",
+V 30 "editor.py": "[id]", "mtr_adapter.py": "[id]"}
+V 64 def key_list(meta):
+V 65 """The registered list of one window: type 0 native, 1 deletion of o, 2 replacement (o, i)."""
+V 66 ids = [s for s in meta["slot_ids"] if s is not None]
+V 67 k = [(0, -1, -1)] + [(1, o, -1) for o in range(1, len(ids))]
+V 68 return k + [(2, o, i) for o in range(1, len(ids)) for i in range(len(meta["cand_ids"]))]
+V 71 def after(meta, key):
+V 72 ids = [s for s in meta["slot_ids"] if s is not None]
+V 73 t, o, i = key
+V 74 left = ids if t == 0 else ids[:o] + ids[o + 1:] + ([meta["cand_ids"][i]] if t == 2 else [])
+V 75 return left + [None] * (32 - len(left))
+V 78 def chunks(n):
+V 79 return [128] * (n // 128) + ([n % 128] if n % 128 else [])
+V 82 def read_shard(p, want):
+V 83 raw = Path(p).read_bytes()
+V 84 if sha(raw) != want:
+V 85 raise Bad("shard digest differs from its ledger line: %s" % p)
+V 86 with np.load(io.BytesIO(raw), allow_pickle=False) as x:
+V 87 a = {k: x[k] for k in x.files}
+V 88 return a, json.loads(bytes(a.pop("side_json")).decode("utf-8"))
+V 91 def check_keys(a, meta):
+V 92 """Z-2 for one window; returns the number of actions."""
+V 93 want = key_list(meta)
+V 94 got = list(zip(a["a_type"].tolist(), a["o_slot"].tolist(), a["i_index"].tolist()))
+V 95 if len(set(got)) != len(got):
+V 96 raise Bad("window %s: a key is stored twice" % meta["window_id"])
+V 97 if set(got) != set(want):
+V 98 raise Bad("window %s: key set differs, %d missing, %d extra" % (meta["window_id"], len(set(want) - set(got)), len(set(got) - set(want))))
+V 99 if got != want:
+V 100 raise Bad("window %s: key order differs" % meta["window_id"])
+V 101 return len(got)
+V 104 def formal_sha(a, side, item, raw_input, seed, ckpt):
+V 105 """Z-1: the bytes of the formal shard, made from the stored N2 shard and the input shard."""
+V 106 meta, keys = item["meta"], key_list(item["meta"])
+V 107 with np.load(io.BytesIO(raw_input), allow_pickle=False) as x:
+V 108 fixed = {f: x["w_" + f] for f in FIXED}
+V 109 post = [after(meta, k) for k in keys]
+V 110 full = dict(meta, n_actions=len(keys), post_ids=post, post_ids_sha256=[sha(canon(p)) for p in post], tensor_sha256=side["tensor_sha256"],
+V 111 batches=chunks(len(keys)), fixed_window_fields_sha256=sha(canon({f: sha(canon(fixed[f].tolist())) for f in FIXED})),
+V 112 input_sha256=item["sha256"], seed=seed, packing="formal", checkpoint_sha256=ckpt)
+V 113 n = len(keys)
+V 114 out = {"traj": a["traj"], "probs": a["probs"], "kept_ids": a["kept_ids"], "kept_traj": a["traj"][np.arange(n)[:, None], a["kept_ids"]], "top1": a["top1"],
+V 115 "a_type": a["a_type"], "o_slot": a["o_slot"], "i_index": a["i_index"]}
+V 116 out.update({"w_" + f: fixed[f] for f in ("center_objects_world", "map_center", "track_index_to_predict")})
+V 117 buf = io.BytesIO()
+V 118 np.savez(buf, side_json=np.frombuffer(canon(full), dtype=np.uint8), **out)
+V 119 return sha(buf.getvalue())
+V 122 def compare_rows(a, s0):
+V 123 """Z-3 for one window, in float64."""
+V 124 n, six = len(a["top1"]), s0["kept_ids"].astype(np.int64)
+V 125 r = {"rows": n, "max_six_m": 0.0, "max_64_m": 0.0, "max_prob": 0.0, "six_above_1e-4": 0, "64_above_1e-4": 0,
+V 126 "top1_differs": int(np.count_nonzero(a["top1"] != s0["top1"])), "kept_ids_or_order_differ": int(np.count_nonzero(np.any(a["kept_ids"] != s0["kept_ids"], axis=1)))}
+V 127 for lo in range(0, n, 256):
+V 128 d = np.abs(np.subtract(a["traj"][lo:lo + 256], s0["traj"][None], dtype=np.float64)).max(axis=(2, 3))
+V 129 p = np.abs(np.subtract(a["probs"][lo:lo + 256], s0["probs"][None], dtype=np.float64)).max()
+V 130 r["max_64_m"], r["max_six_m"], r["max_prob"] = max(r["max_64_m"], float(d.max())), max(r["max_six_m"], float(d[:, six].max())), max(r["max_prob"], float(p))
+V 131 r["six_above_1e-4"] += int((d[:, six] > 1e-4).any(axis=1).sum())
+V 132 r["64_above_1e-4"] += int((d > 1e-4).any(axis=1).sum())
+V 133 return r
+V 136 def r_line(k, meta, a, s0, r):
+V 137 """The line of one window in R_WINDOWS.jsonl."""
+V 138 last = r["rows"] % 128 or 128
+V 139 full = compare_rows({q: a[q][:r["rows"] - last] for q in ("traj", "probs", "kept_ids", "top1")}, s0)
+V 140 return {"ordinal": k, "window_id": meta["window_id"], "rows": r["rows"], "last_batch_rows": last, "max_six_m": r["max_six_m"], "above_1e-4": r["max_six_m"] > 1e-4, "above_1e-3": r["max_six_m"] > 1e-3,
+V 141 "top1_same": r["top1_differs"] == 0, "max_prob": r["max_prob"], "max_64_m": r["max_64_m"], "kept_ids_or_order_differ": r["kept_ids_or_order_differ"], "full_batches_max_six_m": full["max_six_m"],
+V 142 "full_batches_max_64_m": full["max_64_m"], "full_batches_top1_differs": full["top1_differs"], "last_batch_top1_differs": r["top1_differs"] - full["top1_differs"],
+V 143 "s0_gap_first_second": float(np.diff(np.sort(s0["probs"].astype(np.float64).ravel())[-2:])[0]), "pass": r["top1_differs"] == 0 and r["max_six_m"] <= 1e-3}
+V 150 def verify(inputs, seg, seed, formal_path, formal_sha_wanted, code=EXPECT_CODE, input_sha=INPUT_SHA):
+V 151 if (seg / "SEG_VERIFIED.json").exists():
+V 152 raise Bad("SEG_VERIFIED.json already exists")
+V 153 if sha_file(formal_path) != formal_sha_wanted or sha_file(inputs / "INPUT.json") != input_sha:
+V 154 raise Bad("formal index or input manifest has another digest")
+V 155 ends = sorted(seg.glob("END_*.json"))
+V 156 end = json.loads(ends[-1].read_text()) if ends else {}
+V 157 if not end.get("range_complete") or (end["seed"], end["set"], end["amplitude_m"]) != ([id] + int(seed), "zero", 0.0):
+V 158 raise Bad("latest END receipt is not a complete zero run of this seed")
+V 159 hosts, unnamed = set(), 0
+V 160 for p in sorted(seg.glob("START_*.json")):
+V 162 hosts, unnamed = hosts | ({name} if name else set()), unnamed + (not name)
+V 163 got = json.loads(p.read_text())["code"]
+V 164 if {k: got.get(k) for k in code} != code:
+V 165 raise Bad("%s records other program digests than the positive arms" % p.name)
+V 166 lo, hi = end["range"]
+V 167 items = json.loads((inputs / "INPUT.json").read_text())["windows"]
+V 168 formal = {r["window_id"]: r for r in lines_of(formal_path)}
+V 169 if len(formal) != len(items):
+V 170 raise Bad("formal index has %d windows" % len(formal))
+V 171 rows, refs = {}, None
+V 172 for kind in ("n2", "n1"):
+V 173 rows[kind] = {r["ordinal"]: r for r in lines_of(seg / kind / "LEDGER.jsonl")}
+V 174 want = [k for k in range(lo, hi) if kind == "n2" or items[k]["meta"]["cand_ids"]]
+V 175 if len(lines_of(seg / kind / "LEDGER.jsonl")) != len(want) or sorted(rows[kind]) != want:
+V 176 raise Bad("%s ledger covers %d windows, the range has %d" % (kind, len(rows[kind]), len(want)))
+V 177 present = {"w/" + p.name for p in (seg / kind / "w").iterdir()}
+V 178 if present != {r["file"] for r in rows[kind].values()}:
+V 179 raise Bad("%s shards on disk and in the ledger differ" % kind)
+V 180 tot = {"V_actions": 0, "V_windows": 0, "V_windows_bitwise_equal": 0, "R_windows": 0, "R_rows": 0}
+V 181 worst = {"max_six_m": 0.0, "max_64_m": 0.0, "max_prob": 0.0, "top1_differs": 0, "kept_ids_or_order_differ": 0, "six_above_1e-4": 0, "64_above_1e-4": 0}
+V 182 r_lines = []
+V 183 for k in range(lo, hi):
+V 184 item, meta = items[k], items[k]["meta"]
+V 185 if rows["n2"][k]["window_id"] != meta["window_id"]:
+V 186 raise Bad("ordinal %d names another window" % k)
+V 187 a, side = read_shard(seg / "n2" / rows["n2"][k]["file"], rows["n2"][k]["sha256"])
+V 188 raw = (inputs / item["file"]).read_bytes()
+V 189 if sha(raw) != item["sha256"]:
+V 190 raise Bad("input shard digest differs: %s" % item["file"])
+V 191 n, f = check_keys(a, meta), formal[meta["window_id"]]
+V 192 if not n == side["n_rows"] == rows["n2"][k]["n_rows"] == f["n_actions"] or side["batches"] != chunks(n) or side["epsilon_m"] != 0.0 or side["seed"] != end["seed"]:
+V 193 raise Bad("window %s: rows, batches, amplitude or seed of the N2 shard" % meta["window_id"])
+V 194 refs = refs or side["checkpoint_sha256"]
+V 195 if side["checkpoint_sha256"] != refs:
+V 196 raise Bad("two checkpoints in one segment")
+V 197 if formal_sha(a, side, item, raw, end["seed"], refs) != f["sha256"]:
+V 198 raise Bad("V: window %s (ordinal %d) is not bitwise equal to the formal ledger" % (meta["window_id"], k))
+V 199 tot["V_actions"], tot["V_windows"], tot["V_windows_bitwise_equal"] = tot["V_actions"] + n, tot["V_windows"] + 1, tot["V_windows_bitwise_equal"] + 1
+V 200 if not meta["cand_ids"]:
+V 201 continue
+V 202 s0 = {q: a[q][0] for q in ("traj", "probs", "kept_ids", "top1")}
+V 203 a1, side = read_shard(seg / "n1" / rows["n1"][k]["file"], rows["n1"][k]["sha256"])
+V 204 L = len(meta["cand_ids"])
+V 205 n = 31 * L
+V 206 if (side["window_id"], side["n_rows"], side["batches"], side["amplitude_m"], side["seed"], side["checkpoint_sha256"]) != (meta["window_id"], n, chunks(n), 0.0, end["seed"], refs) \
+V 207 or a1["o_slot"].tolist() != [1 + q // L for q in range(n)] or a1["try_index"].tolist() != [q % L for q in range(n)] or len(a1["top1"]) != n:
+V 208 raise Bad("window %s: draws, batches, amplitude or checkpoint of the N1 shard" % meta["window_id"])
+V 209 r = compare_rows(a1, s0)
+V 210 tot["R_windows"], tot["R_rows"] = tot["R_windows"] + 1, tot["R_rows"] + r["rows"]
+V 211 for q in worst:
+V 212 worst[q] = max(worst[q], r[q]) if q.startswith("max") else worst[q] + r[q]
+V 213 r_lines.append(r_line(k, meta, a1, s0, r))
+V 214 if r_lines[-1]["full_batches_top1_differs"]:
+V 215 raise Bad("R: Top-1 of window %s (ordinal %d) in a full batch %s" % (meta["window_id"], k, json.dumps(r, sort_keys=True)))
+V 216 atomic(seg / "R_WINDOWS.jsonl", "".join(json.dumps(x, sort_keys=True) + "\n" for x in r_lines))
+V 217 worst.update({"windows_not_passed": sum(not x["pass"] for x in r_lines), "windows_top1_differs_in_last_batch": sum(x["last_batch_top1_differs"] > 0 for x in r_lines), "windows_above_1e-4": sum(x["above_1e-4"] for x in r_lines), "last_batch_rows_not_passed": sum(x["last_batch_rows"] for x in r_lines 
+V 218 "max_full_batches_six_m": max([x["full_batches_max_six_m"] for x in r_lines], default=0.0)})
+V 219 files = sorted(p for p in seg.rglob("*") if p.is_file() and p.name not in SKIP and not p.name.endswith((".tmp", ".part")))
+V 220 sums = "".join("%s  %s\n" % (sha_file(p), p.relative_to(seg).as_posix()) for p in files)
+V 221 atomic(seg / "SHA256SUMS.txt", sums)
+V 222 out = {"segment": seg.name, "seed": end["seed"], "set": "zero", "range": [lo, hi], "end_receipt": ends[-1].name, "checkpoint_sha256": refs, "hosts": sorted(hosts), "start_receipts_without_host": unnamed, "totals": tot, "R": worst, "R_registered": "PASS" if not worst["windows_not_passed"] else "NOT_P
+V 223 "files": len(files), "bytes": sum(p.stat().st_size for p in files), "sha256sums_sha256": sha(sums.encode()), "n2_ledger_sha256": sha_file(seg / "n2" / "LEDGER.jsonl"),
+V 224 "n1_ledger_sha256": sha_file(seg / "n1" / "LEDGER.jsonl"), "verified_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+V 225 atomic(seg / "SEG_VERIFIED.json", json.dumps(out, sort_keys=True) + "\n")
+V 226 return out
+V 229 def main():
+static A acceptance.py observed 391d993b97983f73c70519b60539e7ba70af89a13af832f7b7ebc94831df5563 expected 391d993b97983f73c70519b60539e7ba70af89a13af832f7b7ebc94831df5563
+A 46 def review06(receive06,audit,diagnostics,old,comparison,receipts):
+A 47 # Existing receipt.receive06 and AFTER_COMPLETION.audit, including the original 32.
+A 48 result=receive06(audit,diagnostics,old,comparison,receipts)
+A 49 original=result['original']
+A 50 rows=[d['counts'] for d in diagnostics]
+A 51 total=cover(rows,original['all_windows'])
+A 52 missing=Counter()
+A 53 for gap in original['missing_detail']:
+A 54 missing[gap['k'],gap['scope']]+=gap['unaccounted']
+A 55 lo=hi=0
+A 56 for i,x in enumerate(rows):
+A 57 matched=x['all64'][3]
+A 58 a,b=(missing[i,k] for k in KEYS[:2])
+A 59 remaining=x['all64'][0]-matched
+A 60 need(0<=max(a,b)<=remaining)
+A 61 lo+=matched+max(a,b)
+A 62 hi+=matched+min(remaining,a+b)
+A 63 return dict(seed='06',summary=total,union_bounds=[lo,hi],
+A 64 detail_complete=original['complete_detail'],missing_counts_by_window=original['missing_detail'],
+A 65 sample_changes=original['changes'],disposition='REVIEW',release=False)
+A 67 def closed139(seed,release,collection,closed,expected_collection_sha):
+A 68 # Caller authenticates the release and successful original collector incl. exit status.
+A 69 need(seed in ('07','08') and sha(collection)==expected_collection_sha)
+A 70 rel=json.loads(release)
+A 71 need(rel['run']=='MT139-CL1311-'+seed+'-a01' and rel['chain']==CHAIN and rel['package']==PACKAGE)
+A 72 lines=collection.decode().splitlines()
+A 73 need(re.fullmatch(r'TIME [0-9]+ RELEASE '+sha(release)+' PACKAGE '+PACKAGE,lines[0]))
+A 74 need(not any(x.startswith(('HOLD ','COMMON_STOP ','UNKNOWN_EXIT')) for x in lines))
+A 75 def exact(prefix,s):
+A 76 need([x for x in lines if x.startswith(prefix)]==[s])
+A 77 exact('PARENT_EXIT ','PARENT_EXIT 0')
+A 78 exact('CLOSED.json ','CLOSED.json '+sha(closed))
+A 79 z=json.loads(closed)
+A 80 need(z['status']=='ADMIN_CLOSED' and z['scientific_release'] is False)
+A 102 def review139(seed,release,collection,closed,expected_collection_sha,ordered_diagnostic_bytes):
+A 103 evidence=closed139(seed,release,collection,closed,expected_collection_sha)
+A 104 rows=[]; windows=set(); masks=Counter(); h=hashlib.sha256()
+A 105 for i,raw in enumerate(ordered_diagnostic_bytes):
+A 106 h.update(hashlib.sha256(raw).digest())
+A 107 d=json.loads(raw)
+A 108 need(i<W and d['k']==i and d['window'] not in windows)
+A 109 windows.add(d['window'])
+A 110 x=d['counts']
+A 111 rows.append(x)
+A 112 seen=set()
+A 113 n=x['all64'][0]
+A 114 hits=[0,0,0]
+A 115 aligned={e['action0']:e for e in d['above1']}
+A 116 need(len(aligned)==len(d['above1'])==x['all64'][3])
+A 117 flips={f[0]:f[1:] for f in x['flips']}
+A 118 for (j,v),e in zip(d['union'],d['details'],strict=True):
+A 119 need(j==e['action0'] and 0<=j<n and j not in seen and len(e['key'])==3)
+A 120 seen.add(j)
+A 121 need(len(v)==len(e['peaks'])==3 and all(finite(t) for t in v))
+A 122 mask=sum(1<<a for a,t in enumerate(v) if t>1)
+A 123 need(mask!=0)
+A 124 masks[mask]+=1
+A 125 a,b=e['ids']
+A 126 for ids in (a,b):
+A 127 need(len(ids)==7 and len(set(ids[1:]))==6 and all(0<=u<64 for u in ids))
+A 128 need((a[0]!=b[0])==e['winner_changed']==(j in flips))
+A 129 if j in flips:need(flips[j]==[a[0],b[0],*e['gaps']])
+A 130 need(e['order_changed']==(a[1:]!=b[1:]) and e['set_changed']==(set(a[1:])!=set(b[1:])))
+A 131 for k,(u,w,t,axis,mm) in enumerate(e['peaks']):
+A 132 need(0<=t<30 and axis in (0,1) and mm==v[k])
+A 133 if k==0:need([u,w]==[a[0],b[0]])
+A 134 if k==1:need((u,w) in zip(a[1:],b[1:]))
+A 135 if k==2:need(u==w and 0<=u<64)
+A 136 hits[k]+=int(mm>1)
+A 137 ids=set(e['affected'])
+A 138 need(bool(ids)==(j in aligned)==(v[2]>1) and all(0<=u<64 for u in ids))
+catalog L ledger41.py 94bdfa52393123cb3730429c1db79975fe2de49d24c7aecf758e79dd6db6eb24 observed static text only expected unbound source reference, not deployed ID
+L 1 """The label-free inputs of the MTR WOMD first read: lists, histories, the four ledgers of a seed, the correction table.
+L 2 Guaranteed: every byte used comes from Files.get(path, pin), is the byte that was hashed, and carries a digest that leads back to
+L 3 the release (list -> history file, ledger pin -> LEDGER.jsonl -> shard, origins -> closing -> fit). One window order holds in INPUT,
+L 4 SELECTION, stage list and all four ledgers; headers, run identities, checkpoint, seed, precision, batch sizes and totals agree.
+L 5 Shards of F and C pass downstream.read_shard unchanged; shards of O and O_CERT pass reference(), a copy of highest_order.reference.
+L 6 Every pass over a ledger is the same generator; it keeps no window once the next one is asked for.
+L 7 Not guaranteed: that the pins given are the accepted ones (release41), that O fits F (primary_local.order_view.project), what is
+L 8 in READBACK.json (only its digest is checked), that a ledger was accepted, or that anybody may read a label. No label is opened."""
+L 9 from collections import namedtuple
+L 10 from contextlib import contextmanager
+L 11 from math import fsum
+L 12 from pathlib import Path
+L 13 from time import perf_counter, sleep
+L 14 from types import SimpleNamespace as NS
+L 15 from zipfile import BadZipFile
+L 16 import io
+L 17 import json
+L 18 import os
+L 19 import stat
+L 21 import numpy as np
+L 23 import downstream
+L 24 from fit29 import cl247_core, items18_k31, native
+L 25 from store41 import Refused, digest, need, sha, wire
+L 27 NAMES = ('HEADER.json', 'RUN_IDENTITY.json', 'LEDGER.jsonl', 'READBACK.json')
+L 28 ROLE = dict(F=('formal', 128), C=('certificate', 1), O=('formal', 128), O_CERT=('certificate', 1))
+L 29 TIME = .1 * np.arange(1, 31)
+L 46 def shard(wid):
+L 47 return 'w/' + sha(wid.encode())[:24] + '.npz'
+L 50 def rest(n, spent):
+L 51 """An optional brake for a disk that others need: the file named by FIRST_READ_PACE holds the MB/s one process may read, and may be changed at any
+L 52 time. Without that name, that file or a number in it nothing happens. It only sleeps."""
+L 53 try:
+L 54 with open(os.environ['FIRST_READ_PACE']) as f:
+L 55 rate = float(f.read())
+L 56 except (KeyError, OSError, ValueError):
+L 57 return
+L 58 if rate > 0:
+L 59 sleep(min(60., max(0., n / 1e6 / rate - spent)))
+L 117 def reference(blob, row, role, head):
+L 118 """highest_order.reference; name and digest are checked before the bytes come here."""
+L 119 with np.load(io.BytesIO(blob), allow_pickle=False) as z:
+L 120 a = {k: z[k] for k in z.files}
+L 121 side = json.loads(bytes(a.pop('side_json')))
+L 122 need(side['packing'] == role and side['window_id'] == row['window_id'] and side['n_actions'] == row['n_actions'], 'order_window_identity')
+L 123 need(side['seed'] == head['model']['seed'] and side['checkpoint_sha256'] == head['model']['checkpoint_sha256'], 'order_model_identity')
+L 124 return a, side
+L 127 class Menus:
+L 148 def roster(self):
+L 149 with part('roster'):
+L 150 text = {k: self.files.get(self.inputs[k]['path'], self.inputs[k]['sha256']) for k in ('input', 'selection', 'stage')}
+L 151 items, selected = (json.loads(text[k])['windows'] for k in ('input', 'selection'))
+L 152 stage = [json.loads(x) for x in text['stage'].splitlines()]
+L 153 by = {r['scenario_id']: r for r in stage}
+L 154 need(len(by) == len(stage) and [r['superset_index'] for r in stage] == list(range(len(stage))), 'stage_order')
+L 155 ids = tuple(x['meta']['window_id'] for x in items)
+L 156 need(ids and len(set(ids)) == len(ids) and list(ids) == [s['window_id'] for s in selected], 'roster_windows')
+L 157 origin = tuple(s['superset_index'] for s in selected)
+L 158 need(all(type(k) is int for k in origin) and all(a < b for a, b in zip(origin, origin[1:])), 'roster_superset_order')
+L 159 need(set(ids) <= set(by) and origin == tuple(by[w]['superset_index'] for w in ids), 'stage_join')
+L 160 rows, totals = [], [0, 0, 0]
+L 161 for w, item, s in zip(ids, items, selected):
+L 162 m = item['meta']
+L 163 slots, outs = tuple(m['slot_ids']), tuple(m['cand_ids'])
+L 164 n, actions = sum(x is not None for x in slots) - 1, len(native.menu(slots, outs))
+L 165 need(item['file'] == shard(w) and item['sha256'] == s['npz_sha256'] and digest(item['sha256']), 'roster_file')
+L 166 need((s['n_actions'], s['n_valid'], s['L_mtr']) == (actions, n + 1, len(outs)), 'roster_counts')
+L 167 need(slots[0] == m['target_id'] == by[w]['sdc_id'], 'roster_ego')
+L 168 rows.append((w, slots, outs, stage_objects(by[w], slots, outs)))
+L 169 totals = [a + b for a, b in zip(totals, (1, actions, n))]
+L 170 need(tuple(totals) == self.counts, 'roster_totals')
+L 171 # other words would leave the registered cells by type empty without a message
+L 172 need({'VEHICLE', 'PEDESTRIAN', 'CYCLIST'} <= {x['object_type'] for r in rows for x in r[3]['context'] + r[3]['outside']}, 'stage_object_types')
+L 173 rank = {w: k for k, w in enumerate(sorted(by, key=lambda x: x.encode('utf-8')))}
+L 174 self.cuts = tuple(items18_k31.history_tertile_cuts(r[3] for r in rows))
+L 175 need(np.isfinite(self.cuts).all(), 'stage_history_cuts')
+L 176 self.items, self.selected, self.ids, self.origin, self.scenes = items, selected, ids, origin, len(stage)
+L 177 self.lexical = tuple(rank[w] for w in ids)
+L 178 self.index = sha(wire([ids, origin, self.lexical, [r[1:3] for r in rows]]))
+L 179 self.fixed = Menus(rows)
+L 208 def head(self, seed, arm, spec, checkpoint):
+L 209 role, size = ROLE[arm]
+L 210 order, root, pins = arm in ('O', 'O_CERT'), Path(spec['root']), spec['pins']
+L 211 need(set(pins) >= set(NAMES[:3]) and all(Path(n).name == n for n in pins), 'ledger_pins')
+L 212 need(order or (NAMES[3] in pins) == ((seed, arm) != ([id], 'C')), 'ledger_readback_pin')
+L 213 text = {n: self.files.get(root / n, h) for n, h in pins.items()}
+L 214 head, run = json.loads(text[NAMES[0]]), json.loads(text[NAMES[1]])
+L 215 runs, model = [run], head['model']
+L 216 if 'merged_parts' in run:                        # as downstream.stream
+L 217 runs = a, b = run['part_A'], run['part_B']
+L 218 bare = lambda x: {k: v for k, v in x['model'].items() if k != 'checkpoint'}
+L 219 need(role == 'certificate' and a['part'] == 'A' and b['part'] == 'B' and bare(a) == bare(b) and
+L 220 all(a[k] == b[k] for k in ('input_sha256', 'selection_sha256', 'launch_code')), 'ledger_merged_parts')
+L 221 run = a
+L 222 need(head['version'] == 'mtr-query-ledger-1' and head['packing'] == role and head['batch_size'] == size, 'ledger_role')
+L 223 need(run['model'] == model and run['launch_code'] == head['code'], 'ledger_run_identity')
+L 224 need(all(x['s4b']['verdict'] == 'pass' for x in runs), 'ledger_s4b')
+L 225 need(model['matmul_precision'] == 'highest', 'ledger_precision')
+L 226 need(model['seed'] == seed and model['epoch'] == 40 and model['checkpoint_sha256'] == checkpoint, 'ledger_checkpoint')
+L 227 need(run['input_sha256'] == head['cache_header_sha256'] == self.inputs['input']['sha256'] and
+L 228 run['selection_sha256'] == self.inputs['selection']['sha256'], 'ledger_inputs')
+L 229 rows = [json.loads(x) for x in text[NAMES[2]].splitlines()]
+L 230 downstream.order(head, rows, self.items, self.selected, list(self.ids))
+L 231 need(all(r['file'] == shard(r['window_id']) and digest(r['sha256']) for r in rows), 'ledger_file_names')
+L 232 want = [s['n_valid'] - 1 if order else s['n_actions'] for s in self.selected]
+L 233 need([r['n_actions'] for r in rows] == want and sum(want) == self.counts[2 if order else 1], 'ledger_totals')
+L 234 return NS(root=root, head=head, rows=rows)
+L 236 def open(self, seed):
+L 237 need(self.fixed is not None, 'roster_first')
+L 238 if seed in self.arms:
+L 239 return
+L 240 with part('ledger'):
+L 241 spec = self.ledgers[str(seed)]
+L 242 a = {arm: self.head(seed, arm, spec[arm], spec['checkpoint_sha256']) for arm in ROLE}
+L 243 for main, beside in (('F', 'O'), ('C', 'O_CERT')):
+L 244 need(all(a[main].head[k] == a[beside].head[k] for k in ('model', 'frame')), 'ledger_order_model')
+L 245 need(a['F'].head['model'].get('run_identity') == a['C'].head['model'].get('run_identity'), 'ledger_run_identity')
+L 246 self.arms[seed] = a
+L 248 def meta(self, i, selected=None):
+L 249 need(self.history is not None, 'histories_first')
+L 250 f, (h, seen) = self.fixed[i], self.history[i]
+L 251 return NS(sid=f.sid, ego=f.ego, superset_index=self.origin[i], lexical=self.lexical[i], slots=f.slots, outs=f.outs, physical=f.physical,
+L 252 stage=f.stage, objects=f.stage, selected_ids=selected, history=dict(s0_obj_trajs=h, s0_obj_trajs_mask=seen))
+L 254 def window(self, seed, main, beside, i):
+L 255 a, side, oarr = self.arms[seed][main], None, None
+L 256 row = a.rows[i]
+L 257 with part('shard'):
+L 258 raw, native_side = downstream.read_shard(self.files.get(a.root / row['file'], row['sha256']), row, self.items[i], self.selected[i], a.head)
+L 259 if beside:
+L 260 a = self.arms[seed][beside]
+L 261 row = a.rows[i]
+L 262 with part('order'):
+L 263 oarr, side = reference(self.files.get(a.root / row['file'], row['sha256']), row, ROLE[beside][0], a.head)
+L 264 return self.meta(i), raw, native_side, side, oarr
+L 266 def feed(self, seed, main, beside):
+L 267 self.open(seed)
+L 268 for i in range(len(self.ids)):
+L 269 yield self.window(seed, main, beside, i)     # no name here holds it while the next one is read
+L 271 def formal(self, seed, order=True):
+L 272 """(m, raw, side, oside, oarr) per window, F beside O. order=False: no shard of O is opened. Nothing is opened before next()."""
+L 273 return self.feed(seed, 'F', 'O' if order else None)
+L 275 def certificate(self, seed, order=True):
+catalog R release41.py a96a48572ff818ffbcdb1c61b65ebc0faa6ba147412514777fa5982dd9a09787 observed static text only expected unbound source reference, not deployed ID
+R 43 ARMS = dict(F='receipt', C='receipt', O='closed', O_CERT='closed')
+R 44 LEDGER = {'HEADER.json', 'RUN_IDENTITY.json', 'LEDGER.jsonl'}
+R 45 NO_READBACK = ('[id]', 'C')                                          # the only ledger without one, as DISCLOSURES says
+R 46 PLAIN = re.compile('[A-Za-z0-9][A-Za-z0-9._-]*')
+R 63 DISCLOSURES = {'[id]': {'exception': '07B', 'C_exit': 1, 'C_original_readback': False}, '[id]': {'exception': '08B', 'original_exit': 1, 'original_failure_mark': True}}
+R 164 def data(d, real, files):
+R 165 """Inputs, ledgers, tables: exact keys. Returns every path in them."""
+R 166 x = d['inputs']
+R 167 keys(x, ('input', 'selection', 'stage', 'npz_root'), 'inputs')
+R 168 for k in ('input', 'selection', 'stage'):
+R 169 files.pair(x[k])
+R 170 files.folders.append(absolute(x['npz_root']))
+R 171 keys(d['ledgers'], map(str, SEEDS), 'ledgers')
+R 172 keys(d['tables'], map(str, SEEDS), 'tables')
+R 173 for s in map(str, SEEDS):
+R 174 a = d['ledgers'][s]
+R 175 keys(a, ('checkpoint_sha256', *ARMS), 'ledgers')
+R 176 for arm, receipt in ARMS.items():
+R 177 keys(a[arm], ('root', 'pins', receipt), 'ledgers')
+R 178 root, pins = absolute(a[arm]['root']), a[arm]['pins']
+R 179 files.folders.append(root)
+R 180 need(digest(a[arm][receipt]), 'no_digest')
+R 181 need(type(pins) is dict and LEDGER <= set(pins) and all(PLAIN.fullmatch(k) for k in pins), 'pins')
+R 182 need(('READBACK.json' in pins) == ((s, arm) != NO_READBACK), 'readback')
+R 183 files.files += [(root / k, pin) for k, pin in pins.items()]
+R 184 t = d['tables'][s]
+R 185 if real:
+R 186 keys(t, ('origins', 'closed', 'files', 'fit'), 'tables')
+R 187 files.pair(t['origins'])
+R 188 for k in ('closed', 'files', 'fit'):                         # each digest stands in the file before it
+R 189 keys(t[k], ('path',), 'tables')
+R 190 files.files.append((absolute(t[k]['path']), None))
+R 191 else:
+R 192 keys(t, ('fit', 'kind'), 'tables')
+R 193 need(t['kind'] == 'made-up', 'tables')
+R 194 files.pair(t['fit'])
+R 195 return [p for p, _ in files.files] + files.folders
+catalog D downstream.py a169a705b0640b3ceb74bf2ced0113b58fccdfcbe0630da9db16ec736747deca observed static text only expected unbound source reference, not deployed ID
+D 20 def keys(meta):
+D 21 slots, cand = meta['slot_ids'], meta['cand_ids']
+D 22 nv = sum(x is not None for x in slots)
+D 23 objects = slots[:nv]+cand
+D 24 need(len(slots)==32 and nv>=1 and slots[0]==meta['target_id'] and
+D 25 slots[nv:]==[None]*(32-nv) and (not cand or nv==32) and
+D 26 all(isinstance(v,str) for v in objects) and len(set(objects))==len(objects), 'membership')
+D 27 return [(0,-1,-1)]+[(1,o,-1) for o in range(1,nv)]+[
+D 28 (2,o,i) for o in range(1,nv) for i in range(len(cand))]
+D 30 def check_arrays(x, side, meta):
+D 31 acts = keys(meta)
+D 32 n = len(acts)
+D 33 for j,(f,dt) in enumerate(zip(('a_type','o_slot','i_index'),('int8','int16','int32'))):
+D 34 need(x[f].dtype==dt and np.array_equal(x[f],[a[j] for a in acts]),'action '+f)
+D 35 need(len(side['post_ids'])==len(side['post_ids_sha256'])==len(side['tensor_sha256'])==n,'length')
+D 36 for k,(kind,o,i) in enumerate(acts):
+D 37 after = meta['slot_ids'].copy()
+D 38 if kind:
+D 39 after.pop(o)
+D 40 after.append(meta['cand_ids'][i] if kind==2 else None)
+D 41 need(after==side['post_ids'][k] and digest_json(after)==side['post_ids_sha256'][k],'post')
+D 42 p,q,r=x['probs'],x['traj'],x['kept_ids']
+D 43 need(p.shape==(n,64) and q.shape==(n,64,30,2) and r.shape==(n,6)
+D 44 and x['kept_traj'].shape==(n,6,30,2),'query dimensions')
+D 45 need(p.dtype.kind==q.dtype.kind=='f' and np.isfinite(q).all() and
+D 46 np.isfinite(p).all() and (p>=0).all() and
+D 47 np.allclose(p.sum(1),1,atol=1e-6,rtol=0),'prediction')
+D 48 need(r.dtype.kind in 'iu' and (r>=0).all() and (r<64).all() and
+D 49 (np.diff(np.sort(r.astype(np.int64)),axis=1)>0).all() and
+D 50 np.array_equal(q[np.arange(n)[:,None],r],x['kept_traj']),'returned six')
+D 51 need(x['top1'].dtype=='int16' and np.array_equal(x['top1'],p.argmax(1)),'winner')
+D 53 def read_shard(blob, row, item, selected, head):
+D 54 need(sha(blob)==row['sha256'],'shard digest')
+D 55 with np.load(io.BytesIO(blob),allow_pickle=False) as z:
+D 56 x={k:z[k] for k in z.files}
+D 57 raw=x.pop('side_json')
+D 58 need(raw.ndim==1 and raw.dtype==np.uint8,'side_json')
+D 59 side=json.loads(raw.tobytes())
+D 60 meta=item['meta']
+D 61 n=len(keys(meta))
+D 62 need(all(meta[k]==side[k] for k in meta) and side['input_sha256']==item['sha256']==selected['npz_sha256']
+D 63 and side['window_id']==row['window_id']==selected['window_id']
+D 64 and side['frame']==head['frame'] and side['seed']==head['model']['seed']
+D 65 and side['checkpoint_sha256']==head['model']['checkpoint_sha256'],'window identity')
+D 66 need(n==side['n_actions']==row['n_actions']==selected['n_actions'] and
+D 67 selected['L_mtr']==len(meta['cand_ids']) and selected['n_valid']==sum(v is not None for v in meta['slot_ids'])
+D 68 and selected['noise_window_index']==meta['noise_window_index'],'counts')
+D 69 groups=[min(128,n-i) for i in range(0,n,128)]
+D 70 need(selected['formal_batches']==groups and head['packing']==side['packing'] and
+D 71 side['batches']==(groups if head['packing']=='formal' else [1]*n),'batches')
+D 72 check_arrays(x,side,meta)
+D 73 return x,side
+D 75 def order(head,rows,items,selected,ids):
+D 76 need(ids and len(ids)==len(set(ids)) and
+D 77 head['window_order']==ids==[r['window_id'] for r in rows]==
+D 78 [i['meta']['window_id'] for i in items]==[s['window_id'] for s in selected],'ordered windows')
+D 80 def stream(root, input_path, selection_path, receipt, ids, sensitivity=False):
+D 81 # External receipt includes per-file hashes, run ID, epoch-40 checkpoint and seed.
+D 82 # READBACK and training-consumption sign-off remain external to this adapter.
+D 114 def primitives(x,side,target,*,sensitivity=False):
+D 115 """In-memory metrics in metres on an already eligible target. Never persist frame data."""
+D 116 need(side['packing']==('certificate' if sensitivity else 'formal'),'ledger role')
+D 117 target=np.asarray(target,dtype=np.float64)
+D 118 need(target.shape==(30,2) and np.isfinite(target).all(),'target')
+D 119 p=x['probs'].astype(np.float64)
+D 120 q=x['traj'].astype(np.float64)
+D 121 r=x['kept_ids']
+D 122 n=len(p)
+D 123 top=p.argmax(1)
+D 124 ade=np.linalg.norm(q-target,axis=-1).mean(axis=-1)
+D 125 kept=np.linalg.norm(x['kept_traj'].astype(np.float64)-target,axis=-1).mean(axis=-1)
+D 126 minimum=kept.min(1)
+D 127 best=np.where(kept==minimum[:,None],r,64).min(1)
+D 128 return dict(packing=side['packing'],top=top,switch=top!=top[0],top_ade=ade[np.arange(n),top],
+D 129 weighted_ade=(ade*p).sum(1),weighted_xy=np.einsum('iq,iqtd->itd',p,q),
+D 130 minADE6=minimum,best_kept=best)
+catalog W worker.py 7cd2c720d33ae615b2dcb25c4acb0997fec8434ef7a7d74d1a2fd987095d1fd5 observed static text only expected unbound source reference, not deployed ID
+W 47 r['prob_max_abs']=max(r.get('prob_max_abs',0.),diff(f['probs'],g['probs']))
+W 48 for key,val in [('winner',diff(x[i],y[j])),('ordered',diff(x[a],y[b])),('all64',diff(x,y))]:
+W 49 r[key+'_max_abs_m']=max(r.get(key+'_max_abs_m',0.),val)
+W 50 r[key+'_gt1mm']=r.get(key+'_gt1mm',0)+int(val>0.001)
+W 52 def produce(s,role,stage,inputs,check):
+W 53 check()
+W 54 size=128 if role=='formal' else 1
+W 55 ticket=links(s,role)
+W 56 root,run,head,rows=h.source(s,role,ticket)
+W 57 manifest=json.loads(blob(inputs/'INPUT.json',DATA))
+W 58 items=manifest['windows']
+W 59 chosen=json.loads(blob(inputs/'SELECTION.json',SEL))['windows']
+W 60 ids=[i['meta']['window_id'] for i in items]
+W 61 need(W==len(ids)==len(set(ids)) and ids==head['window_order']==[r['window_id'] for r in rows])
+W 62 need([(w['window_id'],w['npz_sha256'],w['n_actions']) for w in chosen]==
+W 63 [(wid,i['sha256'],r['n_actions']) for wid,i,r in zip(ids,items,rows)])
+W 64 need(manifest['producer']==head['input_producer'])
+W 65 b,adapter,code,gpu=h.construct(s,run,head)
+W 66 code.update({p.name:sha(p.read_bytes()) for p in HERE.glob('*.py')})
+W 67 header=dict(version='mtr-query-ledger-1',ledger='order comparison',packing=role,batch_size=size,
+W 68 cache_header_sha256=DATA,model=head['model'],frame=b.entry.FRAME,window_order=ids,code=code,
+W 69 input_producer=manifest['producer'],scientific_ledger=False,action_types={'3':'occupied context object moved to last occupied slot'})
+W 70 V.same_setup(header,head)
+W 71 twin=None if size==128 else o.formal_order(stage.parent/'formal/ledger',b.SEED)
+W 72 check()
+W 73 first=b.load_window(inputs,items[0])
+W 74 s4b=b.s4b_check(adapter,first[0],first[1])
+W 75 need(s4b['verdict']=='pass')
+W 76 import concurrent139
+W 77 runtime_sha=concurrent139.runtime(s,run,b.torch,stage)
+W 78 ctx=NS(stage=stage,b=b,adapter=adapter,role=role,check=check,rows=rows,items=items,chosen=chosen,
+W 80 result=h.verify_h(ctx)
+W 81 hp=put(stage/'HOST_CHECK.json',enc(result))
+W 82 host=dict(seed=b.SEED,packing=role,gpu=gpu,pid=os.getpid(),reference=ticket.receipt,pins=ticket.pins,
+W 83 runtime=runtime_sha,code=code,host=h.socket.gethostname(),check=hp,s4b=s4b['verdict'],windows=len(ctx.native),
+W 84 actions=result['actions'],verdict='pass',time_ns=time.time_ns())
+W 85 need(host['windows']==32)
+W 86 rh=put(stage/'HOST_CHECK_RECEIPT.json',enc(host))
+W 87 check();h.high(b.torch)
+W 88 folder=stage/'ledger';folder.mkdir();(folder/'w').mkdir()
+W 89 put(folder/'RUN_IDENTITY.json',enc(dict(model=head['model'],launch_code=code,input_sha256=DATA,
+W 90 selection_sha256=SEL,training_entry=run['training_entry'],training_record=run['training_record'],
+W 91 s4b=s4b,certificate_of=twin,host=host['host'],host_check=rh,resumed_with_windows=0,started_utc=b.utc())))
+W 92 put(folder/'HEADER.json',enc(header))
+W 93 count=0;stats={};journal=[]
+W 94 for k,item in enumerate(items):
+W 95 check()
+W 96 meta,arrays,digest,_=first if k==0 else b.load_window(inputs,item)
+W 97 need(meta['window_id']==ids[k] and digest==item['sha256'])
+W 98 out,side=o.order_window(adapter,meta,arrays,size)
+W 99 side.update(input_sha256=digest,seed=b.SEED,packing=role,checkpoint_sha256=head['model']['checkpoint_sha256'])
+W 100 if k in ctx.native:tail(stats,ctx.native.pop(k),out,side)
+W 101 buf=io.BytesIO()
+W 102 np.savez(buf,side_json=np.frombuffer(b.canonical_json(side).encode(),dtype=np.uint8),**out)
+W 103 rel='w/'+b.shard_key(ids[k])+'.npz'
+W 104 need(rel=='w/'+sha(ids[k].encode())[:24]+'.npz')
+W 105 pin=put(folder/rel,buf.getvalue())
+W 106 journal.append(enc(dict(window_id=ids[k],file=rel,sha256=pin,n_actions=side['n_actions'])))
+W 107 count+=side['n_actions']
+W 108 if k==0 or (k+1)%500==0:print('COMMITTED',k+1,count,time.time_ns(),flush=True)
+W 109 h.high(b.torch);check()
+W 110 need(count==148468 and not ctx.native and stats['all']['n']==32)
+W 111 put(folder/'LEDGER.jsonl',b''.join(journal))
+W 112 put(stage/'TAIL.json',enc(stats))
+catalog O highest_order.py adaebb598c173997a1c0908be6d862936bd73f9344f7a3056078305973970ad7 observed static text only expected unbound source reference, not deployed ID
+O 44 def source(s,role,ticket):
+O 46 pins=ticket.pins
+O 47 need(ticket.root==root and digest(ticket.receipt))
+O 48 if s in ORIGIN:need(ticket.receipt==ORIGIN[s])
+O 49 if s=='07' and role=='certificate':
+O 50 need(ticket.exception=='07B' and ticket.C_exit==1 and ticket.C_end=='UNKNOWN')
+O 51 need(set(pins)==set(NAMES[:3]))
+O 52 else:need(set(pins)==set(NAMES))
+O 53 # Archive integrity and the receipt -> pins projection are verified by the
+O 54 # issuing custodian. Never request the 07 C READBACK or a full main-arm replay.
+O 55 run,head=[json.loads(blob(root/n,pins[n])) for n in NAMES[:2]]
+O 56 rows=[json.loads(b) for b in blob(root/NAMES[2],pins[NAMES[2]]).splitlines()]
+O 57 need(run['model']==head['model'] and run['s4b']['verdict']=='pass')
+O 58 need(head['model']['matmul_precision']=='highest' and head['model']['seed']==int('202610'+s))
+O 59 need(head['packing']==role and head['batch_size']==(128 if role=='formal' else 1))
+O 60 need(run['launch_code']==head['code'] and head['cache_header_sha256']==run['input_sha256']==DATA)
+O 61 need(run['selection_sha256']==SEL and len(rows)==W and sum(r['n_actions'] for r in rows)==[id])
+O 62 return root,run,head,rows
+O 64 def high(t):
+O 65 need([t.get_float32_matmul_precision(),t.backends.cuda.matmul.allow_tf32,t.backends.cudnn.allow_tf32,
+O 66 t.are_deterministic_algorithms_enabled(),t.backends.cudnn.benchmark]==['highest',False,False,True,False])
+O 68 def construct(s,run,head):
+O 69 gpu=GPU06 if s=='06' else GPU139
+O 71 need(os.environ['CUBLAS_WORKSPACE_CONFIG']==':4096:8' and os.environ['PYTHONHASHSEED']=='202610'+s)
+O 72 need(os.environ['PYTORCH_CUDA_ALLOC_CONF']=='expandable_segments:True' and os.environ['CUDA_DEVICE_ORDER']=='PCI_BUS_ID')
+O 73 if s=='06':
+O 74 need(Path(sys.executable)==HOME/'cl870_mtr_5090_short/venv/bin/python')
+O 75 import construct06 as prod
+O 76 need(prod.GPU==gpu)
+O 77 adapter,ident,entry,record=prod.build()
+O 78 else:
+O 79 import construct as replica
+O 80 runtime=R07 if s=='07' else R08
+O 81 need(Path(sys.executable)==R07/'runtime/bin/python' and Path.cwd()==runtime)
+O 82 sys.path.insert(1,str(runtime))
+O 83 prod=importlib.import_module('production_s'+s)
+O 84 need(Path(prod.__file__)==runtime/('production_s'+s+'.py') and prod.RUNTIME==runtime)
+O 85 need(s=='07' or prod.S07==R07)
+O 86 adapter,ident,entry,record=(replica.build07 if s=='07' else replica.build08)(prod)
+O 87 need(ident['matmul_precision']=='medium')
+O 88 t=prod.b.torch
+O 89 t.use_deterministic_algorithms(True);t.backends.cudnn.benchmark=False
+O 90 t.backends.cuda.matmul.allow_tf32=False;t.backends.cudnn.allow_tf32=False
+O 91 t.set_float32_matmul_precision('highest')
+O 92 ident['matmul_precision']='highest'
+O 93 b=prod.b
+O 94 high(b.torch)
+O 95 need(b.torch.cuda.device_count()==1 and (str(b.torch.__version__),b.torch.version.cuda)==('2.11.0+cu128','12.8'))
+O 97 if s!='06':
+O 98 need(sha(Path(prod.__file__).read_bytes())==head['code']['production_s'+s+'.py'])
+O 99 if s=='08':need(sha(Path(prod.parts.__file__).read_bytes())==head['code'][Path(prod.parts.__file__).name])
+O 100 need(ident==head['model'] and entry==run['training_entry'] and record==run['training_record'])
+O 101 need(b.SEED==int('202610'+s) and ident['epoch']==40 and b.entry.FRAME==head['frame'])
+O 102 pin,=[p for p in csv.DictReader(io.StringIO(blob(HERE/'BINDINGS.tsv',
+O 103 '[id]').decode('utf-8-sig')),delimiter='\t')
+O 104 if p['seed']==str(b.SEED)]
+O 105 for key in ('checkpoint_sha256','entry_sha256','anchors_sha256','mtr_source_sha256','nms_source_sha256','run_config_sha256'):
+O 106 need(ident[key]==pin[key])
+O 107 code={p.name:sha(p.read_bytes()) for p in (Path(b.__file__),b.WORK/'entry.py',b.WORK/'editor.py',b.WORK/'mtr_adapter.py')}
+O 108 need(all(head['code'][k]==h for k,h in code.items()))
+O 109 o.b=b
+O 110 return b,adapter,code,gpu
+O 112 def reference(root,row,role,head):
+O 113 need(row['file']=='w/'+sha(row['window_id'].encode())[:24]+'.npz')
+O 114 raw=blob(root/row['file'],row['sha256'])
+O 115 with np.load(io.BytesIO(raw),allow_pickle=False) as ar:
+O 116 a={k:ar[k] for k in ar.files}
+O 117 side=json.loads(bytes(a.pop('side_json')))
+O 122 def verify_h(ctx):
+O 123 b,adapter,role=ctx.b,ctx.adapter,ctx.role
+O 124 formal=role=='formal'
+O 125 need(tuple(b.N2_EPSILONS)==o.REGISTERED_EPS and b.NOISE_SEED==[id] and b.NOISE_EXP['n2']==2)
+O 126 initial=b.n2_perturb
+O 127 b.n2_perturb=o.n2_perturb
+O 128 total=0;results=[];controls=None
+O 129 try:
+O 130 for k in PICKS:
+O 131 ctx.check()
+O 132 row,item,w=ctx.rows[k],ctx.items[k],ctx.chosen[k]
+O 133 meta,arrays,h,_=ctx.first if k==0 else b.load_window(ctx.inputs,item)
+O 134 need(h==item['sha256']==w['npz_sha256'])
+O 135 ref,side=reference(ctx.root,row,role,ctx.head)
+O 136 need(side['input_sha256']==h and int(ref['a_type'][0])==b.A_S0)
+O 137 ctx.native[k]=(side['tensor_sha256'][0],side['batches'][0],
+O 138 {key:ref[key][0].copy() for key in ('traj','probs','kept_ids','top1')})
+O 139 high(b.torch)
+O 140 if formal:
+O 141 zero,_=b.n2_perturb(meta,arrays,1,0.)
+O 142 need(all(b.bitwise_equal(zero[f],arrays[f]) for f in arrays))
+O 143 out,fed,_=o.run_n2(adapter,meta,arrays,(0.,0.),1)
+O 144 need(fed['epsilon_m']==0 and fed['batches']==w['formal_batches'])
+O 145 else:
+O 146 out,fed=b.entry.run_window(adapter,meta,arrays,1)
+O 147 need(fed['batches']==[1]*row['n_actions'])
+O 148 high(b.torch)
+O 149 result=o.compare(out,ref)
+O 150 result['kept_ok']=formal or b.bitwise_equal(out['kept_traj'],ref['kept_traj'])
+O 151 result['fed_ok']=fed['batches']==side['batches'] and fed['tensor_sha256']==side['tensor_sha256']
+O 152 result['ordinal']=k
+O 153 result['pass']=bool(result['all_equal'] and result['kept_ok'] and result['fed_ok'])
+O 154 results.append(result)
+O 155 total+=result['n_rows_out']
+O 156 if not result['pass']:
+O 157 put(ctx.stage/'H_FAILURE.json',enc(result))
+O 158 need(False)
+catalog B construct06.py da9936a8fd72abffced78a03a1b72670399a3d16483170b406cd0a756343db37 observed static text only expected unbound source reference, not deployed ID
+B 20 def load_inputs(root):
+B 21 receipt = json.loads((root / "BUILD_RECEIPT.json").read_text())
+B 22 if (receipt["windows_matched"], receipt["windows_failed"], receipt["prefix_windows"],
+B 23 receipt["prefix_actions"], receipt["mtr_actions_formula_all_windows"]) != (WINDOWS, 0, WINDOWS, ACTIONS, ACTIONS):
+B 24 raise b.Refused("full input population or action total does not match registration")
+B 25 files = root / "INPUT.json", root / "SELECTION.json"
+B 26 digests = [b.sha256_file(str(f)) for f in files]
+B 27 if digests != [receipt["input_manifest_sha256"], receipt["selection_sha256"]]:
+B 28 raise b.Refused("input digest differs from full build receipt")
+B 29 manifest, selection = [json.loads(f.read_text()) for f in files]
+B 30 items = manifest["windows"]
+B 31 windows = selection["windows"]
+B 32 pairs = [(i["meta"]["window_id"], i["sha256"]) for i in items]
+B 33 if len(pairs) != WINDOWS or len({v[0] for v in pairs}) != WINDOWS or pairs != [
+B 34 (w["window_id"], w["npz_sha256"]) for w in windows]:
+B 35 raise b.Refused("ordered windows or shard digests differ")
+B 36 return manifest, windows, digests
+B 39 def build():
+B 40 cfg = str(RUNTIME / "MTR_WOMD_S20261006_NAS.json")
+B 41 document, values, _ = b.load_run_config(cfg, RUN_SHA)
+B 43 if {k: os.environ.get(k) for k in expected} != expected:
+B 44 raise b.Refused("production environment or GPU0 UUID differs")
+B 45 mods, entry_code = b.import_entry_package(str(RUNTIME / "entry_evo"), values)
+B 46 ckpt, receipt = b.resolve_checkpoint(mods, document, values, 40, require_terminal=True)
+B 47 if ckpt["checkpoint_sha256"] != CKPT_SHA:
+B 48 raise b.Refused("checkpoint digest differs")
+B 49 run_record = b.check_run_record(ckpt["run_dir"], values, RUN_SHA)
+B 50 model, nms, info = b.build_route_model(mods, values, ckpt["checkpoint_path"], receipt)
+B 51 b.torch.cuda.set_device("cuda:0")
+B 52 ident = {"seed": b.SEED, "mode": "real", "device": "cuda:0", "torch": b.torch.__version__,
+B 53 "matmul_precision": b.torch.get_float32_matmul_precision(), "prediction_entry": "trial_eval.mtr_predictions",
+B 54 "entry_sha256": b.sha256_file(str(b.CODE / "cl722_mtr_trial_dispatch/trial_eval.py")),
+B 55 "checkpoint_sha256": CKPT_SHA, "checkpoint": ckpt["checkpoint_path"], "epoch": 40,
+B 56 "run_identity": b.RUN_IDENTITY, "mtr_source_sha256": info["mtr_source_sha256"],
+B 57 "nms_source_sha256": info["nms_source_sha256"], "anchors_sha256": values["mtr"]["anchors"]["sha256"],
+B 58 "run_config_sha256": RUN_SHA}
+B 59 if os.getenv('TORCH_ALLOW_TF32_CUBLAS_OVERRIDE')=='1':
+B 60 raise b.Refused('identity mismatch before precision intervention')
+B 61 t = b.torch
+B 62 t.backends.cuda.matmul.allow_tf32 = False
+B 63 t.backends.cudnn.allow_tf32 = False
+B 64 t.set_float32_matmul_precision('highest')
+B 65 modes = [t.get_float32_matmul_precision(), t.backends.cuda.matmul.allow_tf32, t.backends.cudnn.allow_tf32,
+B 66 t.are_deterministic_algorithms_enabled(), t.backends.cudnn.benchmark]
+B 67 if modes != ['highest', False, False, True, False]:
+B 68 raise b.Refused('precision or determinism mismatch')
+B 69 ident['matmul_precision'] = modes[0]
+B 70 print('HIGH', b.utc(), t.__version__, t.version.cuda, t.backends.cudnn.version(), b.np.__version__, modes, flush=True)
+B 71 adapter = b.mtr_adapter.Adapter(model, nms, b.mtr_predictions, ident, "cuda:0")
+B 72 return adapter,ident,entry_code,run_record
+catalog J construct.py edc08b1bd9e5b8dc8da6ff1ad137e7c281c33569251cbf3033f99ca72439d533 observed static text only expected unbound source reference, not deployed ID
+J 1 """Static source extracts. Construction stops before S4b and precision switch."""
+J 2 from pathlib import Path
+J 3 import os,json
+J 5 def build07(prod):
+J 6 b,RUNTIME,RUN_SHA,CKPT_SHA=prod.b,prod.RUNTIME,prod.RUN_SHA,prod.CKPT_SHA
+J 7 cfg = RUNTIME / "config_s07_a0008.json"
+J 8 _, values, _ = b.load_run_config(str(cfg), RUN_SHA)
+J 10 if {k:os.environ.get(k) for k in expected} != expected:
+J 11 raise b.Refused("production environment differs")
+J 12 shared = RUNTIME / "shared"
+J 13 old = Path(values["unitraj_root"])
+J 14 values["unitraj_root"] = str(shared / "src")
+J 15 for name in ("upstream_config_yaml", "method_yaml"):
+J 16 x = values[name]
+J 17 x["path"] = str(shared / "src" / Path(x["path"]).relative_to(old))
+J 18 values["mtr"]["anchors"]["path"] = str(shared / "intention_A.pkl")
+J 19 if b.sha256_file(values["mtr"]["anchors"]["path"]) != values["mtr"]["anchors"]["sha256"]:
+J 20 raise b.Refused("anchor digest differs")
+J 21 if (b.torch.__version__, b.torch.version.cuda) != ("2.11.0+cu128", "12.8"):
+J 22 raise b.Refused("production Torch or CUDA differs")
+J 23 mods, entry_code = b.import_entry_package(str(shared / "entry_evo"), values)
+J 24 path = RUNTIME / "epoch=040-bc707b8aed7014791.ckpt.replica"
+J 25 receipt_path = path.with_name(path.name + ".tensor_digests.json")
+J 26 receipt = json.loads(receipt_path.read_bytes())
+J 27 if b.sha256_file(str(path)) != CKPT_SHA or receipt["identity"] != b.REGISTERED_IDENTITY:
+J 28 raise b.Refused("checkpoint digest or seed identity differs")
+J 29 ckpt = {"checkpoint_path": str(path)}
+J 30 run_record = {"terminal_native_seed": b.SEED, "completed_epochs": 40, "global_step": 76040,
+J 31 "source_receipt": "241 SSH #6681/#6697", "tensor_receipt_sha256": b.sha256_file(str(receipt_path))}
+J 32 model, nms, info = b.build_route_model(mods, values, str(path), receipt)
+J 33 b.torch.cuda.set_device("cuda:0")
+J 34 ident = {"seed": b.SEED, "mode": "real", "device": "cuda:0", "torch": b.torch.__version__,
+J 35 "matmul_precision": b.torch.get_float32_matmul_precision(), "prediction_entry": "trial_eval.mtr_predictions",
+J 36 "entry_sha256": b.sha256_file(str(b.CODE / "cl722_mtr_trial_dispatch/trial_eval.py")),
+J 37 "checkpoint_sha256": CKPT_SHA, "checkpoint": ckpt["checkpoint_path"], "epoch": 40,
+J 38 "run_identity": b.RUN_IDENTITY, "mtr_source_sha256": info["mtr_source_sha256"],
+J 39 "nms_source_sha256": info["nms_source_sha256"], "anchors_sha256": values["mtr"]["anchors"]["sha256"],
+J 40 "run_config_sha256": RUN_SHA}
+J 41 adapter = b.mtr_adapter.Adapter(model, nms, b.mtr_predictions, ident, "cuda:0")
+J 42 return adapter,ident,entry_code,run_record
+J 44 def build08(prod):
+J 45 b,RUNTIME,RUN_SHA,CKPT_SHA=prod.b,prod.RUNTIME,prod.RUN_SHA,prod.CKPT_SHA
+J 46 S07=prod.S07
+J 47 cfg = RUNTIME / "config_s08_a0004.json"
+J 48 _, values, _ = b.load_run_config(str(cfg), RUN_SHA)
+J 50 if {k:os.environ.get(k) for k in expected} != expected:
+J 51 raise b.Refused("production environment differs")
+J 52 shared = S07 / "shared"
+J 53 old = Path(values["unitraj_root"])
+J 54 values["unitraj_root"] = str(shared / "src")
+J 55 for name in ("upstream_config_yaml", "method_yaml"):
+J 56 x = values[name]
+J 57 x["path"] = str(shared / "src" / Path(x["path"]).relative_to(old))
+J 58 values["mtr"]["anchors"]["path"] = str(shared / "intention_A.pkl")
+J 59 if b.sha256_file(values["mtr"]["anchors"]["path"]) != values["mtr"]["anchors"]["sha256"]:
+J 60 raise b.Refused("anchor digest differs")
+J 61 if (b.torch.__version__, b.torch.version.cuda) != ("2.11.0+cu128", "12.8"):
+J 62 raise b.Refused("production Torch or CUDA differs")
+J 63 mods, entry_code = b.import_entry_package(str(shared / "entry_evo"), values)
+J 64 path = RUNTIME / "epoch=040-bc75ecbce4eb34e50.ckpt.replica"
+J 65 receipt_path = path.with_name(path.name + ".tensor_digests.json")
+J 66 receipt = json.loads(receipt_path.read_bytes())
+J 67 if b.sha256_file(str(path)) != CKPT_SHA or receipt["identity"] != b.REGISTERED_IDENTITY:
+J 68 raise b.Refused("checkpoint digest or seed identity differs")
+J 69 ckpt = {"checkpoint_path": str(path)}
+J 70 run_record = {"terminal_native_seed": b.SEED, "completed_epochs": 40, "global_step": 76040,
+J 71 "source_receipt": "NAS replica epoch=040-bc75ecbce4eb34e50.ckpt.replica sha256 [id], tensor receipt sha256 [id]; terminal judged from the NAS replica and receipt (CL1017-17)", "tensor_receipt_sha256": b.sha256_file(str(receipt_path))}
+J 72 model, nms, info = b.build_route_model(mods, values, str(path), receipt)
+J 73 b.torch.cuda.set_device("cuda:0")
+J 74 ident = {"seed": b.SEED, "mode": "real", "device": "cuda:0", "torch": b.torch.__version__,
+J 75 "matmul_precision": b.torch.get_float32_matmul_precision(), "prediction_entry": "trial_eval.mtr_predictions",
+J 76 "entry_sha256": b.sha256_file(str(b.CODE / "cl722_mtr_trial_dispatch/trial_eval.py")),
+J 77 "checkpoint_sha256": CKPT_SHA, "checkpoint": ckpt["checkpoint_path"], "epoch": 40,
+J 78 "run_identity": b.RUN_IDENTITY, "mtr_source_sha256": info["mtr_source_sha256"],
+J 79 "nms_source_sha256": info["nms_source_sha256"], "anchors_sha256": values["mtr"]["anchors"]["sha256"],
+J 80 "run_config_sha256": RUN_SHA}
+J 81 adapter = b.mtr_adapter.Adapter(model, nms, b.mtr_predictions, ident, "cuda:0")
+J 82 return adapter,ident,entry_code,run_record
+after observed 5df27a7a0b6ae7199a372ebdcdf1c4ccfd7d2d67e20ad2567c5027ce170ce1c0 expected 5df27a7a0b6ae7199a372ebdcdf1c4ccfd7d2d67e20ad2567c5027ce170ce1c0

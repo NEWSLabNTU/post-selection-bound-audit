@@ -1,0 +1,1 @@
+text(load('work'));text(load('test7a')?.length);for(let [k,v] of Object.entries(load("claims")))if((/combined_29p.sh|receive_q5|HANDOFF_P12_29Q5_r2|OBSERVE_P12_ND_DT_29Q5|accept_combined|PLAN_COMB/.test(v)&&/ \| sha \| /.test(v))||/^C48[01]/.test(k))text(v)

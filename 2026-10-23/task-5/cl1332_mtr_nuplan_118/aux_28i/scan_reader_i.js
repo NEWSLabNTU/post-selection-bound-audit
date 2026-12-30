@@ -1,0 +1,1 @@
+let n="scan_v4_i_02.py",x="scan_v4_i.txt";let shas=await eval(load("hs"))(n,"records/"+x);if(shas.length===2){let s=await eval(load("rec"))(x);text(eval(load('line'))(s,1,350,/lexical flags|lex \['|^First basename|^前提 N08|^前提 N10|^Missing production|^source |^Local Python|^self observed/).slice(0,3200));text(s.split("\n").length)}

@@ -1,0 +1,11 @@
+from pathlib import Path
+import sys,hashlib,importlib.util
+print(sys.version,'local arithmetic module scipy?', importlib.util.find_spec('scipy') is not None)
+for i,pp in enumerate(["cl1329_keyan11\\b2_1226\\deliv\\B2_BATCH2_K115_FSTAT_ITEM4A_20261226.md","cl1329_keyan11\\b2_1226\\b2_item4_03.py","cl1329_keyan11\\b2_1226\\deliv3\\B3_ITEM4B_SPEED_LAYERS_R2_20261226.md","cl1329_keyan11\\b2_1226\\b2_item4b_01.py","cl_mainline_private_20261226\\cl_dg_1227\\scale_and_mix_check.py","cl_mainline_private_20261226\\cl_dg_1227\\scale_and_mix_check.txt","cl_mainline_private_20261226\\cl_dg_1227\\main_comparator_mix.txt","cl1329_keyan11\\range_a04_28d\\HANDOFF_A04_28D.md","cl1329_keyan11\\range_a04_28e\\HANDOFF_COUNTS_28E.md","cl_mainline_private_20261226\\budget_and_menu_1228_03\\records\\owner_relay30.txt","cl_mainline_coord_resume_20261226\\takeover\\DISPATCH_COUNTS_AND_VIEW_REGISTER_28E.md","cl1329_keyan11\\ORDER_TONGCHOU_B2_GATE_ANSWERS_R4_20261226.md","cl_mainline_round_20261226\\NOTE_TO_COORDINATOR_B2_BATCH2_GATE_TWO_ANSWERS_AND_DESIGN_R4_20261226.md","cl_mainline_owner_20261224\\OWNER_REPLY_WORDING_H11_20261224.txt","cl_mainline_range_table_20261224\\NOTE_TO_COORDINATOR_LABEL_FREE_RANGE_TABLE_20261224.md","cl1329_keyan11\\ndp_s5_port\\nl04\\code\\tree\\cl436_womd_reader_implementation\\s12\\records\\cl885_candidate_and_A\\candidate\\dev35\\cl298\\cl240_core.py","cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP03_r16_THREE_TABLES.md","cl_mainline_private_20261226\\budget_and_menu_1228_03\\MENU_BUDGET_AND_SPEED_20261228.md","cl_mainline_private_20261226\\budget_and_menu_1228_03\\records\\examples.txt","cl_mainline_private_20261226\\budget_and_menu_1228_03\\records\\calc.txt"],1):
+ p=Path(pp)
+ if i in [1,3,8,9,11]:
+  for c in p.parent.glob('CLAIMS_'+p.stem+'*.txt'):
+   raw=c.read_bytes()
+   l=raw.decode('utf-8-sig').splitlines()
+   print('receipt',i,c.name,hashlib.sha256(raw).hexdigest(),l[1],l[-1])
+ print(i,p.name,hashlib.sha256(p.read_bytes()).hexdigest())

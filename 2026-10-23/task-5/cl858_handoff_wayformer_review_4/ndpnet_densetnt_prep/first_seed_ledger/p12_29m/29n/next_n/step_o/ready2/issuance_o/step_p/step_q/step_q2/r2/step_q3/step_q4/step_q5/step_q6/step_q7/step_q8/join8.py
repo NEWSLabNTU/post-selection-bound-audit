@@ -1,0 +1,162 @@
+"""P12_ND_29Q06. Authenticated custodian only. No CLI, opening members or grants.
+Inputs remain private. Verify approvals independently before calling complete."""
+import ast,json,time,types,base64
+from pathlib import Path,PurePosixPath
+from hashlib import sha256
+D=Path(__file__).resolve().parent
+T=D.parents[18]
+SOFT='f99c106f46464234b9a4a5c8115345a4ec4372dc0747d43b267c27efc3c6a5b1'
+LOCAL='c468de6fa291bf8add492360de8878f6bc8b43fcb5cd522eae02994c5f6cabb8'
+ROOT=PurePosixPath('/home/thsxw/womd_recv_v1/ndpnet')
+VIEW='/home/thsxw/P12_ND_29O01/P12_ND_29Q06/view.json'
+OLD_END=1798561800000000000
+ATTEMPT='P12_ND_29Q06'
+def need(ok):
+    if not ok:raise ValueError('custody')
+def h(raw):return sha256(raw).hexdigest()
+def read(p,pin):
+    need(p.is_absolute() and p.resolve(strict=True)==p and p.is_file())
+    raw=p.read_bytes()
+    need(h(raw)==pin)
+    return raw
+def inventory():
+    local=json.loads(read(D/'local8.json',LOCAL))
+    programs=json.loads(read(D/'ordinary8.json',SOFT))
+    need(set(local).isdisjoint(programs))
+    return {**local,**programs}
+def source(inv,k):
+    name,pin=inv[k]
+    return read(T/name,pin)
+def module(inv,k):
+    p=T/inv[k][0]
+    m=types.ModuleType('linked_'+k)
+    m.__file__=str(p)
+    exec(compile(source(inv,k),str(p),'exec',dont_inherit=True),vars(m))
+    return m
+def globals_registry(inv):
+    L,A,J=[module(inv,k) for k in ('L','A','J')]
+    parent=source(inv,'parent')
+    original,facts=L.fixed(parent,source(inv,'writer'),source(inv,'export'))
+    ref,=[ast.literal_eval(n.value) for n in ast.parse(parent).body if isinstance(n,ast.Assign)
+          and getattr(n.targets[0],'id',None)=='REF_SHA']
+    need(J.pin(ref) and all(J.pin(original[k]) for k in L.BASE.values()))
+    landing=source(inv,'landing')
+    need((str(ROOT)+'/').encode() in landing.splitlines()[10])
+    locks=A.registry()
+    need(locks['scripts']['FACTS.tsv']==facts)
+    paths={key:original[key] for key in L.BASE}
+    pins={key:original[v] for key,v in L.BASE.items()}
+    for s in L.SEEDS:
+        for role,suffix in [('manifest','.manifest.json'),('stream','.bin')]:
+            paths[role+'/'+s]=str(ROOT/('ndpnet_'+s+suffix))
+        pins['manifest/'+s]=locks[s]['manifest']
+    need(tuple(paths)==J.ROLES and len(set(paths.values()))==9 and all(map(J.absolute,paths.values())))
+    return original,facts,locks,ref,paths,pins,str(ROOT/'LANDED_CL1169.json')
+def maps(inv,mapped,raw_proof):
+    K=module(inv,'K')
+    L=module(inv,'L')
+    J=module(inv,'J')
+    proof=json.loads(raw_proof)
+    need(mapped['source_receipt']==h(raw_proof) and proof['attempt']==mapped['attempt']==ATTEMPT
+         and proof['authority']=='ND_TWO_BYTES_29Q7' and len(proof['originals'])==2)
+    old=module(inv,'B').verify_public(source(inv,'public'))['generation']
+    need(old==mapped['generation']==proof['generation'])
+    sizes=L.original_sizes(K,source(inv,'loader'),{v['role']:(v['pin'],v['bytes']) for v in proof['originals']})
+    need(sizes=={'reference_n.py':1078,'landing_pin.py':74})
+    side,support=mapped['side_receipt'],mapped['support_receipt']
+    need(side==module(inv,'side').PINS and support==module(inv,'phase').expect(module(inv,'Z')))
+    need(len(support)==9 and len(side)==3)
+    return sizes,side,support,J.shape(source(inv,'bill'),source(inv,'table'))[1]
+def fresh(q,now):
+    row=q['row']
+    need(type(row) is tuple and len(row)==5 and row[:3]==('NDPNet',86400,32<<30)
+         and type(q['admitted_ns']) is int and q['cpu']==23 and row[3]<=q['admitted_ns']<=now<row[4]
+         and OLD_END<=q['admitted_ns'] and q['expires_ns']==row[4]+86400*10**9)
+def connect(F,Q,frame,*,pins,admitted_ns,evidence,additional,registered):
+    # Run at the original desk. All three approved modules must be independently pinned.
+    B=F.B
+    for name,m in (('frame',F),('book',B),('issue',Q)):
+        read(Path(m.__file__),pins[name])
+    need(Q.PINS['B']==F.BOOK_PIN==pins['book'] and frame.number>12866 and admitted_ns>=OLD_END)
+    plan,quote=Q.open_plan(B,frame,attempt=ATTEMPT,admitted_ns=admitted_ns,evidence=evidence,additional=additional)
+    fresh(quote,time.time_ns())
+    need(Q.same(quote,registered))
+    return plan,quote
+def debit_echo(F,Q,plan,decision,independent_echo,registered):
+    fresh(registered,time.time_ns())
+    need(Q.same(registered,independent_echo))
+    return Q.handover(F.B,plan,decision,independent_echo)
+def box(v):
+    if type(v) is bytes:return {'$bytes':base64.b64encode(v).decode('ascii')}
+    if type(v) is tuple:return {'$tuple':[box(x) for x in v]}
+    if type(v) is dict:
+        need(all(type(k) is str and not k.startswith('$') for k in v))
+        return {k:box(x) for k,x in v.items()}
+    if type(v) is list:return [box(x) for x in v]
+    need(v is None or type(v) in (str,int,bool,float))
+    return v
+def decode(v):
+    if type(v) is dict:
+        if set(v)=={'$bytes'}:return base64.b64decode(v['$bytes'],validate=True)
+        if set(v)=={'$tuple'}:return tuple(decode(x) for x in v['$tuple'])
+        return {k:decode(x) for k,x in v.items()}
+    if type(v) is list:return [decode(x) for x in v]
+    return v
+def issued_fields(inv,a,registered):
+    J,L,Q,I=[module(inv,k) for k in ('J','L','issue','issuer')]
+    now=time.time_ns()
+    fresh(registered,now)
+    need(Q.same(a['quote'],registered) and a['valid_from_ns']<=now<a['valid_until_ns']<=registered['row'][4])
+    Q.check_terms(registered,a['terms'])
+    Q.validate(a['rows'],a['unit'])
+    original,facts,locks,ref,paths,pins,landing=globals_registry(inv)
+    listed=a['listed']
+    need(set(listed)=={'epoch','request_sha','reference','reference_sha','landing','landing_sha','observer','files','proofs'})
+    need(listed['landing']==landing and listed['landing_sha']==locks['landing'] and listed['reference_sha']==ref
+         and J.absolute(listed['reference']) and PurePosixPath(listed['reference']).name=='ledger_refs.json'
+         and a['paths']==paths and listed['observer']==a['observer'] and J.absolute(a['observer']))
+    need(len(set(paths.values())|{landing,listed['reference'],a['observer']})==12)
+    for k in paths:
+        f=listed['files'][k]
+        p=listed['proofs'][k]
+        need(set(f)=={'path','sha256'} and f['path']==paths[k] and (k not in pins or pins[k]==f['sha256']))
+        need(set(p)=={'epoch','sha256','isolated_no_label','embedded'} and
+             all(set(e)=={'sha256','isolated_no_label'} for e in p['embedded'].values()))
+    need(len(a['CP'])==3 and all(map(J.pin,a['CP'])))
+    reference=dict(INPUTS={k:original[k] for k in (*L.BASE,*L.BASE.values())},REF_SHA=ref,CP=a['CP'],rows=3299254)
+    L.coverage(J,original,facts,reference,locks,listed,a['epoch'])
+    grant=I.parse(a['grant_bytes'])
+    need(set(grant)==set(I.FIELDS) and grant['purpose']=='P12-NDPNet-F0-29'
+         and all(grant[k]==listed[k] for k in ('epoch','request_sha','reference','reference_sha','landing','landing_sha','proofs'))
+         and grant['files']=={r:{'sha256':v['sha256']} for r,v in listed['files'].items()})
+    need(grant['valid_from_ns']<=registered['admitted_ns'] and grant['valid_until_ns']>=registered['expires_ns'])
+    Q.row_scope(registered,a['trust'],grant)
+    need(a['trust']==(VIEW,h(a['grant_bytes']),a['epoch']))
+    return reference,locks
+def complete(fields,mapped,proof,registered):
+    # No buffers, candidate witness, arbitrary stored result or secret accepted.
+    inv=inventory()
+    a=decode(fields)
+    sizes,side,support,parent=maps(inv,mapped,proof)
+    reference,locks=issued_fields(inv,a,registered)
+    M,S,A,J,K,P,Q=[module(inv,k) for k in ('M','S','A','J','K','P','issue')]
+    bill=source(inv,'bill')
+    pair=a['pair']
+    need(set(pair)==K.PAIR and all(len(pair[k])==sizes[k] and h(pair[k])==K.originals(source(inv,'loader'))[k] for k in pair))
+    client=source(inv,'client_q.py')
+    parent_bytes=source(inv,'parent_q.py')
+    need(h(client)==support['parent/client_q.py'] and h(parent_bytes)==support['parent/parent_q.py'])
+    _,c=S.augment(A,M.Bound(client,M.CLIENT,parent_bytes),a['trust'])
+    derived=K.compose(c,J,trust=a['trust'],grant_bytes=a['grant_bytes'],epoch=a['epoch'],
+                      issuer_pin=a['issuer_pin'],grant_cap=a['grant_cap'])
+    approved=a['approved_fields']
+    names=K.slots(bill)
+    proposed={names[k]:(h(v),len(v)) for k,v in {**pair,**derived}.items()}
+    expected={k:v[:2] for k,v in approved.items()}
+    caps={k:v[2] for k,v in approved.items()}
+    need(all(v[1]==v[2] for v in approved.values()) and Q.same(P.approve_fields(names,expected,proposed,caps),approved))
+    K.pack(J,bill,K.originals(source(inv,'loader')),derived,pair,approved,a['issuer_pin'])
+    a.pop('CP')
+    a.update(reference=reference,locks=locks,landing_pin=locks['landing'],derived=derived,
+             support_receipt=support,side_receipt=side,parent_map=parent)
+    return box(a)

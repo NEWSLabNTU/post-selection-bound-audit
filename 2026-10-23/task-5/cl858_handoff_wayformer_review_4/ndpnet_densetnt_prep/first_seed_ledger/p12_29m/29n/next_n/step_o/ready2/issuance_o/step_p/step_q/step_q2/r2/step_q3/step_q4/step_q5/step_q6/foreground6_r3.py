@@ -1,0 +1,180 @@
+"""One foreground invocation. Never import from a working directory.
+The original controller authenticates every byte of the envelope under the
+live custody and debit lock before issue. No grant, discovery or retry here."""
+import os,sys,json,stat,types,zlib,base64,time,resource,contextlib,pwd
+from pathlib import Path
+from hashlib import sha256
+INDEX=('NDPNet','control-supervise','P12_ND_29Q06','P12_ND_29Q_AUDIT06',1)
+BASE=Path('/home/thsxw/P12_ND_29O01')
+WORK=BASE/'P12_ND_29Q06'
+ATTEMPT=WORK/'foreground'
+VIEW=WORK/'view.json'
+PY='/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python'
+def need(ok,k):
+    if not ok:raise ValueError(k)
+def h(b):return sha256(b).hexdigest()
+def data(raw):
+    def unique(items):
+        obj=dict(items)
+        need(len(items)==len(obj),'duplicate')
+        return obj
+    return json.loads(raw,object_pairs_hook=unique)
+def unbox(x):
+    if type(x) is dict:
+        if set(x)=={'$bytes'}:return base64.b64decode(x['$bytes'],validate=True)
+        if set(x)=={'$tuple'}:return tuple(unbox(y) for y in x['$tuple'])
+        return {k:unbox(v) for k,v in x.items()}
+    if type(x) is list:return list(map(unbox,x))
+    return x
+def require_index(i):
+    need(set(i)=={'cell','purpose','attempt','domain','sequence'} and type(i['sequence']) is int and
+         tuple(i[k] for k in ('cell','purpose','attempt','domain','sequence'))==INDEX,'index')
+def write(path,b,mode):
+    with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,mode),'wb') as f:
+        need(f.write(b)==len(b),'short')
+        f.flush()
+        os.fsync(f.fileno())
+    need(path.read_bytes()==b,'readback')
+def load(key,raw,pin,path=None):
+    need(h(raw)==pin,'source')
+    m=types.ModuleType('_q6_'+key)
+    m.__file__=str(path) if path else '<'+key+'>'
+    exec(compile(raw,m.__file__,'exec',dont_inherit=True),vars(m))
+    return m
+def hold(stack,p):
+    need(p.is_absolute() and p.resolve(strict=True)==p,'directory')
+    fd=os.open(p,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    stack.callback(os.close,fd)
+    need(os.path.samestat(os.fstat(fd),p.stat()),'identity')
+    return str(p),fd
+def budget(a,Q):
+    now=time.time_ns()
+    q=a['quote']
+    Q.check_terms(q,a['terms'])
+    need(q['admitted_ns']<=now<q['row'][4] and a['valid_from_ns']<=now<a['valid_until_ns'],'window')
+    Q.validate(a['rows'],a['unit'])
+    fs=os.statvfs(BASE)
+    need(fs.f_frsize>0 and a['unit']==max(4096,fs.f_frsize),'unit')
+    need(fs.f_bavail*fs.f_frsize>=max(192<<20,a['floor_bytes'])
+         and fs.f_favail>=max(384,a['floor_nodes']),'remaining')
+def scope(a,J):
+    require_index(a['index'])
+    listed=a['listed']
+    need(listed['epoch']==a['epoch']==a['trust'][2] and listed['request_sha']==J.REQUEST,'scope')
+    need(set(listed['files'])==set(listed['proofs'])==set(J.ROLES) and len(J.ROLES)==9,'roles')
+    need(listed['reference_sha']==a['reference']['REF_SHA'] and
+         listed['landing_sha']==a['locks']['landing']==a['landing_pin'],'admin')
+    for r in J.ROLES:
+        ev=listed['proofs'][r]
+        need(ev['epoch']==a['epoch'] and ev['isolated_no_label'] is True and
+             ev['sha256']==listed['files'][r]['sha256'],'whole')
+        need(set(ev['embedded'])==({'source','receipt','readback'} if r.startswith('manifest/') else set())
+             and all(v['isolated_no_label'] is True for v in ev['embedded'].values()),'embedded')
+    return listed
+def check_five(K,bill,a):
+    names=K.slots(bill)
+    fields=a['approved_fields']
+    need(set(names.values())==set(fields) and len(fields)==5
+         and set(a['pair'])==K.PAIR and set(a['derived'])==K.THREE,'five')
+    for n,key in names.items():
+        b=(a['pair'] if n in K.PAIR else a['derived'])[n]
+        need(fields[key]==(h(b),len(b),len(b)),'approval')
+    return names
+def run(a,software,pins):
+    need(sys.platform=='linux' and sys.flags.isolated and sys.dont_write_bytecode and __debug__
+         and os.uname().nodename.split('.')[0]=='newslab-server-241'
+         and os.getuid()==os.geteuid()==1000090 and pwd.getpwuid(os.getuid()).pw_name=='thsxw'
+         and sys.executable==PY and resource.getrlimit(resource.RLIMIT_CORE)==(0,0)
+         and os.sched_getaffinity(0)=={23},'site')
+    require_index(a['index'])
+    def source(k):return load(k,software[k],pins[k])
+    R,H,N,I,Q,Y,F,O=[source(x) for x in ('port','first','pair','issuer','issue','side','phase','owner')]
+    need(BASE==Y.BASE==F.BASE and not os.path.lexists(WORK),'occupied')
+    need(a['trust']==(str(VIEW),h(a['grant_bytes']),a['epoch']),'trust')
+    S,side=Y.service(Y.SIDE,a['side_receipt'])
+    Z=F.fresh(side['deploy_q2.py'],a['support_receipt'])
+    soft=F.verify(Z,F.TARGET)
+    ph=F.TARGET/'parent'
+    def parent(k,n):return load(k,soft['parent/'+n],Z.BUNDLE[n][1],ph/n)
+    K=parent('kit','kit_o.py')
+    J=parent('join','join2.py')
+    listed=scope(a,J)
+    bill,table,loader=(software[k] for k in ('bill','table','loader'))
+    names=check_five(K,bill,a)
+    need(a['parent_map']==J.shape(bill,table)[1],'parent')
+    need(not set(os.environ)-S.ALLOWED_ENV and not os.environ['CUDA_VISIBLE_DEVICES'],'env')
+    budget(a,Q)
+    with contextlib.ExitStack() as stack:
+        chain={}
+        def held(p):
+            for node in (*reversed(p.parents),p):
+                if node not in chain:chain[node]=hold(stack,node)
+            return chain[p]
+        held(BASE)
+        for role in ('reference','landing'):
+            need(J.absolute(listed[role]) and J.pin(listed[role+'_sha']),'admin-scope')
+            held(Path(listed[role]).parent)
+        g=I.parse(a['grant_bytes'])
+        I.authorize(g,J.REQUEST,a['epoch'],time.time_ns())
+        Q.row_scope(a['quote'],a['trust'],g)
+        need(all(g[k]==listed[k] for k in ('reference','landing','reference_sha','landing_sha','proofs'))
+             and a['observer']==listed['observer'] and J.absolute(a['observer']),'external')
+        for role in J.ROLES:
+            f=listed['files'][role]
+            need(set(f)=={'path','sha256'} and J.absolute(f['path']) and
+                 f['path']==a['paths'][role] and f['sha256']==g['files'][role]['sha256'],'approved')
+        need(set(a['paths'])==set(J.ROLES),'paths')
+        ref=I.admin(listed['reference'],listed['reference_sha'])
+        landing=I.admin(listed['landing'],listed['landing_sha'])
+        parents={r:held(Path(listed['files'][r]['path']).parent) for r in J.ROLES}
+        # Same authorized metadata syscall. Keep the raw stat separately from the witness.
+        metadata={}
+        def observe(folders,r,p):
+            need(r not in metadata and p==a['paths'][r],'metadata')
+            metadata[r]=H.held_stat(folders,r,p)
+            return metadata[r]
+        hooks=types.SimpleNamespace(project=H.project,held_stat=observe)
+        witness=R.evidence(N,hooks,J,ref_blob=ref,landing_blob=landing,landing_pin=a['landing_pin'],
+            reference=a['reference'],locks=a['locks'],listed=listed,parents=parents,epoch=a['epoch'])
+        def identity(st):return [st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns]
+        g=dict(g,observer=a['observer'],files={r:dict(g['files'][r],path=a['paths'][r],
+               id=identity(metadata[r])) for r in J.ROLES})
+        H.compare(J,g,witness,a['terms'],a['epoch'],time.time_ns())
+        WORK.mkdir(mode=0o700)
+        Y.directory(WORK)
+        hold(stack,WORK)
+        lib=WORK/'programs'
+        lib.mkdir(mode=0o700)
+        Y.directory(lib)
+        hold(stack,lib)
+        def helper(k,name):
+            p=lib/name
+            Q.code(software[k],k)
+            write(p,software[k],0o400)
+            return load(k,p.read_bytes(),pins[k],p)
+        U,P,M=helper('U','owner_q2.py'),helper('P','owner_p.py'),helper('M','control_joint.py')
+        R.current(H,J,M,K,g=g,witness=witness,terms=a['terms'],trust=a['trust'],
+            last_check_ns=time.time_ns(),grant_bytes=a['grant_bytes'],grant_cap=a['grant_cap'])
+        I.authorize(I.parse(a['grant_bytes']),J.REQUEST,a['epoch'],time.time_ns())
+        O.ready(S,a['trust'],str(ATTEMPT),BASE)
+        need(a['derived']['entry_n.py'].startswith(S.prefix(side['worker_q3.py'],a['trust'])),'prefix')
+        K.pack(J,bill,K.originals(loader),a['derived'],a['pair'],a['approved_fields'],a['issuer_pin'])
+        shared=dict(bill=bill,table=table,root=str(F.ROOT),parent_map=a['parent_map'],index=a['index'],
+            approved_fields=a['approved_fields'],trust=a['trust'],grant_bytes=a['grant_bytes'],grant_cap=a['grant_cap'])
+        outer=load('outer',soft['outer.py'],F.OPIN,F.TARGET/'outer.py')
+        args=Q.installation(U,P,K,J,outer_bytes=soft['outer.py'],loader=loader,derived=a['derived'],
+            pair=a['pair'],issuer_pin=a['issuer_pin'],unit=a['unit'],rows=a['rows'],extra=a['extra'],**shared)
+        budget(a,Q)
+        write(VIEW,a['grant_bytes'],0o400)
+        entry_pair=outer.install(**args)
+        for key,(pin,size,cap) in a['approved_fields'].items():
+            need(len(F.readback(F.ROOT/key,pin))==size==cap,'installed')
+        run_args=Q.execution(M,K,J,quote=a['quote'],terms=a['terms'],entry_pair=entry_pair,
+            parent_home=str(ph),independent_pin=Z.BUNDLE[Z.LIVE][1],attempt=str(ATTEMPT),g=g,witness=witness,**shared)
+        for path,fd in chain.values():need(os.path.samestat(os.stat(path),os.fstat(fd)),'parent')
+        budget(a,Q)
+        receipt=S.start(**run_args)
+        need(receipt['terminal']=='ok' and receipt['worker_exit']==0,'exit')
+        # Original parent already read back end.json and rejected any overrun.
+        # The audit sink is now closed. No more opens in this interpreter.
+        return dict(index=a['index'],report=receipt)

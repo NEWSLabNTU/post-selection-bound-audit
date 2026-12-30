@@ -1,0 +1,574 @@
+script before observed= 2269b2e0b95714baee3fd88d56c790a3c7ffdc4a79f1a1313a3d0e8ee9868a6d expected= 2269b2e0b95714baee3fd88d56c790a3c7ffdc4a79f1a1313a3d0e8ee9868a6d
+D:\Codex\2026-10-23\task-5\cl1332_mtr_nuplan_118\exec\scoring_prelaunch\r3\bundle_s06\candidate_01\registered_scores.py exists observed= True expected= True
+D:\Codex\2026-10-23\task-5\cl1332_mtr_nuplan_118\exec\scoring_prelaunch\r3\bundle_s06\candidate_01\registered_scores.py observed= 74459d6e5716784bdb3c448908eecfb132f72e04295888a5fe9cebfccee887f9 expected= 74459d6e5716784bdb3c448908eecfb132f72e04295888a5fe9cebfccee887f9
+C3744 defined score_window 11 46 expected=discover already implemented boundaries
+C3744 defined Labels 49 79 expected=discover already implemented boundaries
+C3744 defined commit_bytes 82 86 expected=discover already implemented boundaries
+C3744 defined ScoreFiles 89 137 expected=discover already implemented boundaries
+C3744 defined __init__ 50 56 expected=discover already implemented boundaries
+C3744 defined read 58 79 expected=discover already implemented boundaries
+C3744 defined __init__ 91 94 expected=discover already implemented boundaries
+C3744 defined collect 96 112 expected=discover already implemented boundaries
+C3744 defined commit 114 137 expected=discover already implemented boundaries
+C3744 1 """MTR scoring adapter. The registered package is imported read-only."""
+C3744 2 import hashlib
+C3744 3 import io
+C3744 4 import os
+C3744 5 
+C3744 6 import numpy as np
+C3744 7 from wfledger import scoring as registered
+C3744 8 from wfledger.storage import canonical, json_new
+C3744 9 
+C3744 10 
+C3744 11 def score_window(meta, prediction, gt):
+C3744 12     trajectory, probability, top1 = prediction
+C3744 13     scored = [registered.loss_row(t, p, gt, m, k) for t, p, m, k in zip(trajectory, probability, top1, prediction.kept)]
+C3744 14     losses, per_query = [s[0] for s in scored], [s[1] for s in scored]
+C3744 15     base = losses[0]
+C3744 16     base_mode = base['top1']
+C3744 17     deletions = {a['slot']: loss for a, loss in zip(meta['actions'], losses) if a['kind'] == 'D'}
+C3744 18     rows = []
+C3744 19     flags = []
+C3744 20     for action, input_sha, loss, query, t in zip(meta['actions'], meta['input_sha256'], losses, per_query, trajectory):
+C3744 21         gains = {metric: base[metric] - loss[metric] for metric in registered.METRICS}
+C3744 22         geometric = base['top1_ade_mm'] - query[base_mode]
+C3744 23         switch = query[base_mode] - loss['top1_ade_mm']
+C3744 24         decomposition = gains['top1_ade_mm'] - (geometric + switch)
+C3744 25         row = dict(window_id=meta['window_id'], action=action, input_sha256=input_sha,
+C3744 26                    losses=loss, gains=gains)
+C3744 27         row['descriptive'] = registered.descriptive_row(t, gt, loss['top1'])
+C3744 28         if action['kind'] == 'R' and loss['top1'] != base_mode:
+C3744 29             loss['native_winner_ade_mm'] = query[base_mode]
+C3744 30         t6 = None
+C3744 31         if action['kind'] == 'R':
+C3744 32             deletion = deletions[action['slot']]['top1_ade_mm']
+C3744 33             del_gain = base['top1_ade_mm'] - deletion
+C3744 34             fill_gain = deletion - loss['top1_ade_mm']
+C3744 35             t6 = gains['top1_ade_mm'] - (del_gain + fill_gain)
+C3744 36             row.update(G_del_mm=del_gain, G_fill_mm=fill_gain, T6_residual_mm=t6)
+C3744 37         flags.append((decomposition, t6))
+C3744 38         rows.append(row)
+C3744 39     tolerance = registered.T6_TOL_MM
+C3744 40     if any(abs(d) > tolerance or (t is not None and abs(t) > tolerance) for d, t in flags):
+C3744 41         for row, (d, t) in zip(rows, flags):
+C3744 42             row.update(window_residual_exceeded=True, decomposition_residual_mm=d,
+C3744 43                        decomposition_exceeded=abs(d) > tolerance,
+C3744 44                        T6_exceeded=t is not None and abs(t) > tolerance)
+C3744 45     best = registered.window_best(meta['actions'], [r['gains']['top1_ade_mm'] for r in rows])
+C3744 46     return rows, best
+C3744 47 
+C3744 48 
+C3744 49 class Labels:
+C3744 50     def __init__(self, reader, keep_raw):
+C3744 51         self.reader = reader
+C3744 52         self.keep_raw = set(keep_raw)
+C3744 53         self.raw = {}
+C3744 54         self.projected = {}
+C3744 55         self.errors = {}
+C3744 56         self.seen = set()
+C3744 57 
+C3744 58     def read(self, wid):
+C3744 59         if wid in self.seen:
+C3744 60             raise ValueError('label window requested more than once')
+C3744 61         self.seen.add(wid)
+C3744 62         gt, mask = self.reader.get(wid)
+C3744 63         try:
+C3744 64             # Classify malformed coordinates even when validity also fails.
+C3744 65             g = np.asarray(gt)
+C3744 66             if g.ndim == 2 and not np.isfinite(g[:registered.FRAMES, :2]).all():
+C3744 67                 raise ValueError('nonfinite scoring coordinates')
+C3744 68             raw_mask = np.asarray(mask)
+C3744 69             if raw_mask.ndim == 1 and raw_mask.size >= registered.FRAMES:
+C3744 70                 prefix = raw_mask[:registered.FRAMES]
+C3744 71                 if not np.isin(prefix, [0, 1]).all():
+C3744 72                     raise ValueError('nonbinary raw scoring mask in first 30 frames')
+C3744 73             self.projected[wid] = registered.read_label({wid: (gt, mask)}, wid)
+C3744 74         except ValueError as exc:
+C3744 75             self.errors[wid] = str(exc)
+C3744 76             self.projected[wid] = None
+C3744 77         if wid in self.keep_raw and wid not in self.errors:
+C3744 78             self.raw[wid] = (gt, mask)
+C3744 79         return self.projected[wid]
+C3744 80 
+C3744 81 
+C3744 82 def commit_bytes(path, payload):
+C3744 83     with path.open('xb') as output:
+C3744 84         output.write(payload)
+C3744 85         output.flush()
+C3744 86         os.fsync(output.fileno())
+C3744 87 
+C3744 88 
+C3744 89 class ScoreFiles:
+C3744 90     """Keep one serialized representation in memory until independent commits finish."""
+C3744 91     def __init__(self):
+C3744 92         self.actions = io.BytesIO()
+C3744 93         self.windows = io.BytesIO()
+C3744 94         self.invalid = []
+C3744 95 
+C3744 96     def collect(self, ledger, labels, *, first, prediction_reader=None):
+C3744 97         read = prediction_reader or ledger.read_predictions
+C3744 98         for meta in ledger.windows:
+C3744 99             wid = meta['window_id']
+C3744 100             gt = labels.read(wid) if first else labels.projected[wid]
+C3744 101             if wid in labels.errors:
+C3744 102                 self.invalid.append(dict(window_id=wid, reason=labels.errors[wid]))
+C3744 103                 continue
+C3744 104             if gt is None:
+C3744 105                 window = dict(window_id=wid, scorable=False, reason='not all 30 scoring frames valid')
+C3744 106             else:
+C3744 107                 rows, best = score_window(meta, read(meta), gt)
+C3744 108                 for row in rows:
+C3744 109                     self.actions.write(canonical(row) + b'\n')
+C3744 110                 window = dict(window_id=wid, scorable=True, best=best, vehicle_day=meta['vehicle_day'],
+C3744 111                               recording_id=meta['key']['recording_id'])
+C3744 112             self.windows.write(canonical(window) + b'\n')
+C3744 113 
+C3744 114     def commit(self, ledger, directories):
+C3744 115         files = {'ACTIONS.jsonl': self.actions.getbuffer(), 'WINDOWS.jsonl': self.windows.getbuffer()}
+C3744 116         receipt = dict(status='passed', descriptive_fields=registered.DESCRIPTIVE, ledger_sha256=ledger.sha256,
+C3744 117                        actions_sha256=hashlib.sha256(files['ACTIONS.jsonl']).hexdigest(),
+C3744 118                        windows_sha256=hashlib.sha256(files['WINDOWS.jsonl']).hexdigest())
+C3744 119         if self.invalid:
+C3744 120             files['INVALID_WINDOWS.json'] = canonical(self.invalid) + b'\n'
+C3744 121             receipt.update(status='owner_disposition_required', invalid_count=len(self.invalid),
+C3744 122                            invalid_sha256=hashlib.sha256(files['INVALID_WINDOWS.json']).hexdigest())
+C3744 123         good, failed = [], []
+C3744 124         for directory in directories:
+C3744 125             try:
+C3744 126                 directory.mkdir()
+C3744 127                 for name, payload in files.items():
+C3744 128                     commit_bytes(directory/name, payload)
+C3744 129                 json_new(directory/'RECEIPT.json', receipt)
+C3744 130                 good.append(directory)
+C3744 131             except OSError as exc:
+C3744 132                 failed.append(dict(path=str(directory), reason=str(exc)))
+C3744 133         if not good:
+C3744 134             error = OSError('no scoring output destination could be committed')
+C3744 135             error.in_memory_scores = self
+C3744 136             raise error
+C3744 137         return good, failed
+D:\Codex\2026-10-23\task-5\cl1332_mtr_nuplan_118\exec\scoring_prelaunch\r3\bundle_s06\candidate_01\wfledger\scoring.py exists observed= True expected= True
+D:\Codex\2026-10-23\task-5\cl1332_mtr_nuplan_118\exec\scoring_prelaunch\r3\bundle_s06\candidate_01\wfledger\scoring.py observed= 0b5cd29df584a2491e69c55aa114da418c5a4c683398e1fcacc778013f9fd07e expected= 0b5cd29df584a2491e69c55aa114da418c5a4c683398e1fcacc778013f9fd07e
+C3747 defined SyntheticLabels 22 36 expected=discover already implemented boundaries
+C3747 defined read_label 39 49 expected=discover already implemented boundaries
+C3747 defined loss_row 52 61 expected=discover already implemented boundaries
+C3747 defined descriptive_row 64 67 expected=discover already implemented boundaries
+C3747 defined window_best 70 76 expected=discover already implemented boundaries
+C3747 defined score_window 79 107 expected=discover already implemented boundaries
+C3747 defined score_ledger 110 129 expected=discover already implemented boundaries
+C3747 defined _radius_window 135 154 expected=discover already implemented boundaries
+C3747 defined write_radii 157 180 expected=discover already implemented boundaries
+C3747 defined radius_stage 183 197 expected=discover already implemented boundaries
+C3747 defined run_dual_scoring 200 243 expected=discover already implemented boundaries
+C3747 defined __init__ 24 29 expected=discover already implemented boundaries
+C3747 defined open 32 36 expected=discover already implemented boundaries
+C3747 defined once 222 226 expected=discover already implemented boundaries
+C3747 1 """One-open synthetic access and independently receipted scoring stages."""
+C3747 2 from contextlib import contextmanager
+C3747 3 import json
+C3747 4 import multiprocessing
+C3747 5 import os
+C3747 6 from math import fsum
+C3747 7 from pathlib import Path
+C3747 8 
+C3747 9 import numpy as np
+C3747 10 
+C3747 11 from .ledger import Ledger
+C3747 12 from .radii import action_radii
+C3747 13 from .storage import canonical, file_sha, json_new, json_read, json_rows_new, json_verified
+C3747 14 
+C3747 15 FRAMES = 30
+C3747 16 METRICS = ('top1_ade_mm', 'minade_mm', 'weighted_ade_mm')
+C3747 17 T6_TOL_MM = 1e-6
+C3747 18 DESCRIPTIVE = {'top1_endpoint_3s_mm': '描述用：首选轨迹第 30 帧（3.0 秒）的误差。不是登记指标，不算收益，不算舍入半径，不进任何判定'}
+C3747 19 RADIUS_WORKERS = 16
+C3747 20 
+C3747 21 
+C3747 22 class SyntheticLabels:
+C3747 23     """Stage A carries no live label reader or option to unlock dev."""
+C3747 24     def __init__(self, access_id, source):
+C3747 25         if not access_id:
+C3747 26             raise ValueError('a synthetic access needs an identity')
+C3747 27         self.access_id = access_id
+C3747 28         self.source = source
+C3747 29         self.opened = False
+C3747 30 
+C3747 69 
+C3747 70 def window_best(actions, gains):
+C3747 71     best = None
+C3747 72     value = 0.0
+C3747 73     for action, gain in zip(actions, gains):
+C3747 74         if action['kind'] == 'R' and gain > value:
+C3747 75             best, value = action, float(gain)
+C3747 76     return dict(choice='replace' if best is not None else 'abstain', action=best, gain_mm=value)
+C3747 77 
+C3747 78 
+C3747 79 def score_window(meta, prediction, gt):
+C3747 80     trajectory, probability, top1 = prediction
+C3747 81     scored = [loss_row(t, p, gt, m, k) for t, p, m, k in zip(trajectory, probability, top1, prediction.kept)]
+C3747 82     losses, per_query = [s[0] for s in scored], [s[1] for s in scored]
+C3747 83     base = losses[0]
+C3747 84     base_mode = base['top1']
+C3747 85     deletions = {a['slot']: loss for a, loss in zip(meta['actions'], losses) if a['kind'] == 'D'}
+C3747 86     result = []
+C3747 87     for action, input_sha, loss, query, t in zip(meta['actions'], meta['input_sha256'], losses, per_query, trajectory):
+C3747 88         gains = {metric: base[metric] - loss[metric] for metric in METRICS}
+C3747 89         geometric = base['top1_ade_mm'] - query[base_mode]
+C3747 90         switch = query[base_mode] - loss['top1_ade_mm']
+C3747 91         if abs(gains['top1_ade_mm'] - (geometric + switch)) > T6_TOL_MM:
+C3747 92             raise ValueError('registered decomposition residual exceeds tolerance')
+C3747 93         row = dict(window_id=meta['window_id'], action=action, input_sha256=input_sha, losses=loss, gains=gains)
+C3747 94         row['descriptive'] = descriptive_row(t, gt, loss['top1'])
+C3747 95         if action['kind'] == 'R' and loss['top1'] != base_mode:
+C3747 96             loss['native_winner_ade_mm'] = query[base_mode]
+C3747 97         if action['kind'] == 'R':
+C3747 98             deletion = deletions[action['slot']]['top1_ade_mm']
+C3747 99             del_gain = base['top1_ade_mm'] - deletion
+C3747 100             fill_gain = deletion - loss['top1_ade_mm']
+C3747 101             t6 = gains['top1_ade_mm'] - (del_gain + fill_gain)
+C3747 102             if abs(t6) > T6_TOL_MM:
+C3747 103                 raise ValueError('registered T6 residual exceeds tolerance')
+C3747 104             row.update(G_del_mm=del_gain, G_fill_mm=fill_gain, T6_residual_mm=t6)
+C3747 105         result.append(row)
+C3747 106     best = window_best(meta['actions'], [r['gains']['top1_ade_mm'] for r in result])
+C3747 107     return result, best
+C3747 108 
+C3747 109 
+C3747 110 def score_ledger(ledger, directory, labels):
+C3747 111     """Iterate one ledger. labels yields pre-approved per-window projected labels."""
+C3747 112     directory.mkdir()
+C3747 113     actions, windows = directory / 'ACTIONS.jsonl', directory / 'WINDOWS.jsonl'
+C3747 114     with json_rows_new(actions) as write_action, json_rows_new(windows) as write_window:
+C3747 115         for meta in ledger.windows:
+C3747 116             wid = meta['window_id']
+C3747 117             gt = labels(wid)
+C3747 118             if gt is None:
+C3747 119                 write_window(dict(window_id=wid, scorable=False, reason='not all 30 scoring frames valid'))
+C3747 120                 continue
+C3747 121             rows, best = score_window(meta, ledger.read_predictions(meta), gt)
+C3747 122             for row in rows:
+C3747 123                 write_action(row)
+C3747 124             write_window(dict(window_id=wid, scorable=True, best=best, vehicle_day=meta['vehicle_day'],
+C3747 125                               recording_id=meta['key']['recording_id']))
+C3747 126     receipt = dict(status='passed', ledger_sha256=ledger.sha256, actions_sha256=file_sha(actions),
+C3747 127                    windows_sha256=file_sha(windows))
+C3747 128     json_new(directory / 'RECEIPT.json', receipt)
+C3747 129     return receipt
+C3747 130 
+C3747 131 
+C3747 132 _FORK = {}
+C3747 133 
+C3747 134 
+C3747 135 def _radius_window(task):
+C3747 136     """One window in a forked worker; returns the finished lines."""
+C3747 137     i, start, size = task
+C3747 138     ledger, scores, saved_labels = _FORK['job']
+C3747 139     meta = ledger.windows[i]
+C3747 140     gt = saved_labels[meta['window_id']]
+C3747 141     with (scores / 'ACTIONS.jsonl').open('rb') as source:
+C3747 142         source.seek(start)
+C3747 143         lines = source.read(size).splitlines()
+C3747 144     prediction = ledger.read_predictions(meta)
+C3747 145     t, p, top = prediction
+C3747 146     out = []
+C3747 147     for line, trajectory, probability, kept, action, digest in zip(lines, t, p, prediction.kept, meta['actions'], meta['input_sha256']):
+C3747 148         row = json.loads(line)
+C3747 149         if (row['window_id'] != meta['window_id'] or row['action'] != action
+C3747 150                 or row['input_sha256'] != digest):
+C3747 151             raise ValueError('radius action identities disagree with the stored scores')
+C3747 152         radii = action_radii(trajectory[:, :FRAMES, :2], probability, gt, row['losses'], kept, int(top[0]))
+C3747 153         out.append(canonical(dict(window_id=row['window_id'], action=action, input_sha256=digest, losses=row['losses'], radii_mm=radii)))
+C3747 154     return b'\n'.join(out) + b'\n'
+C3747 155 
+C3747 156 
+C3747 157 def write_radii(ledger, scores, path, saved_labels):
+C3747 158     """Same rows and order as the registered writer; windows are computed in RADIUS_WORKERS forked processes."""
+C3747 159     scores = Path(scores)
+C3747 160     receipt = json_read(scores / 'RECEIPT.json')
+C3747 161     if file_sha(scores / 'ACTIONS.jsonl') != receipt['actions_sha256'] or receipt['ledger_sha256'] != ledger.sha256:
+C3747 162         raise ValueError('radius source does not match its scoring receipt')
+C3747 163     tasks = []
+C3747 164     with (scores / 'ACTIONS.jsonl').open('rb') as source:
+C3747 165         for i, meta in enumerate(ledger.windows):
+C3747 166             if saved_labels[meta['window_id']] is None:
+C3747 167                 continue
+C3747 168             start = source.tell()
+C3747 169             for _ in meta['actions']:
+C3747 170                 if not source.readline():
+C3747 171                     raise ValueError('radius source has too few action rows')
+C3747 172             tasks.append((i, start, source.tell() - start))
+C3747 173         if source.readline():
+C3747 174             raise ValueError('radius source has excess action rows')
+C3747 175     _FORK['job'] = (ledger, scores, saved_labels)
+C3747 176     with Path(path).open('xb') as output, multiprocessing.get_context('fork').Pool(RADIUS_WORKERS) as pool:
+C3747 177         for block in pool.imap(_radius_window, tasks):
+C3747 178             output.write(block)
+D:\Codex\2026-10-23\task-5\cl1332_mtr_nuplan_118\exec\scoring_prelaunch\r3\bundle_s06\candidate_01\wfledger\ledger.py exists observed= True expected= True
+D:\Codex\2026-10-23\task-5\cl1332_mtr_nuplan_118\exec\scoring_prelaunch\r3\bundle_s06\candidate_01\wfledger\ledger.py observed= feea10688b83e40c69594fbe72fe0cd0e971ec6a7f9b7fbd365be47f0a265567 expected= feea10688b83e40c69594fbe72fe0cd0e971ec6a7f9b7fbd365be47f0a265567
+C3765 defined Prediction 23 25 expected=discover already implemented boundaries
+C3765 defined batch_slices 28 32 expected=discover already implemented boundaries
+C3765 defined action_rows 35 37 expected=discover already implemented boundaries
+C3765 defined validate_prediction 40 63 expected=discover already implemented boundaries
+C3765 defined Ledger 66 102 expected=discover already implemented boundaries
+C3765 defined __init__ 67 91 expected=discover already implemented boundaries
+C3765 defined read_predictions 93 102 expected=discover already implemented boundaries
+C3765 1 """MTR ledger reader with the interface of the Wayformer ledger class (wfledger/ledger.py), so the accepted scoring code keeps its calls.
+C3765 2 
+C3765 3 A ledger produced by ledger_4090 (HEADER.json, LEDGER.jsonl, w/*.npz) gets an index folder beside it (tools index_mtr_ledger.py):
+C3765 4   index/HEADER.json   schema 'cl829-mtr-index-v1', packing, batch size, scientific model identity, cache digest, source digests
+C3765 5   index/INDEX.json    one row per window in the shape of the Wayformer index, plus the shard path
+C3765 6 The ledger identity used everywhere is the SHA-256 of INDEX.json.  Design r10_r7 section 10.3: 64 query trajectories and probabilities,
+C3765 7 the six NMS-kept queries in their returned order, Top-1 = highest probability, lowest query index at an exact tie."""
+C3765 8 from pathlib import Path
+C3765 9 import re
+C3765 10 
+C3765 11 import numpy as np
+C3765 12 
+C3765 13 from .history import K, SLOTS, actions_for
+C3765 14 from .storage import canonical, digest, json_verified, npz_read
+C3765 15 
+C3765 16 PACKINGS = {'formal': 128, 'certificate': 1}
+C3765 17 QUERIES, KEPT, FRAMES = 64, 6, 30
+C3765 18 PROBABILITY_TOLERANCE = 1e-6
+C3765 19 SCHEMA = 'cl829-mtr-index-v1'
+C3765 20 KINDS = {0: 'S0', 1: 'D', 2: 'R'}
+C3765 21 
+C3765 22 
+C3765 23 class Prediction(tuple):
+C3765 24     """(trajectory, probability, top1) like the Wayformer reader; .kept holds the six kept query indices per action."""
+C3765 25     kept = None
+C3765 26 
+C3765 27 
+C3765 28 def batch_slices(count, packing):
+C3765 29     size = PACKINGS[packing]
+C3765 30     if count < 1:
+C3765 31         raise ValueError('a window must have its native action')
+C3765 32     return [(start, min(start + size, count)) for start in range(0, count, size)]
+C3765 33 
+C3765 34 
+C3765 35 def action_rows(slots, candidates):
+C3765 36     return [dict(kind=a.kind, slot=a.slot, candidate=a.candidate, object_id=slots[a.slot] if a.slot >= 0 else None,
+C3765 37                  candidate_id=candidates[a.candidate] if a.candidate >= 0 else None) for a in actions_for(slots, candidates)]
+C3765 38 
+C3765 39 
+C3765 40 def validate_prediction(data, count):
+C3765 41     t, p, top, kept, kept_t = (data[k] for k in ('traj', 'probs', 'top1', 'kept_ids', 'kept_traj'))
+C3765 42     if (t.shape != (count, QUERIES, FRAMES, 2) or p.shape != (count, QUERIES) or top.shape != (count,) or kept.shape != (count, KEPT)
+C3765 43             or kept_t.shape != (count, KEPT, FRAMES, 2) or t.dtype != np.float32 or p.dtype != np.float32 or kept_t.dtype != np.float32
+C3765 44             or not np.issubdtype(top.dtype, np.integer) or not np.issubdtype(kept.dtype, np.integer)):
+C3765 45         raise ValueError('expected float32 64-query MTR predictions with six kept queries')
+C3765 46     if not np.isfinite(t).all() or not np.isfinite(p).all():
+C3765 47         raise ValueError('nonfinite prediction')
+C3765 48     if np.any(p < 0) or np.any(p > 1) or np.any(np.abs(p.sum(axis=1, dtype=np.float64) - 1) > PROBABILITY_TOLERANCE):
+C3765 49         raise ValueError('invalid 64-query probabilities')
+C3765 50     if not np.array_equal(np.argmax(p, axis=1), top):
+C3765 51         raise ValueError('Top-1 differs from the lowest index of the highest probability')
+C3765 52     row = np.arange(count)
+C3765 53     if (kept < 0).any() or (kept >= QUERIES).any() or (np.diff(np.sort(kept, axis=1), axis=1) == 0).any():
+C3765 54         raise ValueError('kept query identities are out of range or repeated')
+C3765 55     if kept_t.tobytes() != t[row[:, None], kept].tobytes():
+C3765 56         raise ValueError('kept trajectories differ from the stored queries')
+C3765 57     # 10.3 item 2: the model's highest-scored returned trajectory is a maximising query (the Top-1 itself when the maximum is unique).
+C3765 58     winner = kept[row, np.argmax(p[row[:, None], kept], axis=1)]
+C3765 59     if not np.array_equal(p[row, winner], p[row, top]):
+C3765 60         raise ValueError('the highest-scored kept query is not a maximising query')
+C3765 61     unique = (p == p[row, top][:, None]).sum(axis=1) == 1
+C3765 62     if not np.array_equal(winner[unique], top[unique]):
+C3765 63         raise ValueError('the highest-scored kept query differs from a unique Top-1')
+C3765 64 
+C3765 65 
+C3765 66 class Ledger:
+C3765 67     def __init__(self, directory, expected_sha256):
+C3765 68         self.directory = Path(directory)
+C3765 69         self.sha256 = expected_sha256
+C3765 70         self.index = json_verified(self.directory / 'INDEX.json', expected_sha256)
+C3765 71         self.header = header = json_verified(self.directory / 'HEADER.json', self.index['header_sha256'])
+C3765 72         if (header['schema'] != SCHEMA or header['K'] != K or header['slots'] != SLOTS or header['queries'] != QUERIES
+C3765 73                 or header['store'] != 'full' or header['batch_size'] != PACKINGS.get(header['packing'])):
+C3765 74             raise ValueError('ledger header packing, slots, queries, or storage disagrees')
+C3765 75         self.windows = self.index['windows']
+C3765 76         seen = set()
+C3765 77         for row in self.windows:
+C3765 78             wid = row['window_id']
+C3765 79             if wid != digest(canonical(row['key'])) or wid in seen:
+C3765 80                 raise ValueError('ledger window key differs or repeats')
+C3765 81             seen.add(wid)
+C3765 82             expected = action_rows(row['slot_ids'], row['candidate_ids'])
+C3765 83             if row['actions'] != expected or (len(row['input_sha256']) != len(expected)
+C3765 84                     or any(not re.fullmatch(r'[0-9a-f]{64}', x) for x in row['input_sha256'])):
+C3765 85                 raise ValueError('ledger action identities, count, order, or input hashes differ')
+C3765 86             if row['batches'] != [list(pair) for pair in batch_slices(len(expected), header['packing'])]:
+C3765 87                 raise ValueError('recorded batches do not match the prescribed packing')
+C3765 88             if not re.fullmatch(r'w/[0-9a-f]{24}\.npz', row['file']):
+C3765 89                 raise ValueError('unbound ledger shard name')
+C3765 90         if not seen:
+C3765 91             raise ValueError('empty ledger')
+C3765 92 
+C3765 93     def read_predictions(self, row):
+C3765 94         data = npz_read(self.directory.parent / row['file'], row['shard_sha256'])
+C3765 95         validate_prediction(data, len(row['actions']))
+C3765 96         kinds = [KINDS[int(k)] for k in data['a_type']]
+C3765 97         if ([(k, int(o), int(i)) for k, o, i in zip(kinds, data['o_slot'], data['i_index'])]
+C3765 98                 != [(a['kind'], a['slot'], a['candidate']) for a in row['actions']]):
+C3765 99             raise ValueError('shard action rows differ from the index')
+C3765 100         out = Prediction((data['traj'], data['probs'], data['top1']))
+C3765 101         out.kept = data['kept_ids']
+C3765 102         return out
+D:\Codex\2026-10-23\task-5\cl1332_mtr_nuplan_118\aux_nm_28k\noise06_window.py exists observed= True expected= True
+D:\Codex\2026-10-23\task-5\cl1332_mtr_nuplan_118\aux_nm_28k\noise06_window.py observed= d73c14a97dcb6d73dce1fd23f0e7c9c0ba7ad24ee699a9d296d658d637094495 expected= d73c14a97dcb6d73dce1fd23f0e7c9c0ba7ad24ee699a9d296d658d637094495
+C3780 defined need 19 21 expected=discover already implemented boundaries
+C3780 defined missing_search_arms 24 30 expected=discover already implemented boundaries
+C3780 defined Expected 34 41 expected=discover already implemented boundaries
+C3780 defined Window 45 54 expected=discover already implemented boundaries
+C3780 defined bind_window 57 111 expected=discover already implemented boundaries
+C3780 defined projected 114 116 expected=discover already implemented boundaries
+C3780 defined standard_n2 119 129 expected=discover already implemented boundaries
+C3780 defined search_draws 132 149 expected=discover already implemented boundaries
+C3780 1 """PC only. Project one authenticated CL1017/06 positive to the existing MTR kernels.
+C3780 2 
+C3780 3 No path, reader, unlock, dispatch, persistence or permission decision. The
+C3780 4 custodian must bind the returned member, chosen job, side and prediction arrays
+C3780 5 to one verified shard and supply the independent original window identity.
+C3780 6 Inputs to the last two functions are already projected in-memory XY. Tests
+C3780 7 supply invented arrays. Nothing from here is a release or a complete score.
+C3780 8 """
+C3780 9 from dataclasses import dataclass
+C3780 10 import math
+C3780 11 import numpy as np
+C3780 12 
+C3780 13 # CL1017 C38..C45, indexed as in the selected production JOB, not by arrival.
+C3780 14 CURRENT = {('N1', 0): .1, ('N1b', 0): .1, ('N2', 0): .01, ('N2', 1): .1}
+C3780 15 SEARCH_SET = frozenset((m,i) for m in ('N1','N1b') for i in range(4))
+C3780 16 KINDS = {'S0': 0, 'D': 1, 'R': 2}
+C3780 17 
+C3780 18 
+C3780 19 def need(ok, why):
+C3780 20     if not ok:
+C3780 21         raise ValueError(why)
+C3780 22 
+C3780 23 
+C3780 24 def missing_search_arms(accepted):
+C3780 25     """A per-arm row may be prepared separately. The shared batch is wider."""
+C3780 26     arms = tuple(accepted)
+C3780 27     need(len(set(arms)) == len(arms) and all(
+C3780 28         type(i) is int and ((m,i) in SEARCH_SET or (m == 'N2' and i in (0,1)))
+C3780 29         for m,i in arms), 'ARM_INVENTORY')
+C3780 30     return tuple(sorted(SEARCH_SET.difference(arms)))
+C3780 31 
+C3780 32 
+C3780 33 @dataclass(frozen=True, repr=False)
+C3780 34 class Expected:
+C3780 35     # info independent of side_json, from the authenticated view and layout.
+C3780 36     window_id: str
+C3780 37     rank: int
+C3780 38     slots: tuple
+C3780 39     candidates: tuple
+C3780 40     history_sha256: str
+C3780 41     shard_sha256: str
+C3780 42 
+C3780 43 
+C3780 44 @dataclass(frozen=True, repr=False)
+C3780 45 class Window:
+C3780 46     scope: object
+C3780 47     job_sha: str
+C3780 48     member: str
+C3780 49     identity: Expected
+C3780 50     arm: tuple
+C3780 51     keys: tuple
+C3780 52     projection: object
+C3780 53     meta: dict
+C3780 54     prefix: tuple
+C3780 55 
+C3780 56 
+C3780 57 def bind_window(ledger, member, job, expected, shard_pin, side, data):
+C3780 58     """ledger is the bound wfledger.ledger module. member and job come from 28J.
+C3780 59 
+C3780 60     shard_pin is supplied by the verifier of the very same buffer decoded as
+C3780 61     side and data. This routine never loads a shard or recomputes its hash.
+C3780 62     """
+C3780 63     scope = member.scope
+C3780 64     info = job.info
+C3780 65     need(scope.domain == 'MTR/nuPlan/dev' and scope.seed == '06' and
+C3780 66          job.origin[0] == scope and member.item == job.item and
+C3780 67          member.source == 'noise' and member.readback is True and member.complete is True and
+C3780 68          job.sha == member.evidence and job.sha != scope.main_reference and
+C3780 69          job.task == member.item.name and member.item.amplitude == 'POS', 'PROVENANCE')
+C3780 70     arm = (info['method'], info['amplitude_index'])
+C3780 71     need(info['kind'] == 'noise' and info['purpose'] == 'production' and info['zero'] is False
+C3780 72          and info['seed'] == 20261006 and info['checkpoint_sha256'] == scope.weights
+C3780 73          and info['windows_jsonl_sha256'] == scope.inputs and info['order'] == 'natural'
+C3780 74          and arm[0] == member.item.family and type(arm[1]) is int and arm in CURRENT, 'JOB')
+C3780 75     note = side['noise']
+C3780 76     need(note['zero'] is False and note['method'] == arm[0] and
+C3780 77          type(note['amplitude_index']) is int and note['amplitude_index'] == arm[1]
+C3780 78          and note['amplitude_m'] == CURRENT[arm], 'ARM')
+C3780 79     need(shard_pin and shard_pin == expected.shard_sha256 and side['seed'] == info['seed']
+C3780 80          and side['checkpoint_sha256'] == scope.weights and
+C3780 81          side['window_id'] == expected.window_id and
+C3780 82          side['input_sha256'] == expected.history_sha256 and
+C3780 83          tuple(side['slot_ids']) == expected.slots and tuple(side['cand_ids']) == expected.candidates
+C3780 84          and type(note['window_ordinal']) is int and note['window_ordinal'] == expected.rank, 'VIEW')
+C3780 85     actions = ledger.action_rows(expected.slots, expected.candidates)
+C3780 86     k = sum(x is not None for x in expected.slots) - 1
+C3780 87     L = len(expected.candidates)
+C3780 88     if arm[0] == 'N2':
+C3780 89         keys = tuple((KINDS[a['kind']],a['slot'],a['candidate']) for a in actions)
+C3780 90         prefix = ()
+C3780 91     else:
+C3780 92         need(L > 0 and k == 31, 'NO_DRAWS')
+C3780 93         # Type 3 is a draw. It is neither a native action nor a replacement.
+C3780 94         keys = tuple((3,q//L+1,q%L) if arm[0]=='N1' else (3,-1,q) for q in range(k*L))
+C3780 95         prefix = tuple(q for q,key in enumerate(keys)
+C3780 96                        if L >= 32 and key[2] < (32 if arm[0]=='N1' else 992))
+C3780 97     n = len(keys)
+C3780 98     need(side['packing'] == info['packing'] == 'formal' and side['batch_size'] == info['batch'] == 128
+C3780 99          and side['n_actions'] == n and len(side['tensor_sha256']) == n
+C3780 100          and side['batches'] == [min(128,n-i) for i in range(0,n,128)], 'LAYOUT')
+C3780 101     for i,field in enumerate(('a_type','o_slot','i_index')):
+C3780 102         arr = data[field]
+C3780 103         need(arr.shape == (n,) and np.issubdtype(arr.dtype,np.integer) and
+C3780 104              np.array_equal(arr,[key[i] for key in keys]), 'KEYS')
+C3780 105     ledger.validate_prediction(data,n)
+C3780 106     pred = ledger.Prediction((data['traj'],data['probs'],data['top1']))
+C3780 107     pred.kept = data['kept_ids']
+C3780 108     meta = dict(window_id=expected.window_id, input_sha256=tuple(side['tensor_sha256']))
+C3780 109     if arm[0] == 'N2':
+C3780 110         meta['actions'] = actions
+C3780 111     return Window(scope,job.sha,member.item.name,expected,arm,keys,pred,meta,prefix)
+C3780 112 
+C3780 113 
+C3780 114 def projected(window, wid, xy):
+C3780 115     need(wid == window.identity.window_id and isinstance(xy,np.ndarray) and
+C3780 116          xy.dtype == np.float64 and xy.shape == (30,2) and np.isfinite(xy).all(), 'TARGET')
+C3780 117 
+C3780 118 
+C3780 119 def standard_n2(adapter, window, wid, xy):
+C3780 120     """Call the unchanged registered_scores.score_window on S0', D', R' only.
+C3780 121 
+C3780 122     Keep the original standard result in memory for the authorized recipient.
+C3780 123     No CL152 computation, persistence, transfer or access is performed.
+C3780 124     """
+C3780 125     need(window.arm[0]=='N2', 'N2_ONLY')
+C3780 126     projected(window,wid,xy)
+C3780 127     rows, best = adapter.score_window(window.meta,window.projection,xy)
+C3780 128     need(len(rows)==len(window.keys), 'COUNT')
+C3780 129     return rows,best
+C3780 130 
+C3780 131 
+C3780 132 def search_draws(scoring, window, wid, xy, formal_scope, formal_wid, formal_native_mm):
+C3780 133     """Join one method's draws with the original same-window native Top-1 error.
+C3780 134 
+C3780 135     formal_native_mm must be from the authorized reference, never inferred
+C3780 136     from draw zero. The caller owns the joint, four-amplitude access.
+C3780 137     """
+C3780 138     need(window.arm[0] in ('N1','N1b'), 'SEARCH_ONLY')
+C3780 139     projected(window,wid,xy)
+C3780 140     need(formal_scope == window.scope and formal_wid == wid and
+C3780 141          type(formal_native_mm) is float and math.isfinite(formal_native_mm)
+C3780 142          and formal_native_mm >= 0, 'NATIVE')
+C3780 143     t,p,m = window.projection
+C3780 144     kept = window.projection.kept
+C3780 145     out = []
+source-side binding inspection count observed= 4 expected= 4
+script after observed= 2269b2e0b95714baee3fd88d56c790a3c7ffdc4a79f1a1313a3d0e8ee9868a6d expected= 2269b2e0b95714baee3fd88d56c790a3c7ffdc4a79f1a1313a3d0e8ee9868a6d
+RESULT: PASS

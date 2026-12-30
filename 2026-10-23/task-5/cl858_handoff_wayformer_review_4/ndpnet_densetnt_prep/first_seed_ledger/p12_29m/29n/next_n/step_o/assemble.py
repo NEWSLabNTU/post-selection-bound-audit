@@ -1,0 +1,51 @@
+"""Offline assembly. No deployment, authentication, business data access or invocation."""
+from pathlib import Path
+from hashlib import sha256
+import re
+D=Path(__file__).resolve().parent
+L=D.parents[3]
+BASE='a6db6c096278135490d5f0cc44ba473e92680b0c5163aa355442c65d0d79b626'
+BRIDGE='737f3125ec8f109309ae7c8f16d1983f993b027c8af0d056ddaa6d50bfd93c9a'
+KEYS=('20261006','20261007','20261008')
+def checked(raw,h):
+    if type(raw) is not bytes or sha256(raw).hexdigest()!=h:raise ValueError('software-pin')
+    return raw
+def get(p,h):
+    return checked(p.read_bytes(),h)
+def lookup(lines,num,suffix):
+    row,=[v for v in lines if v.startswith('C%02d | sha | '%num)]
+    _,_,p,h=row.split(' | ')
+    if not p.endswith('\\'+suffix) or not re.fullmatch('[0-9a-f]{64}',h):raise ValueError('citation')
+    return h
+def registry():
+    f=get(L/'cl1118_inputs/DELIVERY_NDP08_LEDGER_FINAL_20261214.md',
+          'a18dd274a46bc9da80f60e302699f41bea53b295731ae6efcd4789388b61a50c').decode('utf8').splitlines()
+    d=get(L/'cl1169_export/DELIVERY_CL1169_CL1170_NDPNET_DERIVED_20261214.md',
+          'c1e5a89059c07c86f26923a18c92eb8d27461552defc9b004f4993d9e39da786').decode('utf8').splitlines()
+    locks=dict(landing=lookup(d,1,'LANDED_CL1169.json'),scripts={
+        'FACTS.tsv':lookup(f,1,'FACTS.tsv'),
+        'run.py':'d2aed61ded65a3c049f61ce308f63765acb5240e6a1519f0c5286264280f273b',
+        'emit.py':'1febf5befe788af7a14e6f5ee7d9500d758361e3d360610552617c4547a20c64',
+        'independent.py':'3d8e4c85588ad3ae494aa149f2f42e3355b0864d67008bc09fc8af9ef2a1803f'})
+    for i,k in enumerate(KEYS):
+        prefix='s'+k[-2:]+'_a\\'
+        locks[k]=dict(manifest=lookup(d,30+i,'ndpnet_'+k+'.manifest.json'),
+                      receipt=lookup(f,32+i,prefix+'receipt.json'),
+                      readback=lookup(f,29+i,prefix+'readback.json'))
+    return locks
+
+def build(issuer_bytes,independent_issuer_sha):
+    """The controller must authenticate issuer provenance separately. Return bytes only."""
+    checked(issuer_bytes,independent_issuer_sha)
+    compile(issuer_bytes,'issuer_n.py','exec')
+    body=get(D/'keeper_n.py',BASE)
+    binding=(independent_issuer_sha,registry())
+    body+=('_BIND='+repr(binding)+'\n').encode('ascii')
+    bp=D.parent/'owner_bridge.py'
+    bridge={'__file__':str(bp),'__name__':'owner_bridge'}
+    exec(compile(get(bp,BRIDGE),str(bp),'exec'),bridge)
+    entry=bridge['entry'](sha256(body).hexdigest())
+    get(bp,BRIDGE)
+    output={'issuer_n.py':issuer_bytes,'keeper_n.py':body,'entry_n.py':entry}
+    for k,v in output.items():compile(v,k,'exec')
+    return output

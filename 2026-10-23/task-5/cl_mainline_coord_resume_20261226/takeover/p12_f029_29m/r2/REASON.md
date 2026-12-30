@@ -1,0 +1,4 @@
+# Local test harness repair under v4 E
+The original full check loaded verify29 by name after the job's normal imports added the older parent directory first. The traceback points at the older verify29 in reject, while dense belongs to this directory's verify29. The local hash did not bind Python's resolution. The resulting AttributeError preceded the worker launch. See records/full.txt lines 141–150 and records/diagnostic.txt in the parent. The older synthetic helper ran on import. Its output is retained and is excluded from the test.
+For the only retry, load the same pinned local test file by absolute path and check origin. Use this separate directory for the two test drivers and output. Leave original checks, all reference values and plan unchanged. Only the test path, file names, import, and matching source digests change.
+

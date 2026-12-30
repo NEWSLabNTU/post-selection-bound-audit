@@ -1,0 +1,6 @@
+# Local path table only. Old JS stored the updated table in i0, not a0.
+# $i14..18 then collided with the extra premises. $i24 was empty.
+# Diff: store("i0",a) -> store("a0",a) and per-task prefix/count, no change to sources.
+# Reconstruct numbers from the two prior displayed document clauses. Check all 11.
+Confirm-DocHash $i14 'e34f0cf9e8b47067a833482453165a66d11e18ac4a7a7d80835c97f396405a0c';Confirm-DocHash $i15 'c19e2d8614b68016a928aa4b2251f9d2c016cba8671f71370c19320b96694945';Confirm-DocHash $i16 'eee77fd32509dac80cfd5e96c02a89165523c90c6d420a6ac3cf16ed387cfe6b';Confirm-DocHash $i17 'e25def3a53751ebc46db575b5b0734614cb265a13e1b70ee074901df384766f9';Confirm-DocHash $i18 '765f2a1ecf5b89f8205ea831f60e6abdd94a7730c1b02e1bf9a25dbf27287292';Confirm-DocHash $i19 '84b01d5b141ff3ddd7228d8bf1c467a9b4da8276bcb042d45f74134dfb8535e4';Confirm-DocHash $i20 '83de860919f605cba382efde34023ad2701f870db68de5f3d6f1c6f621f2db8a';Confirm-DocHash $i21 '990f687a81f9fbbb6d2c494005bf95a753b112c7f27f5d5e67e4b39e40249703';Confirm-DocHash $i22 '57a26a0a966338d0f80cdfefe77e057d58d69f7bd0925c6936cde723490e1070';Confirm-DocHash $i23 'affe56e774b1148f2c4cc1ef657bf7a9c04337a9f93318fe0ec15edc3ba9214c';Confirm-DocHash $i24 '2f33162562674ff46400d0df35fc34b05b4550f24f6c1cfe5ce5b3eecfa4a273';
+Read-DocLines $i24 1 292;Read-DocLines $i23 |Where-Object{$_ -match '^\d+ (def |class |    def )'}

@@ -1,0 +1,360 @@
+from pathlib import Path
+import hashlib
+D=Path(__file__).resolve().parent
+T=D.parents[1]
+A=T/'cl_mainline_coord_resume_20261226/takeover'
+R=D/'records'
+def ck(k,x,y):
+    print(k,'observed',x,'expected',y,flush=True)
+    if x!=y: raise SystemExit(1)
+def read(p,h):
+    ck('present '+str(p.name),p.is_file(),True)
+    b=p.read_bytes()
+    ck(p.name,hashlib.sha256(b).hexdigest(),h)
+    return b.decode('utf-8-sig').splitlines()
+def pair(p,h,c):
+    r=read(p.with_name('CLAIMS_'+p.stem+'.txt'),c)
+    ck('tail',r[-1],'RESULT: PASS')
+    ck('binding',r[1],'draft sha256 after fill: '+h)
+    return read(p,h)
+ref={
+ "1307": [
+  "cl1329_keyan11/range_a04_28d/HANDOFF_A04_28D.md",
+  "66655272415609e0ed836f4521e795524565cdc182ff261b19d357e7260b45ec"
+ ],
+ "1309": [
+  "cl1329_keyan11/range_a04_28d_distance/HANDOFF_A04_DISTANCE_28D_01.md",
+  "ead42cd66ba4c23cde7087bd0d09f1d692243469d8865295a874e2fc93d8d09c"
+ ],
+ "1311": [
+  "cl1329_keyan11/range_a04_28e/HANDOFF_COUNTS_28E.md",
+  "2286d1bacf22732e6a92c281eec49d5ece95ed9dd7d8fc99d84cae627be005ae"
+ ],
+ "1329": [
+  "cl1329_keyan11/range_a04_28h/adapt_h.py",
+  "1694b8566fda7dbf14e332a495cb9397dcc681945098aa8abecc73971bb3a206"
+ ],
+ "1602": [
+  "cl_mainline_coord_resume_20261226/takeover/RECEIPT_AUX_28H_r2.md",
+  "e387d046e643b515263bd5f7622bf96a6e66f66ab7a11a8e4fcb46eff3a6a899"
+ ],
+ "1609": [
+  "cl1329_keyan11/aux_b3_map_28h/HANDOFF_B3_STATIC_H.md",
+  "ec40732a1a6885c48f4af7468315e1de71d19237059071368e490d6924b8165f"
+ ],
+ "1611": [
+  "cl1329_keyan11/b2_1226/b2_item4b_01.py",
+  "b4cf4d6da6b1320af4d25abffe690fb9a405b0b86d74334db26d4e5cace3c683"
+ ],
+ "1612": [
+  "cl1329_keyan11/range_a04_28h/HANDOFF_ROUTE_H.md",
+  "d6bc845d581aa0f1d27cb1f34ea0d67de1df259ffb5e484cad79e1c2a9b86a7e"
+ ],
+ "1615": [
+  "cl1329_keyan11/aux_28i/records/basis_i.txt",
+  "00b2b6135bcf60d362699be94b05231a0db681008b998619c7357f9b07498a01"
+ ],
+ "1616": [
+  "cl1329_keyan11/aux_28i/gate_i.py",
+  "43a92fee069ea3c42ea948b0ac62efc36503a666e9f9d967edbf67c43d44a569"
+ ],
+ "1617": [
+  "cl1329_keyan11/b2_1226/pc_handover_1226_01/B3_CROSSWALK_20261226.md",
+  "e5f9c68d0d85828d6aea0ae58a901362e712ba4895733a45105fcd1cb3d960e0"
+ ],
+ "1619": [
+  "cl1329_keyan11/b2_1226/b2_item4_03.py",
+  "890ca0de8955b2f679be0e73af37fb8b379e0245fa5fe2cd6623893cf788bc30"
+ ],
+ "1620": [
+  "cl1329_keyan11/four_tables_28f/extensions.py",
+  "92938f040f6ca54ade1a4765a2363da469f901ec1723684c28d39e1f039a06fe"
+ ],
+ "1621": [
+  "cl1329_keyan11/four_tables_28f/table2.py",
+  "347c3d068e245d8185993f5e30c71031b01ca43843fc17608902d44adf5fef30"
+ ],
+ "1623": [
+  "cl1329_keyan11/aux_28i/records/links_i.txt",
+  "072ed716b83fee0326b588af367cb847b369f50ee011ba99c9946c461f3262f6"
+ ],
+ "1624": [
+  "cl1329_keyan11/four_tables_28g/cells_g.py",
+  "e4d8ebd57c316858b52968de4fd9bf9a4eaaba635e93252b419f673c1669b9c8"
+ ],
+ "1625": [
+  "cl1329_keyan11/four_tables_28g/bridge_g.py",
+  "77ec3d2d53de9786bd6173608dde22a78d345fa4e1f869f8b6a158289a617465"
+ ],
+ "1626": [
+  "cl1329_keyan11/four_tables_28g/old_g.py",
+  "23dd39c0a8f1c9f1fa8e0c5c5e208c689691963c770135bc509a1f13ef9669ec"
+ ],
+ "1627": [
+  "cl1329_keyan11/four_tables_28g/additions_g.py",
+  "6aabb2055a26cb571442b541190b15464400a4ead67a6e9da3176f61b36ad609"
+ ],
+ "1628": [
+  "cl162_policy_pipeline_code/code/cl162/features_v1.py",
+  "aed1535f657420decc03812d684b1d27409ce2040e59cfd8898ef72e62d91bb5"
+ ],
+ "1629": [
+  "cl1329_keyan11/ruler_1225/t2_01.py",
+  "003ff1d2220dc8cdf1d991cf58d08220a45e1e7c9e78ab133244d7fb6cced5fc"
+ ],
+ "1630": [
+  "cl1329_keyan11/b2_1226/null_core.py",
+  "0cdba311b797362a43d70110a53c72cf0468a1aaecf999078e4c6a4380b3ebe6"
+ ],
+ "1631": [
+  "cl1329_keyan11/b2_1226/b2_sec2_01.py",
+  "91014508b0067aa1f3616b367db0b20c947aeaab8a25c98002dc0655bc3923b4"
+ ],
+ "1632": [
+  "cl1329_keyan11/da29/r2/collect_01/fit29/cl298_core.py",
+  "9fd6ea7099520865658a11ed7e69f6f1ea9faf876ed0be0392ec96b2d83a4468"
+ ],
+ "1633": [
+  "cl1329_keyan11/da29/r2/collect_01/fit29/cl259_core.py",
+  "cbd7725a2a193e5c922b9d16951b07b9d937097992de75c05d666c466d319bae"
+ ],
+ "1634": [
+  "cl1329_keyan11/da29/r2/collect_01/fit29/cl244_core.py",
+  "97c93bf403e65397d1938591bb2b6a3fe36ab38d8d1b371629cdcd05decdb04c"
+ ],
+ "1635": [
+  "cl1329_keyan11/da29/r2/collect_01/fit29/cl243_core.py",
+  "ffe00148341ee8612e986268d5478116f0e4bbe630a3517702bbe8092921a8f6"
+ ],
+ "1636": [
+  "cl1329_keyan11/da29/r2/collect_01/fit29/cl248_core.py",
+  "2257ac4fc40d351ac1c8ae4bb7da608f974f12f911ec6fc911658e13c09097de"
+ ],
+ "1638": [
+  "cl1329_keyan11/aux_28i/records/writer_i.txt",
+  "f5aa004f621e02c98128884edf392adba77d3938ef6b87800d8c881f95871a1f"
+ ],
+ "1640": [
+  "cl1329_keyan11/aux_28i/records/fields_i.txt",
+  "191d509a95ad269888b75f1338d9aab0546d064a89d0aa57dc8f8cda3fc8f415"
+ ],
+ "1641": [
+  "cl1329_keyan11/aux_28i/aux_i.py",
+  "b4aad771745c648c6fbb386d8fd145bce77410f14ea8af315e5b3c130dfa608d"
+ ],
+ "1714": [
+  "cl1329_keyan11/aux_28i_key/aux_i_key.py",
+  "125b82840ba47b5e19b8c41662f1c2d5951db21c70798c82970428a7d61e6dfd"
+ ],
+ "1900": [
+  "cl_mainline_coord_resume_20261226/takeover/DISPATCH_PARALLEL_28J.md",
+  "50e2011539102ad3d02f1ae22912b78db26aff5102c9eaee505d04de375160b8"
+ ],
+ "1901": [
+  "cl_mainline_coord_resume_20261226/takeover/CLAIMS_DISPATCH_PARALLEL_28J.txt",
+  "e697e81efcf715ab1a7f1d2e26cc32142fbba352ae413940c068ae0fe7ba2408"
+ ],
+ "1902": [
+  "cl_mainline_operations_20261222/REVIEW_RELEASE_07.tsv",
+  "36fc431684cd438b7fb9f5c3fb77fdb5952229055c80b4f627df288c56577c6b"
+ ],
+ "1903": [
+  "cl635_skills_release_active/DISPATCH_CHECK_DISCIPLINE_v4.md",
+  "32c8f793190bff5e4130a0aaa5a7db752058df03c5a4b7c2397db01b887e53cd"
+ ],
+ "1904": [
+  "cl_mainline_coord_resume_20261226/takeover/records/owner_and_pre_28j.json",
+  "6a0e140cceaac5d996d55ee28caf4f15974a59d6413a4e79fef7cea313f083e7"
+ ],
+ "1905": [
+  "cl_mainline_coord_resume_20261226/takeover/RECEIPT_AUX_28I.md",
+  "b196adf8f934f7ed1f4fd98c8c6984d11e9de96dbc8f3ea6ec2e9444004796ed"
+ ],
+ "1906": [
+  "cl_mainline_coord_resume_20261226/takeover/CLAIMS_RECEIPT_AUX_28I.txt",
+  "dade7b868d2a20020048a587162d9272b47f9b9a7b71fc7c653cc879a86ee30c"
+ ],
+ "1907": [
+  "cl_mainline_coord_resume_20261226/takeover/FOUR_DECISIONS_28I_r3.md",
+  "6a09a4ffc3f0ab538f15eee76a248e2fd56d1e0f1ea447ad52e64c9e50532d77"
+ ],
+ "1908": [
+  "cl_mainline_coord_resume_20261226/takeover/CLAIMS_FOUR_DECISIONS_28I_r3.txt",
+  "7524e1956693caf4ceefa3883a1ca668df2696e8520a11dbec24171dd44f9fb6"
+ ],
+ "1909": [
+  "cl1329_keyan11/aux_28i/HANDOFF_AUX_I.md",
+  "5afef24b5a29abb6bb25f7730c3203d7fab1f8c1a0ac986c2a71339dc10a6479"
+ ],
+ "1910": [
+  "cl1329_keyan11/aux_28i/CLAIMS_HANDOFF_AUX_I.txt",
+  "45efb737a9262cf8b95aeb7c77241ba0fc62a7b1f1ae9826bf675caeb00b1e0f"
+ ],
+ "1911": [
+  "cl1329_keyan11/aux_28i_key/HANDOFF_A25_KEY.md",
+  "6cc334e629fe78bba3af072205c9c581f7cc5546563de567d010f87966a8c497"
+ ],
+ "1912": [
+  "cl1329_keyan11/aux_28i_key/CLAIMS_HANDOFF_A25_KEY.txt",
+  "3138afcdf4a3afb9466f6ac9be27c9742486c87d087e80b82a158445c366340a"
+ ],
+ "1913": [
+  "cl1329_keyan11/aux_nd_28j/zero_j.py",
+  "b72b637b82f199d748417ff4fae7c3a58ff1b1059ea91e69f8f907e7f21b5f4e"
+ ],
+ "1914": [
+  "cl1329_keyan11/aux_nd_28j/records/zero_j.txt",
+  "237db7a6e62cf9e0f64cff10a999def8e72c1f67f3cbbbfe7cd695e3f85c5177"
+ ],
+ "1915": [
+  "cl1329_keyan11/aux_nd_28j/ports_j.py",
+  "774aeb7a2133d7f5b45b6617828091504c9711c7a0eea27da8dc6178ef754422"
+ ],
+ "1916": [
+  "cl1329_keyan11/aux_nd_28j/records/ports_j.txt",
+  "e56c12a0b1e5140b28f7f83cf41634ee7d1243a9a87640cc45411665e4608851"
+ ],
+ "1917": [
+  "cl1329_keyan11/aux_nd_28j/trace_j.py",
+  "a671ed0bfe40813dd9c376004d81bdf0d478cd0767ee10c1d736c1fdf970c0dd"
+ ],
+ "1918": [
+  "cl1329_keyan11/aux_nd_28j/records/trace_j.txt",
+  "f59a55da3549f232f12e6e5a7e24d3f58c7c2e4df8dda99ef5ccd8c04ce8b3f2"
+ ],
+ "1919": [
+  "cl1329_keyan11/aux_nd_28j/lineage_j.py",
+  "b189edaa3e0f52429bff73c4431b79ffa88e85226ab74051b10c828bf5a44c68"
+ ],
+ "1920": [
+  "cl1329_keyan11/aux_nd_28j/records/lineage_j.txt",
+  "2f67e63d5b0fa229032d38b6bf0e4071dbed0bf2c9591c39ad696a7446b761a8"
+ ],
+ "1921": [
+  "cl1329_keyan11/aux_nd_28j/issued_j.py",
+  "d1261ad064e315024c3b46a30694736359f518634197c34c64121937c07781bf"
+ ],
+ "1922": [
+  "cl1329_keyan11/aux_nd_28j/records/issued_j.txt",
+  "13cbdc2a94e9360d03bfbf4598440475059e89992dde224296667186a37ee86f"
+ ],
+ "1923": [
+  "cl1329_keyan11/aux_nd_28j/export_j.py",
+  "ddd4498d30fc448ea4d7f1882be339c874047a9706ec7a43952796bdbbd7508d"
+ ],
+ "1924": [
+  "cl1329_keyan11/aux_nd_28j/records/export_j.txt",
+  "bbda72b5cebe20b6988d8485c1061893aaa41db71763d7ad7e41e89c4c033341"
+ ],
+ "2006": [
+  "cl1329_keyan11/b2_1226/deliv3/B3_ITEM4B_SPEED_LAYERS_R2_20261226.md",
+  "bab991fbcba31506e1ba3ada5942f2febafef41912391e424af169c231d60470"
+ ],
+ "2010": [
+  "cl1329_keyan11/b2_1226/deliv/B2_BATCH1_NULL_SEC2_ANSWERS_20261226.md",
+  "b37f7d35c815eee92b291cdba9d053735224c3f2de0f3fe47ba6fa5ab6282dd1"
+ ],
+ "2011": [
+  "cl1329_keyan11/b2_1226/deliv/B2_BATCH2_K115_FSTAT_ITEM4A_20261226.md",
+  "c1ca19d83f10a998501216f0e7c2e99411f741dcef995a60ff2675c4c3e348a9"
+ ],
+ "2012": [
+  "cl1329_keyan11/deep_1225/sec4/deliv/DELIV_SEC4_20261226_r4.md",
+  "d89388875b31763a09f91fcb7fbbe91cd49a1a4342097dab4fbf200faef2e013"
+ ],
+ "2014": [
+  "cl1329_keyan11/b2_1226/deliv/B2_NULLCORE_LEDGERS_20261226.md",
+  "d54ec18fb633051a849455a0a4b17d4a7b804e3e1ddf526244142a875d28c98c"
+ ],
+ "2021": [
+  "cl1329_keyan11/resp_b/response_core.py",
+  "536c2e4fb09508f4287b2b5eb115b054ee60be94ed62527f41c5e7e92ce4ccbe"
+ ],
+ "2046": [
+  "cl1329_keyan11/deliv_1225b/MAINLINE_REJOIN_RESP_20261225_r3.md",
+  "6ca23974fd16c318d0469b1db24627548414f1c1eb244e3a75afc596713565ae"
+ ],
+ "2049": [
+  "cl1329_keyan11/deep_1225/deliv/DELIV_DEEPEN_B1_20261225_r2.md",
+  "8697b91d81cda55430df8358894a3c4fd7c68e27e8fc25acf2460b8d3f284463"
+ ],
+ "2050": [
+  "cl1329_keyan11/deep_1225/sec2/deliv/DELIV_SEC2_SEC3_20261225.md",
+  "dbbda8c3c09e893df87e8dc09094276114deec11e959d175269df1c93f84d03d"
+ ],
+ "2060": [
+  "cl1329_keyan11/deep_1225/sec4/deep_sec4_01.py",
+  "e441bec0d7a96128c22b547147cb01e51491ba190ac3eb5081b2a6ecaf29d5e0"
+ ],
+ "2062": [
+  "cl1329_keyan11/b2_1226/pc_fields_four_1227/HANDOFF_WOMD_FOUR_FIELDS_PC_20261227.md",
+  "23da35626dcd41920df14ec2052b0f61e5c3b3fa3c02339c3fe3b5dffd61f358"
+ ],
+ "2071": [
+  "cl1329_keyan11/b2_1226/null_table_01.py",
+  "44b3b87b8cd0a2b23680a710fb2ebbfee2d09cadc15e4ec1e389c6af76b736f2"
+ ],
+ "2103": [
+  "cl1329_keyan11/ORDER_TONGCHOU_REJOIN_SCOPE_RESPONSE_TABLE_20261225.md",
+  "f5ca451b3f27e8808c9ff8c10ad351b4e11e57731e2126bebb0bcb2a823700d3"
+ ],
+ "2108": [
+  "cl1329_keyan11/resp/ndp_delivery/MAINLINE_RESPONSE_TABLE_NDPNET_20261225.md",
+  "114684903fe9400ad79be9c161256f434ba921ce8e4a46a53fa77dd3a41d1027"
+ ],
+ "2125": [
+  "cl1329_keyan11/deep_1225/sec2/code241_b12/b12.py",
+  "77782cd9c89bc153ab6e7001336997184daa9f86c966315fb1a6b7dc45992411"
+ ],
+ "2134": [
+  "cl1329_keyan11/deep_1225/deep_02.py",
+  "72d391a8c26648bb85158ccc1751d09b123055fd6637fc17a91eb476516cf5e2"
+ ],
+ "2163": [
+  "cl1329_keyan11/resp/response_core.py",
+  "536c2e4fb09508f4287b2b5eb115b054ee60be94ed62527f41c5e7e92ce4ccbe"
+ ],
+ "2165": [
+  "cl1329_keyan11/resp/resp_run.py",
+  "0d8e06c378deadb3b9026b18b8ff87af2ba23122d2b8bb647cf430504f5bfe3c"
+ ],
+ "2184": [
+  "cl1329_keyan11/b2_1226/make_b3_tables_03.py",
+  "138ce74c24b07654bbb2feb049159c1806c0b08885b7cef5c6a1acb50ae30ef0"
+ ],
+ "2218": [
+  "cl1329_keyan11/resp/model_delivery/render_model_tables_01.py",
+  "ddd4315cb781fd970fe74ad854ee3fff04b2d2b7680e155034ba97f17ff32741"
+ ],
+ "2332": [
+  "cl1329_keyan11/b2_1226/fstat_keys_01.py",
+  "0b7cb6d329ac832010af4f6abd1f1f63e74f53d0f564ad58db48993c80888ce2"
+ ]
+}
+def doc(i):
+    p,h=ref[str(i)]
+    return pair(T/p,h,ref[str(i+1)][1])
+def raw(i):
+    p,h=ref[str(i)]
+    return read(T/p,h)
+import re
+hide=re.compile(r'(?i)dense|/home/|[A-Z]:\\|\.npz|\.pkl|\.json|\.npy|restricted|sealed|\.bin|\.tsv|\.csv|/mnt/|[a-f0-9]{24}|/data/|/root/|identity|\.log\b|[0-9]+\.[0-9]+\.[0-9]+\.')
+def emit(n,scope,pat=None):
+    rows=raw(n)
+    for i,s in enumerate(rows,1):
+        if any(a<=i<=b for a,b in scope) and s.strip() and not hide.search(s):
+            if not pat or re.search(pat,s,re.I):
+                print(n,i,s.rstrip())
+
+for n in (2103,2108):
+    for i,s in enumerate(raw(n),1):
+        if s.startswith(chr(96)*3):break
+        if not hide.search(s) and not s.startswith('|') and re.search(r'响应|签收|交付|交接|独立|K2|收件|发出|归还|命令号|写出|^#|等次数|候选数|^.*?#\d{4}',s):
+            print(n,i,re.sub(r'(?<![A-Za-z])[-+−]?\d+\.\d+','<number>',s[:150]))
+for n in (2165,2218,2134,2125):
+    emit(n,[(1,1800)],r'^def |^class |writerow|\.put\(|\bK2\b|equal.count|same.count|first_donor|inner_U|per_fold|\.write\(|\.append\(.{0,12}[A-Z]|^ +return dict|header|columns|effective|replacement_actions|\.summary\(|\.cross\(|^ +models[ =]|^ +MODELS')
+emit(2163,[(59,122),(141,196),(219,257)])
+emit(2060,[(126,214),(215,337),(553,605)],r'\.H|menu|\.gate|nR|sact|repl|h = |^[ ]*(for|if) .* in |^ +return|B =|\.append\(|mean\(')
+emit(2184,[(1,170)],'menu|I4B_|供体|不同|作用|donor')
+emit(2071,[(25,82)],'model|seed|actual|ratio|rep8|for |\\.append')
+print('RESULT: PASS')

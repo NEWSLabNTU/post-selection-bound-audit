@@ -1,0 +1,12 @@
+# AutoBot 29L byte-adapter acceptance
+
+Run `python -B check_ab_bytes_29l.py` with the existing pinned imports. Checker SHA-256 `a8ef20c8545572190df360927f80dcd1b7a1369113959c67f2ae7d566efa0d9a`. Candidate SHA-256 `56d11fc520d79c96d37704e37a98f54f6f2be6e2551b0002adbf9024464474d0`. Save the first stdout, stderr and exit separately. The test constructs all data in memory in the existing formats from the development writer and the two named historical readers. The fixture uses the public entry's fixed 5858 shape with invented keys and draws supplied from the fixture's external axis. It imports no previous fixture or runner.
+
+| Property | Expected result and source | Passing case | Single change that must fail |
+| --- | --- | --- | --- |
+| Restricted existing-byte routing | Per public request and the nine-role boundary, confirm first, then check one meta for each seed and consume each authorized arm and window member at most once. Return once through keep. | Native H and roster are both pre-authorized existing fields on the same window member. The old table's unused fields contain tokens that are never parsed numerically. | Re-open a member or obtain a different raw role. |
+| Missing H and original same set | Per entry and frozen reducers, H absence marks only the ratio missing. Lack of external original same-set evidence leaves A26 missing. A25 and A27 still have their proven inputs. | The same existing arm and roster types, with no H column and no same-set proof. | Let H absence take down A25 or silently infer A26. |
+| Missing physical roster | Per original holder projection and original writer's action layout, an unavailable occupied count leaves the legal replacement count and validation of the original S row unavailable. No byte callback on either CSV when all items lack a prerequisite. | Declared window fields lack occupied count. | Fill occupied count from a threshold and emit either affected item. |
+| Original member identity | Exact supplied digest precedes parsing. Fixed source metadata gate before the CSV callbacks. A failure has no keep result. | An exact meta and arm with independently bound seed, digest, gate and size. | Change arm bytes after pinning; separately change just the first metadata gate and re-pin the deliberately discrepant member. |
+
+The only new execution is the raw-byte adapter and its public entry linkage. Existing availability, guards and exact-ratio cases are preserved in the earlier `remaining` receipt.

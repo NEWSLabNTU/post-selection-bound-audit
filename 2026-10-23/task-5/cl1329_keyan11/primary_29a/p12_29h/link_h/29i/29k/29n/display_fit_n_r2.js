@@ -1,0 +1,4 @@
+async()=>{const buf=[],put=x=>buf.push(x)
+for(const i of [4144,4145,4147,4148,4149,4111,4131])if(typeof load('read24_'+i)!=='string')await eval(load('read24'))(i)
+let s=(i,f=1,e=5000,rx=null)=>put(eval(load('absafe'))(load('read24_'+i).split('\n').map((l,j)=>j+1+' '+l).slice(f-1,e).filter(l=>!rx||rx.test(l)).join('\n')));for (let i of [4144,4145,4147,4148,4149])s(i,1,1200,/def (select_lam_alpha|corr_gain|select_joint3|prior_stack|n6_fit|select_s\(|first_donor|model_key|n6_lookup|grid_candidates|select_step|correction_tables)|LAM8 =/);s(4149,50,66);s(4145,19,63);s(4148,243,293);s(4148,150,173);s(4144,14,19);s(4144,84,98);s(4147,116,129);s(4111,1,62);s(4131,1,125,/def |return /);put(load('read24_4148').match(/^def .*/gm).filter(x=>/gate_nan|pick_dhat|window_realized/.test(x)))
+return buf.join('\n')}

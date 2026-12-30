@@ -1,0 +1,22 @@
+from pathlib import Path
+from hashlib import sha256
+import sys
+print('Private local revision review',sys.version)
+items=[["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP04_r3_PAIRED_FUTURES.md","6fe1e7b84852d3a1e970b6d8081602cb1e8a1c14de34cc11363ce298ccf5663a"],["cl_mainline_private_20261226\\mainline_board6_1228_merge_10\\icml_audit45_review_06\\MEDIAN_RANKING_REVIEW.md","436eaf3ac03716a3ada2cb182ea20d04fdaf45f180a1b6e44c14ff0649781e3c"],["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP04_r2_PAIRED_FUTURES.md","1fd5cb7565f5f90b4ee1212300aed365ec6cc6982f5557d192ea6700fdb17898"],["cl_mainline_private_20261226\\mainline_board6_1228_merge_10\\MAINLINE_BOARD_6_20261228_r7_4.md","456a1af2a49cb2598ba682e4417f3534cc8206c8b3c8ef4418b0425f80ffd7a2"],["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5.md","437734ff7c761bb9885ffed0dcf5667ec95dd25efc2ce2b08c86283b2561510e"],["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP02_r9_MERGED_FINAL.md","f999b832ea3dc0e5b8d2e737be3fb065ad46001a0da3b0e88b0cc69d5e9d7519"],["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP03_r16_THREE_TABLES.md","7c46d0b1c881e2f4581908b440b693cfbb4c6c22d94612efa9246841674af752"],["cl_mainline_second_use_20261226\\DESIGN_SECOND_USE_MECHANISM_PASS_20261226_r5_SUPP03_r16_SIGNING_PAGE.md","5f8b3f6f3236bb54a1692af6356ce308ec4bf138835e400ce9349546101039b9"],["cl_mainline_owner_20261225\\OWNER_SELECTOR_STANDARD_AND_NUPLAN_ORIGIN_2332_20261225.txt","f5cce37e85981fbfcf80930237f75fc745fad27a2dfb118f1523a66144ee4efa"],["cl_mainline_owner_20261227\\OWNER_REOPEN_SELECTOR_0017_20261229.txt","7e53b55c3c9e480c5056d5b5525796576ad341bf936c91d979950dd1151bdb69"],["cl1329_keyan11\\da29\\r2\\collect_01\\fit29\\cl298_core.py","9fd6ea7099520865658a11ed7e69f6f1ea9faf876ed0be0392ec96b2d83a4468"],["cl1329_keyan11\\da29\\r2\\collect_01\\fit29\\cl253_core.py","b257d36d25b39739ec431b0573a8361c1cda4973c1afdbfe819011e1c58d44ed"],["cl1329_keyan11\\da29\\r2\\collect_01\\fit29\\native.py","93b5c2ddd35b2d363dbcea62394cd9aab2981a39097c37e96641926164ef250d"],["cl_mainline_private_20261226\\mainline_board6_1228_merge_10\\icml_audit45_review_06\\rank.py","4f92628c2337ee903a08405b57210fd00d8b2d89e1526ec520da9b649e16c86a"],["cl_mainline_private_20261226\\mainline_board6_1228_merge_10\\icml_audit45_review_06\\records\\rank.txt","e2d56bbecf8a31a6dad61dd718fd960dd00420e0d2d388dc379b407a3a405563"],["cl_mainline_private_20261226\\mainline_board6_1228_merge_10\\icml_audit45_review_06\\common.py","91ebaedb770f23bd14901c28b6a5fccef871bc72f56e3a1b387800a039513bd3"],["cl_mainline_private_20261226\\mainline_board6_1228_merge_10\\icml_audit45_review_06\\records\\common.txt","ac2244319325cffc5a56cd2f30ac36b374f9ac1b76ae3a03a04d2d903b90760c"],["cl_mainline_private_20261226\\mainline_board6_1228_merge_10\\icml_audit45_review_06\\new_panel.py","74e5d5bfd086aba389056ebfb37622b84104c034a02cfb1e540a0ba2f33d0f36"],["cl_mainline_private_20261226\\mainline_board6_1228_merge_10\\icml_audit45_review_06\\records\\new_panel.txt","c75a13a0fa174326cf358117266324ac9ea0b98eb63b4d49bb96e489e3020fd5"],["cl_mainline_private_20261226\\mainline_board6_1228_merge_10\\icml_audit45_review_06\\gate_split.py","44ded59eb81570ca96d00129e07fdfcf893160142dde418dec1964664c0dd3e1"],["cl_mainline_private_20261226\\mainline_board6_1228_merge_10\\icml_audit45_review_06\\records\\gate_split.txt","3072584df4bc811b6acef9dce26c054a66a8faceccb5257b0dce1158ef3c5176"],["cl_mainline_private_20261226\\fixed_weights_direction_1227_01\\fable52_max_body.py","ce77e66d5394ad775277e087e21f4b945656e0e2831bcd524179a346d3ce9d33"],["cl_mainline_private_20261226\\mainline_board6_1228_merge_10\\icml_audit45_review_06\\consult_once.py","c6f55734b8da482fa0992344c1cdead89f5175f2def482c0354768f85a484d24"]]
+def check(label,act,want):
+    print(label,"observed",act,"expected",want)
+    assert act==want
+for p,h in items[:2]:
+    p=Path(p)
+    c=p.with_name('CLAIMS_'+p.stem+'.txt')
+    v=c.read_bytes()
+    s=v.decode('utf-8-sig').strip()
+    print('RCPT81',c,sha256(v).hexdigest())
+    check(c.name,s.splitlines()[-1],'RESULT: PASS')
+    check('hash in receipt',h in s.lower(),True)
+for path,h in items:
+    check(path,sha256(Path(path).read_bytes()).hexdigest(),h)
+for skill in ('research-core','research-analysis'):
+    f=Path(r'C:\Users\12254\.codex\skills')/skill/'SKILL.md'
+    print('skill',skill,sha256(f.read_bytes()).hexdigest())
+print('PASS')

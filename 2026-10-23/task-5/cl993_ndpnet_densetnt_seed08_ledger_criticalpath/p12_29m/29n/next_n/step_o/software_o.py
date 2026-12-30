@@ -1,0 +1,83 @@
+"""Pure software inputs. No read-through to a path referenced by a module."""
+from pathlib import Path
+from hashlib import sha256
+import ast,json,re,sys
+D=Path(__file__).resolve().parent
+T=D.parents[4]
+TABLE='739bc5174f019ff98cec82db701df716cb0fc18f7b8794310046a7271d745231'
+EXPECTED='a287e5c5b417d07b9e758d0fc94e8e1e447aa9bd1d90e88de1aeedea50a4d440'
+STEM=D.parent.relative_to(T).as_posix()
+def eq(label,x,y):
+    print(label,'observed=',x,'expected=',y,flush=True)
+    if x!=y or type(x)!=type(y):raise ValueError(label)
+def sha(b):return sha256(b).hexdigest()
+def software():
+    tab=(D.parent/'SOFTWARE.tsv').read_bytes()
+    eq('manifest',sha(tab),TABLE)
+    rows=[]
+    for line in tab.decode('ascii').splitlines():
+        path,num,h=line.split('\t')
+        if not (re.fullmatch(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+',path)
+                and not set(path.split('/'))&{'.','..'} and num.isdecimal()
+                and re.fullmatch('[a-f0-9]{64}',h)):
+            raise ValueError('table')
+        p=T/path
+        if not(p.suffix=='.py' or p==D.parent.parent/'joint_n/fit_r3/basis.json'):
+            raise ValueError('type')
+        if p.resolve(strict=True)!=p or not p.is_file(): raise ValueError('ordinary')
+        b=p.read_bytes()
+        eq('row %02d '%(len(rows)+1)+p.name,(len(b),sha(b)),(int(num),h))
+        rows.append((path,b))
+    eq('files',len(rows),56)
+    eq('distinct',len({k.casefold() for k,b in rows}),56)
+    eq('sum',sum(len(b) for k,b in rows),418877)
+    eq('entry',sha(dict(rows)[STEM+'/launch_dense.py']),EXPECTED)
+    return rows
+def inventory():
+    rows=software()
+    pins={k:sha(b) for k,b in rows}
+    py={k:ast.parse(b,k,feature_version=(3,10)) for k,b in rows if k.endswith('.py')}
+    eq('CPython 3.10 grammar',len(py),55)
+    ext=set()
+    for k,tree in py.items():
+        name=Path(k).name
+        for v in ast.walk(tree):
+            for w in ast.iter_child_nodes(v):w.parent=v
+        for v in ast.walk(tree):
+            if not isinstance(v,(ast.Import,ast.ImportFrom,ast.Call)):continue
+            fn=None
+            parent=v.parent
+            while parent and not isinstance(parent,ast.Module):
+                if isinstance(parent,(ast.FunctionDef,ast.AsyncFunctionDef)):
+                    fn=parent.name
+                    break
+                parent=parent.parent
+            if isinstance(v,(ast.Import,ast.ImportFrom)):
+                mods=[s.name for s in v.names] if isinstance(v,ast.Import) else [v.module or '']
+                ext.update(m.split('.')[0] for m in mods)
+                if fn:print('local import',name,fn,v.lineno,','.join(mods))
+            elif fn:
+                verb=ast.unparse(v.func).rsplit('.',1)[-1]
+                if verb in ('read_bytes','read_text','open','load_module','import_module','exec','eval','__import__','spec_from_file_location','glob','iterdir','listdir','loadtxt','load','run_path','CDLL','memmap','add_dll_directory','scandir','get_data','pinned','verify','source'):
+                    print('function access',name,fn,v.lineno,verb)
+        if name in ('launch_dense.py','anchor_n.py','dense_m.py','read_joint.py'):
+            literals=[v.value for v in ast.walk(tree) if isinstance(v,ast.Constant) and type(v.value) is str]
+            print('log protection',name,'absolute locators',any(x.startswith('/') for x in literals),
+                  'embedded identity',any(re.fullmatch('[a-f0-9]{64}',x) for x in literals))
+    print('imports outside file stems and stdlib',sorted(ext-{Path(k).stem for k in py}-sys.stdlib_module_names))
+    basis=json.loads(next(b for k,b in rows if k.endswith('.json')))
+    for name in 'link fit supervisor measure meter fields job consumer reader primitive r9 anchor'.split():
+        key,h=basis[name]
+        eq('engine '+name,pins.get(key)==h,True)
+    d=json.loads((D/'order.json').read_bytes())
+    calls=(T/d['C6304'][0]).read_bytes()
+    eq('call agreement',sha(calls),d['C6304'][1])
+    pairs=re.findall(r'(?m)^([0-9a-f]{64})  (\S+\.py)\s*$',calls.decode())
+    eq('calls software records',len(pairs),12)
+    for h,p in pairs:
+        print('call agreement',Path(p).name,'present' if p in pins else 'outside-56')
+        if p in pins:eq('exact '+Path(p).name,pins[p]==h,True)
+    eq('no additional deployment in 56',set(Path(p).name for h,p in pairs if p not in pins),
+       {'run_approved.py','foreground_29n.py','joint_budget.py','runtime_n.py','single_r3.py'})
+    print('STATIC INVENTORY COMPLETE. Review function reachability separately. No module or runtime called.')
+if __name__=='__main__':inventory()

@@ -1,0 +1,3 @@
+# AutoBot envelope draw binding
+
+The check uses `bind_registered_draw.py` SHA-256 `99a7e4a81d2ab1f19e4854fb42f02f6886d1c3df672de06369b776166c232ebe`. Capture the first stdout, stderr and exit. The original `womdr/draws.py` and `common.py` prescribe the PCG64 seed 20261115, the original 5858-position axis and the consecutive 2000- and 18000-row calls. Derive the SHA-256 of the contiguous little-endian int64 array through separately streamed row blocks. The positive envelope check will compare the exact hash against the pinned `old_draw.build_matrix` output before opening either CSV role. A single incompatible expected digest must stop before a CSV read. This is an index-array computation with no corpus or identity source.

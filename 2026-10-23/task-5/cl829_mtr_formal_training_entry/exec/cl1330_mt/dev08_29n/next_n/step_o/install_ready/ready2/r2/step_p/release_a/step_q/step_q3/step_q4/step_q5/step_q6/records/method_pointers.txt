@@ -1,0 +1,185 @@
+script observed= 60318c6ea519630ddb4972e34fd7c175071ef0fac11a1c369ba671ce9c5359ae expected= 60318c6ea519630ddb4972e34fd7c175071ef0fac11a1c369ba671ce9c5359ae
+C827 file cl100_f3_scorer\REPORT_CL_v1_01.md observed= True expected= True
+C827 hash observed= b2660d17b8c787970cfd0022ac81c29048f74eb72b26e48a69cc649b08f77e3e expected= b2660d17b8c787970cfd0022ac81c29048f74eb72b26e48a69cc649b08f77e3e
+METHOD POINTER cl100_f3_scorer/tests/test_ego_scorer.py True
+METHOD SHA cl100_f3_scorer/tests/test_ego_scorer.py 03f8bcd30f410229f06153e4b7b7c894f8e84ed9b202cb26d1339c6a222d73c6
+1 """Exactly the eight scorer checks (9..16) in CL v1.01; no real data."""
+2 import copy
+3 import hashlib
+4 import json
+5 from pathlib import Path
+6 import sys
+7 import unittest
+8 
+9 import numpy as np
+10 
+11 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+12 import ego_scorer as ES
+13 
+14 ES.load_eligibility(Path(__file__).resolve().parents[3] / 'task-2/task_A_staging/code/eligibility_v1_0_1.py')
+15 
+16 
+17 def fixture(spec):
+18     """Explicit synthetic (vehicle_id,date,recording_id,model offset metres)."""
+19     rows, records, authority, outputs = [], {}, {}, {}
+20     for i, (vehicle, date, rec, offset) in enumerate(spec):
+21         anchor = 2_000_000 + i * 2_000_000
+22         timestamps81 = [anchor + (j - 20) * 100_000 for j in range(81)]
+23         digest = hashlib.sha256(json.dumps(timestamps81, separators=(',', ':')).encode()).hexdigest()
+24         row = {'recording_id': rec, 'actual_anchor_timestamp_us': anchor,
+25                'model_timestamps_sha256': digest, 'vehicle_id': vehicle, 'date': date}
+26         ident = ES.identity(row)
+27         rows.append(row)
+28         authority[ident] = {'timestamps_us': timestamps81[:51],
+29                             'scenario': {'metadata': {'sdc_id': 'ego'},
+30                                          'tracks': {'ego': {'type': 'VEHICLE',
+31                                                             'state': {'valid': np.ones(51, dtype=int)}}}}}
+32         records[ident] = {'history_xy': np.zeros((21, 2)), 'history_valid': np.ones(21, dtype=int),
+33                           'center_gt_trajs': np.zeros((60, 2)), 'center_gt_trajs_mask': np.ones(60, dtype=int)}
+34         modes = np.zeros((6, 60, 2))
+35         modes[:, :, 1] = np.arange(6)[:, None] + offset
+36         outputs[ident] = {'trajectories': modes, 'probabilities': np.full(6, 1/6)}
+37     return rows, records, authority, outputs
+38 
+39 
+40 class ScorerTests(unittest.TestCase):
+41     def test_09_two_window_metrics_mm(self):
+42         # w1: ADE=(29*1+2)/30*1000=1033.333333, min=500,FDE=2000; w2=(29*3+4)/30*1000=3033.333333,min=1500,FDE=4000.
+43         rows, records, authority, outputs = fixture([('v', 'd', 'r1', 1), ('v', 'd', 'r2', 3)])
+44         for row, top, best, end in zip(rows, [1, 3], [0.5, 1.5], [2, 4]):
+45             out = outputs[ES.identity(row)]
+46             out['trajectories'][:, :, 1] = 9
+47             out['trajectories'][0, :30, 1] = top
+48             out['trajectories'][0, 29, 1] = end
+49             out['trajectories'][1, :30, 1] = best
+50             out['probabilities'] = np.array([1, 0, 0, 0, 0, 0])
+51             out['trajectories'][:, 30:, :] = np.nan  # Frames31..60 are outside F3.
+52             records[ES.identity(row)]['center_gt_trajs'][30:] = np.nan
+53         report = ES.score(rows, records, authority, outputs)
+54         a, b = report['windows']
+55         self.assertAlmostEqual(a['model_top1_ade'], 1033.3333333333333)
+56         self.assertEqual(a['model_min_ade6'], 500)
+57         self.assertEqual(a['model_fde'], 2000)
+58         self.assertAlmostEqual(b['model_top1_ade'], 3033.3333333333333)
+59         self.assertEqual(b['model_min_ade6'], 1500)
+60         self.assertEqual(b['model_fde'], 4000)
+61         self.assertEqual(report['units'], 'mm')
+62         # Equal recordings: mean ADE=(1033.333333+3033.333333)/2=2033.333333, min=1000,FDE=3000.
+63         self.assertAlmostEqual(report['aggregate']['model_top1_ade_all_scored']['total'], 2033.3333333333333)
+64         self.assertEqual(report['aggregate']['model_min_ade6_all_scored']['total'], 1000)
+65         self.assertEqual(report['aggregate']['model_fde_all_scored']['total'], 3000)
+66 
+67     def test_10_recording_then_day_aggregation(self):
+68         # d1: mean(mean(1,3),10)=6; d2: mean(0,0,0)=0; day-equal=(6+0)/2=3, pooled=14/6=7/3.
+69         rows = ([{'vehicle_id': 'v', 'date': 'd1', 'recording_id': 'r1', 'd': x} for x in [1, 3]]
+70                 + [{'vehicle_id': 'v', 'date': 'd1', 'recording_id': 'r2', 'd': 10}]
+71                 + [{'vehicle_id': 'v', 'date': 'd2', 'recording_id': 'r3', 'd': 0} for _ in range(3)])
+72         result = ES.aggregate(rows, 'd')
+73         self.assertEqual(result['recordings'][('v', 'd1', 'r1')], 2)
+74         self.assertEqual(result['days'], {('v', 'd1'): 6, ('v', 'd2'): 0})
+75         self.assertEqual(result['total'], 3)
+76         self.assertAlmostEqual(result['contrast_pooled_window_mean'], 2.3333333333333333)
+77         self.assertNotEqual(result['total'], result['contrast_pooled_window_mean'])
+78 
+79     def test_11_coverage_gap_list_unchanged(self):
+80         # Registered3 - present2 = one coverage gap; all three identities remain in the list and coverage rows.
+81         rows, records, authority, outputs = fixture([('v', 'd', 'r1', 1), ('v', 'd', 'r1', 1), ('v', 'd', 'r2', 1)])
+82         original = copy.deepcopy(rows)
+83         gap = ES.identity(rows[1])
+84         del records[gap]
+85         report = ES.score(rows, records, authority, outputs)
+86         self.assertEqual(report['coverage']['listed'], 3)
+87         self.assertEqual(report['coverage']['with_record'], 2)
+88         self.assertEqual(report['coverage']['coverage_gaps'], [list(gap)])
+89         self.assertEqual(len(report['coverage']['rows']), 3)
+90         self.assertEqual(rows, original)
+91 
+92     def test_12_mask_mismatch_stops(self):
+93         # Authority has30 valid frames; H5 has29, differing only at zero-based frame29 => stop, no intersection.
+94         rows, records, authority, outputs = fixture([('v', 'd', 'r', 1)])
+95         ident = ES.identity(rows[0])
+96         records[ident]['center_gt_trajs_mask'][29] = 0
+97         with self.assertRaises(ES.ScoringStopped) as caught:
+98             ES.score(rows, records, authority, outputs)
+99         self.assertEqual(caught.exception.report['identity'], list(ident))
+100         self.assertEqual(caught.exception.report['field'], 'center_gt_trajs_mask[:30]')
+101 
+102     def test_13_incomplete_expected_valid_anchor_stops(self):
+103         # Both masks agree on29/30 valid frames, but eligibility still says eligible(any future valid); F3 requires30/30 => anomaly.
+104         rows, records, authority, outputs = fixture([('v', 'd', 'r', 1)])
+105         ident = ES.identity(rows[0])
+106         authority[ident]['scenario']['tracks']['ego']['state']['valid'][50] = 0
+107         records[ident]['center_gt_trajs_mask'][29] = 0
+108         with self.assertRaises(ES.ScoringStopped) as caught:
+109             ES.score(rows, records, authority, outputs)
+110         self.assertEqual(caught.exception.report['field'], 'future_scoring_mask')
+METHOD POINTER plan_2026-10-31_first_training/f1_facts/f1_city_facts.py True
+METHOD SHA plan_2026-10-31_first_training/f1_facts/f1_city_facts.py f2b1dd20a1d8eb43c5d42335f0f83e30618557b7dd793dc4d277478042e4ee29
+1 # -*- coding: utf-8 -*-
+2 """F1 city fact table (ruling 2026-11-02 14:23 item 2). Reads ONLY the two bound split files below.
+3 Run from plan_2026-10-31_first_training/f1_facts:  python3 f1_city_facts.py f1_city_facts.json"""
+4 import csv, json, hashlib, os, sys, collections as C
+5 BASE = os.path.join(os.path.expanduser('~'), 'mnt', 'D:--Codex', 'NewsLab RTX5090', '数据集', 'split_registration_v2', 'splits')
+6 FILES = {'train': ('train_pool_v2_recordings.csv', 'ce7d2a1fb5bc6c0a4f7a74d00ef5b7517b9f21d29268b4a678edc533c30f387b'),
+7          'dev': ('development_v2_full_recordings.csv', '8998cbaa6b69655307d024c820ae6d3e4d5964a86f582b41f96b290863bac2df')}
+8 UNAUTH = '未认证'
+9 rows = {}
+10 for k, (fn, want) in FILES.items():
+11     p = os.path.join(BASE, fn); got = hashlib.sha256(open(p, 'rb').read()).hexdigest()
+12     if got != want: sys.exit('SHA mismatch %s: %s' % (fn, got))
+13     rows[k] = list(csv.DictReader(open(p, encoding='utf-8', newline='')))
+14 rows['merged'] = rows['train'] + rows['dev']
+15 def facts(R):
+16     dc, vc, vdc, dvd, vvd = (C.defaultdict(set) for _ in range(5))
+17     for r in R:
+18         d, v = r['vehicle_day'].split('_', 1)
+19         dc[d].add(r['city']); vc[v].add(r['city']); vdc[r['vehicle_day']].add(r['city']); dvd[d].add(r['vehicle_day']); vvd[v].add(r['vehicle_day'])
+20     cert = lambda s: {c for c in s if c != UNAUTH}
+21     return {
+22         'recordings': len(R), 'vehicle_days': len(vdc), 'literal_dates': len(dc), 'literal_vehicle_ids': len(vc),
+23         'vehicle_days_by_city': dict(C.Counter(next(iter(s)) if len(s) == 1 else 'MULTI' for s in vdc.values())),
+24         'vehicle_days_spanning_cities': sum(1 for s in vdc.values() if len(s) > 1),
+METHOD POINTER cl63_serial_driver/dev_inputs/build_dev_inputs.py True
+METHOD SHA cl63_serial_driver/dev_inputs/build_dev_inputs.py d83e48e240d251a7bf3cc587eb4205fea0fdb02540308f48955318df99b5c442
+4 (9a2237f8...) joined with the dev cbound (7ac982fa...) and task_B/outputs/dev_anchors.csv (fbd23945...):
+5   scenario_id == cbound start_token; (recording_id, actual_anchor_timestamp_us) equal to dev_anchors;
+8   one row per anchor, eligible_vehicle_track_ids_json = [metadata.sdc_id of that scene], count = 1;
+9   model_timestamps_sha256 = cbound expected_timestamps_sha256 (SUBSTITUTE SOURCE, see DEV_INPUTS.json:
+10   task A's code needs the nuPlan DB lidar_pc timestamps, which are not local; never compared by the
+24 CBOUND = T5 / r'readonly_h5_inputs_and_filelock_20261026\originals\runtime\task_D_dev_conversion_2026-10-23_v1\lists\dev2915.cbound.json'
+25 DEV_ANCHORS = Path(r'D:\Codex\NewsLab RTX5090\数据集\research_execution_2026-10-23\task_B\outputs\dev_anchors.csv')
+26 MAPPING = T5 / r'readonly_h5_four_indices_20261027\originals\data\scenarionet\task_D_dev_anchors_2026-10-23_v1\dataset_mapping.pkl'
+29             'dev_anchors': 'fbd23945ec9d103de62f61174c8f7a61fdd9ea5dd26aab8d122a4798b1c61890',
+32 ROOT = '/mnt/disk1/thsxw/unitraj_av2_v1/data/scenarionet/task_D_dev_anchors_2026-10-23_v1'
+33 TARGET_FIELDS = ['vehicle_day', 'recording_id', 'anchor_id', 'nominal_grid_timestamp_us', 'actual_anchor_timestamp_us',
+34                  'actual_anchor_token', 'member_path', 'eligible_vehicle_target_count', 'eligible_vehicle_track_ids_json',
+35                  'model_timestamps_sha256']
+48     with gzip.GzipFile(filename='', mode='wb', fileobj=raw, mtime=0) as gz:
+59     raws = {'allowlist': ALLOWLIST.read_bytes(), 'cbound': CBOUND.read_bytes(), 'dev_anchors': DEV_ANCHORS.read_bytes(),
+65     anchors = list(csv.DictReader(io.StringIO(raws['dev_anchors'].decode('utf-8'))))
+67     assert allow['root'] == ROOT and len(allow['rows']) == len(cbound['rows']) == len(anchors) == 2915
+71         assert r['scenario_id'] not in by_sid, 'duplicate allow-list scenario_id'
+72         by_sid[r['scenario_id']] = r
+74     for a in anchors:
+75         key = (a['recording_id'], int(a['actual_anchor_timestamp_us']))
+76         assert key not in by_key, 'duplicate dev_anchors identity'
+78     checks = dict.fromkeys(('scenario_id_eq_start_token', 'identity_eq_dev_anchors', 'export_name_eq_file_name',
+79                             'export_name_eq_scenario_rule', 'path_name_eq_export_name', 'path_eq_root_mapping_name',
+80                             'start_token_eq_dev_anchors', 'anchor_token_eq_dev_anchors',
+81                             'timestamps_sha_eq_dev_anchors_sampled_81', 'sdc_id_present'), 0)
+84         key = (c['recording_id'], int(c['actual_anchor_timestamp_us']))
+89         checks['scenario_id_eq_start_token'] += al['scenario_id'] == c['start_token']
+90         checks['identity_eq_dev_anchors'] += (an['recording_id'], int(an['actual_anchor_timestamp_us'])) == key
+92         checks['export_name_eq_scenario_rule'] += al['file'] == 'sd_nuplan_v1.1_%s.pkl' % al['scenario_id']
+95         checks['start_token_eq_dev_anchors'] += an['start_token'] == c['start_token']
+96         checks['anchor_token_eq_dev_anchors'] += an['canonical_actual_anchor_token'] == c['actual_anchor_token']
+97         checks['timestamps_sha_eq_dev_anchors_sampled_81'] += an['sampled_81_timestamps_sha256'] == c['expected_timestamps_sha256']
+100         scenes.append({'recording_id': key[0], 'actual_anchor_timestamp_us': key[1], 'scenario_id': al['scenario_id'],
+102         targets.append({'vehicle_day': an['vehicle_day'], 'recording_id': key[0], 'anchor_id': an['anchor_id'],
+103                         'nominal_grid_timestamp_us': an['nominal_grid_timestamp_us'],
+104                         'actual_anchor_timestamp_us': key[1], 'actual_anchor_token': c['actual_anchor_token'],
+105                         'member_path': an['canonical_member_path'], 'eligible_vehicle_target_count': 1,
+106                         'eligible_vehicle_track_ids_json': json.dumps([sdc], separators=(',', ':')),
+107                         'model_timestamps_sha256': c['expected_timestamps_sha256']})
+113               (('allowlist', ALLOWLIST), ('cbound', CBOUND), ('dev_anchors', DEV_ANCHORS), ('dataset_mapping', MAPPING))}
+script observed= 60318c6ea519630ddb4972e34fd7c175071ef0fac11a1c369ba671ce9c5359ae expected= 60318c6ea519630ddb4972e34fd7c175071ef0fac11a1c369ba671ce9c5359ae

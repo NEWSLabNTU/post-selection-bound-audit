@@ -1,0 +1,5 @@
+# New sample and prior-step workspace
+Tier 0 - conditional arithmetic, no machine action.
+Action: none
+
+Only when a new sample is supplied, use Python -IBS -X utf8 current29n.py --now HOME EVO with the reported pair. The script e6c7ee16219222e9bae68e2fe404d8f62a4a28a4892becd33ed854c1433b4800 imports functions from limits.py 8c93ca9d867f3ae70802747355a1f4dc9b6d6e4b11aab49af5152d6332a0c1d2 and workspace29j.py 9a3884a3d7f94abeee7560063501b6a8ac25fc43f7048a4f5390c421e85cdc2f. Prior default examples and checks are not called. If supplied, additional unresolved amounts and residual dev-08 estimates use --pending and --dev08 by volume. Record the original streams and parameters. These are conditional arithmetic outputs, with no new acceptance criterion. The two unchanged boundary checks are documented in ACCEPTANCE.md and WORKSPACE_PLAN.md. P06 has priority and this calculation cannot admit a step. No inference of actual release, fresh eligibility, available quota or reserved storage is made.
