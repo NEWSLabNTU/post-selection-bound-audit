@@ -1,0 +1,46 @@
+# P12　NDPNet 首次退出原号行政定位 [C7014]
+Tier 1 - 仅原专口标记存在性 [C7012] [C7600]。
+Action: run
+台北 2026-12-30 12:02 [C7600]。按原第七版技能、纪律 v4 和本单相邻回执核第零步 [C7600]。原业务专口首笔已退，原受托保管岗在收到本单一小时内沿原身份核独占、未撤、首笔退出与元记录和本笔未用后，准第二笔仅查同号行政存在性 [C7600]。沿同站本号原首笔帮助弃流后续，不开新机 [C7600]。[C7012][C7013][C7014][C7015][C7186][C7187][C8514][C8507][C8432][C8468][C8469]
+ND06_ADMIN | P12_ND_29Q06 | P12_ND_29Q_AUDIT06 | 2 | 241 | 60
+一、从 T5 原岗在原受托 PowerShell 使用绑定 read06.ps1 参数 -Holder $hold -OrderName $name -OrderSha $sha -ReceiptSha $ack -Issue，其中依次是原 hold.ps1 路径、本件文件名、填时原文及回执摘要 [C7600]。实际仅由原独享目录内同字节受托实例运行 python -I -B -X utf8 $instanceQ 10.4.42.241 --script $srcF --timeout 60，脚本限本件绑定的 observe06.sh [C7600]。专审只准原索引延续、核销和本号日志新增，原共用包装器只核来源 [C7600]。[C7189][C8514][C8507][C8432][C8468][C8469]
+二、仅两次核本号工作目录、程序目录、视图、前台目录及 reserved、began、limits、hold、end 五标记的存在与身份 [C7600]。只回九布尔和原行政状态 [C7600]。元记录索引、双退、双流及请求对应后交 [C7600]。无权开标记内容、全机探测、改站、动业务、读取研究件或标签 [C7600]。存在性不能证明运行 [C7600]。异常保留停报，不重复 [C7600]。[C7189][C8514][C8507][C8432][C8468][C8469]
+SUPERSEDED-OK ssh_log.py 本项沿同号原受托实例，其他专版不适用 [C7600]。[C7189]
+```access
+READ | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\read06.ps1
+RUN | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\read06.ps1
+READ | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\observe06.sh
+RUN | 241 | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\observe06.sh
+READ | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\preflight\hold.ps1
+RUN | pc | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\preflight\hold.ps1
+READ | pc | T5\cl131_post_seed2_tools\phase_b\ssh_log.py
+READ | pc | /home/thsxw/cl131/
+NOWRITE | pc | /home/thsxw/cl131/ # 原工具常量 [C7600]
+READ | pc | /mnt/disk1/thsxw/unitraj_av2_v1/runtime/task_CL131_probe/
+NOWRITE | pc | /mnt/disk1/thsxw/unitraj_av2_v1/runtime/task_CL131_probe/ # 原工具常量 [C7600]
+READ | 241 | /home
+NOWRITE | 241 | /home # 原账户和原解释器及帮助丢弃 [C7600]
+READ | 241 | /home/thsxw
+NOWRITE | 241 | /home/thsxw # 原账户和原解释器及帮助丢弃 [C7600]
+READ | 241 | /mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python
+NOWRITE | 241 | /mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python # 原账户和原解释器及帮助丢弃 [C7600]
+READ | 241 | /home/thsxw/P12_ND_29O01
+NOWRITE | 241 | /home/thsxw/P12_ND_29O01 # 仅本号 lstat [C7600]
+READ | 241 | /home/thsxw/P12_ND_29O01/P12_ND_29Q06
+NOWRITE | 241 | /home/thsxw/P12_ND_29O01/P12_ND_29Q06 # 仅指定标记 [C7600]
+```
+```claims
+C7600 | plan | ND06_ADMIN.P1-P2
+C7012 | sha | T5\cl635_skills_release_active\DISPATCH_CHECK_DISCIPLINE_v4.md | 32c8f793190bff5e4130a0aaa5a7db752058df03c5a4b7c2397db01b887e53cd
+C7013 | sha | T5\cl_mainline_operations_20261222\REVIEW_RELEASE_07.tsv | 36fc431684cd438b7fb9f5c3fb77fdb5952229055c80b4f627df288c56577c6b
+C7014 | sha | T5\cl_mainline_coord_resume_20261226\takeover\OWNER_1308_20261226.txt | e34f0cf9e8b47067a833482453165a66d11e18ac4a7a7d80835c97f396405a0c
+C7015 | sha | T5\cl_mainline_coord_resume_20261226\takeover\records\owner_primary29h.json | e3fe5bdd6b7acfcc5bb8a567a8ebd15bbb4f2e249324daa20b4403d64375e4d2
+C7189 | sha | T5\cl131_post_seed2_tools\phase_b\ssh_log.py | a921bbcccfaa8e6647291d72f8651666ff7786c9a075389d73f832d0a3abe3a2
+C7186 | sha | T5\cl_mainline_coord_resume_20261226\takeover\P12_WOMD_29A_EVIDENCE.md | 7934849f84ef09d9559d1dd019a184446aac8ed7f40762765597c0f86d8ccf2e
+C7187 | sha | T5\cl_mainline_coord_resume_20261226\takeover\CLAIMS_P12_WOMD_29A_EVIDENCE.txt | df9adb94178c96ca24080acb6abd5222da74cea67f4459ddbc0a5b560d37f791
+C8514 | exec | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\read06.ps1 | 0724c038a76bafb56d9e733aaa93924f23bf526a47b7d007a6d332ad2b373d5b
+C8507 | exec | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\observe06.sh | 12f339302fecac9e6d6861a56a5a4ea473cac462272cf4e08e344157ee88e448
+C8432 | exec | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\preflight\hold.ps1 | 86af900254369e16782c251ab5a24c9e625129f81040656ff477fe22d5a717ce
+C8468 | sha | T5\cl_mainline_coord_resume_20261226\takeover\ND_RUN_30F_r3.md | 247ef05414fefbb0f25561c23b3d67b287a7712feb6c2a79d18de5471dce039f
+C8469 | sha | T5\cl_mainline_coord_resume_20261226\takeover\CLAIMS_ND_RUN_30F_r3.txt | 9c701f0ac66c5112734046af20e5e1f5ba49078a4a4f1e4e4e1aecac68015c77
+```

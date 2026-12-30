@@ -1,0 +1,12 @@
+# A24 30G live handoff, local acceptance
+
+Review scope: the new authority, launcher, protected publication and staging. The prior 30D assembly, Q7 custody, Q5 physical reads and the A24 analysis keep their accepted tests.
+
+| Property and source | Checker and SHA-256 | Must pass | One change that must fail |
+| --- | --- | --- | --- |
+| In-domain authority and exact lookup projection. 30G direct order and owner A24 three-score record. | `check_ab_a24_live.py` `4c582bc752f1f231e8b482df217cb8ea133126f9fd6f034b115b83814a1d6abb` | A wholly fabricated release joins a root status pin, exact score member, and approved original forecast lookup. | Change the externally bound packet digest, assert a score physical prohibition, change a forecast INDEX digest, or request a fourth seed. Each is checked separately. |
+| Aggregate publication and first stop. 30G direct order and prior original holder. | Same Python checker | A fabricated success yields one summary and its matched digest. A fabricated first stop has the read attempt in the private terminal record. | Change the worker outcome to a failure after one mock read. Expect no summary. An exclusive second write to an existing summary shall fail. |
+| Startup path parses and binds the frozen chain. Original 241 wrapper and current direct call. | `check_launch_sources.ps1` `4e9e6d817bf8a4d463056cd3f5e281b36ec34195c05fe0ae95139a7e26bc2a6e` | Git Bash parses the shell and final request template. PowerShell parses the sender. The wrapper deny pattern permits the template. Worker and launcher digests match. | Changing the pinned worker or sender launcher identity would fail the equality. These are static checks. The sender and shell never run as commands. |
+| Stage the 30D module set and new entry without authority input. 30D accepted manifest and present exact paths. | `pack_ab_a24_live.py` `0ca757c1ad976b6a7eb48b791d7afbd9a7516bab11f74df636e5a80558f59810` | Read back 23 named ordinary members and match the input bytes. | Any one changed source digest stops the packer before archive creation. The existing manifest binds the module set. |
+
+Run both Python scripts with `python -IB` and the syntax checker in the local PowerShell. Keep the three initial stdout, stderr, and exit records. The test never forks, triggers SSH, opens a protected input, invokes the accepted reducer or produces an actual authority packet. Host mode bits, account, detached execution and original custody will be verified by the authorized holder.

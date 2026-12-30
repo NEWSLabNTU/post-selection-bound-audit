@@ -1,0 +1,54 @@
+"""PC constructor for exactly the original 56 software items. No command transport."""
+import ast,hashlib,os,re,sys,zlib
+from pathlib import Path
+D=Path(__file__).resolve().parent
+T=D.parents[9]
+def sha(b):return hashlib.sha256(b).hexdigest()
+def eq(k,x,y):
+    print(k,'observed=',x,'expected=',y,flush=True)
+    if type(x)!=type(y) or x!=y:raise ValueError(k)
+def pinned(key,h):
+    p=D/key
+    if p.resolve()!=p:raise ValueError('path')
+    data=p.read_bytes()
+    eq(key,sha(data),h)
+    return data
+def wrapper_check(body):
+    code=(T/'cl131_post_seed2_tools/phase_b/ssh_log.py').read_bytes()
+    eq('wrapper',sha(code),'a921bbcccfaa8e6647291d72f8651666ff7786c9a075389d73f832d0a3abe3a2')
+    expressions={v.targets[0].id:ast.literal_eval(v.value.args[0]) for v in ast.parse(code).body
+        if isinstance(v,ast.Assign) and getattr(v.targets[0],'id',None) in ('DENY','RM')}
+    eq('rules',sorted(expressions),['DENY','RM'])
+    for n,pat in expressions.items():eq('original '+n,re.search(pat,body.decode('ascii')) is None,True)
+def core():
+    return pinned('tree_o.py','41aeb69211c1cb8b5de6882c9f093371f404bcca5f02c2dba430c9faff2b8bdb')
+HEAD="""nvidia-smi --help >/dev/null 2>&1 || exit $?
+set -eu
+umask 077
+ulimit -c 0
+export CUDA_VISIBLE_DEVICES='' NVIDIA_VISIBLE_DEVICES=void CUDA_CACHE_DISABLE=1 XDG_CACHE_HOME=/dev/null
+"""
+PY='/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python'
+def compile_command(head,body,stop,only):
+    ast.parse(body,feature_version=(3,10))
+    eq('unambiguous here doc',stop in body.splitlines(),False)
+    script=(head+('exec ' if only else '')+PY+" -IBS - <<'"+stop+"'\n"+body+"\n"+stop+"\n").encode('ascii')
+    return script
+def make():
+    src=core()+b'\n'+pinned('install_o.py.in','2241578dfd9b17a682e757386437500c77bab84d5dd6827f407b39e2b10dba91')
+    pinned('software_o.py','d483416c06cc46a9038404b7d02a741ab6213f152298ab6dfdd7c663523d8692')
+    sys.path.insert(0,str(D))
+    import software_o
+    eq('origin',Path(software_o.__file__)==D/'software_o.py',True)
+    rows=software_o.software()
+    table=(D/'variant'/'SOFTWARE.tsv').read_bytes()
+    eq('list stable',sha(table),software_o.TABLE)
+    payload=zlib.compress(table+b'\0'+b''.join(b for _,b in rows),9).hex()
+    # This is transport encoding. Every software byte is still recoverable in the wrapper log.
+    code=src.decode('ascii')+'\nWIRE=(\n'+''.join(repr(payload[i:i+128])+'\n' for i in range(0,len(payload),128))
+    code+=')\nraise SystemExit(main(WIRE))'
+    request=compile_command(HEAD,code,'DT30A1_SOFTWARE',True)
+    wrapper_check(request)
+    print('PC candidate',len(request),sha(request))
+    return request
+if __name__=='__main__':make()

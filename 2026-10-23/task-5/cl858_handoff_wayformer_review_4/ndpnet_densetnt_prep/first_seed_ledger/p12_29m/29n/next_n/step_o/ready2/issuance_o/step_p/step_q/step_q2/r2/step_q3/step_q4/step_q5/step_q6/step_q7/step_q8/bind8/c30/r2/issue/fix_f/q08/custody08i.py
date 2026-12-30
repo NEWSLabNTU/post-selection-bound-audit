@@ -1,0 +1,196 @@
+"""30C local original custody. Invoke only inside the held PC instance."""
+import ast,sys,json,time,types,traceback,os
+from pathlib import Path,PurePosixPath
+from hashlib import sha256
+D=Path(__file__).resolve().parent
+W=D.parents[4]
+T=W.parents[19]
+ORDER='380caf1345ecd04c93001aaacb7e079170003037f8ad429cb2a0bbf44f8f1a8d'
+ACK='6f5ee70c13fc098841a3a96853b7975e86b82d2cc008f6f0a7e7cbab6d114dfa'
+EPOCH='P12_ND_29Q08_E30I'
+HORDER='447881f1dd767bb298a995515c642c9f3f3d4e50272307022b53295f9c8f9bdf'
+UNIT=4096
+def h(b):return sha256(b).hexdigest()
+def need(ok,key):
+    if not ok:raise ValueError(key)
+def get(p,pin=None):
+    need(p.is_absolute() and p.resolve(strict=True)==p and p.is_file() and p.stat().st_nlink==1,'plain')
+    b=p.read_bytes()
+    need(pin is None or h(b)==pin,'pin')
+    return b
+def boot():
+    a=T/'cl_mainline_coord_resume_20261226/takeover'
+    order=get(a/'ND_AUTHORITY_30C.md',ORDER)
+    ack=get(a/'CLAIMS_ND_AUTHORITY_30C.txt',ACK)
+    sources={}
+    for s in order.decode('utf-8-sig').splitlines():
+        if s.startswith('C') and ' | sha | T5' in s:
+            key,_,n,pin=s.split(' | ')
+            sources[int(key[1:])]=get(T/n[3:],pin)
+    p=types.ModuleType('verified_30c')
+    p.__file__=str(W/'pack_live.py')
+    exec(compile(sources[8235],p.__file__,'exec',dont_inherit=True),vars(p))
+    p.pair(order,ack)
+    for i,k in [(8230,8231),(8148,8149),(8168,8169),(8141,8142),(8205,8206),(8203,8204)]:
+        p.pair(sources[i],sources[k])
+    j=p.bridge()
+    inv=j.inventory()
+    need(j.h(sources[8234])==p.JOIN and j.source(inv,'issue')==sources[8160],'current')
+    for k,n in [('side',8245),('S',8246),('issuer',8248),('first',8252)]:
+        need(j.source(inv,k)==sources[n],'observer version')
+    need(b"S,side=Y.service(Y.SIDE,a['side_receipt'])" in sources[8237] and
+         b'receipt=S.start(**run_args)' in sources[8237] and b"self.tx=Journal(self.paths[-1])" in sources[8246]
+         and b"self.paths=locations(trust)" in sources[8246] and b"{g['observer']}" in sources[8246],'observer scope')
+    current='9fa35504f01a4b782d90d84544bc7284000e9434d69e4f5d8f9805eee32af7ce'
+    p.pair(get(a/'ND_AUTHORITY_30H.md',current),get(a/'CLAIMS_ND_AUTHORITY_30H.txt','2a0c756dc45e1a51f8bc91f61abff90757f79d902a3cf5ae6dc57e9fd02cfcc3'))
+    p.pair(get(a/'ND_AUTHORITY_30I.md',HORDER),get(a/'CLAIMS_ND_AUTHORITY_30I.txt','3d2265c2149c08dd3f86b9cc654bb67de869b6a33d451941921986b8f804513e'))
+    p=types.ModuleType('bound08')
+    file=D/'prepare08i.py'
+    p.__file__=str(file)
+    exec(compile(get(file,'057e38005ab64509cea322aae99bcb0be414e6f8900db8f1d92fe32a77fa9edf'),str(file),'exec',dont_inherit=True),vars(p))
+    j=p.bridge()
+    need(j.prior_inventory()==inv and j.EPOCH==EPOCH and j.ATTEMPT=='P12_ND_29Q08','generation')
+    inv=j.inventory()
+    j.bind08(a/'records/P12_ND_29Q08_30I_register.json','eb476cceaef3e07bef3e3fa29eda1f454899d83b0859f3800db949c15d036db7',12873)
+    q=j.registered30()
+    need(q['admitted_ns']==1798605573803999200 and q['expires_ns']==1798705800000000000,'window')
+    return p,j,inv
+def cp(raw,pin):
+    need(h(raw)==pin,'locked reference')
+    seq=[]
+    for x in ast.walk(ast.parse(raw)):
+        if isinstance(x,ast.Dict):
+            seq.extend(v for k,v in zip(x.keys,x.values) if getattr(k,'value',None)=='CP')
+        if isinstance(x,ast.keyword) and x.arg=='CP':seq.append(x.value)
+        if isinstance(x,ast.Assign) and any(getattr(t,'id',None)=='CP' for t in x.targets):seq.append(x.value)
+    need(len(seq)==1,'CP source')
+    a=ast.literal_eval(seq[0])
+    need(type(a) in (tuple,list) and len(a)==3 and all(type(k) is str and len(k)==64 and
+        all(t in '0123456789abcdef' for t in k) for k in a),'CP shape')
+    return a
+def save(p,b):
+    with p.open('xb') as f:
+        need(f.write(b)==len(b),'write')
+        f.flush()
+        os.fsync(f.fileno())
+    need(get(p)==b,'readback')
+def control(j,inv):
+    v,n=j.scope30()
+    Y,S=[j.module(inv,k) for k in ('side','S')]
+    observer=str(PurePosixPath(Y.SIDE.as_posix())/'service_q3.py')
+    need(Y.PINS['service_q3.py']==inv['S'][1],'identity')
+    proofs={r:dict(epoch=EPOCH,sha256=f['sha256'],isolated_no_label=True,embedded={
+        key:dict(sha256=pin,isolated_no_label=True) for key,pin in n[r].items()}) for r,f in v['files'].items()}
+    q=j.registered30()
+    raw,trust=j.private30(epoch=EPOCH,observer=observer,proofs=proofs,quote=q,
+        valid_from_ns=q['admitted_ns'],valid_until_ns=q['expires_ns'])
+    listed,_=j.control30(EPOCH,observer,proofs,raw,len(raw),q)
+    need(observer not in S.locations(trust) and len(set(S.locations(trust)))==3,'channels')
+    return q,raw,trust,listed
+def unit(n):return (n+UNIT-1)//UNIT*UNIT
+def charges(Q,Z,inv,j,side,support):
+    j.prior_receipts(side,support)
+    side,support=j.proposed08(inv)
+    bundle=dict(Z.package(T))
+    aux={file:j.source(inv,k) for k,file in [('S','service_q3.py'),('W','worker_q3.py'),('Z','deploy_q2.py')]}
+    need({k:h(v) for k,v in aux.items()}==side and all(h(v)==support['parent/'+k] for k,v in bundle.items()),'candidate')
+    # Helpers only. Charge journal + 2 FIFO in Q, 3 control versions and view in P.
+    # Two new directories (work, programs), one block each. One block metadata
+    # allowance per new control inode, including the two directories.
+    sizes=[unit(len(j.source(inv,k))) for k in ('M','U','P')]
+    control=Q.controls(Z,unit=UNIT,parent_files=bundle,parent_present=frozenset(),
+        side_files=aux,side_present=frozenset(),additional_gross=(sum(sizes)+(2+12+57+112+3+15)*UNIT+475136+unit(len(j.read(D/"release/support/outer.py",Q.PINS["outer"]))),5+112+4),additional_present=(0,0))
+    return control,(5*UNIT,0)
+def main():
+    op=sys.argv[1]
+    p,j,inv=boot()
+    if op=='software':
+        S,M,A,U,P,K,Z,Q,J=[j.module(inv,k) for k in ('S','M','A','U','P','K','Z','issue','J')]
+        Q.check(S=S,M=M,A=A,U=U,P=P,K=K,Z=Z,J=J)
+        side,support=j.proposed08(inv)
+        need(len(side)==3 and len(support)==9,'new')
+        need(j.source(inv,'W')==j.source(j.prior_inventory(),'W'),'guard')
+        for call in (lambda:K.slots(j.source(j.prior_inventory(),'bill')),
+                     lambda:K.originals(j.source(j.prior_inventory(),'loader')),
+                     lambda:Q.code(j.source(j.prior_inventory(),'S'),'S')):
+            try:call()
+            except ValueError:pass
+            else:raise ValueError('drift')
+        print('08 authentication programs, registration, planned local packages, unchanged guard and three drift refusals PASS')
+        return
+    if op=='mock':
+        x=b"REF={'CP':"+repr(['a'*64,'b'*64,'c'*64]).encode()+b'}'
+        need(len(cp(x,h(x)))==3,'mock')
+        try:cp(x+b' ',h(x))
+        except ValueError as e:need(str(e)=='locked reference','reason')
+        else:raise ValueError('mock reject')
+        print('order pins and receipt pairs, observer contract, CP parser exact and single change observed PASS expected PASS')
+        return
+    need(op in ('independent','keeper'),'operation')
+    top,sid=json.load(sys.stdin)
+    top=Path(top)
+    for tag in ['ACCESS_Q','ACCESS_Q8']:p.pair(get(top/(tag+'.md')),get(top/('CLAIMS_'+tag+'.txt')))
+    proof=get(top/'two_original_29q06.json')
+    decoded=p.parse(proof)
+    need(decoded['owner']==sid,'owner')
+    mapped=p.parse(get(top/'mapped_29q06.json'))
+    sizes,side,support,parent=j.maps(inv,mapped,proof)
+    q,raw,trust,v=control(j,inv)
+    baseline=j.decode(p.parse(get(top/'keeper_30i.stage')))
+    first=j.decode(p.parse(get(top/'review_30i.stage')))
+    need(baseline['program']==first['program']=='3dde5f030b952a6d1bd2216821322aae71d1e4a22f8408722b3b50bb42d28e8d' and first['order']==baseline['order']==HORDER
+         and baseline['approval']==h(get(top/'review_30i.stage')) and first['epoch']==EPOCH
+         and first['trust']==trust and baseline['desk']['grant_bytes']==raw and baseline['desk']['quote']==q
+         and baseline['holder']['listed']==v and first['source']==h(proof)
+         and first['receipt']==h(get(top/'mapped_29q06.json')),'initial')
+    path=top/'review_30i2.stage'
+    def wire(obj):return json.dumps(j.box(obj),allow_nan=False,sort_keys=True,separators=(',',':')).encode()
+    if op=='independent':
+        att=dict(order=decoded['authority'],authenticated_attempt=decoded['attempt'],authenticated_epoch=EPOCH,
+            rows={k:(n,True) for k,n in sizes.items()})
+        reviewed=j.reviewer30(trust=trust,attestation=att,side_receipt=side,support_receipt=support)
+        need(reviewed==first['reviewed'],'unchanged five')
+        save(path,wire(dict(order=HORDER,epoch=EPOCH,trust=trust,reviewed=reviewed,source=h(proof),
+             receipt=h(get(top/'mapped_29q06.json')),generation=q['generation'],program=p.JOIN)))
+        print('independent reviewer30 and actual receipts observed MATCH expected MATCH',flush=True)
+        return
+    r=j.decode(p.parse(get(path)))
+    need(r['order']==HORDER and r['epoch']==EPOCH and r['trust']==trust and r['generation']==q['generation']
+        and r['program']==p.JOIN and r['source']==h(proof) and r['receipt']==h(get(top/'mapped_29q06.json')),'review')
+    K,J,M,A,S,P,U,Q,Z=[j.module(inv,k) for k in ('K','J','M','A','S','P','U','issue','Z')]
+    bill=j.source(inv,'bill')
+    slots=K.slots(bill)
+    originals=K.originals(j.source(inv,'loader'))
+    pair={k:get(T/slots[k],pin) for k,pin in originals.items()}
+    need({k:len(b) for k,b in pair.items()}==sizes,'pair')
+    print('two originals observed MATCH expected MATCH',flush=True)
+    keys=cp(pair['reference_n.py'],originals['reference_n.py'])
+    need(all(map(J.pin,keys)),'CP pin')
+    print('CP ordered triple observed MATCH expected MATCH',flush=True)
+    _,C=S.augment(A,M.Bound(j.source(inv,'client_q.py'),M.CLIENT,j.source(inv,'parent_q.py')),trust)
+    ex,issuer,caps=r['reviewed']
+    built=K.compose(C,J,trust=trust,grant_bytes=raw,epoch=EPOCH,issuer_pin=issuer,grant_cap=len(raw))
+    proposal={slots[k]:(h(b),len(b)) for k,b in {**pair,**built}.items()}
+    fees,private=charges(Q,Z,inv,j,side,support)
+    fields,rows,extra=Q.compare(U,P,K,bill=bill,reviewed=r['reviewed'],proposed=proposal,unit=UNIT,
+        grant_cap=len(raw),control=fees,private_extra=private,private_reflected=(0,0))
+    j.reviewed30(r['reviewed'],fields,issuer,EPOCH,r['epoch'])
+    K.pack(J,bill,originals,built,pair,fields,issuer)
+    index=dict(cell='NDPNet',purpose='control-supervise',attempt=j.ATTEMPT,domain='P12_ND_29Q_AUDIT08',sequence=1)
+    p.index(index)
+    holder=dict(epoch=EPOCH,listed=v,CP=keys,pair=pair,index=index)
+    review=dict(approved_fields=fields,issuer_pin=issuer,trust=trust,unit=UNIT,grant_cap=len(raw),rows=rows,extra=extra)
+    desk=dict(quote=q,grant_bytes=raw,observer=v['observer'],paths={k:f['path'] for k,f in v['files'].items()})
+    need(set(holder)==p.SECTIONS['holder'] and set(review)==p.SECTIONS['review'] and
+         p.SECTIONS['desk']-set(desk)=={'terms','floor_bytes','floor_nodes','valid_from_ns','valid_until_ns'},'sections')
+    need(P.quoted_growth(rows)==J.charge(UNIT,tuple(caps.values()),len(raw),extra),'gross')
+    result=dict(holder=holder,review=review,desk=desk,order=HORDER,approval=h(get(path)),program=p.JOIN)
+    need(all(result[k]==baseline[k] for k in ('holder','review','desk')),'unchanged terms')
+    save(top/'keeper_30i2.stage',wire(result))
+    print('five and partial desk observed MATCH expected MATCH')
+    for name,(b,r,n,m) in rows.items():print(name,'gross_bytes',b,'reflected_bytes',r,'gross_nodes',n,'reflected_nodes',m,'net',b-r,n-m)
+if __name__=='__main__':
+    try:main()
+    except BaseException as e:
+        print('STOP',type(e).__name__,[(x.name,x.lineno) for x in traceback.extract_tb(e.__traceback__)])
+        sys.exit(1)

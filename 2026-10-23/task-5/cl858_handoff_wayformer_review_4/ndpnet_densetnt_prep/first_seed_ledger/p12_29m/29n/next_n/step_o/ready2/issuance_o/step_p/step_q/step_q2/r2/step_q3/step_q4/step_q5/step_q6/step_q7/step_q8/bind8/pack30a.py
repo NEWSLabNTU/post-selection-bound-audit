@@ -1,0 +1,166 @@
+"""PC custodian. Run only under the existing private lock. Never emits an approval.
+Inputs are separately authenticated dispatch instructions, not a serialized live
+control, member, admin buffer, signature key, witness or observation.
+The original authorizer must specifically clear these inputs for the wrapper log."""
+import sys,json,time,re,types,base64
+from pathlib import Path
+from hashlib import sha256
+HERE=Path(__file__).resolve().parent
+D=HERE.parent
+T=D.parents[18]
+ROOT=T/'cl_mainline_coord_resume_20261226/takeover'
+MAP='33ae51c3342e463395cd58f09188e155e08026135a3f29a9c1c7f3fe0a163672'
+JOIN='de76bbe3c0107ae5e53ad2c032e359a36ceb9a42a4ab90866caae85c7c4228ba'
+MAIN='bb5956f4d2e34c4aa948c7202cf991353a5afea8b7db98eff164d8f4c0f45c4e'
+WRAP='a921bbcccfaa8e6647291d72f8651666ff7786c9a075389d73f832d0a3abe3a2'
+PREFIX=['NDP_CONTROL_ONCE','P12_ND_29Q06','P12_ND_29Q_AUDIT06','1','241','172800']
+HOST='10.4.42.241'
+SECTIONS={'holder':{'index','epoch','listed','CP','pair'},
+          'review':{'approved_fields','issuer_pin','trust','grant_cap','unit','rows','extra'},
+          'desk':{'grant_bytes','terms','quote','valid_from_ns','valid_until_ns','observer','paths',
+                  'floor_bytes','floor_nodes'}}
+HEAD="""nvidia-smi --help >/dev/null 2>&1 || exit $?
+set -eu
+umask 077
+ulimit -c 0
+exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/home/thsxw LANG=C.UTF-8 CUDA_VISIBLE_DEVICES='' NVIDIA_VISIBLE_DEVICES=void CUDA_CACHE_DISABLE=1 XDG_CACHE_HOME=/dev/null OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 BLIS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 /usr/bin/taskset -c 23 /mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python -IB -X utf8 - <<'ND_FOREGROUND_06'
+"""
+def need(v):
+    if not v:raise ValueError('hold')
+def h(b):return sha256(b).hexdigest()
+def unique(items):
+    d=dict(items)
+    need(len(items)==len(d))
+    return d
+def parse(b):return json.loads(b,object_pairs_hook=unique)
+def get(p,pin=None):
+    need(p.resolve(strict=True)==p and p.is_file() and p.stat().st_nlink==1)
+    raw=p.read_bytes()
+    need(pin is None or h(raw)==pin)
+    return raw
+def original():
+    names=parse(get(HERE/'ordinary30a.json',MAP))
+    raw={k:get(T/name,pin) for k,(name,pin) in names.items()}
+    pins={k:pin for k,(_,pin) in names.items()}
+    return get(D.parents[1]/'foreground6_r3.py',MAIN),raw,pins
+def decode(blobs):
+    need(set(blobs)==set(SECTIONS))
+    fields={}
+    for k,v in SECTIONS.items():
+        part=parse(blobs[k])
+        need(type(part) is dict and set(part)==v and not set(part)&set(fields))
+        fields.update(part)
+    return fields
+def index(i):
+    need(i==dict(cell='NDPNet',purpose='control-supervise',attempt=PREFIX[1],domain=PREFIX[2],sequence=1)
+         and type(i['sequence']) is int)
+def header(fields):
+    index(fields['index'])
+    need(type(fields['epoch']) is str and fields['epoch'] and fields['listed']['epoch']==fields['epoch'])
+    return fields
+def compose(fields):
+    src,raw,pins=original()
+    # Keep Python directly reviewable. The wrapper checks the entire command.
+    body=src.decode('utf8')+'\n'+"""try:
+    values=unbox(data(%s))
+    result=run(values,%s,%s)
+    print(json.dumps(result,allow_nan=False,separators=(',',':')),flush=True)
+except BaseException:
+    raise SystemExit(1) from None
+"""%(ascii(json.dumps(fields,sort_keys=True,allow_nan=False,separators=(',',':'))),ascii(raw),ascii(pins))
+    compile(body,'<foreground>','exec',dont_inherit=True)
+    need('\nND_FOREGROUND_06\n' not in body and '\r' not in body)
+    return (HEAD+body+'ND_FOREGROUND_06\n').encode('ascii')
+def bridge():
+    p=HERE/'join30a.py'
+    m=types.ModuleType('nd_custody')
+    m.__file__=str(p)
+    exec(compile(get(p,JOIN),str(p),'exec',dont_inherit=True),vars(m))
+    return m
+def render(blobs,mapped,proof,registered):
+    # Original issuer must authenticate each section before assembly.
+    j=bridge()
+    a=header(decode(blobs))
+    return compose(j.complete(a,mapped,proof,registered))
+def pair(md,ack):
+    lines=ack.decode('utf-8-sig').splitlines()
+    need(lines[0].startswith('commit_gate v6 on ') and lines[-1]=='RESULT: PASS'
+         and lines[1]=='draft sha256 after fill: '+h(md))
+def order(md,ack,now,pins):
+    pair(md,ack)
+    text=md.decode('utf-8-sig').splitlines()
+    need([x for x in text if x.startswith('Action:')]==['Action: run'])
+    row,=[x.split(' | ') for x in text if x.startswith(PREFIX[0])]
+    need(row[:6]==PREFIX and len(row)==8+len(pins) and row[6].isdigit() and row[7].isdigit())
+    need(int(row[6])<=now<int(row[7]) and row[8:]==list(pins.values()))
+    need(all(re.fullmatch('[0-9a-f]{64}',x) for x in row[8:]))
+    return int(row[7])
+def verify(raw,parts,code):
+    need(type(code) is int and code==0 and parts['request.txt']==raw.replace(b'\n',b'\r\n'))
+    m=parse(parts['meta.json'])
+    need([parse(v) for v in parts['index.jsonl'].splitlines()]==[m])
+    need(m['n']==1 and type(m['n']) is int and m['host']==HOST and m['start'] and m['end']
+         and m['request_sha256']==h(raw) and type(m['rc']) is int and m['rc']==0
+         and m['stdout_sha256']==h(parts['stdout.txt']) and m['stderr_sha256']==h(parts['stderr.txt'])
+         and not parts['stderr.txt'])
+    out=parse(parts['stdout.txt'])
+    need(set(out)=={'index','report'})
+    index(out['index'])
+    r=out['report']
+    need(set(r)=={'terminal','worker_exit','stages','sample_misses','failed_stages','unmeasured'}
+         and r['terminal']=='ok' and type(r['worker_exit']) is int and r['worker_exit']==0
+         and r['sample_misses']==0 and r['failed_stages']==r['unmeasured']==[] and len(r['stages'])==19)
+def main():
+    op,name,sha,receipt,path,code,auth=json.load(sys.stdin)
+    top=Path(path).parent
+    request=top/'request.sh'
+    root=top/'ssh_log'
+    need(root.resolve(strict=True)==root and get(Path(path))==b'NDPNet|control-supervise|P12_ND_29Q06|P12_ND_29Q_AUDIT06|1')
+    need(len(auth)==2 and all(re.fullmatch('[0-9a-f]{64}',s) for s in auth))
+    access=get(top/'ACCESS_ISSUE.md',auth[0])
+    pair(access,get(top/'CLAIMS_ACCESS_ISSUE.txt',auth[1]))
+    links,=[s.split(' | ') for s in access.decode('utf-8-sig').splitlines() if s.startswith('ND06_PRIVATE')]
+    need(links[:2]==['ND06_PRIVATE',sha] and len(links)==7 and all(re.fullmatch('[0-9a-f]{64}',v) for v in links[2:]))
+    private=dict(zip(('holder','review','desk','command','registry'),links[2:]))
+    need(re.fullmatch(r'[A-Za-z0-9_-]+[.]md',name))
+    if op=='before':
+        need(not list(root.iterdir()) and not request.exists())
+        md=get(ROOT/name,sha)
+        ack=get(ROOT/('CLAIMS_'+Path(name).stem+'.txt'),receipt)
+        pins=dict(entry=h(get(HERE/'dispatch30a.ps1')),binder=h(get(Path(__file__))),main=MAIN,inventory=MAP,join=JOIN)
+        order(md,ack,int(time.time()),pins)
+        pair(get(top/'ACCESS_Q.md'),get(top/'CLAIMS_ACCESS_Q.txt'))
+        pair(get(top/'ACCESS_Q8.md'),get(top/'CLAIMS_ACCESS_Q8.txt'))
+        need(get(top/'ssh_log.py',WRAP))
+        blobs={k:get(top/(k+'.json'),private[k]) for k in SECTIONS}
+        registry=parse(get(top/'registry.json',private['registry']))
+        j=bridge()
+        registered=j.decode(registry['reservation'])
+        raw=render(blobs,parse(get(top/'mapped_29q06.json')),get(top/'two_original_29q06.json'),registered)
+        need(h(raw)==private['command'])
+        fields=decode(blobs)
+        now=time.time_ns()
+        need(fields['valid_from_ns']<=now<fields['valid_until_ns'] and fields['quote']['admitted_ns']<=now)
+        need(get(top/'registry.json',private['registry']))
+        need(registry['index']==fields['index'] and registry['epoch']==fields['epoch']
+             and registry['generation']==fields['quote']['generation'] and registry['command']==h(raw))
+        until=min(order(md,ack,int(time.time()),pins),fields['valid_until_ns']//10**9,
+                  fields['quote']['row']['$tuple'][4]//10**9)
+        need(int(time.time())<until)
+        with request.open('xb') as f:need(f.write(raw)==len(raw))
+        need(get(request)==raw)
+        print(str(until)+' '+private['command'])
+    else:
+        need(op=='after')
+        call=root/('0001_'+HOST)
+        idx=root/'index.jsonl'
+        need(set(root.iterdir())=={idx,call} and call.resolve(strict=True)==call)
+        names={'request.txt','stdout.txt','stderr.txt','meta.json'}
+        need(set(call.iterdir())=={call/n for n in names})
+        parts={n:get(call/n) for n in names}
+        parts['index.jsonl']=get(idx)
+        verify(get(request,private['command']),parts,code)
+        print('ND_FOREGROUND_RETURNED')
+if __name__=='__main__':
+    try:main()
+    except BaseException:sys.exit(1)

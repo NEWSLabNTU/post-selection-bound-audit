@@ -1,0 +1,287 @@
+from pathlib import Path
+import hashlib
+D=Path(__file__).resolve().parent
+T=D.parents[23]
+R=D/'records'
+def ck(k,x,y):
+    print(k,'observed',x,'expected',y,flush=True)
+    if x!=y: raise SystemExit(1)
+def read(p,h):
+    ck('present '+str(p.name),p.is_file(),True)
+    b=p.read_bytes()
+    ck(p.name+' bound',hashlib.sha256(b).hexdigest()==h,True)
+    return b.decode('utf-8-sig').splitlines()
+def pair(p,h,c):
+    r=read(p.with_name('CLAIMS_'+p.stem+'.txt'),c)
+    ck('tail',r[-1],'RESULT: PASS')
+    ck('binding',r[1],'draft sha256 after fill: '+h)
+    return read(p,h)
+ref={
+ "3295": [
+  "cl958_reviewer_tools_v6/r3/commit_gate.py",
+  "784c7b284d939d2d28f229facfa4ef73380ae7f1ba7b102e7cb6089dbc89f7bb"
+ ],
+ "3296": [
+  "cl958_reviewer_tools_v6/r3/review_rules.py",
+  "1a5619430481ab2c33276627fd92fc6fc59783b99a152a14a775e8ce61afa505"
+ ],
+ "3479": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29j/pages_j.js",
+  "ce062d64553d196601fd1d8e482a0edc04ab4e174a18e28f71d366787d8c791d"
+ ],
+ "5265": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n/next_n/step_o/repair_o/joint_o/ready2/landing_o/step_p/step_p/step_q/step_q2/step_q3/step_q4/step_q5/step_q6/step_q7/review7.py",
+  "fde0a8997ae9929d591ce6bc34cec0d740f55698850b3a0c866d84d47f476649"
+ ],
+ "5314": [
+  "cl_mainline_coord_resume_20261226/takeover/NDP_REVIEW_AND_WITNESS_30A.md",
+  "1c65704de559654f7e69106a2f6e2964c2a520ba0b543e247181cbf311e3c399"
+ ],
+ "5315": [
+  "cl_mainline_coord_resume_20261226/takeover/CLAIMS_NDP_REVIEW_AND_WITNESS_30A.txt",
+  "68975f3ad32abcea238ec35000b6b9fde6d34f4b8da058bfec7f18d6481f4b69"
+ ],
+ "5377": [
+  "cl_mainline_coord_resume_20261226/takeover/ND_AUTHORITY_30C.md",
+  "380caf1345ecd04c93001aaacb7e079170003037f8ad429cb2a0bbf44f8f1a8d"
+ ],
+ "5378": [
+  "cl_mainline_coord_resume_20261226/takeover/CLAIMS_ND_AUTHORITY_30C.txt",
+  "6f5ee70c13fc098841a3a96853b7975e86b82d2cc008f6f0a7e7cbab6d114dfa"
+ ],
+ "7012": [
+  "cl635_skills_release_active/DISPATCH_CHECK_DISCIPLINE_v4.md",
+  "32c8f793190bff5e4130a0aaa5a7db752058df03c5a4b7c2397db01b887e53cd"
+ ],
+ "7013": [
+  "cl_mainline_operations_20261222/REVIEW_RELEASE_07.tsv",
+  "36fc431684cd438b7fb9f5c3fb77fdb5952229055c80b4f627df288c56577c6b"
+ ],
+ "8279": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n/next_n/step_o/repair_o/joint_o/ready2/landing_o/step_p/step_p/step_q/step_q2/step_q3/step_q4/step_q5/step_q6/step_q7/resume/REVIEW_C.md",
+  "54d1700ee07a5f0edbd2704fc9e354f0056fd2b614a0895ab1bda006e09fe666"
+ ],
+ "8280": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n/next_n/step_o/repair_o/joint_o/ready2/landing_o/step_p/step_p/step_q/step_q2/step_q3/step_q4/step_q5/step_q6/step_q7/resume/CLAIMS_REVIEW_C.txt",
+  "ba3f63c2a9aedeae773cb8cd0f570f96caa02975373b2c6b6825cb0505da2a30"
+ ],
+ "8412": [
+  "cl_mainline_coord_resume_20261226/takeover/records/nd_book_30a.py",
+  "ccb10f5ca53fec7345b070935053a89600dcab5fdcaa7b345bd4789e5b65eb0e"
+ ],
+ "8413": [
+  "cl_mainline_coord_resume_20261226/takeover/records/nd_frame_30a.py",
+  "6fa97e6e44591fa37b17b44c7eb2dcc46f3b0e88683bdd298de0e421960f7e63"
+ ],
+ "9110": [
+  "cl_mainline_coord_resume_20261226/takeover/ND_AUTHORITY_30H.md",
+  "9fa35504f01a4b782d90d84544bc7284000e9434d69e4f5d8f9805eee32af7ce"
+ ],
+ "9111": [
+  "cl_mainline_coord_resume_20261226/takeover/CLAIMS_ND_AUTHORITY_30H.txt",
+  "2a0c756dc45e1a51f8bc91f61abff90757f79d902a3cf5ae6dc57e9fd02cfcc3"
+ ],
+ "9300": [
+  "cl_mainline_coord_resume_20261226/takeover/ND_AUTHORITY_30I.md",
+  "447881f1dd767bb298a995515c642c9f3f3d4e50272307022b53295f9c8f9bdf"
+ ],
+ "9301": [
+  "cl_mainline_coord_resume_20261226/takeover/CLAIMS_ND_AUTHORITY_30I.txt",
+  "3d2265c2149c08dd3f86b9cc654bb67de869b6a33d451941921986b8f804513e"
+ ],
+ "9302": [
+  "cl_mainline_coord_resume_20261226/takeover/records/P12_ND_29Q08_30I_register.json",
+  "eb476cceaef3e07bef3e3fa29eda1f454899d83b0859f3800db949c15d036db7"
+ ],
+ "9314": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n/next_n/step_o/repair_o/joint_o/ready2/landing_o/step_p/step_p/step_q/step_q2/step_q3/step_q4/step_q5/step_q6/step_q7/resume/i08/REVIEW_I.md",
+  "051097366681fecf93a6db91831bd019a839c8bdad019b30aff2b754d1ba0c2a"
+ ],
+ "9315": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n/next_n/step_o/repair_o/joint_o/ready2/landing_o/step_p/step_p/step_q/step_q2/step_q3/step_q4/step_q5/step_q6/step_q7/resume/i08/CLAIMS_REVIEW_I.txt",
+  "4b4dcf0981e7aba018a76b40485a198edd2d2693821d402e6fca9777cc0c347c"
+ ],
+ "9353": [
+  "cl858_handoff_wayformer_review_4/ndpnet_densetnt_prep/first_seed_ledger/p12_29m/29n/next_n/step_o/ready2/issuance_o/step_p/step_q/step_q2/r2/step_q3/step_q4/step_q5/step_q6/step_q7/step_q8/bind8/c30/r2/issue/fix_f/q08/fixed/nd_issue_30i.py",
+  "223f2123a5596ace830610ccf940777128703b76dbff296252603d7a86e1582e"
+ ],
+ "9356": [
+  "cl858_handoff_wayformer_review_4/ndpnet_densetnt_prep/first_seed_ledger/p12_29m/29n/next_n/step_o/ready2/issuance_o/step_p/step_q/step_q2/r2/step_q3/step_q4/step_q5/step_q6/step_q7/step_q8/bind8/c30/r2/issue/fix_f/q08/dispatch08i.ps1",
+  "79460a3e7b69f47234ea3aa1777517ce7142bceffa35eb1d17c8816459e722b1"
+ ],
+ "9357": [
+  "cl858_handoff_wayformer_review_4/ndpnet_densetnt_prep/first_seed_ledger/p12_29m/29n/next_n/step_o/ready2/issuance_o/step_p/step_q/step_q2/r2/step_q3/step_q4/step_q5/step_q6/step_q7/step_q8/bind8/c30/r2/issue/fix_f/q08/pack08i.py",
+  "0dd0026ce2ac8bb4830605956cbf29813d5a835c33887e0b469af7a4173bb295"
+ ],
+ "9358": [
+  "cl858_handoff_wayformer_review_4/ndpnet_densetnt_prep/first_seed_ledger/p12_29m/29n/next_n/step_o/ready2/issuance_o/step_p/step_q/step_q2/r2/step_q3/step_q4/step_q5/step_q6/step_q7/step_q8/bind8/c30/r2/issue/fix_f/q08/foreground08i.py",
+  "aad8cd5ecced526d6f610e38f28064673427a5c258afb6bd64384d956e5da932"
+ ],
+ "9360": [
+  "cl858_handoff_wayformer_review_4/ndpnet_densetnt_prep/first_seed_ledger/p12_29m/29n/next_n/step_o/ready2/issuance_o/step_p/step_q/step_q2/r2/step_q3/step_q4/step_q5/step_q6/step_q7/step_q8/bind8/c30/r2/issue/fix_f/q08/join08i.py",
+  "14fce1e8ce55bbf9e51a1e8b168b498b69822987b9ac26b1894d3501a9cfddc1"
+ ],
+ "9411": [
+  "cl_mainline_coord_resume_20261226/takeover/ND_RUN_30I.md",
+  "e24b7bd8c66f10de0bd0894f9c21e6ff8acfc459dc051b5d9117cabd88a6e49f"
+ ],
+ "9412": [
+  "cl_mainline_coord_resume_20261226/takeover/CLAIMS_ND_RUN_30I.txt",
+  "b83811c92c56992eefcfe92eaf4dc9e88924c4e3baeca2f10a3f9896eda58cbe"
+ ],
+ "9416": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n/next_n/step_o/repair_o/joint_o/ready2/landing_o/step_p/step_p/step_q/step_q2/step_q3/step_q4/step_q5/step_q6/step_q7/resume/i08/records/confirm08.txt",
+  "2e7086358ae2e1ebc299479eb62fc557baf49ea444fcc22b3f7bebacde8629b9"
+ ],
+ "9421": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n/next_n/step_o/repair_o/joint_o/ready2/landing_o/step_p/step_p/step_q/step_q2/step_q3/step_q4/step_q5/step_q6/step_q7/resume/i08/CONFIRM_I.md",
+  "6576a1d16f581cf5c8f5e0528f178ec89dedd6727a9c57a5e17b1e523930001d"
+ ],
+ "9422": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n/next_n/step_o/repair_o/joint_o/ready2/landing_o/step_p/step_p/step_q/step_q2/step_q3/step_q4/step_q5/step_q6/step_q7/resume/i08/CLAIMS_CONFIRM_I.txt",
+  "9fa786c3663f4f045c1b7f5b0cd60ebff1695abc99374657af96df71760e4757"
+ ],
+ "9500": [
+  "cl_mainline_coord_resume_20261226/takeover/ND_AUTHORITY_30J.md",
+  "07303e4b77534dfd5a95673fdd59a47b0b8987d0f991552262552934bfb8f317"
+ ],
+ "9501": [
+  "cl_mainline_coord_resume_20261226/takeover/CLAIMS_ND_AUTHORITY_30J.txt",
+  "640e2aa7cfbe64263f2df8edc6849897c61ac2e5b33e5bfe4b3b614fd49fb41b"
+ ],
+ "9502": [
+  "cl_mainline_coord_resume_20261226/takeover/records/P12_ND_29Q09_30J_register.json",
+  "dad093104bd8de833fb6ca8fcb8019697b17320be3f9ac7516551f28ae4e7c4d"
+ ],
+ "9503": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n/next_n/step_o/repair_o/joint_o/ready2/landing_o/step_p/step_p/step_q/step_q2/step_q3/step_q4/step_q5/step_q6/step_q7/resume/j09/zero09.py",
+  "45957ec0b4645d007c4d14aa7cc99963d7dc157ccaca4d526ef42011cb4bfbc8"
+ ],
+ "9504": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n/next_n/step_o/repair_o/joint_o/ready2/landing_o/step_p/step_p/step_q/step_q2/step_q3/step_q4/step_q5/step_q6/step_q7/resume/j09/records/zero09.txt",
+  "bfebe6214453cc8e887ed30c007d2b89f91e08f046560dd0fbde4ad6aa40ae5e"
+ ],
+ "9505": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n/next_n/step_o/repair_o/joint_o/ready2/landing_o/step_p/step_p/step_q/step_q2/step_q3/step_q4/step_q5/step_q6/step_q7/resume/j09/proof09.py",
+  "7f3cccdde52741493814ad5f838a5083e21db37fcfb68490c548ac3c896c6686"
+ ],
+ "9506": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n/next_n/step_o/repair_o/joint_o/ready2/landing_o/step_p/step_p/step_q/step_q2/step_q3/step_q4/step_q5/step_q6/step_q7/resume/j09/records/proof09.txt",
+  "c976c8b1d0e2a0111ce42b03a6d1d6c1cc1304184892a46000c22bbb74b9745a"
+ ],
+ "9507": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n/next_n/step_o/repair_o/joint_o/ready2/landing_o/step_p/step_p/step_q/step_q2/step_q3/step_q4/step_q5/step_q6/step_q7/resume/j09/gate09.py",
+  "61863dbf9dc4922389989cf1c07e3a95ce30c3d5003938cee611da7bed4f69b0"
+ ],
+ "9508": [
+  "cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n/next_n/step_o/repair_o/joint_o/ready2/landing_o/step_p/step_p/step_q/step_q2/step_q3/step_q4/step_q5/step_q6/step_q7/resume/j09/records/session09.json",
+  "22a3b301c1350098294ceba04bc752da449d0c844e7afee5cd44374dbf69e436"
+ ]
+}
+def raw(i):
+    p,h=ref[str(i)]
+    return read(T/p,h)
+def verified(i,j):
+    return pair(T/ref[str(i)][0],ref[str(i)][1],ref[str(j)][1])
+
+import re
+def clean(s):
+    return re.sub(r'(?i)\b[a-f0-9]{24,}\b|(?:[A-Za-z]:[\\/]|/(?:home|mnt|root|opt|srv|var|tmp|scratch|data)/)\S+|(?:[a-z0-9_.\-]+[\\/]){3,}[\w./\\\-]+','<held>',s)
+def cites(doc):
+    return {int(v[0][1:]):[v[2].replace(chr(92),'/').removeprefix('T5/'),v[3]] for l in doc if ' | sha | ' in l and l.startswith('C') for v in [l.split(' | ')]}
+def install(i,pair):
+    ref[str(i)]=pair
+    print('bind',i,pair[0],pair[1])
+def desc(i,doc,show=lambda s:True):
+    for n,l in enumerate(doc,1):
+        if l.startswith(chr(96)*3+'claims'):break
+        if l and show(l):print('note',i,n,clean(l))
+    print('pointers',i,[(k,Path(p).name) for k,(p,h) in cites(doc).items() if p.endswith(('.md','.py','.tsv','.sh','.ps1'))])
+
+def local(i,p):
+    ck('named '+p.name,p.is_file(),True)
+    install(i,[p.relative_to(T).as_posix(),hashlib.sha256(p.read_bytes()).hexdigest()])
+def line(i,n,l):print('line',i,n,clean(l)[:390])
+def view(i,pattern='',start=1,stop=5000):
+    for n,l in enumerate(raw(i),1):
+        if n>=start and n<=stop and l.strip() and re.search(pattern,l):line(i,n,l)
+
+import json,re
+rec=json.loads('\n'.join(raw(9508)))
+ck('self thread',rec['id'],'01a279ce-2ada-7b43-a86a-dfd5b1985e6f')
+ck('turns',rec['turns'],['01a2c567-565b-7e73-b225-89a9940cb804'])
+ck('collector',rec['collector'],dict(before=ref['3479'][1],after=ref['3479'][1]))
+p=rec['pages']
+ck('oldest',p[-1]['more'],None)
+ck('joins',all(x['more']==y['q']['itemCursor'] for x,y in zip(p,p[1:])),True)
+ck('turn binding',all(x['tid']==rec['turns'][0] for x in p),True)
+items=[it for page in p[::-1] for it in page['items'] if it['type'] in ('commandExecution','fileChange')]
+ck('unique events',len(set(x['id'] for x in items)),len(items))
+print('source',rec['source'],'pages',len(p),'scope 1 to',len(items))
+rx=r'(?i)(?<![\w.-])(?:rm|unlink|del|erase|rmdir|rd|mv|ren|kill|format|scp|sftp|ssh|netsh|ssh_log\.py|sudo|curl|wget|rsync|robocopy|taskkill|wsl|Start-Job|Copy-Item|Set-Acl|Set-Item|Stop-Job|Clear-Item|Remove-ItemProperty|Remove-Item|Rename-Item|Move-Item|Clear-Content|Set-Content|Stop-Process|Start-Process|Invoke-WebRequest|Invoke-RestMethod|Invoke-Command|git\s+(?:clean|reset|push|checkout|restore))(?![\w.-])'
+opened=set()
+rc=[]; other=[]; bad=[]; edits=cmds=0
+for i,it in enumerate(items,1):
+    if it['type']=='fileChange':
+        for change in it['changes']:
+            edits+=1
+            name=Path(change['path'])
+            kind=change['kind']['type']
+            if kind!='add' or it['status']!='completed' or not (name.parent in (D,R) or any(name==T/path for path,_ in ref.values())):other.append((i,kind))
+            print('patch',i,it['id'],kind,it['status'],name.relative_to(T))
+            opened.add(name.name)
+        continue
+    cmds+=1
+    cmd=it['command'].split(' -Command ',1)[-1]
+    matches=re.findall(rx,cmd)
+    if matches:bad.append((i,matches))
+    if it['exitCode']!=0 or it['status']!='completed':rc.append([i,it['exitCode']])
+    if 'Out-File' in cmd and ('-NoClobber' not in cmd or 'records/' not in cmd):other.append((i,'output'))
+    hits=sorted(set(re.findall(r'[\w./-]+\.(?:txt|py|md|js|json|sh|tsv|diff)\b',cmd)))
+    opened.update(Path(z).name for z in hits)
+    print('cmd',i,it['id'],it['exitCode'],hits,matches)
+print('scanner totals',cmds,'commands',edits,'additions','expected local only')
+print('nonzero indices',rc)
+ck('30J command errors',rc,[])
+ck('destructive or external matches',bad,[])
+ck('other patch or unguarded output',other,[])
+print('unmapped tokens',sorted(opened-{Path(x[0]).name for x in ref.values()}-{'SKILL.md'}))
+print('not covered: V8 and program internals, nested processes, post-capture tail; see manual supplement. No other sessions.')
+out=['id\trole\tsource\tpath\tsha_or_ref']
+def put(k,role,origin,path,h):
+    out.append('\t'.join((str(k),role,origin,str(path),str(h))))
+
+
+
+ck('capture size',(len(p),len(items),cmds,edits),(1,30,27,3))
+ck('ends at collector','pages_j.js' in items[-1]['command'],True)
+print('task event span',14,30,'all captured commands scanned')
+for i,j in [[9504,9503],[9506,9505]]:
+    lines=raw(i)
+    h=ref[str(j)][1]
+    ck('before '+str(i),lines[0],'before observed '+h+' expected '+h)
+    ck('after '+str(i),lines[-2],'after observed '+h+' expected '+h)
+    ck('archive exit '+str(i),lines[-1],'exit observed 0 expected 0')
+    ck('invocations '+str(i),sum(('python -B -X utf8 '+Path(ref[str(j)][0]).name+' ') in it.get('command','') for it in items),1)
+for k,(path,h) in ref.items():
+    i=int(k)
+    role='背景'
+    for rr,nums in {"工具":[3295,3296,3479,9503,9505,9507],"前提 R1":[7012,7013,8412,8413,9110,9111,9300,9301,9302,9314,9315,9356,9357,9358,9411,9412,9416,9421,9422,9500,9501,9502,9504],"前提 R2/R3":[5265,5314,5315,5377,5378,8279,8280,9353,9360,9506],"前提 R4":[9508]}.items():
+        if i in nums:role=rr
+    put(k,role,'public administration or named local program',path,h)
+for it in items[:13]:
+    if it['type']=='commandExecution':
+        for label in sorted(set(re.findall(r'[\w./-]+\.(?:txt|py|md|js|json|sh|tsv|diff)\b',it['command']))):
+            put('other','背景','prior local step, outside current statements',label,it['id'])
+for line in raw(9504):
+    if line.startswith('version '):
+        _,n,h=line.split()
+        put(n,'前提 R1','07 release','skills/'+n+'/SKILL.md',h)
+for x,y in [('audit09.py','工具'),('records/audit09.txt','前提 R4'),('records/audit09.tsv','前提 R4'),('REVIEW_J.md','背景'),('CLAIMS_REVIEW_J.txt','工具'),('records/gate09.txt','工具')]:
+    put('tail',y,'post-capture supplement',(D/x).relative_to(T),'see handoff and gate')
+put('local','工具','PowerShell, V8, Python and imported libraries','no station','1-13 parallel duty, 14-30 ND 09 local authorization')
+q=R/'audit09.tsv'
+with q.open('x',encoding='utf-8') as f:f.write('\n'.join(out)+'\n')
+print('premises',len(out)-1,hashlib.sha256(q.read_bytes()).hexdigest())
+print('After snapshot: collector hash, capture filing, scan, handoff, local receipt check. No real input.')
+print('RESULT: PASS')
