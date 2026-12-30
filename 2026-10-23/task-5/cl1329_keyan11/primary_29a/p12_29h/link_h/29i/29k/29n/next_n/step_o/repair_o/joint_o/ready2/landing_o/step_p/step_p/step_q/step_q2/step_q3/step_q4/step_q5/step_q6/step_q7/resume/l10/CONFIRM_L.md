@@ -1,0 +1,72 @@
+# 科研十一 · NDPNet 第十号独立控制签认 [C9800][C9801]
+Tier 1 - 只供统筹与原保管人核对本代程序及独立审核授权 [C9800][C7012]。
+Action: none
+
+## R1 第零步及受理范围 [C9800][C9801][C9806]
+科研十一作为独立控制审核人，核准 P12_ND_29Q10、专口 P12_ND_29Q_AUDIT10 第一笔、控制代 P12_ND_29Q10_E30L 仅使用 R2 五件及 R3 同代独核入口。保管岗独占原控制，本件不发站 [C9800][C9811][C9828]。
+核过派单与相邻回执的填时绑定和末行、双技能第七版、纪律 v4 及上代原签，未发现与本岗职责矛盾的原证。第九号已退，行政首拒为 deny_imports，不能据此认定具体请求方或依赖。旧号和首证保留，不重发 [C7012][C7013][C9800][C9801][C9806][C9808][C9083][C9084][C9527][C9528]。
+登记 admitted_ns 为 1798610943111245000，较第九号只换时点、代次和引用。CPU 23、八任务位、32 GiB、临时空间 192 MiB、384 个文件节点、二十四小时上限不变。12873 仅作分配登记，台北十二月三十日十六时三十分前仍由统筹另核当时实额和正式令 [C9800][C9802][C9803][C9804][C9808][C9502]。
+
+## R2 本代五件及实际增量 [C9811][C9818][C9826][C9828]
+按 manifest.txt 的次序逐一核定 dispatch10.ps1、pack10.py、foreground10.py、image10.json、join10.py。五件原件合计 72397 字节，前代 72470 字节。发前整请求检查、占用次序、启动环境和限次沿用原约束 [C9811][C9812][C9813][C9814][C9815][C9816][C9818][C9828]。
+本地十九项仅 S 变化，普通十四项只变更 issue、phase、side。四十四项映射只变这三项及监督服务，三件旁件按本代实际位置逐件核回，目录整体仍由原验证函数确认 [C9819][C9820][C9821][C9822][C9823][C9824][C9829][C9830][C9826][C9828][C9832]。
+保留四十四项版本，只传四十三件。工作者沿原安装经原回执和多处版本核回取得，省去原文 3252 字节，按封装字典表示含分隔符省 3508 字节。前代也省这一件。与前代相比，若私有段等长，普通软件正文增加 1721 字节，来自监督服务。未生成真实请求 [C9810][C9813][C9814][C9828][C9832][C9527]。
+目录枚举原判和原拒绝记录不变。新增分类在拒绝后仅记首次父子端、类别和固定软件行号，然后重抛。工作者第 36 行，监督端第 252 行，父子调用分别第 309、325 行。没有增加业务根或目录许可，不能据此认定原拒已经消除 [C8610][C9824][C9826][C9828][C9800]。
+
+## R3 原保管域内同次独核 [C9816][C9828]
+登记脚本引用 nd_issue_30a.py。若用 join10.py 的 desk30，Q 必须沿 ISSUE30 固定的 nd_issue_30i.py。本代 reviewer30、Q.compare 和装配则用本代清单的 issue_l.py。三者原分配函数和账本绑定相同，模块摘要不可互换。bind10 仅认本单登记、登记时点和基准 12873 [C9802][C9804][C8412][C8413][C8414][C9353][C9816][C9821][C9826][C9828]。
+授权本代受托独核方仅在原保管域内按 join10.py 第 373 至 393 行调用 reviewer30 一次。应独立认证 trust、attestation、side_receipt、support_receipt。原署只证两件软件长度来源，reference_n.py 为 1078 字节、landing_pin.py 为 74 字节。原保管人和审核人各核本代实际身份，提案和函数返回均不能自证审核身份 [C9800][C9506][C9527][C9816][C9828]。
+先核旧安装的 prior_receipts，再按 proposed10 逐件核本代，依 Q.check、S.augment、U.independent 构造五槽独立预期，核版本、长度及上限。原九类和禁读边界保持。交 Q.compare 的 reviewed 和 assemble30 的 authenticated_review 为同一次独核三项，authenticated_epoch 及 trust 第三项均须为 P12_ND_29Q10_E30L。失配即停，仅回行政类别 [C9816][C9821][C9824][C9810][C9826][C9828][C9800]。
+本次只认上述普通版本和授权。真实绑定、原件权限与身份、现场装配读回、实扣及退出均由原流程各自核实，本岗未代办 [C9800][C9808][C9828][C9832]。
+
+## R4 本机静核和前提底单 [C9841][C9842][C9843][C9844]
+七份核对程序先定再运行，各一次，前后摘要及退出均符。范围为第零步、登记与前签、原监督边界、本代五件差异、联动版本、独核链和三件旁件。未新办模拟、实读、占号或接站 [C9806][C9808][C9810][C9818][C9826][C9828][C9832][C9843]。
+本岗本轮 Codex 命令与文件事件一页，事件 1 至 43 含 35 条命令、8 次新增。未见非零退出、破坏性或外联命令，未映射文件名为空。底单 126 项含背景与工具，手补 V8 取页及组稿、解释器与程序内部、快照后核采集器及存档、扫描、本件和原 v6 工具回执 [C3479][C9840][C9841][C9842][C9843][C9844]。
+
+```claims
+C3479 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29j\pages_j.js | ce062d64553d196601fd1d8e482a0edc04ab4e174a18e28f71d366787d8c791d
+C7012 | sha | T5\cl635_skills_release_active\DISPATCH_CHECK_DISCIPLINE_v4.md | 32c8f793190bff5e4130a0aaa5a7db752058df03c5a4b7c2397db01b887e53cd
+C7013 | sha | T5\cl_mainline_operations_20261222\REVIEW_RELEASE_07.tsv | 36fc431684cd438b7fb9f5c3fb77fdb5952229055c80b4f627df288c56577c6b
+C8412 | sha | T5\cl_mainline_coord_resume_20261226\takeover\records\nd_book_30a.py | ccb10f5ca53fec7345b070935053a89600dcab5fdcaa7b345bd4789e5b65eb0e
+C8413 | sha | T5\cl_mainline_coord_resume_20261226\takeover\records\nd_frame_30a.py | 6fa97e6e44591fa37b17b44c7eb2dcc46f3b0e88683bdd298de0e421960f7e63
+C8414 | sha | T5\cl_mainline_coord_resume_20261226\takeover\records\nd_issue_30a.py | 4a78ec0124c73617a598a951d1c4fcca99b006bfdfcea9f14fbb12616d95a6c7
+C8610 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\worker_q3.py | dfcfdeefa75a2b8857c946cc8e95b09bfb4b12cfe7c4d18b20251034eeba0562
+C9083 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\q09\HANDOFF_ND_ADMIN09K.md | 9b43c41abcacab87b1fc453e78d8d7c7421318672dbca8307c02542f09d82771
+C9084 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\q09\CLAIMS_HANDOFF_ND_ADMIN09K.txt | 8ed0543d377b6978cc4f67259a0dd9914f026e53bf1184f9f37cc0e92ea13a57
+C9353 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\fixed\nd_issue_30i.py | 223f2123a5596ace830610ccf940777128703b76dbff296252603d7a86e1582e
+C9502 | sha | T5\cl_mainline_coord_resume_20261226\takeover\records\P12_ND_29Q09_30J_register.json | dad093104bd8de833fb6ca8fcb8019697b17320be3f9ac7516551f28ae4e7c4d
+C9506 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\j09\records\proof09.txt | c976c8b1d0e2a0111ce42b03a6d1d6c1cc1304184892a46000c22bbb74b9745a
+C9527 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\j09\CONFIRM_J.md | 76127508fc0c0856d340b851087c8d78809261caa6a2124c3f6b82ad3c54af7a
+C9528 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\j09\CLAIMS_CONFIRM_J.txt | de9a6ad8e5c1e3899f24c5aebba6ac212e33c9dacae544632beebf6310d121b0
+C9800 | sha | T5\cl_mainline_coord_resume_20261226\takeover\ND_AUTHORITY_30L.md | ba134d1f07f98330bf3d739b09aa883acff8ee6dd24e4024a9b919fa662cf941
+C9801 | sha | T5\cl_mainline_coord_resume_20261226\takeover\CLAIMS_ND_AUTHORITY_30L.txt | d1f21a2821f7b436e7b95da2a41f84de5004483acbf9abde4d8c064723182107
+C9802 | sha | T5\cl_mainline_coord_resume_20261226\takeover\records\nd_register_30l.py | 6a5600a368f92720f372d3f764703c2aa576e50765956aadef760f91e3405b29
+C9803 | sha | T5\cl_mainline_coord_resume_20261226\takeover\records\nd_register_30l.txt | 5f09da433b6b3fadc7e86143335e2162511cd5f9c70a724d9fa8282b60f79559
+C9804 | sha | T5\cl_mainline_coord_resume_20261226\takeover\records\P12_ND_29Q10_30L_register.json | b2883a1e94d025dc3d544cf9dbda4c531372c15c35909f1aa5c49002ec773af1
+C9806 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\l10\records\zero10.txt | af6a973674a335a1624a051b6f9b2178e7620147dd253615c885f77b0280a285
+C9808 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\l10\records\intake10.txt | 146d46674c8bc8234a896d85a6aa8c06478b6e3280122451013aa7a71d4b02a9
+C9810 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\l10\records\scope10.txt | 6ccb0b9022012d5aa48d7a744bbc1c99d1a968bf426147b4b81059fd72f37a0e
+C9811 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\l\c\manifest.txt | 6df8b06d0d460cb75f48b6720bcf3c369eb0ef35266c345a7bd56b114d112968
+C9812 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\l\c\dispatch10.ps1 | 74eeea199b3ee89620327fae080eca97be61b7d44883098ee04741b5ddb69553
+C9813 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\l\c\pack10.py | cb623539b5979f37cc33b3a8758a34e8d0e7cbd99f43e1f5cb4e1706e49318a9
+C9814 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\l\c\foreground10.py | 0999d9ac0887bc7533ed4b8c011e10357b92ecce26b6fc46f5e82119ffd962e8
+C9815 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\l\c\image10.json | fa81e5a45ee7bcba521f1f4b106c5fce3bc8f25eff111f4aa06cfd8d3311d7be
+C9816 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\l\c\join10.py | 68378f140b3bbc7dc61ed42f710ec350014e4c7c4a825c7daa27396dd2372ec6
+C9818 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\l10\records\diff10.txt | 02f66131a3f7dd8429ae3d0e6ec380a35ff9c91cdc38e89870864eb49b7feb10
+C9819 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\l\c\local10.json | b7736124bcee6fb063475eeed6bc9c623b141f47c6edf6c428cb66ba7cb17abc
+C9820 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\l\c\ordinary10.json | ff2a086f4bbd35429acc3a60c480bce1bfd6a7616a5d9385225bd1a95fe99cdf
+C9821 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\l\c\issue_l.py | 65ac19efd0fdc9f6a386aee2aa5773f4a99e6ff8e0f5d74d4eb8e14a8a187796
+C9822 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\l\c\phase.py | 774f1781978dec07b39ef8e507d46ab578901a834efa62da24c105985421a0dc
+C9823 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\l\c\side4.py | f88a864ed0a9612ecda0ef95ff6dc3b6e1108747b24402bc6337786a293d80bb
+C9824 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\l\c\side\service_q3.py | f977bc47f7a378cbcb7c84bc60ad502a71e245fd78fad95f3166e6c418971534
+C9826 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\l10\records\linked10.txt | 6ad7d01fb13f18994381141f1fc653a0b16b9b40088d6ef5f7537bf160cfe9d5
+C9828 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\l10\records\verify10.txt | 9b99e4b99bfb71e8ca3e7fa62dd13ecdd0426a1f9786e99b5e73e535800351db
+C9829 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\l\c\side\worker_q3.py | dfcfdeefa75a2b8857c946cc8e95b09bfb4b12cfe7c4d18b20251034eeba0562
+C9830 | sha | T5\cl858_handoff_wayformer_review_4\ndpnet_densetnt_prep\first_seed_ledger\p12_29m\29n\next_n\step_o\ready2\issuance_o\step_p\step_q\step_q2\r2\step_q3\step_q4\step_q5\step_q6\step_q7\step_q8\bind8\c30\r2\issue\fix_f\q08\l\c\side\deploy_q2.py | bd183011bf2d60ede35fc5276d9da9e59ca095deda778644ec61053257be8af8
+C9832 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\l10\records\members10.txt | a24dba5ffa6889e4f9b198a8415de5bb3164b0e2ce293a9ad204db3d35d0073e
+C9840 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\l10\gate10.py | 61863dbf9dc4922389989cf1c07e3a95ce30c3d5003938cee611da7bed4f69b0
+C9841 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\l10\records\session_l.json | b1209d3e503e23af2fc144708000c4c0e1b6fe5d9f30d96ef36fcb808f6369f7
+C9842 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\l10\audit10.py | 4e3667df6528d081766828a5ce6c3291f79edcb7d77d3dc2858e02425751d395
+C9843 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\l10\records\audit10.txt | 665babd269c905660992febdf03d1dd77142e41bda78b0b086f31b928588e153
+C9844 | sha | T5\cl1329_keyan11\primary_29a\p12_29h\link_h\29i\29k\29n\next_n\step_o\repair_o\joint_o\ready2\landing_o\step_p\step_p\step_q\step_q2\step_q3\step_q4\step_q5\step_q6\step_q7\resume\l10\records\audit10.tsv | bbeed83548651c7881037e6407409cf555a705f05e1af70191237a0e95dec71e
+```

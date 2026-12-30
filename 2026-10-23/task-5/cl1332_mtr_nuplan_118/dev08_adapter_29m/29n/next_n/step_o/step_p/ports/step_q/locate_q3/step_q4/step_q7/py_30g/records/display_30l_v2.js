@@ -1,0 +1,2 @@
+await eval(load("runit7"))('before_30l','',9407,32500)
+if(load('out:before_30l'))text(load('out:before_30l').split(/\r?\n/).filter(l=>/^(HANDOFF|WINDOW|authority|new |prior |clock |absolute|wrapper number|last wrapper|dispatch root|request length|next |unused|not issued|approved |unique|PC execution|program \d+ (nvidia|python|[A-Za-z]+ [^=]|.*(?:\/proc|\/sys\/|\/home\/|\/mnt\/|import subprocess|unlink|write\())|wrapper \d+ .*(?:ssh|timeout|check|cmd|write))/.test(l)).join('\n').slice(0,6600))
