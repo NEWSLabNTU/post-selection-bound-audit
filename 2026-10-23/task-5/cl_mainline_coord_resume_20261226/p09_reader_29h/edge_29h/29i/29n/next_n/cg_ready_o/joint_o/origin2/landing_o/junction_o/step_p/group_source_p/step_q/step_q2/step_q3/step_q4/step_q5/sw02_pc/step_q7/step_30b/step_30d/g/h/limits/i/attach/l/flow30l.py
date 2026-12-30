@@ -1,7 +1,10 @@
-"""CL812 / 30L. Offline review of HOST_K payloads. No endpoint or positive evidence source."""
+"""CL812 / 30L. One 06 exchange in the authenticated scheduling parent."""
 import hashlib
 import math
 import json
+import os
+import secrets
+import sys
 from threading import Lock
 from types import ModuleType
 
@@ -13,7 +16,7 @@ FIELDS = (('center_gt_trajs', 0, 30, 0, 2), ('center_gt_trajs_mask', 0, 30))
 
 def _need(flag):
     if not flag:
-        raise ValueError('offline record mismatch')
+        raise ValueError('independent record mismatch')
 
 
 def _pin(s):
@@ -67,8 +70,9 @@ def _order():
 
 
 def review_flow(*, pair, parent, policy, events, worker, main, manager, edge, attachment,
-                pid, ppid, software_owner, independent, limits, runtime, protected, reads, spools):
-    """Same pinned software and inert fixture arguments as review_pair, plus its source bytes."""
+                pid, ppid, software_owner, independent, limits, runtime, protected, reads, spools,
+                desk):
+    """K supplies only its pinned codec and seven-field software projection."""
     _need(type(pair) is bytes and hashlib.sha256(pair).hexdigest() == PAIR)
     k = ModuleType('pair30k')
     exec(compile(pair, 'pair30k.py', 'exec', dont_inherit=True), vars(k))
@@ -76,19 +80,19 @@ def review_flow(*, pair, parent, policy, events, worker, main, manager, edge, at
         main=main, manager=manager, edge=edge, attachment=attachment, pid=pid, ppid=ppid,
         software_owner=software_owner, independent=independent, limits=limits,
         runtime=runtime, protected=protected, reads=reads, spools=spools)
-    base = k._ordinary_module(parent, k.PARENT, 'parent30k')
-    return _Flow(k, review, base, pid, ppid)
+    return _Flow(k, review, desk, pid, ppid)
 
 
 class _Flow:
-    def __init__(self, k, review, base, pid, ppid):
+    def __init__(self, k, review, desk, pid, ppid):
         self.k, self.review = k, review
         self.codec, self.a = review._codec, review._desk._attach
         self.pid, self.ppid = pid, ppid
         self.serial, self.order, self.lock = 0, _order(), Lock()
         self.roots = review.parent_material()['protected']
-        # Both are ORIGINAL closed review ports. No injected reader, fixture grant or switch.
-        self.control, self.observer = base._Control(), base._Observer()
+        self.desk = desk
+        self.control, self.observer = desk.independent['control'], desk.observer
+        self.source = desk.pending
         self.scope = None
         self.keys = []
         self.openers = self.a._events(self._loaded, self._origins, self._inputs)
@@ -108,36 +112,30 @@ class _Flow:
         _need(self.codec.wire(pack(left)) == self.codec.wire(pack(right)))
 
     def _spawn(self):
-        # The launch read has no client-supplied lookup key. It must be bound
-        # to this review by the independent supervisor outside the wire codec.
-        launch = self.a.keys(self.observer.read(None, 'spawn'), 'scope child parent')
-        self.scope = self.a.keys(launch['scope'], 'plan ticket')
+        # Schedule.identify has paired this kernel peer with the parent's
+        # actual launch marker. Never obtain a PID from the packet payload.
+        self.scope = self.a.keys(self.desk.scope, 'plan ticket')
         _pin(self.scope['plan'])
         ticket = self.a.keys(self.scope['ticket'], 'seed issue expected_sha256')
         self._same(ticket['seed'], SEED)
         _pin(ticket['expected_sha256'])
-        self.child = _ids(launch['child'], 3)
-        self._same(self.child[0], self.pid)
-        self._same(launch['parent'], (self.ppid, *self.child[1:]))
+        self.child = _ids((self.pid, *self.desk.independent['child_ids']), 3)
+        self._same(self.child[1:], (os.geteuid(), os.getegid()))
+        self._same(self.ppid, os.getpid())
+        self.sup = sys.modules['cg_supervisor_o']
+        self.admin = self.sup.Root(*self.roots[0])
+        self._same(self.sup._read(self.admin, str(SEED)+'.launched'),
+                   self.a.wire(dict(scope=self.scope, pid=self.pid)))
 
     def _bound(self):
-        # Requires a separate pre-handshake observation. Never consume the later
-        # worker_pid or the original one-shot parent isolation records here.
-        row = self.a.keys(self.observer.read(self.scope, 'pre_handshake'),
-                          'child parent protected confined active')
-        child = _ids(row['child'], 3)
-        self._same(child[0], self.pid)
-        self._same(row['parent'], (self.ppid, *child[1:]))
-        self._same(row['protected'], self.roots)
-        _need(row['confined'] is True and row['active'] is True)
-        self._same(child, self.child)
-        expected = dict(isolated=True, private_channels=True, prior_complete=True,
-                        active=True, permitted=[SEED], no_inheritance=True)
-        for source in (self.control, self.observer):
-            self._same(source.read(self.scope, 'pre_handshake_isolation'), expected)
+        # The second authenticated connection is opened by events.Channel
+        # only after bound(). supervise06 separately checks isolation_child
+        # on both original roles before fit and the release of the entry.
+        self._same(sys.modules['cl812_limits30h']._STATE, (self.ppid, 'parent', self.roots))
+        self.desk._active()
 
     def exchange(self, contact, payload):
-        """0: offline software projection. 1: independent checks before any event.
+        """0: software projection. 1: independent checks before any event.
         No contact proves peer identity. A host must authenticate separately.
         """
         with self.lock:
@@ -154,18 +152,25 @@ class _Flow:
             name, mark = next(self.order)
             role, arity = self.k.PRODUCERS[name]
             args = _request(self.codec, payload, self.pid, self.ppid, i, name, arity)
-            # Original read(scope, name) convention. A separate observation per
-            # serial is required, never query by child arguments or copy a child claim.
-            record = self.a.keys(self.observer.read(self.scope, f'{role}/{i}/{name}'), 'args value')
-            self._same(record['args'], args)
-            self.observed = record['value']
-            try:
-                if name in self.openers:
-                    value = self.openers[name](*args)
+            if name in self.openers:
+                value = self.openers[name](*args)
+            elif name == 'transfer':
+                value = self._transfer(*args)
+            elif name in ('consume', 'received'):
+                # publish wakes the worker before the first frame. Only
+                # received follows the source's advance to its next request.
+                self._same(self.source.published[SEED], self.ready)
+                if name == 'consume':
+                    value = self._event(name, mark, args, self.summary)
                 else:
-                    value = self._event(name, mark, args, self.observed)
-            finally:
-                del self.observed
+                    value = self._event(name, mark, args,
+                                        self.source.delivered == [(SEED, self.pid)])
+            else:
+                # Keep actual authority, holder and journal observations out of
+                # the wire. Never derive a positive decision from its request.
+                record = self.a.keys(self.observer.read(self.scope, f'{role}/{i}/{name}'), 'args value')
+                self._same(record['args'], args)
+                value = self._event(name, mark, args, record['value'])
             raw = self.codec.reply(payload, value)
             _need(len(raw) <= self.codec.LIMIT)
             if mark != 'RETURN':
@@ -173,16 +178,20 @@ class _Flow:
             return raw
 
     def _loaded(self, raw):
-        _need(type(raw) is bytes and raw and self.observed is True)
-        return self.observed
+        expected = dict(json.loads(self.source.loaded), role='child', pid=self.pid, uid=self.child[1])
+        return type(raw) is bytes and raw == (json.dumps(expected, ensure_ascii=True, sort_keys=True,
+            separators=(',', ':'), allow_nan=False)+'\n').encode('ascii')
 
     def _origins(self, raw):
-        _need(type(raw) is bytes and raw and self.observed is True)
-        return self.observed
+        expected = dict(json.loads(self.source.origins), role='child', pid=self.pid)
+        return type(raw) is bytes and raw == self.a.wire(expected)
 
     def _inputs(self, seed):
         self._same(seed, SEED)
-        item = self.a.keys(self.observed, self.k.WIRE_INPUTS)
+        approved, prepared, _ = self.source.handoff
+        item = dict(plan=approved, binding_bytes=prepared[0][2], proof=self.desk.proof,
+                    parent_ids=self.child[1:], lifetime=self.desk.independent['lifetime'],
+                    receive_seconds=self.desk.receive_seconds, holder=self.desk.holder)
         plan = self.a.decode(item['plan'])
         ticket = plan['tickets'][0]
         self._same(tuple(t['seed'] for t in plan['tickets']), (SEED, SEED+1, SEED+2))
@@ -210,12 +219,33 @@ class _Flow:
         self.batch = plan['batch']
         return item
 
-    def _transfer(self, address, entry, value):
+    def _transfer(self, address, entry):
         dest = self.a.keys(self.a.decode(address), 'batch seed issue pid plan_sha256 binding_sha256')
         self._same(dest, dict(batch=self.batch, seed=SEED, issue=self.scope['ticket']['issue'],
             pid=self.pid, plan_sha256=self.scope['plan'], binding_sha256=self.receipt['binding_sha256']))
         _need(_pin(entry) != '0'*64)
-        row = self.a.keys(value, self.k.WIRE_TRANSFER)
+        # Schedule.relay already matched fit_entry. Use the actual durable
+        # reservation and transfer observation from this same supervise06.
+        reservation = self.a.decode(self.sup._read(self.admin, str(SEED)+'.custody2-reservation'))
+        self._same(reservation['scope'], self.scope)
+        self._same(reservation['value']['entry'], entry)
+        self._same(self.desk.transfer_grant,
+                   dict(seed=SEED, exclusive=True, retained=True, unspent=True))
+        self._same(self.desk.worker_pid, self.pid)
+        source = self.source
+        _need(source.process.poll() is None and source.process.pid == source.peer[0])
+        summary = source.summaries[0]
+        self.ready = sys.modules['cl812_live_q2'].message(address, entry, summary,
+                                                         self.proof, source.process.pid)
+        root = self.desk.root
+        _need(root in source.spools and root in self.review._desk._row['spools'])
+        self.sup.Root(*root).checked()
+        self.desk._active()
+        # Only the admitted 06 exchange reaches this point. These are
+        # per-delivery IPC secrets, never a development unlock.
+        row = dict(ready=self.ready, summary=summary, source_pid=source.process.pid,
+                   source_ids=source.peer[1:], root=root, token=secrets.token_hex(32),
+                   key=secrets.token_bytes(32))
         pid = row['source_pid']
         _need(type(pid) is int and pid > 0 and pid not in (self.pid, self.ppid))
         _ids(row['source_ids'], 2)
@@ -231,8 +261,6 @@ class _Flow:
         return row
 
     def _event(self, name, mark, args, value):
-        if name == 'transfer':
-            return self._transfer(*args, value)
         if name == 'consume':
             self._same(args, [self.address])
             _need(type(value) is bytes and value == self.summary)
