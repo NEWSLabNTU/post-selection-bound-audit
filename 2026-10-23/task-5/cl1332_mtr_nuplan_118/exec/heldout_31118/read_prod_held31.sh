@@ -4,7 +4,7 @@ L=$P/log/held31_gpu1
 date -Is
 echo "== chain"; cat $L/chain.log
 tmux list-panes -t mtr_held31_gpu1 -F "SESSION_PID #{pane_pid}" 2>/dev/null || :
-for J in held31_formal_s07; do
+for J in held31_formal_s07 held31_formal_s08; do
   [ -f $L/$J.out ] || continue
   echo "== $J"
   tail -n 3 "$L/$J.out" | cut -c1-220

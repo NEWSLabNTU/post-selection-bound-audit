@@ -1572,3 +1572,11 @@ Wayformer nuPlan CL1330 · wf20261008_a01 · seed 20261008 · dev / scoring · 2
 ## 第 94 条（CL829 MTR，minimum_usability_gate）
 {"event": "reserved_before_open", "formal_sha256": "cad2dc6887e1e2f21f118d5df34d9c89cc001659f3adadf144769fccbb3cffe0", "number": 94, "purpose": "minimum_usability_gate", "split": "dev", "timestamp": "2026-12-31T10:12:15.167025+08:00"}
 {"event": "closed", "formal_sha256": "cad2dc6887e1e2f21f118d5df34d9c89cc001659f3adadf144769fccbb3cffe0", "number": 94, "purpose": "minimum_usability_gate", "split": "dev", "timestamp": "2026-12-31T10:20:03.190020+08:00"}
+
+## 第 95 条（CL829 MTR，scoring）
+{"certificate_sha256": "52259727145f76aafa0abeec19a40245b5d3c7a91545421cde0b55ea59048615", "event": "reserved_before_open", "formal_sha256": "cad2dc6887e1e2f21f118d5df34d9c89cc001659f3adadf144769fccbb3cffe0", "number": 95, "purpose": "scoring", "split": "dev", "timestamp": "2026-12-31T11:53:00.020278+08:00"}
+{"certificate_sha256": "52259727145f76aafa0abeec19a40245b5d3c7a91545421cde0b55ea59048615", "event": "closed", "formal_sha256": "cad2dc6887e1e2f21f118d5df34d9c89cc001659f3adadf144769fccbb3cffe0", "number": 95, "purpose": "scoring", "split": "dev", "timestamp": "2026-12-31T12:55:36.779719+08:00"}
+
+## 第 96 条（CL829 MTR，minimum_usability_gate）
+{"event": "reserved_before_open", "formal_sha256": "cbf95aeb7f077289c711ac6d39c41cd71e3d46015b3206e5447878c0f60688eb", "number": 96, "purpose": "minimum_usability_gate", "split": "dev", "timestamp": "2026-12-31T14:31:08.016896+08:00"}
+{"event": "closed", "formal_sha256": "cbf95aeb7f077289c711ac6d39c41cd71e3d46015b3206e5447878c0f60688eb", "number": 96, "purpose": "minimum_usability_gate", "split": "dev", "timestamp": "2026-12-31T14:37:47.861693+08:00"}
