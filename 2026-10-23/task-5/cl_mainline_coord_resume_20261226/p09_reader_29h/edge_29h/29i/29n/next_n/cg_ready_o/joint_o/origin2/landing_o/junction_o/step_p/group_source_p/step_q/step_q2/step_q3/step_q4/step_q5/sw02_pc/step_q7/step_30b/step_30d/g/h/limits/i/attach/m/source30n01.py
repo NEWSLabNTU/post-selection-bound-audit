@@ -47,6 +47,7 @@ def source_roles(*, s, origin, body30j, witness, runtime, source_reads,
     bases = None
     claims = []
     captures = []
+    independent = SimpleNamespace()
     generation = None
 
     def preflight(context):
@@ -119,6 +120,8 @@ def source_roles(*, s, origin, body30j, witness, runtime, source_reads,
             seen.update(claim[2:])
             claims.append(claim)
         need(len(seen) == 6, 'nonunique originals')
+        independent.prior_pins = tuple(claims)
+        witness.reserved(context, tuple(slots), independent.prior_pins, json.loads(checked))
         stage = 'verified'
         return True
 
@@ -160,11 +163,13 @@ def source_roles(*, s, origin, body30j, witness, runtime, source_reads,
         stage = 'stop'
         need(type(context) is bytes and context == expected and type(entries) is tuple
              and entries == tuple(captures), 'same commitments')
-        return witness.projections(context, entries)
+        need(witness.projections(context, entries) is True, 'independent projections')
+        independent.entries = tuple(captures)
+        return True
 
     # The control call is the sole upstream input to SourceInputs.reserve_batch.
     # SourceInputs itself supplies custody and lease to the host. No cycle.
-    return dict(batch=BATCH,
+    return dict(batch=BATCH, independent=independent,
         control=SimpleNamespace(reserve_batch=reserve_batch),
         witness=SimpleNamespace(preflight=preflight, reservations=reservations,
             input_scope=input_scope, same_document=witness.same_document,
@@ -195,6 +200,32 @@ def prepare_source_parent(*, receive_bytes, policy_bytes, manager30i, packet, tr
     need(type(receive_bytes) is bytes and s.digest(receive_bytes) ==
          '36ea6a2f57439e59713058ad5c3968d83e6d5fe9b87003942d08a2cdc9394cdf',
          'source ingress')
+    # Link the private source side only. Keep the installed host image and
+    # the Batch encoder unchanged. The only additional frame field is the
+    # already encoded identity buffer, never docs or S0 arrays. Later members
+    # send it only after their own transfer reply, never while queued.
+    old = b'                    fields = request(seed)\n'
+    new = b"""                    if seed == SEEDS[0]:
+                        source, = deliver.args
+                        summary, frames = source.batch._queue[seed]
+                        meta = frames[0]
+                        _need(type(meta) is bytes and _sha(meta) == json.loads(summary)['manifest'])
+                        fields = request(seed, meta)
+                        del meta, frames, summary
+                    else:
+                        fields = request(seed)
+                        source, = deliver.args
+                        summary, frames = source.batch._queue[seed]
+                        meta = frames[0]
+                        _need(type(meta) is bytes and _sha(meta) == json.loads(summary)['manifest'])
+                        _need(request(seed, meta) is True)
+                        del meta, frames, summary
+"""
+    need(receive_bytes.count(old) == 1, 'source dispatch')
+    receive_bytes = receive_bytes.replace(old, new, 1)
+    need(s.digest(receive_bytes) ==
+         '2d0ebbaac88585e5cc9b4eeab13daa3f3b19eaf47f010e62eb3fa191a447de05',
+         'independent source dispatch')
     ingress = ModuleType('receive06_30n01')
     exec(compile(receive_bytes, 'receive06_30n01.py', 'exec', dont_inherit=True), vars(ingress))
     codec = ingress._load('cl812_source_policy', policy_bytes,
@@ -316,6 +347,7 @@ def prepare_source_parent(*, receive_bytes, policy_bytes, manager30i, packet, tr
                        protection=protected_ok)
         return checked
 
+    independent_witness = role_inputs['witness']
     roles = source_roles(read_checked=read_checked, **role_inputs)
     witness = roles['witness']
     serial = 0
@@ -391,9 +423,8 @@ def prepare_source_parent(*, receive_bytes, policy_bytes, manager30i, packet, tr
         rows = roles['control'].reserve_batch(current)
         answer(raw, rows)
         confirm('reservations', 2, witness.reservations)
-        prior = tuple((seed, issue, s.digest(auth), s.digest(slot))
-                      for seed, issue, auth, slot in rows)
-        summaries = []
+        # Only the independent readback supplies the prior pins.
+        prior = roles['independent'].prior_pins
         for claim in prior:
             seed = claim[0]
             _, _, generation = confirm('input_scope', 3, witness.input_scope)
@@ -406,26 +437,71 @@ def prepare_source_parent(*, receive_bytes, policy_bytes, manager30i, packet, tr
                 status = witness.same_document(*args)
                 need(status is True, 'independent document observation')
                 answer(raw, status)
-            _, _, summary = confirm('captured', 3, witness.captured)
-            summaries.append(summary)
+            confirm('captured', 3, witness.captured)
         confirm('projections', 2, witness.projections)
-        request, handoff = receive('prepared', 3)
+        # CL812's expected plan is fixed before receiving the source proposal.
+        # No acceptance event or development permission is created here.
+        entries = roles['independent'].entries
+        summaries = tuple(summary for _, summary in entries)
         prepared = tuple((seed, issue, transfer.binding(
             seed, catalog[seed], summary, runtime, auth, slot))
-            for (seed, issue, auth, slot), summary in zip(prior, summaries))
-        plan = ingress._proposal(s, protected, BATCH, runtime, prepared)
-        expected = (transfer.plan_bytes(plan), prepared, prior)
+            for (seed, issue, auth, slot), summary in entries)
+        tickets = tuple(s.Ticket(seed, issue, s.digest(binding))
+                        for seed, issue, binding in prepared)
+        plan = s.Plan(BATCH, 'BOUND_DEV', runtime, tickets,
+                      role_inputs['observed_admin'], s.Root(*protected[1]))
+        approved = transfer.plan_bytes(plan)
+        expected = (approved, prepared, prior)
+        request, handoff = receive('prepared', 3)
         need(codec.wire(codec.pack(handoff)) == codec.wire(codec.pack(list(expected)))
              and process.poll() is None, 'source proposal or prior mismatch')
-        entries = tuple(zip(prior, summaries))
         delivered = []
         published = {}
         pending = None
+        settled = []
+
+        def member_inputs(seed):
+            """Read the retained batch only on a separate member dispatch.
+            No grant, transfer reply, new acceptance or process creation here.
+            """
+            index = len(settled)
+            need(os.getpid() == parent and time.monotonic() < until and
+                 0 < index < len(SEEDS) and type(seed) is int and seed == SEEDS[index]
+                 and pending is not None and pending[1] == seed and settled == delivered
+                 and process.poll() is None, 'no retained member')
+            codec.check_peer(channel, peer)
+            return independent_witness.member_inputs(seed)
+
+        def accounted(result, holder_proc):
+            """Called by the original private owner after the member returned.
+            Do not service the queued request here, even on successful closure.
+            """
+            index = len(settled)
+            need(os.getpid() == parent and index < len(SEEDS) and len(delivered) == index+1,
+                 'retained member')
+            seed, pid = delivered[index]
+            need(seed == SEEDS[index] and result == dict(seed=seed,status='ACCOUNTED'),
+                 'member result')
+            need(holder_proc.wait(timeout=max(0, until-time.monotonic())) == 0, 'holder exit')
+            independent_witness.accounted(seed, pid, holder_proc.pid)
+            if index+1 < len(SEEDS):
+                need(pending is not None and pending[1] == SEEDS[index+1] and
+                     time.monotonic() < until and process.poll() is None, 'retained source')
+                codec.check_peer(channel, peer)
+            else:
+                need(pending is None and process.returncode == 0, 'final source exit')
+            settled.append((seed, pid))
 
         def next_request():
             nonlocal pending
-            raw, (seed,) = receive('transfer', 1)
+            raw, args = receive('transfer', 1 if delivered else 2)
+            seed = args[0]
             need(type(seed) is int and seed == SEEDS[len(delivered)], 'source member')
+            if not delivered:
+                meta = args[1]
+                need(type(meta) is bytes and s.digest(meta) == json.loads(summaries[0])['manifest'],
+                     'same source buffer')
+                independent_witness.manifest(meta)
             pending = (raw, seed)
             return seed
 
@@ -445,9 +521,14 @@ def prepare_source_parent(*, receive_bytes, policy_bytes, manager30i, packet, tr
         def transfer_one(seed, *, one_transfer, publish):
             """Called for this seed only after its real admission, on the retained connection."""
             nonlocal pending
+            # Reject an early or out-of-order call without spending the queued frame.
+            need(os.getpid() == parent and time.monotonic() < until and
+                 pending is not None and type(seed) is int and pending[1] == seed
+                 and settled == delivered and callable(one_transfer) and callable(publish),
+                 'no admitted member')
             try:
-                need(pending is not None and type(seed) is int and pending[1] == seed
-                     and callable(one_transfer) and callable(publish), 'no current transfer')
+                need(process.poll() is None, 'source exit')
+                codec.check_peer(channel, peer)
                 raw, pending = pending[0], None
                 fields = one_transfer(seed)
                 need(type(fields) is dict and set(fields) == set(
@@ -469,7 +550,16 @@ def prepare_source_parent(*, receive_bytes, policy_bytes, manager30i, packet, tr
                      proof == dict(basis=view['source'], generation=view['generation'],
                                    pins=view['pins'], keys=view['keys_sha256'], receipt=proof['receipt']),
                      'source proof')
+                independent_witness.admission(seed, pid, ids, fields['entry'], proof,
+                                              tuple(settled), address)
                 answer(raw, fields)
+                if index:
+                    message, (member, meta) = receive('transfer', 2)
+                    need(member == seed and type(meta) is bytes and
+                         s.digest(meta) == view['manifest'], 'same member buffer')
+                    independent_witness.manifest(meta)
+                    answer(message, True)
+                    del message, meta
 
                 def publication(ready):
                     need(type(ready) is bytes and ready == s.wire(dict(
@@ -500,6 +590,7 @@ def prepare_source_parent(*, receive_bytes, policy_bytes, manager30i, packet, tr
                 need(channel.recv(1) == b'', 'source EOF')
                 channel.close()
                 need(process.wait(timeout=max(0, until - time.monotonic())) == 0, 'source exit')
+                delivered.append((seed, pid))
                 return None
             except BaseException:
                 close_source()
@@ -509,8 +600,11 @@ def prepare_source_parent(*, receive_bytes, policy_bytes, manager30i, packet, tr
         return SimpleNamespace(process=process, channel=channel, peer=peer,
                                loaded=loaded, origins=origins, summaries=tuple(summaries),
                                published=published, delivered=delivered, spools=software['spools'],
-                               request=request, handoff=expected, until=until, checked=checked.copy(),
-                               accept=accept, transfer=transfer_one, close=close_source)
+                               request=request, handoff=tuple(handoff), until=until, checked=checked.copy(),
+                               approved=approved, prior_pins=prior,
+                               accept=accept, transfer=transfer_one, accounted=accounted,
+                               member_inputs=member_inputs,
+                               close=close_source)
     except BaseException:
         close_source()
         raise

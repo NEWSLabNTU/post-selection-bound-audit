@@ -1560,3 +1560,15 @@ Wayformer nuPlan CL1330 · wf20261008_a01 · seed 20261008 · dev / scoring · 2
 遵守盲拟合，不查看标签、窗口、预测或封存策略，仅核准行政证与公开回执。禁止重试。
 首成锁定。启动 1，确认开发访问 1，读取器 1 次，取窗 2915，未知 0，中断 0，重启 0，退出 0。本批累计启动 3，确认访问 3，未知 0。归档仅核声明，封存引用 01256791427cfc8ac48f90cbc576af1d25aaf4427e31019d0399278e30d66746。公开回执 f267ae1af1748a71865005dd10cae757b5d3040fcd0ca08a80b6d9332a69fcb0，外层 8acaeb9c7f6215e1a9998c0cd15f1a50005e4145a679984ea0ed84a7dd148bcd。
 首次独立预记，前序含 06 行政接续 adm02。补充批准 cb709cd1652b91cc2aba48bfb129b5ae11c1a084ee91499f8b4d9113858f4d17。引用 06 原票 beaf724e665ac630343de273001d6b17b7d8f5e4ebc940c4fe61d1057ca421a8 和未调用原证 78b0cbaf1cbee8312180268655391bd61b56342caa37e807f9f1a1f682226dfc。原行政中断 1，旧票失败锁继续保留，未重启拟合。
+
+## 第 92 条（CL829 MTR，minimum_usability_gate）
+{"event": "reserved_before_open", "formal_sha256": "dc8f42aef9b4eb46cfc095d33b6706b11ba13af14817d8f4b7c3414e67bff0ed", "number": 92, "purpose": "minimum_usability_gate", "split": "dev", "timestamp": "2026-12-31T02:02:10.414470+08:00"}
+{"event": "closed", "formal_sha256": "dc8f42aef9b4eb46cfc095d33b6706b11ba13af14817d8f4b7c3414e67bff0ed", "number": 92, "purpose": "minimum_usability_gate", "split": "dev", "timestamp": "2026-12-31T02:28:07.022260+08:00"}
+
+## 第 93 条（CL829 MTR，scoring）
+{"certificate_sha256": "a133360fe8ad7760cacccb75037f12e82f98b1c381e6ffb231e5a0e916e09487", "event": "reserved_before_open", "formal_sha256": "dc8f42aef9b4eb46cfc095d33b6706b11ba13af14817d8f4b7c3414e67bff0ed", "number": 93, "purpose": "scoring", "split": "dev", "timestamp": "2026-12-31T04:13:14.302451+08:00"}
+{"certificate_sha256": "a133360fe8ad7760cacccb75037f12e82f98b1c381e6ffb231e5a0e916e09487", "event": "closed", "formal_sha256": "dc8f42aef9b4eb46cfc095d33b6706b11ba13af14817d8f4b7c3414e67bff0ed", "number": 93, "purpose": "scoring", "split": "dev", "timestamp": "2026-12-31T09:37:54.740295+08:00"}
+
+## 第 94 条（CL829 MTR，minimum_usability_gate）
+{"event": "reserved_before_open", "formal_sha256": "cad2dc6887e1e2f21f118d5df34d9c89cc001659f3adadf144769fccbb3cffe0", "number": 94, "purpose": "minimum_usability_gate", "split": "dev", "timestamp": "2026-12-31T10:12:15.167025+08:00"}
+{"event": "closed", "formal_sha256": "cad2dc6887e1e2f21f118d5df34d9c89cc001659f3adadf144769fccbb3cffe0", "number": 94, "purpose": "minimum_usability_gate", "split": "dev", "timestamp": "2026-12-31T10:20:03.190020+08:00"}

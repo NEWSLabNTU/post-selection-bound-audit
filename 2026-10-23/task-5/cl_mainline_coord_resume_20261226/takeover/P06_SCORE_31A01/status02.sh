@@ -1,0 +1,1 @@
+nvidia-smi --help >/dev/null 2>&1 || exit $?; tmux has-session -t =mtr_dev_02_s06_score >/dev/null 2>&1

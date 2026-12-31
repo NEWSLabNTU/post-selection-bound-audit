@@ -165,6 +165,18 @@ class _Flow:
                 else:
                     value = self._event(name, mark, args,
                                         self.source.delivered == [(SEED, self.pid)])
+            elif name == 'reserved':
+                # holder witness/2928/reserved. Reopen the committed original
+                # through CL812's admin root, never through the writer's buffer.
+                self._same(args, [self.entry])
+                value = self.sup._read(self.admin, str(SEED)+'.holder-reservation')
+                record = self.a.decode(value)
+                self.store = sys.modules['live_q2']._file_id(record['store'])
+                self.event = self.a.sha(self.a.wire(dict(entry=self.entry,
+                    request=self.holder_request_sha, store=self.store)))
+                _need(value == self.a.wire(dict(request=self.holder_request_sha,
+                    event=self.event, store=self.store, current=True, exclusive=True,
+                    retained=True, prior_closed=True, single_use=True)))
             else:
                 # Keep actual authority, holder and journal observations out of
                 # the wire. Never derive a positive decision from its request.
@@ -221,8 +233,10 @@ class _Flow:
 
     def _transfer(self, address, entry):
         dest = self.a.keys(self.a.decode(address), 'batch seed issue pid plan_sha256 binding_sha256')
-        self._same(dest, dict(batch=self.batch, seed=SEED, issue=self.scope['ticket']['issue'],
-            pid=self.pid, plan_sha256=self.scope['plan'], binding_sha256=self.receipt['binding_sha256']))
+        target = dict(batch=self.batch, seed=SEED, issue=self.scope['ticket']['issue'],
+                      pid=self.pid, plan_sha256=self.scope['plan'],
+                      binding_sha256=self.receipt['binding_sha256'])
+        self._same(dest, target)
         _need(_pin(entry) != '0'*64)
         # Schedule.relay already matched fit_entry. Use the actual durable
         # reservation and transfer observation from this same supervise06.
@@ -258,24 +272,19 @@ class _Flow:
         _need(row['ready'] == self.a.wire(dict(address=dest, entry=entry, source_pid=pid,
             summary_sha256=self.a.sha(row['summary']), proof_sha256=self.a.sha(self.a.wire(p)))))
         self.address, self.summary, self.entry = address, row['summary'], entry
+        # CL812's own view for the original holder. No unlock in this process.
+        live = sys.modules['live_q2']
+        request = live._request(
+            self.a.wire(target), reservation['value']['entry'], self.desk.proof,
+            self.binding, live._IMAGE[1])
+        self.holder_request_sha = self.a.sha(request)
+        self.desk.custody['holder_request'] = request
         return row
 
     def _event(self, name, mark, args, value):
         if name == 'consume':
             self._same(args, [self.address])
             _need(type(value) is bytes and value == self.summary)
-            return value
-        if name == 'reserved':
-            self._same(args, [self.entry])
-            _need(type(value) is bytes)
-            record = self.a.decode(value)
-            self.event = _pin(record['event'])
-            self.store = tuple(record['store'])
-            _need(len(self.store) == 5 and all(type(n) is int for n in self.store)
-                  and self.store[0] >= 0 and min(self.store[1:3]) > 0)
-            _need(value == self.a.wire(dict(request=_pin(record['request']), event=self.event,
-                store=self.store, current=True, exclusive=True, retained=True,
-                prior_closed=True, single_use=True)))
             return value
         if name == 'journal':
             self._same(args, [self.receipt])
@@ -324,6 +333,8 @@ class _Flow:
         elif name == 'same_store':
             self._same(args, [self.store])
         elif name == 'whole_file':
+            # journal/2932/whole_file is the original rewind witness. Only
+            # its matched positive reply goes to schedule's groups handoff.
             self._same(args, [self.store, self.store[2], self.binding['common']['dev_store']])
         elif name == 'paired':
             self._same(args, [self.event, self.store, self.binding['common']['group_map']])
