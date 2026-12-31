@@ -296,7 +296,7 @@ def fold_records(cell,bank,p,j,a,draw,check_packet):
         trace_out.selection=(choices_wf(p.fit,p.z,p.impl) if cell.name in ('Wayformer','NDPNet','DenseTNT')
                              else p.fit.selection)
         # Preserve the actual enclosures and 0.001 decision, not copies of training rows.
-        trace_out.audit={k:{arm:NS(upper=v.upper,lower_bounds=v.lower_bounds,
+        trace_out.audit={k:{arm:NS(upper=v.upper,lower_bounds=v.lower_bounds,initial_bounds=v.initial_bounds,
                                     gap_bounds=v.gap_bounds,within=v.within)
                             for arm,v in group.items()} for k,group in audit.items()}
     return records,trace_out
