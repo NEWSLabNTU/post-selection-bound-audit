@@ -1,0 +1,66 @@
+    if sha256_file(table/'HEADER.json')!=u['label_header_sha256']:
+        raise PermissionError('assembled table differs from fit authority')
+    if sha256_file(u['unlock'])!=u['unlock_sha256']:
+        raise PermissionError('unlock bytes differ from fit authority')
+    env['CL162_REAL_LABEL_UNLOCK']=u['unlock']
+    env['CUDA_VISIBLE_DEVICES']=p['gpu_uuid'] if p['device']=='cuda' else ''
+    env['CUBLAS_WORKSPACE_CONFIG']=':4096:8'
+    for n in ('OMP_NUM_THREADS','MKL_NUM_THREADS','OPENBLAS_NUM_THREADS'):
+        env[n]=str(p['threads'])
+    fits.mkdir(exist_ok=False)
+    if own is None:
+        own=fits/'own_base'
+    actual, equals = {}, {}
+    from .stage_wrapper import card_admit
+    for mode in modes:
+        if p['device']=='cuda':
+            card_admit(p['gpu_uuid'],mode)
+        env['WF31_MODE']=mode
+        out=fits/f'{mode}_base'
+        argv=[sys.executable,'-B','-m','policy31.cl1012_r1.run_pipeline_r4',
+              '--features',p['features'],'--labels',str(table),'--matched',p['matched'],
+              '--stat-inference',p['stat_inference'],'--out',str(out),
+              '--timing',str(fits/f'{mode}_timing.json'),'--device',p['device'],'--threads',str(p['threads']),
+              '--delta',delta,'--clip','none','--band-scope','listed','--band-strata','dev',
+              '--label-variant',mode,'--budgets',p['budgets'],'--batch',str(p['batch']),
+              '--rank-windows',str(p['rank_windows']),'--rank-pairs',str(p['rank_pairs']),
+              '--band-replicates',str(p['replicates'])]
+        if mode!='own':
+            argv+=['--policies','G_direct','--diag-out',str(fits/f'{mode}_diagnostic')]
+        print('WF31_MODE_START',mode,json.dumps(argv),flush=True)
+        log=fits/f'{mode}.log'
+        if job['fake_fail_mode']==mode:
+            argv=[sys.executable,'-c','import sys; print("WF31_TEST_ADDITIVE_ERROR",flush=True); sys.exit(17)']
+        with log.open('x',encoding='utf-8') as f, subprocess.Popen(
+                argv,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                text=True,encoding='utf-8',errors='replace') as proc:
+            for row in proc.stdout:
+                f.write(row); print(row.rstrip('\\n'),flush=True)
+            rc=proc.wait()
+        if rc:
+            print(f'WF31_MODE_FAILED {mode} rc={rc}',flush=True)
+            return rc
+        record=json.loads((out/'CONFIG.json').read_text(encoding='utf-8'))
+        require_numeric_delta(record)
+        if record['delta_source']!=delta:
+            raise ValueError(f'{mode}: numeric delta argument differs')
+        if mode!='own':
+            diag=json.loads((fits/f'{mode}_diagnostic'/'CONFIG.json').read_text(encoding='utf-8'))
+            require_numeric_delta(diag)
+            if diag['delta_source']!=delta:
+                raise ValueError(f'{mode}: diagnostic numeric delta argument differs')
+            equals[mode]=require_six_equal(own,out)
+        actual[mode]=dict(delta_mm=record['delta_mm'],delta_source=record['delta_source'],
+                          report_sha256=sha256_file((out/'report_P7.json') if mode=='own' else
+                                                    (fits/f'{mode}_diagnostic'/'report_diag.json')))
+        print('WF31_MODE_PASS',mode,json.dumps(actual[mode],sort_keys=True),flush=True)
+    if selection!='all' and own_digest(own)!=u['prior_own_sha256']:
+        raise PermissionError('prior own_base changed during retry')
+    receipt=dict(modes=actual,six_equal=equals)
+    (fits/'FIT_COMPARISON_RECEIPT.json').write_text(json.dumps(receipt,sort_keys=True)+'\n',encoding='utf-8')
+    print('WF31_SHARED_FILES_PASS',sum(map(len,equals.values())),json.dumps(equals,sort_keys=True),flush=True)
+
+
+def run(job, access_copy):
+    p=verified_json(job['profile'],job['profile_sha256'])
+    stage=job['stage']

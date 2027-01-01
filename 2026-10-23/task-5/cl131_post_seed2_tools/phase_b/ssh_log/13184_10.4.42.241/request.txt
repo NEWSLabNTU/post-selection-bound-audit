@@ -1,0 +1,65 @@
+set -eu
+F=/home/thsxw/cl829_mtr_policy/mtr_nuplan_policy31_fit_31c
+test "$(jq -r '.returncode' "$F/EXIT.json")" = 0
+tail -n1 "$F/SEAL.log" | grep -qE '(^|[[:space:]])SEALED[[:space:]]*$'
+D=/home/thsxw/cl829_mtr_scoring/ledgers_20261225/prod_formal_s06
+R=/home/thsxw/cl829_mtr_scoring/site_20261225/chain/world/ledgers
+for dir in "$D/w" "$R/apply_20261006/w" "$R/fit_20261006/w" "$R/apply_20261008/w" "$R/fit_20261008/w"; do
+ test "$(realpath -e "$dir")" = "$dir"
+ if fuser -s "$dir" || fuser -s "$dir"/*.npz; then echo occupied; exit 4; fi
+done
+python3 - <<'PY'
+import hashlib,json,os,pathlib,re,stat
+B=pathlib.Path('/home/thsxw/cl829_mtr_scoring')
+D=B/'ledgers_20261225/prod_formal_s06'
+R=B/'site_20261225/chain/world/ledgers'
+S=pathlib.Path('/home/thsxw/labdrive_home/mtr_formal/nuplan/ledgers_4090_20261212/prod_formal_s06')
+dirs=[D/'w']+[R/x/'w' for x in ('apply_20261006','fit_20261006','apply_20261008','fit_20261008')]
+digests={'LEDGER.jsonl':'ed2d0e906540879b453f2f38730cbbe1483909988a154afd9efa12f5cdc57d10','HEADER.json':'786864775ecdde87713db9a59463a1eba8ad5dbb9b39fee7f0604d8e37b4c71d','JOB.json':'5b5df7aa1ac101d9fccd70902bf6077ca9667d07002c58bf151417bdb75e8f06','RESULT.json':'e3ab097d11b1156292799753228f5bbd4dfc6b2d73085c790ce4ebdd9a0fc6bd'}
+for root in (D,S):
+    assert root.resolve(strict=True)==root
+    for fname,digest in digests.items():
+        p=root/fname
+        assert p.resolve(strict=True)==p and hashlib.sha256(p.read_bytes()).hexdigest()==digest
+lines=[json.loads(l) for l in (D/'LEDGER.jsonl').read_text().splitlines()]
+assert len(lines)==2915
+names=[]
+for row in lines:
+    f=row['file']; assert re.fullmatch(r'w/[A-Za-z0-9._-]+[.]npz',f)
+    names.append(f[2:])
+assert len(set(names))==2915
+for d in dirs+[S/'w']:
+    assert d.resolve(strict=True)==d and {p.name for p in d.iterdir()}==set(names)
+fds=[os.open(d,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW) for d in dirs]
+source=os.open(S/'w',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+eligible=[]; excluded=[]; inodes=set()
+for n in sorted(names):
+    ss=[os.stat(n,dir_fd=fd,follow_symlinks=False) for fd in fds]
+    src=os.stat(n,dir_fd=source,follow_symlinks=False)
+    assert all(stat.S_ISREG(s.st_mode) and s.st_uid==os.getuid() for s in ss)
+    assert stat.S_ISREG(src.st_mode) and src.st_size==ss[0].st_size
+    sig=lambda s:(s.st_dev,s.st_ino,s.st_size,s.st_blocks,s.st_nlink)
+    assert len(set(map(sig,ss)))==1
+    key=ss[0].st_dev,ss[0].st_ino
+    assert key not in inodes and key!=(src.st_dev,src.st_ino)
+    inodes.add(key)
+    assert ss[0].st_nlink>=5
+    (eligible if ss[0].st_nlink==5 else excluded).append((n,ss[0]))
+assert len(eligible)==2591 and len(excluded)==324
+assert sum(s.st_blocks*512 for n,s in eligible)==40014258176
+# Exact authorized five names, inode revalidation on each unlink; source and additional links untouched.
+count=0
+for n,s in eligible:
+    for i,fd in enumerate(fds):
+        c=os.stat(n,dir_fd=fd,follow_symlinks=False)
+        assert stat.S_ISREG(c.st_mode) and (c.st_dev,c.st_ino,c.st_nlink)==(s.st_dev,s.st_ino,5-i)
+        os.unlink(n,dir_fd=fd)
+        count+=1
+assert count==12955
+for fd in fds:
+    assert set(os.listdir(fd))=={n for n,s in excluded}
+assert len(os.listdir(source))==2915
+print(f'CLEARED_FILES={len(eligible)} CLEARED_NAMES={count} RETAINED_PER_DIR={len(excluded)} SOURCE_RETAINED=2915 EXPECTED_BYTES=40014258176')
+PY
+date -Is
+df -B1 --output=avail,target /home/thsxw /mnt/evo/thsxw

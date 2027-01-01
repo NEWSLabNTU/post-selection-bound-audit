@@ -2,9 +2,13 @@
 Only a live trusted caller may supply take_verified. Never parse a user-supplied
 file as authority. No local issuance, proof generation, fallback or command line.
 """
+from importlib import import_module
+
 from . import custody_i as c
 from .port_i import AttachedFit
 from ... import wire29h as w
+
+_acts = import_module('.29k.sealed_k_acts', __package__)
 
 
 class Keeper:
@@ -93,6 +97,8 @@ def wayformer_31f(measured_next, *, keeper, wf_site_l, first_buffers, bank, ids,
     Optional history must already be authenticated for this scope.
     """
     wf = measured_next.wayformer_sources()
+    w.need(type(keeper) is MechanismKeeper and _acts.Origin is wf.Origin,
+           'WF_SECOND_USE_KEEPER')
     tags = measured_next.c.TAGS
     w.need(set(first_buffers) == set(tags), 'WF_FIRST_TAGS')
     cursors = {t: wf_site_l.Cursor(first_buffers[t]) for t in tags}
@@ -107,3 +113,41 @@ def wayformer_31f(measured_next, *, keeper, wf_site_l, first_buffers, bank, ids,
     wf.writer.write(root, name, out, bind, measured_next=measured_next,
                     pair_store=pair_store, bound=bound, reduced=reduced)
     return reports
+
+
+class MechanismKeeper:
+    """Ledger input for run_owner. The live grant and its independent binding
+    come from the admitting process. Neither authorizes opening a target here.
+    """
+    take = _acts.Keeper.take
+
+    def __init__(self, take_verified, *, approved_scope, approved_release):
+        w.need(w.uid(approved_scope) and approved_scope not in (c.SCOPE, _acts.PURPOSE)
+               and w.pin(approved_release), 'WF_SECOND_USE_BINDING')
+        self._take = take_verified
+        self._expected = approved_scope, approved_release
+
+    def begin(self):
+        consume, self._take = self._take, None
+        w.need(callable(consume), 'WF_HANDOVER')
+        k = _acts
+        w.need(k.c is c and k.w is w, 'WF_SOURCE_PACKAGE')
+        pid, exe = c.process()
+        current = consume()
+        w.exact(current, 'scope pid executable lock manifest build complete_no_label journal release',
+                'WF_DECISION')
+        w.need(c.process() == (pid, exe) and type(current['pid']) is int
+               and w.uid(current['scope']) and w.pin(current['release'])
+               and (current['scope'], current['release']) == self._expected
+               and (current['pid'], current['executable'], current['lock'],
+                    current['manifest'], current['build']) ==
+                   (pid, exe, w.CODE_LOCK, k.R['manifest_pin'], k.R['build']), 'WF_CURRENT')
+        w.need(type(current['complete_no_label']) is dict
+               and current['complete_no_label'] == k.policy()
+               and callable(current['journal']), 'WF_SCOPE_SOURCE')
+        self.used = set()
+        self.journal = current['journal']
+        self.code, self.refs = k.verified_software(self.take)
+        self.binding = c.identities(*(self.take(role, k.R['fixed'][role], k.R['pins'][role])
+                                      for role in k.ROOTS[:2]))
+        return self.binding

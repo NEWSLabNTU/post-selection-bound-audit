@@ -85,7 +85,7 @@ def source(pair,mod=None):
 MECHANISM={
     'profile':("cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29j/profile_fields_j.py","ba0c64d21de016ad235da8c3a70114edff254d90b72905b19b7c90169c6808e1"),
     'port':("cl1328_wf_origin/p12_29h/fit_h/29i/port_i.py","327040f12837c77ba4f56154c6d0945e01831bc08646522fe49332e8e27ed98c"),
-    'entry':("cl1328_wf_origin/p12_29h/fit_h/29i/entry_i.py","806b8bf7b813582ab8207377ef8578b16bb50580721602e2e8c060c7443609f8"),
+    'entry':("cl1328_wf_origin/p12_29h/fit_h/29i/entry_i.py","f138d934a6dc4d8bf11b6cb83ece72cec3a70e7901ba6f061d83747dcd27e52a"),
     'writer':("cl1328_wf_origin/p12_29h/fit_h/protected_31f.py","88cf3e340a87756304d950ac84614655d36427adaa1b53d29640cdbf40dac0b5"),
     'rt':("cl1328_wf_origin/p12_29h/fit_h/retain_fold.py","18500282ac5aba59eb1d1a38f6f76c8fbb9c499bd076538f66221d1ba73fe492"),
     'first':("cl1328_wf_origin/p12_29h/fit_h/first_increments.py","2693e554684280f7c0c68653b8ad7588ccdc9c03a7f5a9a977c44f152b99fbbf"),
@@ -102,6 +102,7 @@ MECHANISM={
     'core':("cl1329_keyan11/b2_1226/null_core.py","0cdba311b797362a43d70110a53c72cf0468a1aaecf999078e4c6a4380b3ebe6"),
     's4base':("cl_supp04_paired_futures_20261229/base.py","c9f7af7aad8e3eed421cd7161712e1ac8a922a3c71917ad1314c18cf2816f6fa"),
     's4prod':("cl_supp04_paired_futures_20261229/paired_b3.py","cb0d23536200fe19f2fa9edd98993e274b43ea0fdfb5447b2d362d21524fdb4f"),
+    's4cpu':("cl_supp04_paired_futures_20261229/cpu31/paired_cpu.py","6d919f859935cc5bccb2bac26944d987a3a813875280b9b717946c233f3bab91"),
     's4tsv':("cl_supp04_paired_futures_20261229/records/fit.tsv","6b996a7f022fd3481c5f6b9a192783a285b1a1b73d4520a7a6b17952f9c68f63"),
 }
 WF_KEYS=('rt','first','roots','cust','acts','writer','port','entry')
@@ -132,11 +133,15 @@ def wayformer_sources():
         source(pair,mods[key])
     return c.NS(prep=prep,choose=choose,first=mods['first'].first_increments,
                 retain=mods['rt'].retain_fold,Origin=mods['acts'].Origin,writer=mods['writer'],
+                MechanismKeeper=mods['entry'].MechanismKeeper,
                 run_owner=mods['entry'].wayformer_31f)
 
 import packet_fields_j as packets, menu_fields_j, ledger_fields_j
 from packet_fields_j import mechanism as _complete, readback, QR_FIELDS
 import paired_b3 as s4
+from cpu31 import paired_cpu as _cpu31
+source(MECHANISM['s4cpu'],_cpu31)
+Engine31H2 = _cpu31.Engine
 for key in ('train','packet','profile','ledger','menu','acc','book','exact','core','s4base','s4prod'):
     pair=MECHANISM[key]
     source(pair,sys.modules[Path(pair[0]).stem])
@@ -258,6 +263,7 @@ def mechanism(prepared,ids,cursors,origin,eng,*,wf_history=None):
     products,p,eng) calls this once. Use its prepare/run in the original arms
     slot, then finish(protected_writer) once after the third seed.
     """
+    require(type(eng) is Engine31H2,'s4-31H2-engine')
     require(len(_team30p.get() or {})==8 and len(ids)==s4.common.PREFIX_ROWS==2000,
             'original-workers-and-draws')
     if type(prepared) is str and prepared=='AutoBot':

@@ -1,0 +1,77 @@
+nvidia-smi -h >/dev/null || exit 1; W=/home/thsxw/cl829_mtr_scoring/heldout_ledgers_4090_20261231_01; S=/home/thsxw/labdrive_home/mtr_formal/nuplan/heldout_ledgers_4090_20261231_01; P=/mnt/evo/thsxw/cl829_mtr_held31_r4_20270101; PY=/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python3.10; date -Is; J="$P/join_r2_rehearsal_01"; R=/home/thsxw/cl829_mtr_scoring/site_20261225/r3/bundle_s06/candidate_01; set -eu; umask 077; cd "$J"; export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1; "$PY" -I -B - "$J" "$W" "$S" "$P" <<'PY'
+import json,sys,hashlib,copy,datetime
+from pathlib import Path
+import numpy as np, h5py
+J,W,S,P=map(Path,sys.argv[1:])
+CODE=J/'code'
+ROOT=J/'synthetic'
+sys.path.insert(0,str(CODE))
+from wfledger.storage import file_sha,json_new
+F=30
+PC_TIME=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S %z')
+package=P/'apply_output_r2/package'
+manifest='79fba944521af44fee3fcfb4184775e0683e95b825aca3643fdec3abf38b1c62'
+assert file_sha(package/'PACKAGE.json')==manifest
+m=json.loads((package/'PACKAGE.json').read_bytes())
+assert file_sha(package/'common.json')==m['files']['common.json']
+windows=[dict(label_key=w['label_key']) for w in json.loads((package/'common.json').read_bytes())['windows']]
+n=len(windows)
+formal={k:dict(index_dir=str(W/('held31_formal_s'+k[-2:])/'index'),index_sha256=v) for k,v in m['ledgers'].items()}
+cert={k:dict(index_dir=str(S/('held31_certificate_s'+k[-2:])/'index'),index_sha256=None) for k in formal}
+delta=dict(path='/home/thsxw/cl829_mtr_scoring/delta_mtr_dev_31/DELTA_MTR.json',sha256='07e36260d5e547134e7e9067d927fbdf0125cbb67fd54e602fdf55821ed1b625')
+rng = np.random.Generator(np.random.PCG64(20261212))
+ROOT.mkdir(mode=0o700)
+for d in ('log','configs','cache','cache/w'):
+    (ROOT/d).mkdir()
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+t = (np.arange(1, F + 1) / 10.0)[:, None]
+base = np.cumsum(rng.normal([0.9, 0.0], 0.15, size=(n, F, 2)), axis=1)
+labels = base + rng.normal(0, 0.3, (n, 1, 2)) * t + rng.normal(0, 0.02, (n, F, 2))
+rows = []
+for e, w in enumerate(windows):
+    data = json.dumps({'window_id': w['label_key'], 'status': 'cached', 'h5_group': 'g_%05d' % e}).encode()
+    (ROOT / 'cache/w' / ('%05d.json' % e)).write_bytes(data)
+    rows.append({'window_id': w['label_key'], 'status': 'cached', 'meta_file': 'w/%05d.json' % e, 'meta_sha256': sha(data)})
+(ROOT / 'cache/HEADER.json').write_text(json.dumps({'synthetic': True}))
+(ROOT / 'cache/WINDOWS.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+
+
+def h5(name, short=None, shift=0.0):
+    with h5py.File(ROOT / name, 'w') as f:
+        for e in range(n):
+            g = f.create_group('g_%05d' % e)
+            y = np.zeros((60, 4), np.float32)
+            y[:F, :2] = labels[e] + shift
+            y[F:, :2] = y[F - 1, :2]
+            mask = np.ones(60, bool)
+            mask[29] = e != short
+            g['center_gt_trajs'], g['center_gt_trajs_mask'] = y, mask
+
+
+h5('labels.h5')
+(ROOT / 'approval.md').write_text('synthetic approval\n')
+code_sha = file_sha(CODE / 'SHA256SUMS')
+cases = {}
+def case(name, pkg, h5_file='labels.h5', cert=None, delta_ref=None, change=None, formal_refs=None):
+    """Binding, release and config of one case."""
+    root, manifest = pkg
+    b = dict(approval_sha256=file_sha(ROOT / 'approval.md'), a1_manifest_sha256=manifest, heldout_h5_sha256=file_sha(ROOT / h5_file), dev_h5_path=str(ROOT / 'none.h5'),
+             dev_h5_sha256='0' * 64, dev_cache_windows_sha256='0' * 64, standin_root=str(ROOT))
+    release = 'synthetic release\nseal_manifest_sha256: %s\nheldout_h5_sha256: %s\n' % (manifest, b['heldout_h5_sha256'])
+    cfg = dict(mode='rehearsal', code_sha256sums=code_sha, package=str(root), package_manifest_sha256=manifest, delta_lock=delta_ref or delta, formal=formal_refs or formal, certificate=cert,
+               workers=8, standin_binding=str(ROOT / 'configs' / (name + '_binding.json')),
+               reader=dict(h5=str(ROOT / h5_file), cache_dir=str(ROOT / 'cache'), cache_windows_sha256=file_sha(ROOT / 'cache/WINDOWS.jsonl'), approval_path=str(ROOT / 'approval.md'),
+                           approval_sha256=file_sha(ROOT / 'approval.md'), release_path=str(ROOT / 'configs' / (name + '_release.md')), access_log=str(ROOT / 'log' / (name + '.md')), pc_time=PC_TIME))
+    cfg = copy.deepcopy(cfg)
+    if change:
+        release = change(cfg, b, release) or release
+    json_new(ROOT / 'configs' / (name + '_binding.json'), b)
+    (ROOT / 'configs' / (name + '_release.md')).write_text(release)
+    cfg['reader']['release_sha256'] = file_sha(ROOT / 'configs' / (name + '_release.md'))
+    json_new(ROOT / 'configs' / (name + '.json'), cfg)
+    cases[name] = dict(config=str(ROOT / 'configs' / (name + '.json')), sha256=file_sha(ROOT / 'configs' / (name + '.json')))
+case('held31.in',(package,manifest),cert=cert)
+print('rehearsal',n,'formal',len(formal),'certificate hashes pending',len(cert),cases['held31.in']['config'])
+PY
+date -Is
