@@ -1,0 +1,694 @@
+--- a/SHA256SUMS
++++ b/SHA256SUMS
+@@ -11,14 +11,14 @@
+ 6521c64708e3fb823219a240850ddc7092b1cb17dbfb247d829950d0b474b4e4  day_bands.py
+ e0839712c4903cbac6d68dc09974bba038a839ebfdcc3b022b518279926f99b5  ho7b_join_reader.py
+ 1bb8497ba76ebdc725ca6b32c21d8013de5496086649937a8b9bc2ce10bc8b99  join3.py
+-a25d0f06ce256ef23069ec752168ee5f766b553e2796f1e9e554522fe799750f  join_mtr.py
+-58c53a25e8ec813706e6d991ca8c3abd3a755987d4f1e1f900e214114deb0041  join_o.py
++ba5fcc03eaaf11360515ac158a44d6a5ce9a1cc66da47fffae8504a13a3cb51d  join_mtr.py
++92e1cd848572343afc685b32cf1b7260c1a3d686540000a42a47b5706f4ff632  join_o.py
+ b74fd111929755a4e8b1aa2160e3f26a13900d728273002e82a30518bd020c1a  postlabel_analysis_mtr.py
+ f102a34b8bc02e156a229cf4bc926c5401947efbba14ce254ff9701d061a89df  stat_inference.py
+-8fda71c3573a1be0ba5393f33392ccfe891857d11ece057282f6d455d21b3dd7  supplement_n6.py
++9b4459ebd8b13bcfe007898ad884343dbff2085a7443f9a7e5325b830b7a8efe  supplement_n6.py
+ 1f9523a29713d72c57c91355d1159d03ef577a22f7d5c60e8f1768f27ad50782  wfledger/__init__.py
+ 14abf3e9ddaa7e048d6e11e00756505665f08fda87c6377a99f366194024359f  wfledger/history.py
+-feea10688b83e40c69594fbe72fe0cd0e971ec6a7f9b7fbd365be47f0a265567  wfledger/ledger.py
++dbe36b692a4164c006aa3e247d4bbd3b2f02520266acaceab4b7320fe001c835  wfledger/ledger.py
+ 6be592d34b77bff88a830bab083bd6aec306feef8326541aceba4dbe92c58457  wfledger/packing.py
+ d528264fd298ca8728b451a0ef90c602ae8c0ef643981b6d8eae494d6cb9ddfc  wfledger/radii.py
+ e0ebe722bf1861dc9e1d5b383eb99248f703571f7384df78f393dabba40b84ac  wfledger/scoring.py
+--- a/join_mtr.py
++++ b/join_mtr.py
+@@ -7,20 +7,29 @@
+   3 label-free pass over every shard: S0 in the package = ledger Top-1 S0 bit for bit; N6 = C-med - step where it acted; S = C-med + swap - S0
+     with a swap of the window; W-S, A-S, P_del and G_direct name actions of the window; same windows, vehicle-days, recordings for the three systems.
+     Any refusal in 1-3 exits 2 with no reader built.
++  Paths: every input on a local disk, output neither on /home nor on /REDACTED/local_041; approval states this code, package, Delta lock and H5 digest.
++  The same checks run in real and rehearsal mode (see binding_of and inputs).
+   4 AutoBot's reader, unchanged (ho7b_join_reader.py): approval, release, cache, first half of the access record, H5 digest, one open, each window
+     once, 30 frames, close.
+   5 scalars: per action Top-1, six-kept minimum, 64-query weighted, native winner's ADE where the winner changed, Top-1 under the C-med
+-    correction; per window the arms.  scores/ is written and sealed by SCORES.json before any statistic.
+-  6 contrasts, theta, bands, positions and the fixed sentences from those scalars; RESULTS.json; PUBLIC.json; second half of the access record.
++    correction; per window the arms.  First the label arrays as read are sealed in labels/ (read-only copy, SEAL.json).  The three formal
++    ledgers are then sealed by SCORES_FORMAL.json with RESULTS_FORMAL.json before a certificate shard is read; SCORES.json seals all six.
++  6 contrasts, theta, bands, positions and the fixed sentences from those scalars; RESULTS.json; supplements; PUBLIC.json; second half of the access record.
++"resume": {"root", "seal_sha256"} in the config replaces step 4 by the sealed copy and computes everything again in a new PRIVATE_ROOT; the
++  results are the same bytes, and score files already sealed in the interrupted root must be reproduced.
++Every failure: problems.jsonl (stage, class, message, trace), stderr.txt; EXIT.json is written by the parent process even if the program is killed.
+ A window without 30 valid frames keeps its place: its losses are NaN and every result that needs them is NA.
+-No coordinate, per-frame or per-query error is written.  exit: 0 done; 2 refused before the H5 was opened; 3 failed afterwards.
++No coordinate, per-frame or per-query error is written.  exit: 0 everything done; 2 refused before a label was available; 3 failed before the
++formal scores were sealed; 4 formal scores sealed, something later is missing.
+ statistics-only mode ("mode": "statistics", "from": a sealed PRIVATE_ROOT and its SCORES.json digest) repeats step 6 without a label.
+ """
++import faulthandler
+ import hashlib
+ import json
+ import math
+ import os
+ import re
++import signal
+ import sys
+ import time
+ import traceback
+@@ -35,11 +44,10 @@
+ FRAMES, K = 30, 31
+ SCHEMA = 'cl829-mtr-apply-v1'
+ HELDOUT_H5 = '41f9583d19493dbbbab084498001226ce43f0ee478759ecd2e585dc792653c3c'
+-REAL = None         # the 7b release sets this in a new revision: dict(binding=..., package_manifest_sha256=..., delta_lock_sha256=...)
+-REHEARSAL_LEDGERS = {
+-    'formal': Path('/REDACTED/local_042'),
+-    'certificate': Path('/REDACTED/local_043'),
+-}
++REAL_ALLOWS_STANDIN = False
++NO_OUTPUT = ('/home', '/REDACTED/local_041')
++LOCAL_DISKS = ('ext4', 'xfs', 'btrfs')
++MIN_FREE_BYTES = 30 * 10**9
+ SCALARS = ('top1_ade_mm', 'minade_mm', 'weighted_ade_mm', 'native_winner_ade_mm', 'calibrated_top1_ade_mm', 'top1_endpoint_3s_mm')
+ DESCRIPTIVE = {'top1_endpoint_3s_mm': '描述用：首选轨迹第 30 帧（3.0 秒）的误差。不是登记指标，不进任何统计和判定', 'arms_endpoint_3s_mm': '描述用：各冻结臂第 30 帧（3.0 秒）的误差。不进任何统计和判定'}
+ TRAJECTORY_ARMS = ('S0', 'C-med', 'N6', 'n6u', 'M1', 'M2', 'N6-1se')
+@@ -112,6 +120,53 @@
+             os.fsync(f.fileno())
+         return sha_file(path)
+ 
++    def problem(self, stage, exc, **where):
++        """One line per failure; also called in the forked workers (one append per line)."""
++        line = json.dumps({'t': round(time.time(), 3), 'pid': os.getpid(), 'stage': stage, 'class': type(exc).__name__, 'message': str(exc)[:2000],
++                           **where, 'trace': ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-6000:]}, sort_keys=True) + '\n'
++        fd = os.open(str(self.root / 'problems.jsonl'), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
++        try:
++            os.write(fd, line.encode('utf-8'))
++        finally:
++            os.close(fd)
++
++    def problems(self):
++        path = self.root / 'problems.jsonl'
++        return len(path.read_bytes().splitlines()) if path.exists() else 0
++
++
++def problem(stage, exc, **where):
++    _JOB['private'].problem(stage, exc, **where)
++
++
++def mount_of(path):
++    """(mount point, file system type) of the resolved path."""
++    real, best = os.path.realpath(str(path)), ('', '')
++    with open('/proc/self/mountinfo', encoding='utf-8') as f:
++        for line in f:
++            left, right = line.rstrip('\n').split(' - ', 1)
++            point = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), left.split(' ')[4])
++            if (real == point or real.startswith(point.rstrip('/') + '/')) and len(point) >= len(best[0]):
++                best = (point, right.split(' ')[0])
++    return best
++
++
++def need_local(path, what):
++    need(Path(path).is_absolute(), 'path is not absolute: ' + what)
++    need(mount_of(path)[1] in LOCAL_DISKS, 'not on a local disk: ' + what)
++
++
++def output_root(path):
++    """Checked before the folder is made: neither /home nor /REDACTED/local_041, a local disk, room for the whole output."""
++    parent = Path(path).parent
++    need(parent.is_dir(), 'output parent does not exist')
++    real = os.path.realpath(str(parent))
++    for bad in NO_OUTPUT:
++        need(mount_of(parent)[0] != bad and real != bad and not real.startswith(bad + '/'), 'output on ' + bad)
++    need_local(parent, 'output')
++    free = os.statvfs(real)
++    need(free.f_bavail * free.f_frsize >= MIN_FREE_BYTES, 'output disk has too little room')
++
+ 
+ def check_code(want):
+     raw = (HERE / 'SHA256SUMS').read_bytes()
+@@ -124,57 +179,60 @@
+ 
+ 
+ # ---------------------------------------------------------------------------------------------------- package and ledgers
+-def rehearsal_inputs(cfg, binding):
+-    """The digest-checked config names the six exact indexes and the apply package.
+-    Only those prediction inputs can reside outside the synthetic reader root."""
+-    root = binding.standin_root
+-    need(root.is_absolute(), 'absolute rehearsal root required')
+-    root = root.resolve(strict=True)
+-    for base in REHEARSAL_LEDGERS.values():
+-        need(not base.is_relative_to(root) and not root.is_relative_to(base),
+-             'synthetic reader root overlaps a ledger root')
++def binding_of(cfg, RD):
++    """The reader binding named by the digest-checked config. Real and rehearsal differ in these constants only, compared by the same lines."""
++    ref = cfg['binding']
++    raw = Path(ref['path']).read_bytes()
++    need(sha_bytes(raw) == ref['sha256'], 'reader binding digest differs')
++    binding, real = RD.Binding(**json.loads(raw)), cfg['mode'] == 'real'
++    need((binding.standin_root is None) is real and (binding.heldout_h5_sha256 == HELDOUT_H5) is real, 'mode and reader binding disagree')
++    need(not (cfg['standin'] and real) or REAL_ALLOWS_STANDIN, 'stand-in input in real mode')
++    return binding
++
++
++def inputs(cfg, binding):
++    """Every input path on a local disk and not redirected; the reader files inside the stand-in root when the binding has one."""
++    rc, cache, package = cfg['reader'], Path(cfg['reader']['cache_dir']), Path(cfg['package'])
++    log = Path(rc['access_log'])
++    for what, path in (('code', HERE), ('python', sys.prefix), ('package', package), ('delta lock', cfg['delta_lock']['path']), ('binding', cfg['binding']['path']), ('h5', rc['h5']),
++                       ('cache', cache), ('approval', rc['approval_path']), ('release', rc['release_path']), ('access log', log.parent)):
++        need_local(path, what)
++    seeds, digests = {str(s) for s in SYSTEMS}, set()
++    for pack in ('formal', 'certificate'):
++        need(set(cfg[pack]) == seeds, 'ledger seed roster: ' + pack)
++        for s in sorted(seeds):
++            ref = cfg[pack][s]
++            directory = Path(ref['index_dir'])
++            need(re.fullmatch('[0-9a-f]{64}', ref['index_sha256']), 'ledger index reference')
++            digests.add(ref['index_sha256'])
++            index_file = Path(ref.get('index_file', directory / 'INDEX.json'))
++            for path in (directory, directory.parent / 'w', directory / 'HEADER.json', index_file):
++                need_local(path, 'ledger %s %s' % (pack, s))
++                need('..' not in path.parts and path.resolve(strict=True) == path, 'redirected ledger path: %s %s' % (pack, s))
++    need(len(digests) == 6, 'two ledgers have the same index')
++    for name in ('PACKAGE.json', 'common.json', *(f'system_{s}.npz' for s in SYSTEMS)):
++        need((package / name).resolve(strict=True) == package / name, 'redirected apply package member')
++    need(cfg['package_manifest_sha256'] == binding.a1_manifest_sha256, 'reader binding names another package')
++    window_map = (cache / 'WINDOWS.jsonl').read_bytes()
++    need(sha_bytes(window_map) == rc['cache_windows_sha256'], 'window map digest differs')
++    metas = [cache / json.loads(line)['meta_file'] for line in window_map.splitlines() if line.strip()]
++    binding.check_paths(rc['h5'], cache, rc['approval_path'], rc['release_path'], log, cache / 'HEADER.json', cache / 'WINDOWS.jsonl', *metas)
++    for path in metas:
++        need_local(path, 'cache window')
++
++
++def approved(cfg, binding, RD):
++    """The approval record must state this code, package, Delta lock and H5, each exactly once."""
+     rc = cfg['reader']
+-    cache = Path(rc['cache_dir'])
+-    binding.check_paths(cfg['standin_binding'], rc['h5'], rc['cache_dir'], rc['approval_path'],
+-                        rc['release_path'], rc['access_log'], cache / 'HEADER.json', cache / 'WINDOWS.jsonl')
+-    seeds = {str(s) for s in SYSTEMS}
+-    indexes = []
+-    for pack, base in REHEARSAL_LEDGERS.items():
+-        need(set(cfg[pack]) == seeds, 'ledger seed roster: ' + pack)
+-        for s in SYSTEMS:
+-            ref = cfg[pack][str(s)]
+-            directory = Path(ref['index_dir'])
+-            need(directory.is_absolute() and re.fullmatch('[0-9a-f]{64}', ref['index_sha256']),
+-                 'ledger index reference')
+-            indexes.append((base, directory))
+-    package = Path(cfg['package'])
+-    need(package.is_absolute() and cfg['package_manifest_sha256'] == binding.a1_manifest_sha256,
+-         'apply package reference')
+-    if all(d.is_relative_to(binding.standin_root) for _, d in indexes):
+-        binding.check_paths(package, *(d for _, d in indexes))
+-        return False
+-
+-    # The Lab Drive mount itself may be an alias. Below each fixed root require
+-    # the selected index and its sibling w/ to belong to this exact ledger.
+-    for base, directory in indexes:
+-        need(base in directory.parents and '..' not in directory.parts, 'wrong ledger disk')
+-        disk = base.resolve(strict=True)
+-        need(not disk.is_relative_to(root) and not root.is_relative_to(disk), 'overlapping roots')
+-        target = disk / directory.relative_to(base)
+-        need(directory.resolve(strict=True) == target and
+-             (directory.parent / 'w').resolve(strict=True) == target.parent / 'w',
+-             'redirected ledger directory')
+-        for name in ('INDEX.json', 'HEADER.json'):
+-            need(not (directory / name).is_symlink(), 'redirected ledger index')
+-    need('..' not in package.parts and not package.is_symlink(), 'redirected apply package')
+-    for name in ('PACKAGE.json', 'common.json', *(f'system_{s}.npz' for s in SYSTEMS)):
+-        need(not (package / name).is_symlink(), 'redirected apply package member')
+-    # The reader follows meta_file relative to cache_dir. Its synthetic window
+-    # map must not redirect individual rows outside the same stand-in root.
+-    window_map = (cache / 'WINDOWS.jsonl').read_bytes()
+-    need(sha_bytes(window_map) == rc['cache_windows_sha256'], 'synthetic window map digest differs')
+-    binding.check_paths(*(cache / json.loads(line)['meta_file'] for line in window_map.splitlines() if line.strip()))
+-    return True
++    raw = Path(rc['approval_path']).read_bytes()
++    need(sha_bytes(raw) == rc['approval_sha256'] == binding.approval_sha256, 'approval record differs from its digest')
++    text = raw.decode('utf-8')
++    for name, want in (('join_code_sha256sums', cfg['code_sha256sums']), ('package_manifest_sha256', cfg['package_manifest_sha256']),
++                       ('delta_lock_sha256', cfg['delta_lock']['sha256']), ('heldout_h5_sha256', binding.heldout_h5_sha256)):
++        need(re.findall(r'(?m)^%s: (.*?)[ \t]*$' % name, text) == [want], 'approval does not state ' + name)
++    raw = Path(rc['release_path']).read_bytes()     # the reader checks the same again just before it opens the H5; here it costs no hour of ledger reading
++    need(sha_bytes(raw) == rc['release_sha256'], 'release differs from its digest')
++    need(RD.release_values(raw) == dict(seal_manifest_sha256=binding.a1_manifest_sha256, heldout_h5_sha256=binding.heldout_h5_sha256), 'release states other digests')
+ 
+ 
+ def load_package(root, manifest_sha):
+@@ -345,8 +403,23 @@
+ def fork_map(function, tasks, workers):
+     if workers == 1:
+         return [function(t) for t in tasks]
+-    with get_context('fork').Pool(workers) as pool:
+-        return pool.map(function, tasks, chunksize=8)
++    pool = get_context('fork').Pool(workers)
++    born = {p.pid for p in pool._pool}
++    result = pool.map_async(function, tasks, chunksize=8)
++    while True:
++        result.wait(1)
++        if result.ready():
++            break
++        if {p.pid for p in pool._pool} != born:          # Pool replaces a killed worker and would wait for its tasks for ever
++            pool._worker_handler._state = pool._state = 'TERMINATE'
++            for p in list(pool._pool):
++                p.kill()
++            raise RuntimeError('a worker process died in ' + function.__name__)      # terminate() could wait for a lock the dead worker held
++    try:
++        return result.get()
++    finally:
++        pool.terminate()
++        pool.join()
+ 
+ 
+ def open_ledgers(refs, windows, packing, named):
+@@ -355,7 +428,7 @@
+     for s in SYSTEMS:
+         ref = refs[str(s)]
+         need(named is None or ref['index_sha256'] == named[str(s)], 'ledger is not the one the package was built from')
+-        led = out[s] = Ledger(ref['index_dir'], ref['index_sha256'])
++        led = out[s] = Ledger(ref['index_dir'], ref['index_sha256'], ref.get('index_file'))
+         need(led.header['packing'] == packing and led.header['model']['seed'] == s, 'ledger packing or seed differs')
+         need([w['window_id'] for w in led.windows] == [w['window_id'] for w in windows], 'ledger windows differ from the package')
+         day = {}
+@@ -436,7 +509,7 @@
+     """Everything that needs no label any more: from rows, scalars and the locked Delta."""
+     import postlabel_analysis_mtr as PA
+     import stat_inference as SI
+-    need(PA.DELTA is None and PA.day.SYSTEMS == SYSTEMS, 'statistics module state')
++    need(PA.DELTA in (None, delta) and PA.day.SYSTEMS == SYSTEMS, 'statistics module state')
+     PA.DELTA = delta
+     prelabel = {s: {'windows': rows[s], 'unavailable': set(unavailable[str(s)])} for s in SYSTEMS}
+     labels = {s: label_table(rows[s], *scores[s]) for s in SYSTEMS}
+@@ -479,6 +552,56 @@
+     return man, {s: rows[str(s)] for s in SYSTEMS}, scores, controls
+ 
+ 
++# ---------------------------------------------------------------------------------------------------- the sealed label copy
++def same_read(cfg, binding):
++    """What must be equal between the run that read the labels and the run that continues from its copy."""
++    return dict(mode=cfg['mode'], package=cfg['package_manifest_sha256'], delta_lock=cfg['delta_lock']['sha256'], heldout_h5=binding.heldout_h5_sha256,
++                formal={s: r['index_sha256'] for s, r in cfg['formal'].items()}, certificate={s: r['index_sha256'] for s, r in cfg['certificate'].items()})
++
++
++def seal_labels(priv, traj, mask, keys, identity, cfg):
++    digest = priv.arrays('labels/labels.npz', dict(traj=traj, mask=mask, keys=np.array(keys)))
++    os.chmod(priv.root / 'labels/labels.npz', 0o400)
++    seal = priv.write('labels/SEAL.json', dict(schema='cl829-mtr-label-copy-v1', labels_sha256=digest, windows=len(keys), identity=identity, code_sha256sums=cfg['code_sha256sums'],
++                                               approval=cfg['reader']['approval_sha256'], release=cfg['reader']['release_sha256']))
++    os.chmod(priv.root / 'labels/SEAL.json', 0o400)
++    for folder in (priv.root / 'labels', priv.root):
++        fd = os.open(str(folder), os.O_RDONLY)
++        os.fsync(fd)
++        os.close(fd)
++    os.chmod(priv.root / 'labels', 0o500)
++    return seal
++
++
++def copy_is_sealed(root):
++    """True only for a whole copy: a program killed while writing leaves a file that does not pass."""
++    try:
++        seal = json.loads((root / 'labels/SEAL.json').read_bytes())
++        return sha_file(root / 'labels/labels.npz') == seal['labels_sha256']
++    except (OSError, ValueError, KeyError):
++        return False
++
++
++def sealed_labels(ref, keys, identity):
++    root = Path(ref['root'])
++    need_local(root, 'sealed label copy')
++    raw = (root / 'labels/SEAL.json').read_bytes()
++    need(sha_bytes(raw) == ref['seal_sha256'], 'label seal digest differs')
++    seal = json.loads(raw)
++    need(seal['identity'] == identity and seal['windows'] == len(keys), 'label copy belongs to another read')
++    need(sha_file(root / 'labels/labels.npz') == seal['labels_sha256'], 'label copy differs from its seal')
++    with np.load(root / 'labels/labels.npz', allow_pickle=False) as z:
++        need(z['keys'].tolist() == list(keys), 'label copy window order')
++        return z['traj'], z['mask']
++
++
++def reproduce(ref, name, digest):
++    """A seal the interrupted run already wrote must come out again."""
++    if ref is not None and (Path(ref['root']) / name).exists():
++        if sha_file(Path(ref['root']) / name) != digest:
++            raise RuntimeError(name + ' differs from the interrupted run')
++
++
+ # ---------------------------------------------------------------------------------------------------- main
+ def run(cfg_path, cfg_sha, priv, state, *, policy=None, rehearsal_only=False):
+     raw = Path(cfg_path).read_bytes()
+@@ -495,35 +618,26 @@
+         state['results'] = priv.write('RESULTS.json', statistics(rows, man['unavailable'], scores, man['delta_mtr_mm'], controls))
+         return 0
+     import ho7b_join_reader as RD
+-    split_inputs = False
+-    if cfg['mode'] == 'real':
+-        need(REAL is not None, 'real mode is not released')
+-        binding, package_sha = RD.Binding(**REAL['binding']), REAL['package_manifest_sha256']
+-        need(cfg['delta_lock']['sha256'] == REAL['delta_lock_sha256'], 'Delta_MTR lock is not the released one')
+-    else:
+-        b = json.loads(Path(cfg['standin_binding']).read_bytes())
+-        need(b.get('standin_root') and b['heldout_h5_sha256'] != HELDOUT_H5, 'a rehearsal must use stand-ins')
+-        binding, package_sha = RD.Binding(**b), cfg['package_manifest_sha256']
+-        split_inputs = rehearsal_inputs(cfg, binding)
++    binding, package_sha, resume = binding_of(cfg, RD), cfg['package_manifest_sha256'], cfg.get('resume')
++    inputs(cfg, binding)
++    approved(cfg, binding, RD)
+     man, windows, systems = load_package(cfg['package'], package_sha)
+-    need(binding.a1_manifest_sha256 == package_sha, 'reader binding names another package')
+-    if split_inputs:
+-        need(man['mode'] == 'real' and man['labels_read'] is False, 'expected frozen label-free apply')
+-        for s in SYSTEMS:
+-            key = str(s)
+-            need(man['bindings']['seeds'][key]['ledger'] == man['ledgers'][key] ==
+-                 cfg['formal'][key]['index_sha256'], 'apply package and formal index differ')
++    need(man['labels_read'] is False, 'expected a label-free apply package')
+     state['package'] = package_sha
+     delta = load_delta(cfg['delta_lock'])
+     formal = open_ledgers(cfg['formal'], windows, 'formal', man['ledgers'])
+     certificates = open_ledgers(cfg['certificate'], windows, 'certificate', None)
+-    if split_inputs:
+-        for led in (*formal.values(), *certificates.values()):
+-            need(all(not (led.directory.parent / w['file']).is_symlink() for w in led.windows),
+-                 'redirected ledger shard')
++    marked = [] if man['mode'] == 'real' else ['package']
++    for pack, ledgers in (('formal', formal), ('certificate', certificates)):
++        for s, led in ledgers.items():
++            need(all(not (led.directory.parent / w['file']).is_symlink() for w in led.windows), 'redirected ledger shard')
++            if led.header.get('synthetic') or led.header.get('scientific_ledger') is not True:
++                marked.append('%s_%d' % (pack, s))
++    need(sorted(marked) == sorted(cfg['standin']), 'config does not name exactly the stand-in inputs')
+     need(all(formal[s].header['model'] == certificates[s].header['model'] for s in SYSTEMS), 'formal and certificate model identities differ')
+     n, workers = len(windows), int(cfg['workers'])
+     need(n == 4817, 'held-out window count')
++    need(workers >= 2, 'at least two workers')
+     _JOB.update(systems=systems, ledgers=formal, certificates=certificates, windows=windows)
+     import stat_inference as SI
+     import supplement_n6 as SN
+@@ -538,30 +652,45 @@
+         fork_map(certificate_window, [(s, e) for e in range(n)], workers)
+         priv.event('prelabel_system', system=s)
+     priv.write('identity.json', dict(config_sha256=cfg_sha, code_sha256sums=cfg['code_sha256sums'], package=package_sha, delta_lock=cfg['delta_lock']['sha256'],
+-                                     formal=man['ledgers'], certificate={k: v['index_sha256'] for k, v in (cfg.get('certificate') or {}).items()}, workers=workers))
++                                     formal=man['ledgers'], certificate={k: v['index_sha256'] for k, v in (cfg.get('certificate') or {}).items()}, workers=workers,
++                                     mode=cfg['mode'], resume=resume))
+     priv.event('prelabel_done', windows=n)
+-    # ---- the one label read
+-    rc, keys = cfg['reader'], [w['label_key'] for w in windows]
+-    log = state['log'] = RD.AccessLog(rc['access_log'])
+-    reader = state['reader'] = RD.LabelReader.heldout(
+-        h5_path=rc['h5'], cache_dir=rc['cache_dir'], cache_windows_sha256=rc['cache_windows_sha256'], keys=keys, approval_path=rc['approval_path'],
+-        approval_sha256=rc['approval_sha256'], release_path=rc['release_path'], release_sha256=rc['release_sha256'], access_log=log, pc_time=rc['pc_time'], binding=binding)
+-    priv.event('reader_checked')
+-    state['opened'] = True
+-    reader.open()
+-    traj, mask = reader.read(keys)
+-    state['windows_read'] = reader.windows_read
+-    reader.close()
+-    priv.event('labels_read', windows=state['windows_read'])
+-    if not state['windows_read'] == n == len(traj) == len(mask):
+-        raise RuntimeError('read count differs from the package')
++    # ---- the one label read, or its sealed copy
++    rc, keys, identity = cfg['reader'], [w['label_key'] for w in windows], same_read(cfg, binding)
++    if resume is not None:
++        traj, mask = sealed_labels(resume, keys, identity)
++        state['opened'] = True
++        priv.event('labels_from_copy', windows=len(traj))
++    else:
++        log = state['log'] = RD.AccessLog(rc['access_log'])
++        reader = state['reader'] = RD.LabelReader.heldout(
++            h5_path=rc['h5'], cache_dir=rc['cache_dir'], cache_windows_sha256=rc['cache_windows_sha256'], keys=keys, approval_path=rc['approval_path'],
++            approval_sha256=rc['approval_sha256'], release_path=rc['release_path'], release_sha256=rc['release_sha256'], access_log=log, pc_time=rc['pc_time'], binding=binding)
++        priv.event('reader_checked', access_entry=log.entry)
++        state['opened'] = True
++        priv.event('h5_opening')
++        reader.open()
++        traj, mask = reader.read(keys)
++        try:                                        # without a copy the run still goes on from memory; the exit code tells
++            state['labels'] = seal_labels(priv, traj, mask, keys, identity, cfg)
++            priv.event('labels_sealed', seal_sha256=state['labels'])
++        except Exception as exc:                                                                          # noqa: BLE001
++            priv.problem('label copy', exc)
++        state['windows_read'] = reader.windows_read
++        reader.close()
++        priv.event('labels_read', windows=state['windows_read'])
++        if state['windows_read'] != n:
++            raise RuntimeError('read count differs from the package')
++    if not n == len(traj) == len(mask):
++        raise RuntimeError('label count differs from the package')
+     y = np.asarray(traj[:, :FRAMES, :2], dtype=np.float64)
+     valid = np.asarray(mask, dtype=bool).all(axis=1) & np.isfinite(y).all(axis=(1, 2))
+     _JOB.update(y=y, valid=valid)
+     files = {'scores/rows.json': priv.write('scores/rows.json', {str(s): rows[s] for s in SYSTEMS}),
+              'scores/mask.json': priv.write('scores/mask.json', dict(windows=n, mismatch=int((~valid).sum()), mismatch_windows=[windows[i]['window_id'] for i in np.flatnonzero(~valid)]))}
+     scores, packed = {}, {}
+-    for packing in packings:
++    sealed = dict(schema='cl829-mtr-heldout-scores-v1', descriptive_fields=DESCRIPTIVE, unavailable=man['unavailable'], delta_mtr_mm=delta, package=package_sha, cg_keys=CG_KEYS)
++    for packing in packings:                        # formal first
+         packed[packing] = {}
+         for s in SYSTEMS:
+             parts = fork_map(losses_window, [(s, e, packing) for e in range(n)], workers)
+@@ -574,51 +703,123 @@
+             if packing == 'formal':
+                 scores[s] = (offsets, scalars, arms)
+             priv.event('losses', packing=packing, system=s)
+-    state['scores'] = priv.write('SCORES.json', dict(schema='cl829-mtr-heldout-scores-v1', descriptive_fields=DESCRIPTIVE, files=files, unavailable=man['unavailable'], delta_mtr_mm=delta, package=package_sha, cg_keys=CG_KEYS))
++        if packing == 'formal':
++            state['formal'] = priv.write('SCORES_FORMAL.json', dict(sealed, files=files))
++            priv.event('formal_scores_sealed')
++            reproduce(resume, 'SCORES_FORMAL.json', state['formal'])
++            try:
++                state['formal_results'] = priv.write('RESULTS_FORMAL.json', statistics(rows, man['unavailable'], scores, delta, comp.control_tables(windows, valid, packed)))
++                priv.event('formal_results_written')
++            except Exception as exc:                                                                      # noqa: BLE001
++                priv.problem('formal results', exc)
++    state['scores'] = priv.write('SCORES.json', dict(sealed, files=files))
+     priv.event('scores_sealed')
++    reproduce(resume, 'SCORES.json', state['scores'])
+     controls = comp.control_tables(windows, valid, packed)
+     state['results'] = priv.write('RESULTS.json', statistics(rows, man['unavailable'], scores, delta, controls))
+     priv.event('results_written')
+     extra = {}
+-    try:                                            # nothing here can touch what is sealed above, and a failure is only recorded
+-        extra = SN.run(_JOB, ade, rows, packings, workers, priv.arrays, priv.event, SI)
++    try:                                            # nothing here can touch what is sealed above; a failure is recorded and the exit code is 4
++        extra = SN.run(_JOB, ade, rows, packings, workers, priv.arrays, priv.event, SI, fork_map, problem)
+         priv.write('SUPPLEMENT_N6.json', dict(extra, scores_sha256=state['scores']))
+     except Exception as exc:                                                                              # noqa: BLE001
++        priv.problem('supplement_n6', exc)
+         priv.event('supplement_n6_missing', packing='all', reason=type(exc).__name__)
+     try:
+         join_o._supplement(priv, state['scores'], files, speeds, packings, workers,
+                            extra.get('files', {}), controls, cfg['mode'])
+     except Exception as exc:
++        priv.problem('supplement', exc)
+         priv.event('supplement_missing', reason=type(exc).__name__)
+     priv.event('supplements_done')
+-    return 0
+-
+-
+-def main(argv, *, policy=None, rehearsal_only=False):
+-    if len(argv) != 4 or not all(Path(a).is_absolute() for a in (argv[1], argv[3])) or not re.fullmatch('[0-9a-f]{64}', argv[2]):
+-        return 2
+-    priv = Private(argv[3])
++    return 4 if priv.problems() else 0
++
++
++def child(argv, priv, policy, rehearsal_only):
++    os.setpgid(0, 0)
+     for fd, name in ((1, 'stdout.txt'), (2, 'stderr.txt')):
+         new = os.open(str(priv.root / name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+         os.dup2(new, fd)
+         os.close(new)
+-    state = dict(reader=None, log=None, opened=False, windows_read=0, package=None, scores=None, results=None)
++    faulthandler.enable()
++    state = dict(reader=None, log=None, opened=False, windows_read=0, package=None, labels=None, formal=None, formal_results=None, scores=None, results=None)
++    _JOB['private'] = priv
+     try:
+         code = run(argv[1], argv[2], priv, state, policy=policy, rehearsal_only=rehearsal_only)
+     except Exception as exc:                                                                              # noqa: BLE001
+-        code = 3 if state['opened'] else 2
+-        priv.write('failure.json', {'class': type(exc).__name__, 'reason': str(exc), 'trace': traceback.format_exc()})
++        code = 4 if state['formal'] else 3 if state['opened'] else 2
++        priv.problem('run', exc)
+     finally:
+         _JOB.clear()
+     if state['reader'] is not None:
+         state['reader'].close()
+-    priv.write('PUBLIC.json', dict(windows_read=state['windows_read'], package_manifest_sha256=state['package'], scores_sha256=state['scores'], results_sha256=state['results']))
++    priv.write('PUBLIC.json', dict(windows_read=state['windows_read'], package_manifest_sha256=state['package'], label_seal_sha256=state['labels'], formal_scores_sha256=state['formal'],
++                                   formal_results_sha256=state['formal_results'], scores_sha256=state['scores'], results_sha256=state['results']))
+     if state['log'] is not None and state['log'].entry is not None:
+         state['log'].finish(state['windows_read'], code)
+     priv.event('exit', code=code)
+     return code
+ 
+ 
++def main(argv, *, policy=None, rehearsal_only=False):
++    """The parent only waits: whatever ends the program, EXIT.json says how and after which step."""
++    if len(argv) != 4 or not all(Path(a).is_absolute() for a in (argv[1], argv[3])) or not re.fullmatch('[0-9a-f]{64}', argv[2]):
++        print('usage: join_mtr.py CONFIG CONFIG_SHA256 PRIVATE_ROOT (absolute paths)', file=sys.stderr)
++        return 2
++    try:
++        output_root(argv[3])
++        priv = Private(argv[3])
++    except (Refused, OSError) as exc:
++        print('output folder refused: %s: %s' % (type(exc).__name__, exc), file=sys.stderr)
++        return 2
++    sys.stdout.flush()
++    sys.stderr.flush()
++    pid = os.fork()
++    if pid == 0:
++        code = 3
++        try:
++            code = child(argv, priv, policy, rehearsal_only)
++        except BaseException as exc:                                                                      # noqa: BLE001
++            priv.problem('exit', exc)
++        finally:
++            sys.stdout.flush()
++            sys.stderr.flush()
++            os._exit(code)
++
++    asked = []
++
++    def stop(number, frame):
++        asked.extend([number] if number else [])
++        try:
++            os.killpg(pid, signal.SIGKILL)
++        except ProcessLookupError:
++            pass
++    try:
++        os.setpgid(pid, pid)                        # also done by the child; whichever is first
++    except OSError:
++        pass
++    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
++        if signal.getsignal(number) is not signal.SIG_IGN:                  # keep nohup
++            signal.signal(number, stop)
++    _, status = os.waitpid(pid, 0)
++    stop(None, None)                                # workers left behind by a killed program
++    killed = os.WTERMSIG(status) if os.WIFSIGNALED(status) else None
++    events = priv.root / 'events.jsonl'
++    steps = [json.loads(line) for line in events.read_text(encoding='utf-8').splitlines()] if events.exists() else []
++    done = {e['step'] for e in steps}
++    code = os.WEXITSTATUS(status) if killed is None else 4 if 'formal_scores_sealed' in done else 3 if done & {'reader_checked', 'labels_from_copy'} else 2
++    last = [e for e in steps if e['step'] != 'exit'][-1:]
++    if killed is not None:
++        why = 'stopped on request by signal %d' % asked[0] if asked else 'program ended by signal %d (%s)' % (killed, signal.Signals(killed).name)
++        priv.problem('killed', RuntimeError(why), after=last)
++    opened, copied = 'h5_opening' in done, copy_is_sealed(priv.root)
++    wrote = sorted(p.name for p in priv.root.iterdir() if p.name in ('scores', 'supplement') or p.name.startswith(('SCORES', 'RESULTS', 'SUPPLEMENT')))
++    priv.write('EXIT.json', dict(code=code, signal=killed, stop_request=asked[:1], last_step=last, problems=priv.problems(), h5_opened=opened, label_copy=copied, results_written=wrote,
++                                 opened_without_copy_or_result=opened and not copied and not wrote,
++                                 access_record_open=bool('reader_checked' in done and 'exit' not in done)))
++    return code
++
++
+ if __name__ == '__main__':
+     # -I runs this file as __main__. The original helper modules share this exact job.
+     sys.modules['join_mtr'] = sys.modules[__name__]
+--- a/join_o.py
++++ b/join_o.py
+@@ -100,11 +100,13 @@
+     return ans
+ 
+ 
+-def _item(rec, missing, key, fn):
++def _item(rec, missing, key, fn, **where):
+     try:
+         rec[key] = fn()
+     except (ArithmeticError, ValueError, KeyError, IndexError, TypeError, OSError, MemoryError) as exc:
+         missing[key] = type(exc).__name__
++        if str(exc) != 'arm-unavailable':           # a frozen arm without a finite step is missing data, not a failure
++            j2.problem('supplement item', exc, item=str(key), **where)
+ 
+ 
+ def _one(i):
+@@ -123,7 +125,7 @@
+         y = job['y'][i]
+         z = z0[:, offsets[i]:offsets[i+1]]
+         def add(k, fn):
+-            _item(data, missing, k, fn)
++            _item(data, missing, k, fn, packing=pack, system=s, window=i)
+         add('actions', lambda: retain(meta, pred, y, z))
+         add('sse_mm2', lambda: fsum(float(v)**2 for v in ((native[i]-y)*1000).flat))
+         if pack == 'formal':
+@@ -166,6 +168,7 @@
+             data['n6_start'].pop('gain_mm', None)
+         return ref, {k: data[k] for k in ('donor','n6_start','C-med','N6','S','effects') if k in data}, missing
+     except Exception as exc:
++        j2.problem('supplement window', exc, packing=pack, system=s, window=i)
+         return None, {}, {'window': type(exc).__name__}
+ 
+ 
+@@ -239,6 +242,7 @@
+                     if faults:
+                         missing[f'{key}/{i}'] = faults
+             except Exception as exc:
++                j2.problem('supplement ledger', exc, packing=pack, system=s)
+                 missing[key] = type(exc).__name__
+                 rows[s] = [{} for _ in range(n)]
+             finally:
+--- a/supplement_n6.py
++++ b/supplement_n6.py
+@@ -7,7 +7,6 @@
+ Runs after SCORES.json is sealed, from Top-1 trajectories kept in memory before the labels were opened.  Any failure is recorded as missing; nothing is read again."""
+ import mmap
+ from collections import defaultdict
+-from multiprocessing import get_context
+ 
+ import numpy as np
+ 
+@@ -15,7 +14,6 @@
+ import postlabel_analysis_mtr as PA
+ 
+ NOTE = '补充分析，非登记终点'
+-WAIT_SECONDS = 7200          # a killed worker would leave the pool waiting for ever; after this the item is recorded as missing
+ 
+ 
+ class Top1Store:
+@@ -71,7 +69,7 @@
+     return {str(k): dict(point=PA.mean([d.value for d in days]), day=day.call(days, stat, bundles.get(day.signature(days))), cluster=PA.two_way(days)) for k, days in series.items()}
+ 
+ 
+-def run(job, losses_ade, rows, packings, workers, save, event, stat):
++def run(job, losses_ade, rows, packings, workers, save, event, stat, fork_map, problem):
+     """save(name, arrays) and event(step, **detail) come from the caller; returns the content of the item's own receipt."""
+     global _TASK
+     out = dict(note=NOTE, item='replacement gains at the N6 output', files={}, tables={}, missing={})
+@@ -81,12 +79,7 @@
+             for s in day.SYSTEMS:
+                 _TASK = (job, losses_ade, s, packing)
+                 n = len(job['windows'])
+-                pool = get_context('fork').Pool(workers)
+-                try:
+-                    parts = pool.map_async(_one, range(n), chunksize=8).get(WAIT_SECONDS)
+-                finally:
+-                    pool.terminate()
+-                    pool.join()
++                parts = fork_map(_one, range(n), workers)
+                 values['best'][s], values['chosen'][s] = (np.array([p[1][k] for p in parts]) for k in (0, 1))
+                 rel = 'supplement/n6_start_%s_%d.npz' % (packing, s)
+                 out['files'][rel] = save(rel, dict(offsets=job['top1'][packing][s].offsets, gain_mm=np.concatenate([p[0] for p in parts]), best_mm=values['best'][s], chosen_mm=values['chosen'][s]))
+@@ -94,6 +87,8 @@
+             out['tables'][packing] = {k: table(rows, v, stat) for k, v in values.items()}
+             event('supplement_n6_tables', packing=packing)
+         except Exception as exc:                                                                          # noqa: BLE001
++            if not (isinstance(exc, day.IntegrityError) and str(exc) == 'a window without a value' and not job['valid'].all()):   # NA by the registered rule
++                problem('supplement_n6', exc, packing=packing)
+             out['missing'][packing] = type(exc).__name__
+             event('supplement_n6_missing', packing=packing, reason=type(exc).__name__)
+     return out
+--- a/wfledger/ledger.py
++++ b/wfledger/ledger.py
+@@ -64,10 +64,10 @@
+ 
+ 
+ class Ledger:
+-    def __init__(self, directory, expected_sha256):
++    def __init__(self, directory, expected_sha256, index_file=None):
+         self.directory = Path(directory)
+         self.sha256 = expected_sha256
+-        self.index = json_verified(self.directory / 'INDEX.json', expected_sha256)
++        self.index = json_verified(self.directory / 'INDEX.json' if index_file is None else Path(index_file), expected_sha256)
+         self.header = header = json_verified(self.directory / 'HEADER.json', self.index['header_sha256'])
+         if (header['schema'] != SCHEMA or header['K'] != K or header['slots'] != SLOTS or header['queries'] != QUERIES
+                 or header['store'] != 'full' or header['batch_size'] != PACKINGS.get(header['packing'])):

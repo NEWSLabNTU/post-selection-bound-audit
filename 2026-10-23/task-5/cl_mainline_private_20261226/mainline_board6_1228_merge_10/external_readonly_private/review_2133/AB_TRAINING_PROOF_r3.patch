@@ -1,0 +1,202 @@
+--- a/cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/fast30p/train30p/training_j.py
++++ b/cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/fast30p/train30p/training_j.py
+@@ -338,6 +338,70 @@
+         return self.__dict__[name]
+ 
+ 
++def _alternative_witness(record, old, better):
++    """Try another dual direction only. The submitted weights, loss and cone stay fixed."""
++    from scipy.optimize import minimize
++    path, upper, low, high = old
++    y, columns, w = record
++    if path not in ('inverse', 'orthogonal') or upper == high:
++        return old
++    require(not any(c[1] for c in columns), 'training-cone')
++    # A smoothed norm only proposes unit vectors. Its objective is never scored.
++    m = y.shape[0]*30
++    x = np.stack([c[2] for c in columns], axis=-1).reshape(m, 2, -1)
++    scales = np.max(np.abs(x), axis=(0,1))
++    scales[scales == 0.] = 1.
++    x /= scales
++    at = scales*np.asarray(w, dtype=np.float64)
++    eps = float(plane.LIMIT)/4.
++    def residual(v):
++        r = y.reshape(m,2)-np.einsum('ijk,k->ij', x, v)
++        length = np.hypot(r[:,0], r[:,1])
++        return r, length, r/np.maximum(length,eps)[:,None]
++    def objective(v):
++        _, size, z = residual(v)
++        value = size-eps/2
++        small = size < eps
++        value[small] = size[small]**2/(2*eps)
++        return value.mean(), -np.einsum('ijk,ij->k',x,z)/m
++    if not np.isfinite(at).all():
++        return old
++    result = minimize(objective, at, method='L-BFGS-B', jac=True,
++                      bounds=[(0.,None)]*len(at),
++                      options=dict(maxiter=500, maxls=50, gtol=1.e-13, ftol=1.e-15))
++    if not np.isfinite(result.x).all():
++        return old
++    z = residual(result.x)[2]
++    if not np.isfinite(z).all():
++        return old
++    # Convert toward zero, then verify on the submitted binary columns, exactly.
++    d = 1 << 48
++    raw = tuple(Q(int(a*d),d) for a in z.ravel())
++    if not all(u*u+v*v<=1 for u,v in zip(raw[::2],raw[1::2])):
++        return old
++    b = plane.block(y,columns,(1,)*len(y))
++    # A separate, feasible point can establish a failure to optimize.
++    # Never substitute this point into the fitted policy.
++    alt = result.x/scales
++    if np.isfinite(alt).all() and np.all(alt>=0):
++        def endpoint(beta,side):
++            r = tuple(t-plane.dot(beta,tuple(c[i] for c in b.columns))
++                      for i,t in enumerate(b.y))
++            return b.mean(tuple(t[side] for t in plane.norms(r)))
++        saved = endpoint(w,0)-endpoint(tuple(Q(float(t)) for t in alt),1)
++        better.append(len(y)*max(Q(0),saved))
++    G = plane.gram(b,range(len(b.x)))
++    direction,_,_ = plane._project(b,raw,(False,)*len(b.x),G)
++    require(plane._unit(b,direction),'training-alternate-unit')
++    # Orthogonality on every active column, nonpositive on every other one.
++    # The positive part in the original inverse debit is therefore exactly zero.
++    require(all(plane._witness_inner(b,c,direction)<=0 for c in b.columns),
++            'training-alternate-cone')
++    lower = max(Q(0),plane._witness_inner(b,b.y,direction))
++    require(lower<=upper,'training-alternate-order')
++    return (path,upper,lower,lower) if lower>high else old
++
++
+ def _decide(u,columns,speed,train,weights,parts):
+     """Same partition, unsigned cone, weight order and weighted threshold as certify."""
+     g = groups(speed,parts)
+@@ -387,5 +451,23 @@
+         proof._pending = tuple((n,h,r if n and h[2]!=h[3] else None) for n,h,r in items)
+         if decision is None or low==high:
+             proof._materialize()
++        prior_gap = proof.gap_bounds
++        if not proof.within:
++            # Only a previously failed arm can enter. Preserve the exact upper and mass.
++            better = []
++            refined = [(n,_alternative_witness(r,h,better),r) if n else (n,h,r) for n,h,r in items]
++            lo,hi = (sum(n*h[i] for n,h,_ in refined if n)/count for i in (2,3))
++            require(low<=lo<=hi<=upper,'training-alternate-bounds')
++            x,y0 = upper-hi,upper-lo
++            flag = True if y0<=plane.LIMIT else False if x>plane.LIMIT else None
++            proof = _Decision(upper=upper,lower_bounds=(lo,hi),gap_bounds=(x,y0),
++                              initial_bounds=initial,within=flag)
++            proof._pending = tuple((n,h,r if n and h[2]!=h[3] else None) for n,h,r in refined)
++            if flag is None or lo==hi:
++                proof._materialize()
++            # This reports only an anonymous reason class, never a measured gain.
++            proof.better_proved = sum(better,Q(0))/count > plane.LIMIT
++            require(not (proof.better_proved and proof.within),'training-witness-contradiction')
++        proof.prior_gap = prior_gap
+         proofs[arm] = proof
+     return proofs
+--- a/cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29j/packet_fields_j.py
++++ b/cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29j/packet_fields_j.py
+@@ -297,7 +297,9 @@
+                              else p.fit.selection)
+         # Preserve the actual enclosures and 0.001 decision, not copies of training rows.
+         trace_out.audit={k:{arm:NS(upper=v.upper,lower_bounds=v.lower_bounds,initial_bounds=v.initial_bounds,
+-                                    gap_bounds=v.gap_bounds,within=v.within)
++                                    gap_bounds=v.gap_bounds,within=v.within,
++                                    prior_gap=getattr(v,'prior_gap',v.gap_bounds),
++                                    better_proved=getattr(v,'better_proved',False))
+                             for arm,v in group.items()} for k,group in audit.items()}
+     return records,trace_out
+ 
+@@ -322,6 +324,24 @@
+             records[j].update(result)
+     require(next(it,None) is None,'extra-packet')
+     return finish(cell,records,traces)
++
++def _check_training_gap(out):
++    if not out.unresolved:
++        return
++    from math import nextafter, inf
++    def enclosure(x):
++        return (max(0.,nextafter(float(x[0]),-inf)),nextafter(float(x[1]),inf))
++    rows = []
++    for j,a,k,arm in out.unresolved:
++        v = out.traces[j,a].audit[k][arm]
++        rows.append(dict(seed=int('202610'+TAGS[j]),fold=int(a),groups=int(k),
++                         arm=str(arm),before_mm=enclosure(v.prior_gap),
++                         after_mm=enclosure(v.gap_bounds),
++                         reason='improvable' if v.better_proved else 'unproved'))
++    exc = ValueError('training-gap')
++    exc.training_gap_rows = tuple(rows)
++    raise exc
++
+ 
+ def finish(cell,records,traces):
+     require(all(set(r)==set(cell.live) for r in records),'live-axis')
+@@ -477,7 +497,7 @@
+     # No silent certification of incomplete or over-limit training fits.
+     require(len(out.traces)==15 and all(set(t.audit)=={2,3} and
+             all(len(g)==5 for g in t.audit.values()) for t in out.traces.values()),'training-count')
+-    require(not out.unresolved,'training-gap')
++    _check_training_gap(out)
+     link.entry.bind(cell,bank,out.rows,tuple(tuple(v.window for v in g) for g in out.held))
+     fixed=c.fixed_bands(cell,out,ids)
+     ledger=ledger_fields_j.series(cell,out,ids)
+--- a/cl1329_keyan11/primary_29a/p12_29h/link_h/29i/next/measured_next.py
++++ b/cl1329_keyan11/primary_29a/p12_29h/link_h/29i/next/measured_next.py
+@@ -92,10 +92,10 @@
+     'acts':("cl1328_wf_origin/p12_29h/fit_h/29i/29k/sealed_k_acts.py","cde9fc2b73d2bb9e3fb33e519576e096b3221edc3d5e0a52c2eeebf95241ec82"),
+     'cust':("cl1328_wf_origin/p12_29h/fit_h/29i/custody_i.py","771c4273f6e1fb41dbd95d15306e0f689e5b458aba846beb98b173926fbaa7d6"),
+     'roots':("cl1328_wf_origin/p12_29h/fit_h/29i/origins_i.py","1951cdbeeba26ba9347da99e8bcabc2f51073086c63523c609c4e9db2fadf392"),
+-    'train':("cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/fast30p/train30p/training_j.py","3eaf56ed1680941c133bfb099ef8bfdd9d28024adf0e58e3cbc7420d513c8c2a"),
++    'train':("cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/fast30p/train30p/training_j.py","3f9b39917f26404d030515ca4f079c83f448159272372fcd874de8e4ada51962"),
+     'menu':("cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29j/menu_fields_j.py","29bfaaef1c2b4bb186205f17c43f033e545ddd74e90d6ba48cb74e87d2116d02"),
+     'ledger':("cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29j/ledger_fields_j.py","fc261ba513ac88bfa45d7504f72e362222249f9ca74b176dab77d3c038420d7a"),
+-    'packet':("cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29j/packet_fields_j.py","2566e525fea340c2e40d15edd4802ee840f90ebc6e9e39a05e1e14377bfb7e0c"),
++    'packet':("cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29j/packet_fields_j.py","d1fdb119ae76f5388ea5dc033731f11ea64872b72a1fbe85ec2ab116c76f0358"),
+     'acc':("cl1329_keyan11/mechanism_common_r16_synth_1228/account16.py","0ef43c0977cde01e0bb7e64dc78f5722b620b13e864f4b3f712ec5f4c8c93cde"),
+     'book':("cl1329_keyan11/mechanism_common_r16_synth_1228/book16.py","6573389437ec286d316ce5df2e8a3ce49a51ce824061fd7fcd9a752bd3532b83"),
+     'exact':("cl1329_keyan11/mechanism_common_r16_synth_1228/exact16.py","377fa09904b547267adef780ed995b5c7f1f6d9255f0ad28c56a69139754d0fc"),
+--- a/cl436_womd_reader_implementation/s12/records/cl885_candidate_and_A/candidate/dev35/womdr/entry.py
++++ b/cl436_womd_reader_implementation/s12/records/cl885_candidate_and_A/candidate/dev35/womdr/entry.py
+@@ -37,7 +37,7 @@
+     ('fit_h/29i/next/rebuild_s0_29i.py', '79deaa1cb487e2f09ff4793592397e88b00de0c06a5e33727bcd5ed0f1d1e3b3'),
+ )
+ MEASURED_NEXT = 'cl1329_keyan11/primary_29a/p12_29h/link_h/29i/next/measured_next.py'
+-MEASURED_NEXT_SHA = 'ce4991745467031decf98dd34c87546da524fa46fd53b270586cfd9ebf510eb1'
++MEASURED_NEXT_SHA = 'c1f48df43b674908ab6aaa958f60ef232fba455221f06ed943fbb4d8271ae9c1'
+ 
+ 
+ def return_code(st):
+@@ -180,6 +180,16 @@
+     if reports is not None:
+         receive_summary(reports, protected_writer)
+     return statuses[-1]
++
++
++def _holder_failure(exc):
++    # The original launcher already binds fd 2 to the private capture.
++    # Keep its original traceback, never print arbitrary exception text or fields.
++    mechanism_exception(exc)
++    if type(exc) is ValueError and exc.args == ('training-gap',) and hasattr(exc,'training_gap_rows'):
++        import sys
++        print(json.dumps(dict(stage='training-gap', issues=exc.training_gap_rows),
++                         sort_keys=True, allow_nan=False), file=sys.stderr, flush=True)
+ 
+ 
+ def main(argv=None):
+@@ -223,12 +233,12 @@
+                 st = dict(run_joint(cfg, a.root, a.mode), step='joint')
+     except Stop as e:
+         if a.step == 'autobot-mechanism':
+-            mechanism_exception(e)
++            _holder_failure(e)
+         from .writers import stop_label
+         st = {'state': 'stopped', 'stop': stop_label('entry', e), 'seed': getattr(a, 'seed', None)}
+     except BaseException as e:                                     # outside run_seed/run_joint: bounded label only
+         if a.step == 'autobot-mechanism':
+-            mechanism_exception(e)
++            _holder_failure(e)
+         st = {'state': 'failed', 'unexpected': True, 'stop': {'category': 'entry_' + type(e).__name__[:40]}}
+     if history is not None:
+         try:
