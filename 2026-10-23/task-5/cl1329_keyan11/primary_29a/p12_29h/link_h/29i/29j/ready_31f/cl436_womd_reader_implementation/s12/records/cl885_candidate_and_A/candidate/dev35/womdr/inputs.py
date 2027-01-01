@@ -4,12 +4,13 @@ The production entry and the stand-in use the same loaders; only the configurati
 Nothing here opens an evaluation label, annotation or converted source.
 """
 import csv
+import io
 import json
 import os
 
 import numpy as np
 
-from .common import Stop, check_sha, sha256_file
+from .common import Stop, check_sha, sha256_bytes, sha256_file
 
 LEDGER_FIELDS = ('traj', 'probs', 'top1', 'a_type', 'o_slot', 'i_index')
 # receipt binders (rows 001-004, noise gates, row 269) live in receipts.py
@@ -23,6 +24,14 @@ def read_jsonl(path):
 def read_csv_rows(path):
     with open(path, newline='', encoding='utf-8') as f:
         return list(csv.DictReader(f))
+
+
+def verified_buffer(path, expected, label):
+    with open(path, 'rb') as f:
+        raw = f.read()
+    if sha256_bytes(raw) != expected:
+        raise Stop('input_digest', label)
+    return raw
 
 
 def confined(root, rel):
@@ -70,14 +79,23 @@ class Cache:
 class Ledger:
     """Original (with order controls and full_s0) or N2 ledger; INDEX joined to the cache by ID and stored index."""
 
-    def __init__(self, spec, cache, seed, kind='original'):
+    def __init__(self, spec, cache, seed, kind='original', *, native_rebuild=None):
         self.dir, self.kind, self.seed = spec['dir'], kind, seed
-        check_sha(os.path.join(self.dir, 'INDEX.json'), spec['index_sha256'], 'ledger index')
+        self.native_rebuild = native_rebuild
+        index = os.path.join(self.dir, 'INDEX.json')
+        if native_rebuild is None:
+            check_sha(index, spec['index_sha256'], 'ledger index')
+        else:
+            raw = verified_buffer(index, spec['index_sha256'], 'ledger index')
+            native_rebuild.bind_index(raw)
         check_sha(os.path.join(self.dir, 'HEADER.json'), spec['header_sha256'], 'ledger header')
         if kind == 'original':
             check_sha(os.path.join(self.dir, 'ACTION_IDENTITIES.jsonl'), spec['identities_sha256'], 'action identities')
-        with open(os.path.join(self.dir, 'INDEX.json'), encoding='utf-8') as f:
-            rows = json.load(f)
+        if native_rebuild is None:
+            with open(index, encoding='utf-8') as f:
+                rows = json.load(f)
+        else:
+            rows = json.loads(raw.decode('utf-8'))
         with open(os.path.join(self.dir, 'HEADER.json'), encoding='utf-8') as f:
             self.header = json.load(f)
         if int(self.header['seed']) != int(seed) or self.header['store'] != 'xy30':
@@ -92,11 +110,16 @@ class Ledger:
     def load(self, scenario_id):
         row = self.rows[self.pos[scenario_id]]
         p = confined(self.dir, row['file'])
-        check_sha(p, row['sha256'], 'ledger shard')
+        if self.native_rebuild is None:
+            check_sha(p, row['sha256'], 'ledger shard')
+            source = p
+        else:
+            raw = verified_buffer(p, row['sha256'], 'ledger shard')
+            source = io.BytesIO(raw)
         keys = list(LEDGER_FIELDS)
         if self.kind == 'original':
             keys += ['order_traj', 'order_probs', 'order_top1', 'full_s0']
-        with np.load(p, allow_pickle=False) as z:
+        with np.load(source, allow_pickle=False) as z:
             names = set(z.files)
             if self.kind == 'n2' and names != set(LEDGER_FIELDS):
                 raise Stop('n2_fields', 'N2 ledger must carry exactly the six action fields')
@@ -110,6 +133,8 @@ class Ledger:
             t = arrays['traj'][s0]
             if t.shape != full.shape or t.dtype != full.dtype or t.tobytes() != full.tobytes():
                 raise Stop('ledger_native', 'S0 xy30 differs from full_s0')
+        if self.native_rebuild is not None:
+            self.native_rebuild.shard(row['file'], raw)
         return arrays, int(row['actions'])
 
 

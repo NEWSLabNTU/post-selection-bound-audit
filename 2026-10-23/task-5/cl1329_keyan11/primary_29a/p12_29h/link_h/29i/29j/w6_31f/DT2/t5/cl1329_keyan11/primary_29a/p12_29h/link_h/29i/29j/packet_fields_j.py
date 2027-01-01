@@ -351,12 +351,40 @@ def _supplement(prepared,cells,ids,out,tol):
 QR_FIELDS=frozenset('window_id repl fold present id_Q id_common id_near id_pool Q_mm R_mm QR_mm '
                     'Q_near_pre_mm Q_pool_pre_mm Q R Q_act R_act shape_limit second_limit pool_on'.split())
 
-def _projection(out,axis,cells,model,gate_sources):
+def _mark_support(groups,seed,i,v,stats):
+    """The full axis is unique and already aligned. Keep no scene keys in the report."""
+    def mark(name,yes):
+        if yes:
+            if name not in groups:groups[name]=(set(),set(),set())
+            groups[name][seed].add(i)
+    t=v.values
+    m,h,n=t['m'],t['h'],t['nh']
+    for key in ('mh','m','h','none'):
+        mark(key,t[key+'Count'])
+    mark('S',m)
+    mark('CG',h)
+    mark('N6',n)
+    mark('Sdonor',v.donor_gate)
+    mark('Nboth',m and n)
+    mark('Noff',m and not n)
+    mark('closed',v.menu[0].closed)
+    cut='on' if v.row.cg or v.row.nh else 'off'
+    mark(cut,True)
+    mark(cut+('_absent' if v.donor<0 else '_present'),True)
+    mark('present',v.donor>=0)
+    mark('missing',v.donor<0)
+    for key in ('near_on','near_off','Q_act','R_act','D_act'):
+        mark(key,stats[key][i])
+    mark('pool_or_Q',stats['Q_act'][i] or stats['pool_on'][i])
+
+def _projection(out,axis,cells,model,gate_sources,*,live,support):
     result=[]
     for j,seed in enumerate(s4.common.SEEDS):
         # The sole per-window writer input: no coordinate, frame or teacher arrays.
         rows=[]
-        for v in out.held[j]:
+        require(len(out.held[j])==len(live),'support-axis')
+        for i,v in zip(live,out.held[j]):
+            _mark_support(support,j,i,v,cells[j].stats)
             m,a=v.menu
             scalar=dict(v.values,**vars(m))
             scalar.update(key=v.row.scene,fold=int(v.row.fold))
@@ -427,6 +455,23 @@ def readback(protected,stored,tolerances_mm):
                     require(np.isfinite(y[k]) and abs(v-y[k])<=atol_mm,'stored-pair')
             check_pair(x,y,atol_mm)
 
+def _fold_kappa(cell):
+    """Only the five Q/R/D selections on the 201-future fit, in the original outer-fold order."""
+    selected=getattr(cell,'kappa',None)
+    if selected is None and hasattr(cell,'main'):
+        selected=tuple(tuple(row['kappa'] for row in fold) for fold in cell.main.chosen)
+    if selected is None:return None
+    require(len(selected)==5 and all(len(f)==3 and all(
+        not isinstance(k,(bool,np.bool_)) and isinstance(k,(int,np.integer)) and k in (0,1)
+        for k in f) for f in selected),'summary-kappa')
+    return tuple(tuple(int(k) for k in fold) for fold in selected)
+
+def _third_cuts(observer):
+    # Reuse feasible points captured on the original solve. Both cuts have the full denominator.
+    denom=3*len(observer.cell.live)
+    return tuple(sum((v.mass*v.third.change for key,v in observer.originals.items()
+                      if key[-1]==cut),ledger_fields_j.Q(0))/denom for cut in ('off','on'))
+
 def mechanism(prepared,ids,out,first,cells):
     cell,bank=prepared.cell,prepared.bank
     # No silent certification of incomplete or over-limit training fits.
@@ -436,15 +481,252 @@ def mechanism(prepared,ids,out,first,cells):
     link.entry.bind(cell,bank,out.rows,tuple(tuple(v.window for v in g) for g in out.held))
     fixed=c.fixed_bands(cell,out,ids)
     ledger=ledger_fields_j.series(cell,out,ids)
-    primary=ledger_fields_j.mechanism(cell,out,ids,sum(first.atol_mm)/3.)
+    common=first.ab_common if cell.name=='AutoBot' else None
+    primary=ledger_fields_j.mechanism(cell,out,ids,sum(first.atol_mm)/3.,ab_common=common)
     menu_report=menus.ratios(cell,{(v.row.seed,v.row.scene):v.menu for g in out.held for v in g},ids,native=True)
     cells,b=_supplement(prepared,cells,ids,out,first.atol_mm)
-    out.protected=_projection(out,first.axis,cells,cell.name,getattr(first,'gate_sources',None))
+    kappa=tuple(_fold_kappa(c) for c in cells)
+    support={}
+    out.protected=_projection(out,first.axis,cells,cell.name,getattr(first,'gate_sources',None),
+                              live=cell.live,support=support)
+    # The ordinal sets die here. Only distinct support and three per-seed counts cross the seam.
+    def distinct(groups):
+        return {k:(len(set().union(*g)),tuple(map(len,g))) for k,g in groups.items()}
+    counts=distinct(support)
+    if common is not None:
+        members={i for i,yes in zip(cell.live,common) if yes}
+        primary.common._counts=distinct({
+            k:tuple(s & members for s in g) for k,g in support.items()
+            if k in ('mh','m','h','none','S','CG','N6','Nboth','Noff')})
+        del members
+    del support
     out.tolerances_mm=first.atol_mm
     observer=profile_fields_j.Observe(cell,out,ledger)
     profile=link.paired_h.paired(cell,out.rows,ids,original=observer.original)
     require(profile[4]['draws']==len(ids),'draw-count')
     # Only out.protected is projected for the per-window sink. No S4 action arrays.
-    return out,c.NS(fixed=fixed,profiled=profile,ledger=ledger,menus=menu_report,primary=primary,
+    return out,c.NS(_support=(cell.name,len(cell.live),counts),_kappa=kappa,
+                    _third_cuts=_third_cuts(observer),
+                    fixed=fixed,profiled=profile,ledger=ledger,menus=menu_report,primary=primary,
                     geometry=observer.summary(),supp04=b,groups=b.groups,f1_201=b.f1_201,
                     f1_101=b.f1_101,agreement=b.agreement,f1_winner=b.f1_winner)
+
+def _number(value):
+    """Copy a final scalar only. Keep exact certificates lossless even for long integers."""
+    if value is None:return None
+    if isinstance(value,ledger_fields_j.Q):
+        return hex(value.numerator)+'/'+hex(value.denominator)
+    if isinstance(value,np.generic):value=value.item()
+    require(type(value) in (int,float) and np.isfinite(value),'summary-number')
+    return value
+
+def _tuple(values,size):
+    require(len(values)==size,'summary-size')
+    return tuple(_number(x) for x in values)
+
+def _widen(result,point,low,scope='single'):
+    """r16 L80. Use only the identified positive lower endpoint, before any formatting."""
+    if low is None or low<=0:return result
+    result['band_scope']=scope
+    result['widen']=None
+    if point is not None and point>low:
+        ratio=point/(point-low)
+        if isinstance(ratio,ledger_fields_j.Q) or np.isfinite(ratio):
+            result['widen']=_number(ratio)
+    return result
+
+def _stat(series,key,*,widen=False):
+    band=series.bands[key]
+    missing=series.undefined
+    point=None if series.point is None else series.point[key]
+    result=dict(point=_number(point),band=None if band is None else _tuple(band,2),
+                undefined=_number(missing[key] if isinstance(missing,dict) else missing))
+    return _widen(result,point,band[0]) if widen and band is not None else result
+
+def _off_minimum(reports):
+    """r16 L53. Two separate lower endpoints, same draw positions for the sign count."""
+    ledger=reports.ledger
+    profile=reports.profiled
+    off=reports.geometry.off.change
+    q=ledger_fields_j.Q
+    own=q(float(ledger.point['off_total']))
+    baseline=q(float(ledger.point['O']))
+    point=min(off,own)
+    bracket=profile[5]
+    band=ledger.bands['off_total']
+    low=joint=None
+    if bracket is not None and band is not None:
+        low=min(bracket['two_off'][0],q(float(band[0])))
+        left=profile[3]
+        require(len(left)==len(ledger.draws)==s4.common.PREFIX_ROWS,'summary-draw-axis')
+        joint=0
+        for a,b in zip(left,ledger.draws):
+            if a is None or b is None or a[2] is None or b['off_total'] is None:
+                joint=None
+                break
+            if a[2]>0 and b['off_total']>0:joint+=1
+    sample=profile[1]
+    values=dict(point=_number(point),lower=_number(low),both_positive=joint,
+                sample_lower=None if sample is None else _number(min(sample[2],own)),
+                recovered=_number(baseline-off))
+    return _widen(values,point,low,'min_two_single')
+
+def _triple(values):
+    # Only the precomputed S4 point and its two endpoints. Undefined is never zero.
+    require(len(values)==3,'summary-band')
+    return tuple(None if isinstance(x,(float,np.floating)) and np.isnan(x) else _number(x)
+                 for x in values)
+
+def project_summary(reports):
+    """One holder-only projection. No draws, solution objects, full choices or window records."""
+    model,units,counts=reports._support
+    require(model in ('AutoBot','Wayformer','NDPNet','DenseTNT'),'summary-scope')
+    if model=='AutoBot':
+        # Already imported and source-bound by measured_next.autobot_sources().
+        from womdr.writers import addendum_cell
+    def cell(n,data):
+        # Never let string-valued ratios or decisions survive as identity labels.
+        if model=='AutoBot':
+            return addendum_cell(data if n>=5 else {},n)
+        return data if n>=5 else dict(units=n,suppressed_small_cell=True)
+    def gated(name,data,local=counts):
+        return cell(local.get(name,(0,()))[0],data)
+    if units<5:return cell(units,{})
+    p=reports.primary
+    def policy(s,local,common):
+        # r5 section 3 only on the historical common support. No decisions or addenda.
+        base=('S-CG','H','S/H','CG/H','N6/H','S-H','CG-H','N6-H','Gupper','Nupper')
+        if not common:base+=('SG.aim','SG.gap')
+        fields={k:_stat(s,k,widen=s is p.rep and k=='CG-H') for k in base}
+        for name,key in (('S','S'),('CG','G'),('C','C'),('N6','N6'),('Sdonor','donor')):
+            if common and name not in ('S','CG','N6'):continue
+            guard=name if name!='C' else None
+            terms=(name,) if common else (name,key+'.aim',key+'.gap',key+'.distance')
+            for k in terms:
+                fields[k]=gated(guard,_stat(s,k),local) if guard else _stat(s,k)
+        for group in ('mh','m','h','none'):
+            for suffix in ('s','g','diff'):
+                key=group+suffix
+                fields[key]=gated(group,_stat(s,key),local)
+        for key,group in (('a','mh'),('b','m'),('c','h'),('Sfield','S'),
+                          ('Gall','S'),('Gon','mh'),('Goff','m'),('Gchange','mh'),
+                          ('Nall','S'),('Non','Nboth'),('Noff','Noff'),('Nchange','Nboth')):
+            judged=s is p.rep and key in ('a','b','c','Gon')
+            fields[key]=gated(group,_stat(s,key,widen=judged),local)
+        return fields
+    def description(item,both):
+        if item.n<5:return cell(item.n,{})
+        def group(row):
+            values=dict(n=int(row.n),delta=_number(row.delta))
+            if both:values['contribution']=_number(row.contribution)
+            return cell(row.n,values)
+        require(len(item.bands)==4,'summary-q')
+        return cell(item.n,dict(n=int(item.n),bands=tuple(group(x) for x in item.bands),
+                   qmin=_number(item.qmin),quantiles=_tuple(item.quantiles,5),
+                   excess=_number(item.excess),within=_number(item.within)))
+    def count(group,local=counts):
+        n,each=local.get(group,(0,(0,0,0)))
+        return cell(n,dict(n=_tuple(each,3),units=n))
+    def panel(row,local,common):
+        return dict(rep=policy(row.rep,local,common),full=policy(row.full,local,common),
+                    counts={g:count(g,local) for g in ('mh','m','h','none','S','CG','N6','Nboth')},
+                    description=tuple((description(a,False),description(b,True)) for a,b in row.description))
+    primary=panel(p,counts,False)
+    if model=='AutoBot':
+        n=p.common.counts[0]
+        primary['common']=cell(n,dict(units=n,**panel(p.common,p.common._counts,True)))
+    # Fixed-weight paired contrasts, not the raw fixed.paired sequence.
+    t=reports.ledger
+    ledger={key:_stat(t,key,widen=key!='refit') for key in ('A','E','C','D','G','H','X','Kcg','Ks','CgV',
+             'A3','E3','C3','change_A','change_E','change_C','fv','refit')}
+    zero,student=t.point['zero_mse'],t.point['student_mse']
+    drop=None if zero is None or zero<=0 or student is None else 100.*(1.-float(student)/float(zero))
+    ledger['student_drop_pct']=None if drop is None or not np.isfinite(drop) else _number(drop)
+    for key in ('O','borrow'):ledger[key]=gated('off',_stat(t,key))
+    for cut in ('off','on'):
+        for part in ('total','weight','rule','menu','absent','alt','back','whole1','whole2','swap','own'):
+            group=cut if part in ('total','whole1','whole2') else cut+('_absent' if part=='absent' else '_present')
+            key=cut+'_'+part
+            ledger[key]=gated(group,_stat(t,key,widen=part in ('total','menu','alt')))
+        ledger[cut+'_missing']=count(cut+'_absent')
+    require(len(t.speed)==3,'summary-speed')
+    ledger['speed']=tuple(cell(n,dict(n=n,**{k:_stat(s,k) for k in ('A','E','C')})) for n,s in t.speed)
+    ledger['rho']=dict(point=_number(t.rho.point),undefined=_number(t.rho.undefined),
+                       low=None if t.rho.band is None else _number(t.rho.band[0]))
+    menus={key:_stat(reports.menus,key,widen=key in ('SA','L','Q')) for key in ('HA','HR','SA','SR','L','Q','first','second')}
+    for key in ('selectedFraction','distanceIfSelected'):
+        menus[key]=gated('S',_stat(reports.menus,key))
+    for key in ('A0','parallel','perp','noaxis','DDirection','DChoice','DRatioGap',
+                'TDirection','TChoice','TRatioGap'):
+        judged=key in ('A0','perp','DRatioGap','TRatioGap')
+        menus[key]=gated('present',_stat(reports.menus,key,widen=judged))
+    for key in ('closed','missing'):menus[key]=count(key)
+    # Each bracket contains candidate ordinals after the three signed entries.
+    # The lower-bound vector profiled[1] is NOT a feasible point estimate.
+    stats,brackets=reports.profiled[4:6]
+    profiled={key:_number(stats[key]) for key in ('min_eigen','max_weight','route2_draw',
+                                                  'missing_draw','over_draw','inherited','undefined')}
+    g=reports.geometry
+    points=(g.first.change,g.second.change,g.off.change,g.on.change,g.third.change,
+            reports._third_cuts[0],reports._third_cuts[1])
+    metrics=('B1','two','two_off','two_on','three','three_off','three_on')
+    sample=reports.profiled[1]
+    for j,key in enumerate(metrics):
+        raw=(None,None,None) if brackets is None else brackets[key][:3]
+        lower,upper,positive=_tuple(raw,3)
+        values=dict(point=_number(points[j]),lower=lower,upper=upper,positive=positive,
+                    sample_lower=None if sample is None else _number(sample[j]))
+        _widen(values,points[j],raw[0],'single_left')
+        cut=key.partition('_')[2]
+        profiled[key]=gated(cut,values) if cut else values
+    profiled['small']=gated('off',_off_minimum(reports))
+    geometry={}
+    for key in ('first','second','third','fifth'):
+        row=getattr(reports.geometry,key)
+        geometry[key]={k:_number(getattr(row,k)) for k in ('change','aim','difference','new',
+                                                           'delta','width','new_gap')}
+        geometry[key]['allowance']=_tuple(row.allowance,2)
+    for cut in ('off','on'):
+        row=getattr(reports.geometry,cut)
+        geometry[cut]=gated(cut,dict(new=_number(row.new),change=_number(row.change)))
+    def futures(table):
+        result={k:_triple(table[k]) for k in ('F1','F2','F3','F4','I','old','F1_101','Q_vs_N6','Q_vs_CG',
+                                                 'retuning','menu_cost','recovered','nearest_cost','q','forced')}
+        for arm in ('Q','R','D','S|F0','CG|F0','Sdonor|F0','N6'):
+            group=arm+'_act' if arm in ('Q','R','D') else arm.split('|')[0]
+            for key in (arm,arm+'_act'):
+                result[key]=gated(group,dict(band=_triple(table[key])))
+            if arm in ('Q','R','D'):
+                result[arm+'_sim']=gated(group,dict(band=_triple(table[arm+'_sim'])))
+        for key in ('mismatch','negative_cost','matched','scoring','shape','question1','change',
+                    'shape_limit','gate','question2','second_limit'):
+            group='pool_or_Q' if key in ('gate','question2','second_limit') else 'Q_act'
+            result[key]=gated(group,dict(band=_triple(table[key])))
+        return result
+    groups={}
+    for key,names in (('near_on',('question1',)),('near_off',('question1','Q'))):
+        group=reports.groups[key]
+        groups[key]=gated(key,{k:_triple(group.summary[k]) for k in names})
+    def decision(x,allowed):
+        require(x is None or (type(x) is str and x in allowed),'summary-state')
+        return x
+    require(reports.agreement is None or type(reports.agreement) is bool,'summary-agreement')
+    # Original seed, outer fold, Q/R/D. No per-window weighting and no use of the 101 run.
+    kappa=reports._kappa
+    require(len(kappa)==3,'summary-seeds')
+    share=None if any(seed is None for seed in kappa) else (
+        sum(fold[0]==1 for seed in kappa for fold in seed)/15)
+    supp04=dict(summary=futures(reports.supp04.summary),all=futures(reports.supp04.all),
+                kappa=kappa,kappa_Q1_fold_share=share,
+                groups=groups,f1_201=decision(reports.f1_201,('+','-','?')),
+                f1_101=decision(reports.f1_101,('+','-','?')),agreement=reports.agreement,
+                f1_winner=decision(reports.f1_winner,('Q','R')))
+    return cell(units,dict(primary=primary,ledger=ledger,menus=menus,profiled=profiled,
+                           geometry=geometry,supp04=supp04))
+
+def receive_summary(reports,protected_writer):
+    """CL436 supplies its bound Writer. Other holders supply their own bound one-argument sink."""
+    projection=project_summary(reports)
+    if reports._support[0]=='AutoBot':
+        return protected_writer.autobot_mechanism_summary(projection)
+    return protected_writer(projection)

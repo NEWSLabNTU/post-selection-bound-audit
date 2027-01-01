@@ -1,0 +1,120 @@
+set -eu
+cd /home/thsxw/wf_nuplan_7b_241_a01
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=""
+nice -n 19 /mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python -IB - <<'PY'
+"""CG30 registered reduction, in place. Inputs are score scalars, their receipts and frozen grouping.
+No access to target, its sealed copy, input ledgers or trajectories. No resampling or refit.
+Invocation is the local private ssh_log.py 10.4.42.241 --script wf_cg30_aggregate_0101.req (file in its own directory).
+"""
+import json,sys,math,pickle,io,hashlib,struct
+from pathlib import Path
+from collections import defaultdict,Counter
+import numpy as np
+S=(20261006,20261007,20261008)
+P='6dfb667057105449ddf71261b467b5ff49c568328f25528cb0f460ddecbfcbd9'
+Y='f9bbdc837b2ecaef3ac2a43ab7eb2298d9375bf56584f6c395ddef39272d34be'
+T='0863d55ccffcd810e59d4d168a2c7e6cc5542b0f48e59c7db03270d72fa91163'
+A=('C-med','N6','n6u','S','M1','M2','CG(F0)','CG_S')
+d=Path('join.private/results')
+w=Path('apply.private')
+def get(p,s):
+    raw=p.read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=s:raise ValueError('file digest mismatch')
+    return raw
+class Scalar(pickle.Unpickler):
+    def find_class(self,m,n):
+        if (m,n)==('numpy._core.multiarray','scalar'): return np._core.multiarray.scalar
+        if (m,n)==('numpy','dtype'):return np.dtype
+        raise ValueError('outside aggregate schema')
+def table(p,sha):
+    return Scalar(io.BytesIO(get(d/p,sha))).load()
+a=table('primary.pickle',Y)
+meta=table('prior.pickle',T)[2]['retention']
+assert tuple(meta['arm_mm']['arms'])==A
+seal=json.loads(get(w/'sealed.json',P))
+day=json.loads(get(w/'day.json',seal['day']))
+assert day['schema']=='wf31-day-v2'
+def frame(s):
+    return [(x['city'],x['vehicle_day'],x['recording'],x['key'],x['L']) for x in day['systems'][str(s)]['windows']]
+roster=frame(S[0])
+n=len(roster)
+assert n==4817 and all(frame(s)==roster for s in S)
+assert len(set(x[3] for x in roster))==n
+del day
+def buf(k,g):
+    v=meta[k]
+    assert v['status']=='verified' and v['rows']==3*n and v['unavailable_cells']==0
+    blob=get(d/(k+'.bin'),v['sha256'])
+    assert len(blob)==v['bytes']
+    sig,kind,count,p,y=struct.unpack_from('<8sII32s32s',blob)
+    assert (kind,count,p.hex(),y.hex())==(g,3*n,P,Y) and sig[:6]==(b'WF7Bv1' if g==0 else b'WF7Bv2')
+    return blob
+x,z=buf('action_ade_mm',0),buf('arm_mm',3)
+head=struct.Struct('<IIIIB')
+i0=i1=struct.calcsize('<8sII32s32s')
+cols=('J0','JCG','G','H','C-med-S0','N6-S0','S-S0','S-CG(F0)','S-CG_S','S-N6','N6-C-med','S-C-med')
+v=np.empty((n,3,len(cols)),dtype=np.float64)
+eligible=[]
+for i,(_,_,_,_,L) in enumerate(roster):
+    if L>0: eligible.append(i)
+    for j,s in enumerate(S):
+        h=head.unpack_from(x,i0)
+        assert h==head.unpack_from(z,i1)
+        seed,idx,nr,r,bad=h
+        assert (seed,idx,bad)==(s,i,0) and r==31*L and ((r and nr==32+r) or (not r and 1<=nr<=32))
+        i0+=head.size
+        i1+=head.size
+        native=np.frombuffer(x,dtype='<f8',count=3*nr,offset=i0)[::3]
+        arms=np.frombuffer(z,dtype='<f8',count=32,offset=i1)[::4]
+        i0+=24*nr
+        i1+=256
+        assert np.isfinite(native).all() and np.isfinite(arms).all()
+        j0=native[0]
+        c,n6,_,ss,_,_,cg,cgs=arms
+        H=max(0.,float(j0-native[32:].min())) if r else 0.
+        if not r: assert ss==cg==cgs==n6==c
+        v[i,j]=[j0,cg,j0-cg,H,j0-c,j0-n6,j0-ss,cg-ss,cgs-ss,n6-ss,c-n6,c-ss]
+assert i0==len(x) and i1==len(z) and eligible
+def avg(it):
+    t=list(it)
+    return math.fsum(t)/len(t)
+def summary(pop):
+    g=defaultdict(lambda:defaultdict(list))
+    for i in pop:
+        city,dd,rec=roster[i][:3]
+        g[city,dd][rec].append(i)
+    freq=Counter((roster[i][0],roster[i][1],roster[i][2]) for i in pop)
+    wgt=[1/(len(g)*len(g[roster[i][:2]])*freq[roster[i][:3]]) for i in pop]
+    assert abs(math.fsum(wgt)-1)<1e-14
+    result={}
+    for j,s in enumerate(S):
+        row=result[str(s)]={}
+        for q,k in enumerate(cols):
+            y=v[:,j,q]
+            val=avg(avg(avg(y[i] for i in ii) for ii in recs.values()) for recs in g.values())
+            flat=math.fsum(wt*y[i] for wt,i in zip(wgt,pop))
+            assert abs(val-flat)<1e-9
+            row[k]=val
+    result['average']={k:avg(row[k] for row in result.values()) for k in cols}
+    return dict(windows=len(pop),recordings=len(freq),days=len(g),values=result)
+full=summary(range(n))
+rep=summary(eligible)
+bands={}
+for k in ('N6-C-med','S-N6','S-C-med','S-CG(F0)','S-CG_S','S-A-S','S-W-S-system','S-W-S-recording'):
+    t=a['bands']['tables'][k]
+    if k in cols:
+        for s in full['values']:
+            assert abs(full['values'][s][k]-float(t[s]['point']))<1e-9
+    rr=t['average']
+    def pair(name):
+        item=rr[name]
+        return [float(item['low']),float(item['high'])] if item['usable'] else None
+    bands[k]={'point':None if rr['point'] is None else float(rr['point']),'day':pair('day'),'cluster':pair('cluster')}
+R=rep['values']['average']
+G,H,D=R['G'],R['H'],full['values']['average']['S-CG(F0)']
+ratio=G/H if H>0 else None
+trigger=ratio<0.30 if ratio is not None else None
+answer={'G':G,'H':H,'D':D,'ratio':ratio,'trigger':trigger,'matches':D>0 if trigger else None}
+receipt={name:meta[name]['sha256'] for name in ('arm_mm','action_ade_mm')}
+print(json.dumps(dict(version=[sys.version.split()[0],np.__version__],receipt=receipt,day=seal['day'],full=full,replaceable=rep,bands=bands,prediction=answer),allow_nan=False))
+PY

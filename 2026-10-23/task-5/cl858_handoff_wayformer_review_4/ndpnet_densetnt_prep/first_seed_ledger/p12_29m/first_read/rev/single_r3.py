@@ -10,7 +10,7 @@ R=D.parent/'29n2'
 L=D.parents[4]/'cl1329_keyan11/primary_29a/p12_29h/link_h/29i/29k/29n'
 NAME='NDPNet'
 LOCKS={
- 'owner_n2':(R,'3ab20f64304dfe77a938dd6031e468e8cb83a961ae3c3017485e057cd46f37e0'),
+ 'owner_n2':(R,'2ea961c3608e42a4c8664740838bbb13599dab3e794e695a6747e5701c82bfc5'),
  'link_n':(L,'ce92515c29ca0adfce7945787f9325ffbe553a283792fbe77004ee4b627b314d'),
  'fit_n_r3':(L/'r3','9c3e4c4f7de37e5f5273475444467bdd9b69d07788227fc1776136717843b04a')}
 

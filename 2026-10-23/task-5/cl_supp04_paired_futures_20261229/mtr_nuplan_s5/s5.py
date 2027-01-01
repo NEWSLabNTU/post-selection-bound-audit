@@ -3,6 +3,16 @@ FitData, then a separate label-free apply, then the unchanged r2 join.
 
 In the approved development process, one call per seed:
     fit_sha = freeze_fit(fd, b, bsha, private_fit_path)
+Or use the original cl449 Python environment for all three together:
+    job = SharedDevelopment(bindings, destinations, material=material,
+                            saved_errors=saved_errors, saved_xy=saved_xy)
+    if job.pending_windows:
+        # The authorized host owns the single dev reader and its access log.
+        # With its already approved and opened handle, inside its try/finally:
+        for wid in job.pending_windows:
+            job.add_target(wid, *tr.get(wid))
+        # The host closes tr and checks its count before fitting.
+    fit_shas = job.freeze()
 No reader is provided for development labels. The fitted donor distribution
 belongs in the development private domain. Only the action package goes to r2.
 
@@ -122,7 +132,9 @@ def folds(fd):
     need(ids == sorted(set(ids), key=lambda x: x.encode("utf-8")), "donor key order")
     need(fd.F0.shape == (len(ids), 36) and
          np.array_equal(fd.F0[:, 20], fd.v0[fd.r_idx]), "development F0 axis")
-    finite(fd.F0, fd.v0, fd.E)
+    # Only replaceable rows enter cl449.Calib and FitData.residuals. A retained
+    # replaceable-only array has no observations outside this index.
+    finite(fd.F0, fd.v0, fd.E[fd.r_idx])
     return np.asarray(ids), fd.fold[fd.r_idx]
 
 
@@ -239,7 +251,158 @@ def select(fd, fc, params, scores, gains):
     return wins, np.asarray(tables, dtype=np.float64), np.asarray(positions, dtype=np.int64)
 
 
-def freeze_fit(fd, binding, binding_sha256, destination):
+def retained_rows(dev, ids, array):
+    """Accept exactly the original full or replaceable axis, never a subset of donors."""
+    ids = tuple(ids)
+    rows = np.arange(dev.n) if len(ids) == dev.n else np.flatnonzero(dev.repl)
+    need(ids == tuple(dev.window_id[i] for i in rows)
+         and array.shape == (len(rows), 30, 2), "retained row axis")
+    finite(array)
+    return rows
+
+
+class SharedDevelopment:
+    """Fit all three seeds from existing material or ONE shared dev pass.
+
+    The host supplies mappings keyed by integer seed. bindings[s] is the
+    original verified (braw, bsha) from cl449.worker; destinations[s] is a
+    new private path. material[s] can be the original FitData or LabelFree.
+    Missing label-free material is restored with cl449.inputs.LabelFree.
+    saved_errors[s] = (bsha, window_ids, E) for a retained signed Y0-y array.
+    saved_xy = (h5_sha, groups_sha, window_ids, validated_xy) only for a
+    previously mask-validated first-30 xy array from the same dev source.
+    Both saved array forms may use the original full or replaceable order.
+    The denominator and the recording/day tables always use the full axis.
+    The original host verifies saved material and authorizes any dev read.
+    Never open a reader when pending_windows is empty. No held-out input.
+    """
+
+    def __init__(self, bindings, destinations, *, material=None, saved_errors=None,
+                 saved_xy=None):
+        from cl449 import fitcore as fc, inputs
+        from cl162 import core as PC
+
+        material = {} if material is None else material
+        saved_errors = {} if saved_errors is None else saved_errors
+        need(set(bindings) == set(destinations) == set(SEEDS)
+             and set(material) <= set(SEEDS) and set(saved_errors) <= set(SEEDS),
+             "development seed roster")
+        self.paths = {s: Path(destinations[s]) for s in SEEDS}
+        need(len({p.resolve() for p in self.paths.values()}) == len(SEEDS)
+             and all(p.is_absolute() and p.parent.is_dir() and not os.path.lexists(p)
+                     for p in self.paths.values()), "new private fit paths required")
+        self.bindings, self.data, self.missing = {}, {}, {}
+        self.completed = 0
+        self.source = None
+        for s in SEEDS:
+            raw, sha = bindings[s]
+            need(digest(raw) == sha, "development binding digest")
+            b = json.loads(raw)
+            lab = b["labels"]
+            need(b["system"] == s and b["mode"] == lab["kind"] == "real"
+                 and b.get("fixture") is None, "shared development targets require real bindings")
+            source = (lab["h5_sha256"], lab["groups_sha256"])
+            need(all(isinstance(t, str) and len(t) == 64 for t in source)
+                 and self.source in (None, source), "different development target sources")
+            self.source = source
+            self.bindings[s] = (b, sha)
+        fc.check_grids(PC)
+        self.eng = engine()  # load the production CPU library before any reader is needed
+        for s in SEEDS:
+            b, sha = self.bindings[s]
+            item = material.get(s)
+            if item is None:
+                from cl162 import features_v1 as FV
+                from wfledger import ledger as LG, history as HC
+                item = inputs.LabelFree(PC, FV, LG, HC, b, s)
+            dev = item.dev
+            axis = tuple(dev.window_id)
+            need(len(axis) == len(set(axis)) == dev.n, "development window keys")
+            if s == SEEDS[0]:
+                self.window_ids = axis
+                ref = dev
+            else:
+                need(axis == self.window_ids and ref.day_city == dev.day_city and all(
+                    np.array_equal(getattr(ref, k), getattr(dev, k))
+                    for k in ("day_names", "rec_names", "day", "rec", "fold", "v0", "repl", "L")
+                ), "three-seed development axis differs")
+            if isinstance(item, fc.FitData):
+                need(s not in saved_errors, "duplicate retained error sources")
+                finite(item.E)
+                fd = item
+            else:
+                need(item.cache_header["h5_sha256"] == self.source[0]
+                     and int(item.ledger_header["model"]["seed"]) == s
+                     and item.ledger_header["model"]["checkpoint_sha256"]
+                     == b["inputs"]["checkpoint_sha256"]
+                     and item.ledger_header["model"]["run_id"] == b["inputs"]["run_id"],
+                     "development cache or ledger identity")
+                if s in saved_errors:
+                    retained_sha, ids, e = saved_errors[s]
+                    retained = np.asarray(e)
+                    need(retained_sha == sha and retained.dtype == np.float64, "saved error binding")
+                    rows = retained_rows(dev, ids, retained)
+                    e = np.full((dev.n, 30, 2), np.nan)
+                    e[rows] = retained
+                else:
+                    y0 = np.asarray(item.Y0)
+                    need(y0.shape == (dev.n, 30, 2) and y0.dtype == np.float64, "native array")
+                    finite(y0)
+                    self.missing[s] = y0
+                    e = np.zeros_like(y0)
+                fd = fc.FitData(PC, dev, e, item.F0, item.YALL, item.KIND)
+            need(fd.E.shape == (dev.n, 30, 2) and fd.E.dtype == np.float64,
+                 "signed native errors must be float64")
+            _, fr = folds(fd)
+            need(all(np.count_nonzero(fr != k) >= 201 for k in range(5)),
+                 "insufficient development donors")
+            self.data[s] = fd
+        if not self.missing:
+            self.completed = len(self.window_ids)
+        elif saved_xy is not None:
+            h5, groups, ids, xy = saved_xy
+            xy = np.asarray(xy, dtype=np.float64)
+            need((h5, groups) == self.source, "saved development target binding")
+            rows = retained_rows(ref, ids, xy)
+            for s, y0 in self.missing.items():
+                self.data[s].E.fill(np.nan)
+                self.data[s].E[rows] = y0[rows] - xy
+            self.completed = len(self.window_ids)
+            self.missing.clear()
+
+    @property
+    def pending_windows(self):
+        return self.window_ids[self.completed:]
+
+    def add_target(self, wid, gt, mask):
+        # Exactly worker.truth_pass's scoring horizon, type and mask rule.
+        # J0 and the P_diff fit are unrelated to these arms and are not run.
+        k = self.completed
+        need(k < len(self.window_ids) and wid == self.window_ids[k], "unexpected dev key")
+        m, g = np.asarray(mask), np.asarray(gt)
+        need(m.ndim == 1 and len(m) >= 30 and np.isin(m[:30], [0, 1]).all()
+             and m[:30].astype(bool).all(), "scoring mask")
+        need(g.ndim == 2 and g.shape[0] >= 30 and g.shape[1] >= 2, "target shape")
+        y = g[:30, :2].astype(np.float64)
+        finite(y)
+        for s, y0 in self.missing.items():
+            self.data[s].E[k] = y0[k] - y
+        self.completed += 1
+        if self.completed == len(self.window_ids):
+            self.missing.clear()
+
+    def freeze(self):
+        """Only after the host has closed its reader. No target reads here."""
+        need(not self.pending_windows and set(self.data) == set(SEEDS), "incomplete development")
+        result = {}
+        for s in SEEDS:
+            fd = self.data.pop(s)
+            result[s] = freeze_fit(fd, *self.bindings[s], self.paths[s], _eng=self.eng)
+            del fd
+        return result
+
+
+def freeze_fit(fd, binding, binding_sha256, destination, *, _eng=None):
     """Call inside the authorized dev fit after truth_pass, with the existing
     cl449.fitcore.FitData and the original binding and digest. Never opens truth."""
     from cl449 import fitcore as fc
@@ -252,7 +415,7 @@ def freeze_fit(fd, binding, binding_sha256, destination):
     fd = fc.FitData(fd.PC, fd.dev, fd.E, fd.F0, fd.YALL, fd.KIND)
     train = Training(fd, fc)
     params = [(a, lam) for a in fc.ALPHAS for lam in fc.LAM8]
-    with engine() as eng:
+    with (engine() if _eng is None else _eng) as eng:
         scores, gains = train.score_folds(eng, params)
     wins, tables, positions = select(fd, fc, params, scores, gains)
     # Full-development refit. The empirical component is restricted to the
@@ -400,6 +563,7 @@ def apply_package(r4, config, cfg_sha, package, package_sha, fits, destination):
     import mtr_apply
     cfg = mtr_apply.load_config(config, cfg_sha)
     mtr_apply.check_code(cfg["code_sha256sums"])
+    mtr_apply.only_code_on_path()
     import actions
     import cl259_core as core
     from wfledger.ledger import Ledger
@@ -490,6 +654,14 @@ def join(mode, code, policy_path, policy_sha, config, cfg_sha, private_root):
     import join_mtr
     join_mtr.check_code(cfg["code_sha256sums"])
     need(tuple(join_mtr.SYSTEMS) == SEEDS, "join seed roster")
+    if mode == "main":
+        # r2 takes the real digest from its release, not the rehearsal config.
+        # Bind the policy to exactly that package before invoking the reader.
+        need(join_mtr.REAL is not None, "real mode is not released")
+        released = join_mtr.REAL["package_manifest_sha256"]
+        need(cfg.get("package_manifest_sha256", released) == released,
+             "configured package differs from release")
+        cfg = dict(cfg, package_manifest_sha256=released)
     policy = load_policy(policy_path, policy_sha, cfg)
     argv = [join_mtr.__file__, config, cfg_sha, private_root]
     if mode == "rehearsal":

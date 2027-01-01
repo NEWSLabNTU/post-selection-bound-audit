@@ -194,6 +194,9 @@ class ArmPackets:
         self.seeds=tuple(m.s4.common.SEEDS)
         require(set(products)==set(self.seeds)=={int('202610'+t) for t in c.TAGS},'ab-products')
         self.first=dict(products)
+        # Same verified SEED_AGGREGATES used by 28G cells_g.raw_gate, before pop().
+        self.passed=tuple(self.first[s][2]['gate']['pass'] for s in self.seeds)
+        require(all(type(x) is bool for x in self.passed) and any(self.passed),'ab-first-gates')
         self.hook=ports.arms.ArmsHook(observe=self.observe)
         self.records=[{} for _ in self.seeds]
         self.traces={}
@@ -265,7 +268,8 @@ class ArmPackets:
         z=NS(d=dev,X=features,Y0=native,E=native_residual,acts=menus,donor=donor)
         s=impl.calculate(z,self.eng,retain_qr=('WOMD','AutoBot',seed))
         qr=dict(s.qr,window_id=tuple(dev.window_id),repl=dev.repl.copy(),fold=dev.fold.copy())
-        self.cells.append(NS(stats=s.stats,keys=s.keys,repl=qr['repl'],qr=qr))
+        kappa=tuple(tuple(row['kappa'] for row in fold) for fold in s.main.chosen)
+        self.cells.append(NS(stats=s.stats,keys=s.keys,repl=qr['repl'],qr=qr,kappa=kappa))
 
     def calibration(self,correction,residuals,outer_residual,speed_strata,allowed,eligible):
         self.cal=self.native_mm-1000.*correction
@@ -443,9 +447,26 @@ class ArmPackets:
             self.records[self.j].update(rows)
         del self.folds,self.z,self.x,self.seed,self.cal
 
+    def _common_live(self):
+        # 28G C167, old_g.recompute/terciles/fields. This is the original
+        # four-model support, not the later three-model intersection.
+        # compare_first_read has already matched every key, fold and flag.
+        # positions are the legal R ordinals only, checked across seeds in inputs().
+        own=np.asarray([flag for _,_,flag in self.axis],dtype=bool)
+        sizes=[[len(row.positions) for row in seed]
+               for seed,passed in zip(self.cell.records,self.passed) if passed]
+        x=np.mean(np.asarray(sizes,dtype=np.float64),axis=0)
+        require(np.array_equal(x>0,own),'ab-common-menu')
+        c1,c2=np.quantile(x[own],[1.0/3.0,2.0/3.0])
+        lay=(x>c1).astype(np.int64)+(x>c2).astype(np.int64)
+        common=own & (lay!=0)
+        # Cardinality is a check after membership, never a rule for resolving ties.
+        require(int(common.sum())==3247,'ab-common-size')
+        return common[list(self.cell.live)]
+
     def finish(self):
         require(self.stage=='attach' and self.j==3 and not self.first,'ab-incomplete')
         self.stage='complete'
         out=m.packets.finish(self.cell,self.records,self.traces)
-        first=NS(axis=self.axis,atol_mm=(1.e-9,)*3)
+        first=NS(axis=self.axis,atol_mm=(1.e-9,)*3,ab_common=self._common_live())
         return m._complete(NS(cell=self.cell,bank=self.bank),self.ids,out,first,self.cells)

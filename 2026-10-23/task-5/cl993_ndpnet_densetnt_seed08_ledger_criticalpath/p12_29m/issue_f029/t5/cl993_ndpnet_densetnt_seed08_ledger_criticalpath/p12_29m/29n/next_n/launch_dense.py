@@ -1,4 +1,4 @@
-"""Original-custody P12 DenseTNT B. No signing or service fallback. No real outcome input."""
+"""P12 DenseTNT B. Production requires the original holder and its inherited handles."""
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -30,10 +30,14 @@ THREADS=('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS',
          'NUMEXPR_NUM_THREADS','BLIS_NUM_THREADS','VECLIB_MAXIMUM_THREADS')
 SEEDS=('20261006','20261007','20261008')
 ROLES=('native','cache','features')+tuple(s+'.'+tail for s in SEEDS for tail in ('manifest','index','stream'))
-REQUIRED=(5858,3247,30,'registered-before-filter','all-simulated-valid')
-BATCH='462b9a46d80248cacb8b5f26768dbf83f37f97188c9541c3fbbb147832713623'
-METER='6375021785c4f260797c520489bf8b54e0ee4aae2a9457fe448d16bc34b4fc76'
-BASIS='2f059778f4adfac7f60b98a0e580722928aa9e7945602646209ad7bba339fb3b'
+REQUIRED=(5858,3247,30,'registered-before-filter','same-batch')
+OUTPUTS={'windows':'windows.json','summary':'summary.json','access':'access.jsonl'}
+INPUT_ROLES=('release',)+tuple(s+'.'+t for s in SEEDS for t in ('seed','rows'))
+PROVIDER=D.parents[3]/'cl993_ndpnet_densetnt_seed08_ledger_criticalpath/cl1330_dense/join30/tree/provider24.py'
+PROVIDER_SHA='17f514aac952e014e839c6f8a369f9f0e529fa3d2f6df8ea220cec8c0a9f4709'
+BATCH='3e95565e9065f7a3e20389b899bfbb6d4f3f56dfb1c7cce294d149ba9df0c8b4'
+METER='9be5f08bf73aa1a668ae408947c64c5172b3d2d6131c749d187bf73005693655'
+BASIS='46ab062c7e1e75d960f12c7eea21124eed948896b0d87f0f8387c802e70349bd'
 SOURCE='185b2606d8b8a170a5731f3463d69a58c84a0700e3a94e263124ad4dc61026c4'
 FIRST='DenseTNT-CL1330-T1-a01'
 OP='P12-DenseTNT-B-F0-29'
@@ -83,7 +87,8 @@ def capacity(c):
     demand(all(positive(c[k]) for k in c if k!='commitments'),'measurement')
     demand(c['allocated_bytes']==PENDING and c['wall_ns']==WALL,'budget')
     demand(c['cores']==len(CPUS)*1000000 and c['tasks']==c['threads']==16,'cpu-tasks')
-    demand(c['free_inodes']>=c['inodes']>=8 and min(c['quota'],c['free_bytes'])>=c['scratch']>=1048576,'disk')
+    demand(c['free_inodes']>=c['inodes']>=8+len(OUTPUTS) and
+           min(c['quota'],c['free_bytes'])>=c['scratch']>1048576,'disk')
     seen=set()
     growth=0
     demand(type(c['commitments']) is list,'growth')
@@ -99,7 +104,16 @@ def capacity(c):
 def validate(o,digest,now,program,python):
     demand(type(o) is dict and pin(digest) and sha(raw(o))==digest,'outer-pin')
     fields='task method axis source batch meter basis grant generation entry interpreter cpu admitted_ns expires_ns resources'
-    demand(set(o)==set(fields.split()) and o['task']==OP and o['method']=='P12/same-batch/29N/1','task')
+    fields+=' inputs outputs'
+    demand(set(o)==set(fields.split()) and o['task']==OP+'/mechanism'
+           and o['method']=='P12/F0-29/retain/31F','task')
+    inputs=o['inputs']
+    demand(type(inputs) is dict and set(inputs)=={'release','first','binding','tol_mm'} and
+           pin(inputs['release']) and pin(inputs['binding']) and o['outputs']==OUTPUTS and
+           all(type(inputs[k]) is dict and set(inputs[k])==set(SEEDS) for k in ('first','tol_mm')) and
+           all(pin(h) for h in inputs['first'].values()) and len(set(inputs['first'].values()))==3 and
+           all(type(t) in (float,int) and 0<=t<float('inf') for t in inputs['tol_mm'].values()),
+           'retained-scope')
     demand(o['axis']==list(REQUIRED) and all(type(n) is int for n in o['axis'][:3]),'axis')
     demand((o['source'],o['batch'],o['meter'],o['basis'],o['entry'],o['interpreter'])==
            (SOURCE,BATCH,METER,BASIS,program,python) and all(pin(o[k]) for k in
@@ -178,7 +192,7 @@ def ticket(digest):
 
 class Trace:
     """Independent CPython audit events in the only worker after software loading.
-    Data open by the two original functions only. Audit does not attest native libraries.
+    B4 member audit precedes individually pinned target reads. No native library attestation.
     """
     def __init__(self,r):
         self.r=r
@@ -197,6 +211,12 @@ class Trace:
         if code is put.__code__:
             demand(name in (str(SLOT/'opened'),str(SLOT/'returned'),str(SLOT/'failed')) and
                    flags&api.O_EXCL and flags&api.O_CREAT,'marker-role')
+            return
+        if self.done and code is self.provider.bound_bytes.__code__:
+            demand(self.expected_world is not None and self.expected_world==(loc['p'],loc['h'])
+                   and name==str(loc['p']) and readable and flags&api.O_NOFOLLOW
+                   and not flags&api.O_DIRECTORY,'world-open')
+            self.expected_world=None
             return
         demand(not self.done and readable and flags&api.O_NOFOLLOW,'open-mode')
         if code is self.r.a.admin_bytes.__code__:
@@ -240,10 +260,18 @@ class Keeper:
         self.failure_seen=False
         self.observer=None
         self.bound=None
+        self.axis_inputs=None
+        self.target_count=0
+    def hold_axis(self,order,folds,native,cache):
+        demand(self.current(self.bound) and self.axis_inputs is None and not self.observer.done,
+               'axis-state')
+        self.axis_inputs=(dict(order_sha=order,folds=folds),native,cache)
     def attach_observer(self):
         demand(self.observer is None,'guard-once')
         self.r=sys.modules['read_joint']
         self.observer=Trace(self.r)
+        self.observer.provider=self.provider
+        self.observer.expected_world=None
         sys.addaudithook(self.observer.hook)
         sys.audit('dense.guard.ready')
         demand(getattr(self.observer,'active',False) is True,'hook')
@@ -279,9 +307,11 @@ class Keeper:
     def reconcile(self,h,seen):
         demand(self.current(h) and self.observer.closed() and not self.observer.done and
                tuple((k,v[5]) for k,v in seen)==self.sizes,'independent-open-audit')
+        self.record('opened',stage='B4',roles=self.observer.events,scope=h,
+                    members={k:digest for k,digest,_ in self.expected})
         self.observer.done=True
         # These administrative records carry no file names or per-window IDs.
-        return put('opened',dict(lease=self.lease,roles=12,administrative=1,provider=0,
+        return put('opened',dict(lease=self.lease,stage='B4',roles=12,administrative=1,provider=0,
                                  extras=sum(v for k,v in self.sizes if not k.endswith('.stream'))))
     def failed(self,phase='read'):
         # The inner reader has priority over the surrounding workload handler.
@@ -330,7 +360,7 @@ def pair(root,child,digest,parent):
 
 def closing(root,claim,opened,returned,digest,pid,rc):
     pair(root,claim,digest,pid)
-    demand(opened['lease']==digest and (opened['roles'],opened['administrative'],opened['provider'])==
+    demand(opened['lease']==digest and opened['stage']=='B4' and (opened['roles'],opened['administrative'],opened['provider'])==
            (12,1,0) and positive(opened['extras']) and opened['extras']<=INPUT_LIMIT,'audit')
     demand(returned==dict(lease=digest,pid=claim['pid'],private=True),'return')
     demand(type(rc) is int and rc==0,'exit')
@@ -360,6 +390,9 @@ class Parent:
         u=resource.getrusage(resource.RUSAGE_CHILDREN)
         put('wait',dict(lease=self.digest,exit=code,elapsed_ns=elapsed_ns,
                         child_peak_kib=u.ru_maxrss,user_s=u.ru_utime,system_s=u.ru_stime))
+        if type(code) is not int or code!=0:
+            put('incomplete',dict(lease=self.digest))
+            return False
         closing(self.root,get(SLOT/'claim'),get(SLOT/'opened'),get(SLOT/'returned'),
                 self.digest,os.getpid(),code)
         demand(time.monotonic_ns()-self.root['start']<=WALL and time.time_ns()<=self.o['expires_ns'],
@@ -503,10 +536,13 @@ def numeric_part(argv):
     return 0
 
 def team_batch(keeper,*,retained):
-    """Owner-only call in the accepted worker. Parent retains custody of the result."""
-    b,mt=load()
+    """The owner supplies separate window and summary sinks. Return only the summary receipt."""
+    b,mt=keeper.b,keeper.meter
     demand(keeper.live() and retained is not None and callable(retained.write_protected)
            and callable(retained.read_protected),'retained-owner')
+    write_summary=retained.write_summary
+    demand(callable(write_summary) and write_summary is not retained.write_protected,
+           'summary-writer')
     # A single bounded setup in the existing meter process, before business admission.
     from multiprocessing import Pipe
     from subprocess import Popen,DEVNULL
@@ -529,7 +565,7 @@ def team_batch(keeper,*,retained):
         keeper.jobs=tuple(jobs)
         pids=tuple(j.pid for j in jobs)
         reports=b.retained_worker(keeper,mt,channels=tuple(peers),worker_pids=pids,
-                                      bank=retained.bank,ids=retained.ids,prior=retained.prior,
+                                      acquire=acquire,
                                       write_protected=retained.write_protected,
                                       read_protected=retained.read_protected)
     finally:
@@ -538,7 +574,349 @@ def team_batch(keeper,*,retained):
         for j in jobs:exits.append(j.wait())
     demand(exits==[0]*len(CPUS) and keeper.observer.closed() and keeper.observer.done
            and keeper.live(),'retained-team-exit')
-    return reports
+    # Reuse the exact packet module authenticated during this batch's load.
+    packet_fields_j=sys.modules['job29r2'].pkt
+    return packet_fields_j.receive_summary(reports,write_summary)
+
+def _admission(digest,grant,generation):
+    """Only the original holder passes these three independently admitted pins."""
+    o=ticket(digest)
+    demand((grant,generation)==(o['grant'],o['generation']),'holder-generation')
+    return o
+
+
+def accept_parent(digest,*,grant,generation):
+    """Called once by the existing holder parent, before its own worker dispatch."""
+    o=_admission(digest,grant,generation)
+    parent=Parent(o,digest)
+    demand(parent.authorized(PROGRAM,o['entry']) and parent.confined(),'authority')
+    demand(parent.reserve_budget_once(),'slot')
+    return parent
+
+
+def _exclusive(stack,name):
+    # Fixed roles in the new slot only. No path from a data provider or a command line.
+    protected(SLOT,True)
+    p=SLOT/name
+    fd=os.open(p,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    f=stack.enter_context(os.fdopen(fd,'w+b'))
+    st=os.fstat(fd)
+    demand(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_nlink==1 and
+           stat.S_IMODE(st.st_mode)==0o600 and st.st_size==0 and os.path.samestat(st,p.lstat()),
+           'output-identity')
+    return f
+
+
+def _write(f,data):
+    demand(f.write(data)==len(data),'protected-write')
+    f.flush()
+    os.fsync(f.fileno())
+
+
+def _encode_windows(payload):
+    # Float NaNs for absent QR cells, numeric dtypes and shapes must survive round trip.
+    np=sys.modules['numpy']
+    demand(len(payload)==len(SEEDS),'window-seeds')
+    rows=[]
+    for seed,part in zip(SEEDS,payload,strict=True):
+        demand(part['seed']==int(seed) and set(part)==
+               {'seed','axis','rows','qr','gate_sources','choices'},'projection')
+        qr={'window_id':list(part['qr']['window_id'])}
+        for name,x in part['qr'].items():
+            if name=='window_id':continue
+            a=np.asarray(x)
+            demand(a.dtype.kind in 'biuf' and a.shape==(len(part['axis']),),'qr-array')
+            qr[name]=[a.dtype.str,a.tobytes().hex()]
+        rows.append(dict(part,qr=qr))
+    return raw(dict(domain='WOMD',model='DenseTNT',seeds=rows))
+
+
+def _decode_windows(data):
+    np=sys.modules['numpy']
+    doc=strict(data)
+    demand((doc['domain'],doc['model'])==('WOMD','DenseTNT'),'window-domain')
+    rows=doc['seeds']
+    for part in rows:
+        qr=part['qr']
+        for name in qr:
+            if name=='window_id':continue
+            kind,hex_data=qr[name]
+            dt=np.dtype(kind)
+            demand(dt.kind in 'biuf','qr-dtype')
+            qr[name]=np.frombuffer(bytes.fromhex(hex_data),dtype=dt)
+    return tuple(rows)
+
+
+def run_accepted(digest,*,grant,generation,input_fds):
+    """Original admitted worker. acquire is the holder's one-shot same-batch transfer.
+    The caller supplies no destination, simulator, command, pathname or substitute writer.
+    """
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    o=_admission(digest,grant,generation)
+    protected(SLOT,True)
+    root=get(SLOT/'start')
+    claim=dict(lease=digest,generation=generation,ppid=os.getppid(),pid=os.getpid())
+    pair(root,claim,digest,os.getppid())
+    demand(tuple(input_fds)==INPUT_ROLES and positive(root['start']) and
+           root['start']<=time.monotonic_ns()<root['start']+WALL,'holder-start')
+    b,mt=load()
+    keeper=Keeper(o,b,root)
+    keeper.meter=mt
+    demand(keeper.live() and put('claim',claim),'single-claim')
+    with ExitStack() as stack:
+        log=_exclusive(stack,OUTPUTS['access'])
+        def record(event,**fields):
+            _write(log,raw(dict(event=event,time_ns=time.time_ns(),lease=digest,**fields))+b'\n')
+        record('accepted',program=o['entry'],generation=generation,grant=grant,
+               inputs={k:v for k,v in o['inputs'].items() if k!='tol_mm'})
+        phase='outputs'
+        try:
+            windows=_exclusive(stack,OUTPUTS['windows'])
+            summary=_exclusive(stack,OUTPUTS['summary'])
+            receipts={}
+            def save(role,f,data):
+                demand(keeper.current(keeper.bound) and keeper.observer.done and
+                       keeper.observer.closed() and role not in receipts and f.tell()==0,'sink-state')
+                demand(len(data)>0 and sum(x[0] for x in receipts.values())+len(data)
+                       <=o['resources']['scratch']-1048576,'output-budget')
+                _write(f,data)
+                st=os.fstat(f.fileno())
+                demand(os.path.samestat(st,(SLOT/OUTPUTS[role]).lstat()) and st.st_nlink==1
+                       and stat.S_IMODE(st.st_mode)==0o600 and st.st_size==len(data),'output-identity')
+                receipts[role]=(len(data),sha(data))
+                record('write',role=role,receipt=receipts[role])
+                return receipts[role]
+            def write_protected(payload):
+                return save('windows',windows,_encode_windows(payload))
+            def read_protected(receipt):
+                demand(keeper.current(keeper.bound) and receipt==receipts['windows'] and
+                       'readback' not in receipts,'window-receipt')
+                windows.seek(0)
+                data=windows.read(receipt[0]+1)
+                demand((len(data),sha(data))==receipt and os.path.samestat(
+                    os.fstat(windows.fileno()),(SLOT/OUTPUTS['windows']).lstat()),'window-digest')
+                decoded=_decode_windows(data)
+                receipts['readback']=(0,receipt[1])
+                record('readback',role='windows',digest=receipt[1])
+                return decoded
+            def write_summary(projection):
+                demand('readback' in receipts and type(projection) is dict,'summary-order')
+                return save('summary',summary,raw(projection))
+
+            keeper.record=record
+            phase='source'
+            # Load only the signed original decoding functions, never Source.reserve.
+            import importlib.util
+            demand(PROVIDER.resolve()==PROVIDER,'provider-path')
+            code=PROVIDER.read_bytes()
+            demand(sha(code)==PROVIDER_SHA,'provider-version')
+            spec=importlib.util.spec_from_file_location('dense_p12_provider24',PROVIDER)
+            provider=importlib.util.module_from_spec(spec)
+            exec(compile(code,str(PROVIDER),'exec'),provider.__dict__)
+            demand(provider.RELEASE==o['inputs']['release'] and
+                   provider.SEEDS==tuple(map(int,SEEDS)) and keeper.live(),'provider-scope')
+            keeper.provider=provider
+            keeper.input_fds=input_fds
+            retained=SimpleNamespace(write_protected=write_protected,read_protected=read_protected,
+                                     write_summary=write_summary)
+            phase='workload'
+            receipt=team_batch(keeper,retained=retained)
+            demand(receipt==receipts['summary'] and keeper.current(keeper.bound) and
+                   keeper.observer.closed() and keeper.observer.done,'protected-return')
+            record('complete',roles=keeper.observer.events,windows=keeper.target_count,
+                   scope=keeper.bound,summary=receipt)
+            demand(put('returned',dict(lease=digest,pid=os.getpid(),private=True)),'return')
+            return 0
+        except BaseException:
+            seen=keeper.observer.events if keeper.observer is not None else []
+            record('failed',phase=phase,roles=seen,windows=keeper.target_count)
+            keeper.failed('workload')
+            return 1
+
+
+def _handle(fd):
+    # Only read-only handles supplied by the original holder. Never resolve a
+    # pathname from argv, CONTROL, the transfer or the working directory.
+    import fcntl
+    st=os.fstat(fd)
+    demand(fd>=3 and stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and
+           stat.S_IMODE(st.st_mode) in (0o400,0o600) and st.st_nlink in (0,1) and
+           fcntl.fcntl(fd,fcntl.F_GETFL) & (os.O_ACCMODE|os.O_PATH)==os.O_RDONLY,
+           'held-input')
+    os.set_inheritable(fd,False)
+    return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
+
+
+def _held_bytes(fd,limit):
+    before=_handle(fd)
+    n=before[2]
+    demand(0<n<=limit,'input-size')
+    data=os.pread(fd,n,0)
+    demand(len(data)==n and _handle(fd)==before,'input-changed')
+    return data
+
+
+def _first_rows(fd,digest,keeper,role):
+    """Consume the original actions.jsonl, bounding memory to a chunk and a row."""
+    before=_handle(fd)
+    keeper.record('input-open',role=role,digest=digest)
+    check=sha256()
+    offset=0
+    tail=b''
+    while offset<before[2]:
+        demand(keeper.current(keeper.bound),'first-lease')
+        block=os.pread(fd,min(1<<20,before[2]-offset),offset)
+        demand(block,'first-short')
+        offset+=len(block)
+        check.update(block)
+        lines=(tail+block).split(b'\n')
+        tail=lines.pop()
+        demand(len(tail)<=INPUT_LIMIT,'first-line')
+        for line in lines:
+            yield json.loads(line,object_pairs_hook=keeper.provider.unique)
+    demand(not tail and _handle(fd)==before and check.hexdigest()==digest,'first-digest')
+    keeper.record('input-verified',role=role,bytes=offset,digest=digest)
+
+
+def _first_seed(keeper,proj,seed,meta,fd):
+    import math
+    import numpy as np
+    cell=proj.cell
+    n=len(cell.keys)
+    gain={k:np.empty(n,dtype=np.float64) for k in ('S','CG','N6','C')}
+    acted=np.empty(n,dtype=bool)
+    reader=keeper.r.core.m.r9.r
+    stream=_first_rows(fd,meta['rows'],keeper,seed+'.rows')
+    for i,(row,r,frame) in enumerate(zip(stream,cell.records[0],proj.frames,strict=True)):
+        index,_,_,slots,outside=frame
+        demand((row['id'],row['index'],row['fold'])==(cell.keys[i],index,r.fold) and
+               row['slots']==slots and row['outside']==outside and
+               row['actions']==[list(k) for k in reader.menu(slots,outside,reader.MODELS['DenseTNT'])],
+               'first-row')
+        v=row['F0-29']
+        c=v['C_eval']
+        extra=v['other_totals']
+        demand(all(type(x) in (float,int) and math.isfinite(x) for x in
+                   (c,v['S'],v['N6'],v['W1'],v['W2'],v['W4'],extra['C|F0'],extra['CG|F0'])) and
+               all(math.isclose(v[k],u,abs_tol=1e-9) for k,u in
+                   (('W4',v['N6']-c),('W2',v['S']-v['N6']),('W1',v['S']-c))),'paired-arms')
+        gain['S'][i]=v['W1']
+        gain['N6'][i]=v['W4']
+        gain['C'][i]=extra['C|F0']-c
+        gain['CG'][i]=extra['CG|F0']-c
+        action=v['S_action']
+        demand(v['S_abstain'] is (action is None) and
+               (action is None or (action in row['actions'] and action[0]=='R')),'first-S')
+        acted[i]=action is not None
+        demand(all(math.isfinite(a[i]) and (r.positions or a[i]==0.) for a in gain.values()),
+               'first-support')
+    for a in (*gain.values(),acted):
+        a.setflags(write=False)
+    return dict(model=cell.name,seed=int(seed),axis=cell.keys,gain_mm=gain,
+                tol_mm=keeper.o['inputs']['tol_mm'][seed],gates={'stored':{'S':acted}})
+
+
+def acquire(keeper,projected,profile):
+    """Single P12 admission. T1 denotes evidence provenance only, never a permission."""
+    import numpy as np
+    proj,view=projected
+    trace=keeper.observer
+    demand(keeper.current(keeper.bound) and trace.done and trace.closed() and
+           keeper.axis_inputs is not None and keeper.target_count==0 and
+           proj.cell.name=='DenseTNT' and proj.cell.keys==view.axis and
+           len(proj.frames)==len(view.axis)==REQUIRED[0],'same-batch')
+    cfg,native,cache=keeper.axis_inputs
+    keeper.axis_inputs=None
+    fds=keeper.input_fds
+    inputs=keeper.o['inputs']
+    provider=keeper.provider
+    def take(role,digest):
+        demand(keeper.current(keeper.bound),'input-lease')
+        keeper.record('input-open',role=role,digest=digest)
+        data=_held_bytes(fds[role],INPUT_LIMIT)
+        demand(sha(data)==digest,'input-digest')
+        keeper.record('input-verified',role=role,bytes=len(data),digest=digest)
+        return data
+    # plan authenticates the same native/cache buffers as B4 and the original locator.
+    plan=provider.plan(cfg,take('release',inputs['release']),native,cache)
+    del native,cache
+    for rec,key,anchor,frame in zip(plan,view.axis,view.pins,proj.frames,strict=True):
+        ix,w,ego,pose,_,_=rec
+        demand((ix,w)==(frame[0],key) and provider.ident([w,int(ego),20,list(pose)])==anchor,
+               'original-anchor')
+    ordered=sha(json.dumps(view.axis,ensure_ascii=False,separators=(',',':')).encode('utf8'))
+    bootstrap=None
+    prior={}
+    for seed in SEEDS:
+        meta=json.loads(take(seed+'.seed',inputs['first'][seed]),object_pairs_hook=provider.unique)
+        demand(meta['scope']=='T1' and meta['model']=='DenseTNT' and meta['seed']==int(seed)
+               and meta['binding']==inputs['binding'] and pin(meta['rows']) and
+               meta['ordered_ids_sha256']==ordered and meta['fold_sha']==cfg['folds'] and
+               all(w==key and ok is True for (w,ok),key in zip(meta['census'],view.axis,strict=True)),
+               'first-provenance')
+        boot=meta['bootstrap']
+        demand(boot['seed']==20261115 and boot['shape']==[20000,len(view.axis)] and pin(boot['sha'])
+               and (bootstrap is None or bootstrap==boot),'first-draws')
+        bootstrap=boot
+        prior[seed[-2:]]=_first_seed(keeper,proj,seed,meta,fds[seed+'.rows'])
+        del meta
+    # The original matrix digest covers all rows. Only its registered prefix is used.
+    ids=profile.schedule(len(view.axis))
+    ids.setflags(write=False)
+    profile.schedule_ok(ids,len(view.axis))
+    keeper.record('target-begin',release=provider.RELEASE,draws=sha(ids.tobytes()))
+    bank=[]
+    for rec,key,anchor,frame in zip(plan,view.axis,view.pins,proj.frames,strict=True):
+        demand(keeper.current(keeper.bound) and trace.expected_world is None,'target-lease')
+        trace.expected_world=rec[-2:]
+        try:
+            valid,gt=provider.read_world(rec)
+            demand(trace.expected_world is None and valid.shape==(30,) and valid.dtype==bool and
+                   valid.all() and gt is not None,'target-valid')
+        finally:
+            trace.expected_world=None
+        _,origin,rot,_,_=frame
+        # reader_r2.score_prepared local metres; F0-29 consumes millimetres.
+        y=((gt-origin) @ rot)*1000.
+        del gt
+        demand(y.shape==(30,2) and y.dtype==np.float64 and np.isfinite(y).all(),'target-frame')
+        y.setflags(write=False)
+        bank.append((key,anchor,y))
+        keeper.target_count+=1
+    demand(keeper.current(keeper.bound) and keeper.target_count==len(view.axis),'target-complete')
+    keeper.record('target-complete',windows=keeper.target_count)
+    return tuple(bank),ids,prior
+
+
+def _holder_call(mode,handles):
+    """Original admission, locator release and the three signed seed/row pairs.
+    The parent consumes only the admission. The worker consumes the data after claim.
+    """
+    import subprocess
+    demand(len(handles)==8 and all(re.fullmatch('[0-9]+',h) for h in handles),'handle-list')
+    fds=tuple(map(int,handles))
+    demand(len({_handle(fd)[:2] for fd in fds})==8,'input-alias')
+    auth=strict(_held_bytes(fds[0],1048576))
+    demand(set(auth)=={'digest','grant','generation'} and all(pin(x) for x in auth.values()),
+           'holder-admission')
+    if mode=='--retained-worker':
+        inputs=dict(zip(INPUT_ROLES,fds[1:],strict=True))
+        return run_accepted(**auth,input_fds=inputs)
+    demand(mode=='--retained-owner','owner-mode')
+    parent=accept_parent(**auth)
+    start=time.monotonic_ns()
+    try:
+        child=subprocess.run([sys.executable,'-IB','-X','utf8',str(PROGRAM),
+                              '--retained-worker',*handles],pass_fds=fds,close_fds=True,
+                             stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL,check=False)
+    except OSError:
+        parent.preserve_failure(None)
+        raise
+    ok=parent.actual_exit(child.returncode,time.monotonic_ns()-start)
+    return 0 if ok and parent.counters_unchanged() else 1
+
 
 def main(argv):
     from resource import getrlimit,RLIMIT_CORE
@@ -547,7 +925,9 @@ def main(argv):
     os.umask(0o077)
     if len(argv)==4 and argv[0]=='--p12-part':
         return numeric_part(argv)
-    # Only the six numerical peers use argv. No simulated receipt for a retained batch.
+    if len(argv)==9 and argv[0] in ('--retained-owner','--retained-worker'):
+        return _holder_call(argv[0],argv[1:])
+    # The former simulation commands cannot start a production read.
     raise ValueError('owner-only')
 
 if __name__=='__main__':

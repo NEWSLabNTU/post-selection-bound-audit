@@ -1,0 +1,107 @@
+set -eu
+cd /home/thsxw/wf_nuplan_7b_241_a01
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=""
+nice -n 19 /mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python -IB - <<'PY'
+"""Read only already aggregated supplement fields. /usr/bin/nice, no live labels, no refits."""
+import json,sys,math,pickle,io,hashlib,struct
+from pathlib import Path
+from collections import defaultdict,Counter
+import numpy as np
+S=(20261006,20261007,20261008)
+P='6dfb667057105449ddf71261b467b5ff49c568328f25528cb0f460ddecbfcbd9'
+Y='f9bbdc837b2ecaef3ac2a43ab7eb2298d9375bf56584f6c395ddef39272d34be'
+T='0863d55ccffcd810e59d4d168a2c7e6cc5542b0f48e59c7db03270d72fa91163'
+A=('C-med','N6','n6u','S','M1','M2','CG(F0)','CG_S')
+d=Path('join.private/results')
+w=Path('apply.private')
+def get(p,s):
+    raw=p.read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=s:raise ValueError('file digest mismatch')
+    return raw
+class Scalar(pickle.Unpickler):
+    def find_class(self,m,n):
+        if (m,n)==('numpy._core.multiarray','scalar'): return np._core.multiarray.scalar
+        if (m,n)==('numpy','dtype'):return np.dtype
+        raise ValueError('outside aggregate schema')
+def table(p,sha):
+    return Scalar(io.BytesIO(get(d/p,sha))).load()
+"""Compare signed post-score tables only with retained calibrated menu and arm scalars.
+Does not use or re-generate donors, original predictions or targets. All deliverables are aggregates.
+"""
+p=table("prior.pickle",T)
+p3=p[2]['cal3']['effects']['shared3']
+p2=p[2]['cal2']
+primary=table('primary.pickle',Y)
+def reduced(x,lev=0):
+    if lev>6:return None
+    if isinstance(x,dict):
+        return {str(k):reduced(y,lev+1) for k,y in x.items() if len(str(k))<35 and k not in ('bundle','rows','by_seed','index_sha256') and not isinstance(y,(tuple,list))}
+    if isinstance(x,(int,float,bool)) or x is None:return x
+    if isinstance(x,str) and len(x)<70:return x
+    return None
+fr=(d/'forced.pickle').read_bytes()
+forced=Scalar(io.BytesIO(fr)).load()['forced']
+fsel={}
+if isinstance(forced,dict):
+    for k,item in forced.items():
+        if k in ('average','shared3','combined','status','reason'):fsel[k]=reduced(item)
+        elif isinstance(item,dict):
+            fsel[k]={m:reduced(item[m]) for m in ('average','shared3','combined') if m in item}
+receipt=p[2]['retention']
+def rb(key,g):
+    it=receipt[key]
+    assert it['status']=='verified' and it['unavailable_cells']==0
+    b=get(d/(key+'.bin'),it['sha256'])
+    _,tag,rows,s,pr=struct.unpack_from('<8sII32s32s',b)
+    assert (tag,rows,s.hex(),pr.hex())==(g,14451,P,Y)
+    return b
+assert tuple(receipt['arm_mm']['arms'])==A
+z=rb('arm_mm',3)
+k='calibrated_R_top1_mm'
+c=rb(k,1)
+se=json.loads(get(w/'sealed.json',P))
+rows=json.loads(get(w/'day.json',se['day']))['systems']
+i0=i1=80
+r=struct.Struct('<IIIIB')
+def avg(xs):
+    xs=list(xs)
+    return math.fsum(xs)/len(xs)
+out=defaultdict(lambda:defaultdict(lambda:defaultdict(list)))
+for i in range(4817):
+    for seed in S:
+        h=r.unpack_from(c,i0)
+        assert h==r.unpack_from(z,i1)
+        s,j,n,nr,bad=h
+        row=rows[str(s)]['windows'][i]
+        assert (s,j,bad,nr)==(seed,i,0,31*row['L'])
+        i0+=r.size
+        i1+=r.size
+        menu=np.frombuffer(c,dtype='<f8',count=nr,offset=i0)
+        arm=np.frombuffer(z,dtype='<f8',count=32,offset=i1)[::4]
+        i0+=8*nr
+        i1+=256
+        cm,ss=arm[0],arm[3]
+        on=row['s_acted']
+        if on:
+            assert nr and row['arms']['S'].startswith('b:') and abs(menu[int(row['arms']['S'][2:])-32]-ss)<1e-9
+        else:assert cm==ss
+        best=float(cm-min(menu)) if nr else 0.
+        hc=max(0.,best)
+        av=avg(menu) if on else cm
+        out[s][row['city'],row['vehicle_day']][row['recording']].append([hc,cm-ss,0. if on else hc,max(-best,0.) if on else 0.,ss-cm+best if on else 0.,av-ss])
+assert i0==len(c) and i1==len(z)
+def means(s):
+    return [avg(avg(avg(t[j] for t in items) for items in recs.values()) for recs in out[s].values()) for j in range(6)]
+v={s:means(s) for s in S}
+v['average']=[avg(t) for t in zip(*(v[s] for s in S))]
+errors=[]
+for s,x in v.items():
+    obj=p2['points'][s]
+    de=p2['decomposition'][s]
+    y=[obj['H_C'],obj['W1'],de['missed'],de['forced_loss'],de['choice_gap'],primary['bands']['tables']['S-A-S'][str(s)]['point']]
+    errors.extend(abs(a-b) for a,b in zip(x,y))
+    errors.append(abs(x[0]-math.fsum(x[1:5])))
+    errors.append(abs(x[1]/x[0]-obj['W1_over_H_C']))
+assert max(errors)<1e-9
+print(json.dumps({'calibrated_digest':receipt[k]['sha256'],'forced_digest':hashlib.sha256(fr).hexdigest(),'forced':fsel,'cal3_shared':reduced(p3),'cal3_counts':reduced(p[2]['cal3']['counts']),'joint_day_status':p[1]['results']['average']['status'],'cal2_check':v,'residual':max(errors),'n':len(errors)},allow_nan=False))
+PY

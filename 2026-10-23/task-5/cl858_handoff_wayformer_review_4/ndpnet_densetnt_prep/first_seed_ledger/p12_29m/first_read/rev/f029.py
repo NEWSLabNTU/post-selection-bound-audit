@@ -13,13 +13,13 @@ N = ROOT / 'cl858_handoff_wayformer_review_4/ndpnet_densetnt_prep/first_seed_led
 R = ROOT / 'cl1329_keyan11/ndp_s5_port/nl04/code/tree/cl436_womd_reader_implementation/k31_cl1027/cl1257_main'
 S = I / 'next/supervisor'
 PINS = {
- N/'ndp_m.py':'09555925a8eec27b4829ba7d647cd3d0762c324fad1967ffae5ed566210a62e4',
+ N/'ndp_m.py':'8a5ec77247cbd2777c00cb54f3e5342009faaf5a2a13238143903af6fefbf2eb',
  R/'primitives.py':'dc1d4e3e00c6c16630af6f109266d9063ad707f03efe3262d1db48801ecf7bbb',
  R/'r9_input.py':'421a4f0aa5c289ec986d30042499175318fc477be4772bec3e84834495271fdb',
  J/'packet_j.py':'b4cfdab1e87efa9a0a2a5660a09a1fa90a948f59f5c613abe5d5fdab8222b118',
  J/'training_j.py':'3eaf56ed1680941c133bfb099ef8bfdd9d28024adf0e58e3cbc7420d513c8c2a',
  S/'supervise_p12_open.py':'ffb673753e165ff0bacdc94da8a86639b78a5d17d72c34658bff0145a196f15e',
- I/'next/measured_next.py':'afb511058adb5d27c262cda96a71e711d69b19b3edc3c1e0c9a384ead78e5b19',
+ I/'next/measured_next.py':'6ce3b93674f1384e6a318a3acbf9caaa06087624abddb1c6a22d316c244b2935',
 }
 def need(x,s):
     if not x: raise ValueError(s)

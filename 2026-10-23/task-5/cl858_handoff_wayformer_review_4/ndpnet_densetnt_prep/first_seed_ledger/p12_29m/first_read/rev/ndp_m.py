@@ -77,6 +77,12 @@ def _meta(a, h):
                 actions=1+2*n+n*L,context=_fixed(ctx),speed=speed)
 
 
+def _local(m,xy):
+    # T1 sqlite reader_r2.prepare_scene / score_prepared, in metres.
+    c,t=math.cos(m['heading']),math.sin(m['heading'])
+    return (np.asarray(xy,dtype=np.float64)-m['origin'])@np.array([[c,-t],[t,c]])
+
+
 def _item(a,m,s,manifest,blob,*,capture=None,index=None):
     key,start,count,keys_sha,stream_sha=manifest
     need(key==a.key and type(start) is type(count) is int and start>=0 and count==m['actions'],'span')
@@ -88,21 +94,23 @@ def _item(a,m,s,manifest,blob,*,capture=None,index=None):
     need(len(actions)==count and actions==tuple(t[0] for t in r.physical(m)),'menu')
     pos=tuple(i for i,k in enumerate(actions) if k[0]=='R')
     pairs=tuple((a.slots[actions[i][1]],a.outside[actions[i][2]]) for i in pos)
-    # deep_02 selects the global top coordinates. Only geometry uses local S0.
     z=block[0]
     k0=int(z['top'])
-    top=z['xy'][k0]
+    ix=np.asarray(pos,dtype=np.intp)
+    menu=block['xy'][ix,block['top'][ix]]
+    local=_local(m,z['xy'])
+    if capture is None:
+        # Preserve the simulation's global signal frame.
+        top=z['xy'][k0]
+    else:
+        top=local[k0]
+        menu=_local(m,menu)
     if capture is not None and pos:
-        # S0 modes are in global metres, before the local feature transform.
-        modes=np.array(z['xy'],dtype=np.float64,copy=True)
+        modes=local
         need(modes.shape==(6,30,2) and 0<=k0<6 and np.isfinite(modes).all()
              and index not in capture,'native-modes')
         modes.setflags(write=False)
         capture[index]=dict(M6=modes,k0=k0)
-    ix=np.asarray(pos,dtype=np.intp)
-    menu=block['xy'][ix,block['top'][ix]]
-    c,t=math.cos(m['heading']),math.sin(m['heading'])
-    local=(z['xy']-m['origin'])@np.array([[c,-t],[t,c]])
     x=r.finite(r.features(m,local,z['scores'],'geometry'),(29,))
     item=intake.Item(a.key,a.fold,pos,pairs,_fixed(top*1000.),_fixed((menu-top)*1000.),_fixed(x))
     need(np.isfinite(item.native).all() and np.isfinite(item.delta).all(),'mm')
@@ -115,9 +123,10 @@ class Projection:
     view: object
     s0: object
     menus: tuple
+    bank: object=None
 
 
-def project(scope,history,packets,*,acts=None):
+def project(scope,history,packets,*,acts=None,world=None):
     """Caller verifies source isolation, per-artifact bindings and final support before use."""
     need(type(scope) is Scope and scope.view==VIEW and type(scope.batch) is str and scope.batch,'scope')
     anchors=scope.anchors
@@ -129,6 +138,11 @@ def project(scope,history,packets,*,acts=None):
     need(all(a.index<b.index for a,b in zip(anchors,anchors[1:])),'index-order')
     need(tuple(s.seed for s in scope.seeds)==tuple(r9.SEEDS) and len(packets)==3,'seeds')
     need(acts is None or (type(acts) is dict and not acts),'fresh-modes')
+    need((acts is None)==(world is None),'T1-frame')
+    bank=None
+    if world is not None:
+        need(tuple((k,p) for k,p,y in world)==tuple(zip(axis,pins)),'T1-target-order')
+        bank=tuple((k,p,_fixed(_local(m,y)*1000.)) for m,(k,p,y) in zip(meta,world))
     groups,s0,menus=[],[],[]
     for j,(s,p) in enumerate(zip(scope.seeds,packets)):
         need(type(p) is Packet and type(p.seed) is type(s.seed) is int and
@@ -157,7 +171,7 @@ def project(scope,history,packets,*,acts=None):
     need(live,'no-replacement')
     cell=intake.Cell(NAME,COLUMNS,axis,live,tuple(groups))
     view=w.link.View(NAME,VIEW,COLUMNS,axis,pins)
-    return Projection(cell,view,_fixed(np.stack(s0)),tuple(menus))
+    return Projection(cell,view,_fixed(np.stack(s0)),tuple(menus),bank)
 
 
 @dataclass(frozen=True)

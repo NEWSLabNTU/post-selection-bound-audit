@@ -3,7 +3,9 @@
 Truth (centered future xy, validity bits) exists only in this process's RAM (`truth` dict, released on exit). The process
 writes only allowlisted K/L/J/G/D products through `Writer`.
 """
+import csv
 import gc
+import io
 import json
 import math
 import os
@@ -99,8 +101,9 @@ def record_release(W, root, seed, verified, mode):
 
 
 def run_seed(seed, cfg, mode, root, release=(None, None), hooks=(), pkg_root=None, history=None, *,
-             mechanism_draws=None):
+             mechanism_draws=None, rebuild_s0=None):
     mechanism_only = mechanism_draws is not None
+    use_rebuilt_s0 = mechanism_only and seed == SEEDS[-1]
     W = Writer(root)
     t0 = time.time()
     stage = 'restart'
@@ -111,6 +114,8 @@ def run_seed(seed, cfg, mode, root, release=(None, None), hooks=(), pkg_root=Non
         REL.check_mode(root, mode)
         if mechanism_only and (mode != 'real' or len(hooks) != 1 or hooks[0].name != 'arms'):
             raise Stop('mechanism_scope', 'real mode and a single arms hook required')
+        if use_rebuilt_s0 and rebuild_s0 is None:
+            raise Stop('mechanism_s0', 'third seed requires the original in-memory S0 writer')
         stage = 'seed_order'
         check_seed_order(root, seed)
         if mode == 'real' and history is None:
@@ -122,7 +127,8 @@ def run_seed(seed, cfg, mode, root, release=(None, None), hooks=(), pkg_root=Non
         if mode == 'real' and not (release[0] and release[1]):
             raise Stop('release_refused', 'no release supplied')
         if release[0] or mode == 'real':
-            verified = REL.verify_release(release[0], release[1], cfg, root, mode)
+            verified = REL.verify_release(release[0], release[1], cfg, root, mode,
+                                          autobot_mechanism=mechanism_only)
         if mode == 'real' and not mechanism_only:
             stage = 'existence'
             annotation_exists((verified._annotations or {}).get('path'), verified.existence_check,
@@ -143,19 +149,28 @@ def run_seed(seed, cfg, mode, root, release=(None, None), hooks=(), pkg_root=Non
         metas = {}
         for i, w in enumerate(cache.ids):
             metas[w], _ = cache.load(i, arrays=False)
-        ledger = IN.Ledger(dict(cfg['ledgers'][str(seed)], cache_index_sha256=cfg['cache']['index_sha256']), cache, seed)
+        native_rebuild = rebuild_s0(cache) if use_rebuilt_s0 else None
+        ledger = IN.Ledger(dict(cfg['ledgers'][str(seed)], cache_index_sha256=cfg['cache']['index_sha256']),
+                           cache, seed, native_rebuild=native_rebuild)
 
         stage = 'preflight'                                                   # complete superset, before access
         PF.check_stage_a(cfg)
         PF.check_cache_superset(cache, metas)
         PF.check_ledger_superset(cfg['ledgers'][str(seed)], ledger, cache, metas, seed,
                                  REL.REGISTERED_CHECKPOINTS[seed])
-        PF.check_features(cfg, seed, cache, metas, IN.load_table_csv(cfg['history'], 'history features'),
-                          IN.load_table_csv(cfg['s0_features'][str(seed)], 's0 features'))
+        if use_rebuilt_s0:
+            raw_s0 = native_rebuild.verified_csv()
+            with io.StringIO(raw_s0.decode('utf-8'), newline='') as stream:
+                s0_rows = list(csv.DictReader(stream))
+            del raw_s0
+        else:
+            s0_rows = IN.load_table_csv(cfg['s0_features'][str(seed)], 's0 features')
+        PF.check_features(cfg, seed, cache, metas, IN.load_table_csv(cfg['history'], 'history features'), s0_rows)
         cl429 = PF.check_cl429(cfg['cl429'], seed, IN.Cl429Tables(cfg['cl429']))
         for h in hooks:
             h.root30 = verified.root30 if verified is not None else None
-        extra = {h.name: h.prepare(seed, cfg, cache, metas) for h in hooks}            # label-free hook inputs
+        prepare_s0 = {'s0_rows': s0_rows} if use_rebuilt_s0 else {}
+        extra = {h.name: h.prepare(seed, cfg, cache, metas, **prepare_s0) for h in hooks}  # label-free hook inputs
 
         stage = 'receipts'                                                    # rows 001-004, gates, row 269; before access
         n_del = sum(int(metas[w]['n_occ']) for w in cache.ids)
@@ -388,7 +403,7 @@ def run_seed(seed, cfg, mode, root, release=(None, None), hooks=(), pkg_root=Non
 
 
 def run_autobot_mechanism(*, measured_next, ports, products, ids, eng, cfg, root, release,
-                          pkg_root, histories, protected_writer):
+                          pkg_root, histories, protected_writer, rebuild_s0):
     """Owner entry for one separately authorized AutoBot mechanism sequence.
 
     Products and the draw prefix are the bound first-read inputs. The owner
@@ -404,7 +419,7 @@ def run_autobot_mechanism(*, measured_next, ports, products, ids, eng, cfg, root
     statuses = []
     for seed, history in zip(SEEDS, ordered_histories):
         status = run_seed(seed, cfg, 'real', root, release=release, hooks=(hook,),
-                          pkg_root=pkg_root, history=history, mechanism_draws=draws)
+                          pkg_root=pkg_root, history=history, mechanism_draws=draws, rebuild_s0=rebuild_s0)
         statuses.append(status)
         if status['state'] != 'complete':
             return tuple(statuses), None

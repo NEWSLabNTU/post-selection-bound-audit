@@ -9,7 +9,7 @@ import subprocess
 D=Path(__file__).resolve().parent.parent
 def pin(p,h):
     if sha256(p.read_bytes()).hexdigest()!=h: raise ValueError('source-'+p.name)
-pin(D/'f029.py','308129d11b7349b3865c6d0f5705df0c6f559eb88c55d05d253bbfbcc0f36a05')
+pin(D/'f029.py','61022891375dc8b3aee2acc6db01066d60dc1d28f121f12cae9e714a37b40547')
 import f029 as f
 from f029 import need, NS
 from f029 import np, link, control
@@ -18,7 +18,7 @@ from f029 import np, link, control
 _29={
     '6a96159b7be33c1935883c5cf4df189d1561ebae8dd2c487b83efd1e1c3d91c3':
         ('NDPNet','b3d705478827fa738a2ec973c59e2193522d80ab608843e5992bb6c69ab18bf7'),
-    'e68c392767fe6df31ffec9ea957b86c3a4779b07790c8693b295f17afbcfa078':
+    '7a45a3648521b730144c7e34d033c751d035d11c691cf693b4dee809a56dfb98':
         ('DenseTNT','c672d56b934fe67fc722e65087c1d28f1439e8fb98492fba563f01ba41afe8fa')}
 _model,_teacher_sha=_29[f.PINS[f.I/'next/measured_next.py']]
 _teacher_file=f.I/'29k/29n/r3/fit_n_r3.py'
@@ -29,8 +29,8 @@ _core=f.ROOT/'cl1329_keyan11/b2_1226'
 _sources={
     f.J/'profile_fields_j.py':'ba0c64d21de016ad235da8c3a70114edff254d90b72905b19b7c90169c6808e1',
     _s4/'cpu31/paired_cpu.py':'6d919f859935cc5bccb2bac26944d987a3a813875280b9b717946c233f3bab91',
-    f.J/'packet_fields_j.py':'7100a5115c7f3f41173ed1638e113e57ee861ef3c2c45cdc5e4756158c9d1223',
-    f.J/'ledger_fields_j.py':'06fe7152726b4afe07d0b2c80433ccd9a580ebbb399f637878efb51336d35831',
+    f.J/'packet_fields_j.py':'2566e525fea340c2e40d15edd4802ee840f90ebc6e9e39a05e1e14377bfb7e0c',
+    f.J/'ledger_fields_j.py':'fc261ba513ac88bfa45d7504f72e362222249f9ca74b176dab77d3c038420d7a',
     f.J/'menu_fields_j.py':'29bfaaef1c2b4bb186205f17c43f033e545ddd74e90d6ba48cb74e87d2116d02',
     _core/'null_core.py':'0cdba311b797362a43d70110a53c72cf0468a1aaecf999078e4c6a4380b3ebe6',
     _common/'account16.py':'0ef43c0977cde01e0bb7e64dc78f5722b620b13e864f4b3f712ec5f4c8c93cde',
@@ -161,7 +161,8 @@ def collect(src,bank,teacher,*,retain=None):
             impl=retain.impl
             seed=impl.common.SEEDS[j]
             result=impl.calculate(retain.z,retain.eng,retain_qr=('WOMD',cell.name,seed))
-            retain.cells.append(NS(stats=result.stats,keys=result.keys,repl=result.repl,qr=result.qr))
+            kappa=tuple(tuple(row['kappa'] for row in fold) for fold in result.main.chosen)
+            retain.cells.append(NS(stats=result.stats,keys=result.keys,repl=result.repl,qr=result.qr,kappa=kappa))
             del result,retain.z
     if retain is not None:return pkt.finish(cell,rows,trace)
     need(all(set(g)==set(cell.live) for g in rows),'support')

@@ -8,7 +8,7 @@ def need(ok,msg):
     if not ok:raise ValueError(msg)
 def origin():
     path=BASE/'single_r3.py'
-    need(sha256(path.read_bytes()).hexdigest()=='a4bead70470d70382e7a1c83d6435c8f69c1dce10ed175b1d77d7db97467345f','base')
+    need(sha256(path.read_bytes()).hexdigest()=='0095af467f5dd31044bc87b922838514528253d8dd0c0dc89ea79dcb6d58d79a','base')
     if 'single_r3' in sys.modules:
         need(Path(sys.modules['single_r3'].__file__).resolve()==path,'base-path')
 need(sys.flags.isolated and sys.dont_write_bytecode and 'single_r3' not in sys.modules,'fresh')

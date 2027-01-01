@@ -230,7 +230,7 @@ def _branch(plan, data, ref, meta):
     return index,blocks
 
 
-def _packet(m, ordinal, z, part, payload, ref, physical, s0_f0, *, modes=None):
+def _packet(m, ordinal, z, part, payload, ref, physical, s0_f0, *, modes=None, frames=None):
     w = m['id']
     fields(z, 'window_id start rows physical_sha256 key_sha256 bytes_sha256 full_sha256','index-fields')
     need(type(z['start']) is int and type(z['rows']) is int and
@@ -250,6 +250,9 @@ def _packet(m, ordinal, z, part, payload, ref, physical, s0_f0, *, modes=None):
         packet.append((code,row['xy'],row['scores'],int(row['top'])))
         actions.append(code)
     checked,origin,rot,native,X = r9.r.prepare_scene(m,packet,r9.r.MODELS[MODEL])
+    if frames is not None:
+        need(w not in frames,'duplicate-frame')
+        frames[w]=(m['index_number'],origin,rot,m['slots'],m['outside'])
     # Preserve both blocks only in the original identity check, not in the P12 view.
     s0_f0.update(w.encode()+native.tobytes())
     if m['outside']:
@@ -289,6 +292,7 @@ class Projection:
     s0: np.ndarray
     menus: tuple
     acts: object = field(default=None,repr=False,compare=False)
+    frames: object = field(default=None,repr=False,compare=False)
 
 
 def project(plan, members):

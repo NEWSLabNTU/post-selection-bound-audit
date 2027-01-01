@@ -6,7 +6,7 @@ from pathlib import Path
 from hashlib import sha256
 import sys
 D=Path(__file__).resolve().parent
-if 'load_n2' in sys.modules or sha256((D/'load_n2.py').read_bytes()).hexdigest()!='c4ca1bb0c8b5adb770262cf6c005a6aec3cfd8c02b6cd63195ae693389824ad8':
+if 'load_n2' in sys.modules or sha256((D/'load_n2.py').read_bytes()).hexdigest()!='100e539d4df97bf9e782492398fb9148e5f96f9efa248f71a7b22f37dd150a5a':
     raise ValueError('loader')
 sys.path.insert(0,str(D))
 import load_n2
@@ -81,7 +81,7 @@ class Opens:
              'external-counts')
 
 
-def project(refs,entries,view,opened,support,reference=REF,*,acts=None):
+def project(refs,entries,view,opened,support,reference=REF,*,acts=None,world=None):
     fetch=opened.open
     src,anchors,history=q._join(fetch,opened.members,reference,view,support)
     seeds=[]
@@ -95,7 +95,7 @@ def project(refs,entries,view,opened,support,reference=REF,*,acts=None):
             stream=q._blocks(fetch,'stream/'+k,b['payload'],rows,e['bytes'])
             packets.append(q.old.Packet(reference['REF_SHA'],e['seed'],b['checkpoint'],e['sha256'],stream))
         scope=q.old.Scope(reference['REF_SHA'],'F0-29',anchors,tuple(seeds))
-        result=q.old.project(scope,history,tuple(packets),acts=acts)
+        result=q.old.project(scope,history,tuple(packets),acts=acts,world=world)
     finally:
         for p in packets:p.rows.close()
     opened.check()

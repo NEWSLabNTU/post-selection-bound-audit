@@ -8,7 +8,7 @@ import os
 import sys
 import time
 
-METER='6375021785c4f260797c520489bf8b54e0ee4aae2a9457fe448d16bc34b4fc76'
+METER='9be5f08bf73aa1a668ae408947c64c5172b3d2d6131c749d187bf73005693655'
 # Public origin evidence only. These do not confer permission to read.
 PROOF={'native':'4fe2e08583a37ab0cfd5f39bd03ac1e0793ab36c2a958555595903c3df07651d',
        'cache':'e6561b3246eb176fdf1f75152a9818a7a4e41aee3dda3c705c54158694cba7a5',
@@ -42,7 +42,7 @@ def source_check(r,a,scope):
         need(sorted(scope['schemas'][name])==sorted(fields.split()),'full-schema')
     need((r.core.m.MODEL,r.core.m.VIEW,r.core.m.COLUMNS)==('DenseTNT','F0-29',COLUMNS),'registered-view')
 
-def derive(r,a,closed,native,cache):
+def derive(r,a,closed,native,cache,*,retain=None):
     """Original-holder side of the comparison. Never consumes a projection or its view."""
     ident=r.a.ident
     n={}
@@ -70,6 +70,8 @@ def derive(r,a,closed,native,cache):
         row=closed['ledgers'][seed]
         need(ident(dict(seed=int(seed),intake=closed['intakes'][seed],S0_F0_sha=row['S0_F0_sha'],
                         order=order,folds=folds,reference=a.REFERENCE))==row['readback_sha'],'independent-B4')
+    if retain is not None:
+        retain.hold_axis(order,folds,native,cache)
     return r.core.m.world.link.View('DenseTNT','F0-29',COLUMNS,axis,tuple(n[w] for w in axis))
 
 def drive(r,keeper,a,closed,document,pin,identity,fetch,*,retain_modes=False):
@@ -97,7 +99,7 @@ def drive(r,keeper,a,closed,document,pin,identity,fetch,*,retain_modes=False):
         need(type(chunk) is tuple and len(chunk)==1 and type(chunk[0]) is bytes and
              len(chunk[0])==sizes[key] and r.a.sha(chunk[0])==expected[key],'axis-bytes')
         held[key]=chunk
-    view=derive(r,a,closed,held['native'][0],held['cache'][0])
+    view=derive(r,a,closed,held['native'][0],held['cache'][0],retain=keeper if retain_modes else None)
     del chunk
     def use(role,spans):
         if role in held:
@@ -153,15 +155,14 @@ def retain_same_batch(link,ctx,teacher,projected,*,bank,ids,prior,eng,write_and_
                           write_readback=write_and_readback)
 
 
-def retained_worker(keeper,mt,*,channels,worker_pids,bank,ids,prior,
+def retained_worker(keeper,mt,*,channels,worker_pids,acquire,
                     write_protected,read_protected):
     """Called in the admitted DenseTNT worker with the owner's live inputs.
     The caller owns the six processes, protected sink and exit handling.
     No simulator, target provider, automatic launch or fallback lives here.
     """
     need(callable(write_protected) and callable(read_protected) and
-         type(bank) is tuple and len(bank)>0 and
-         set(prior)=={'06','07','08'} and len(ids)==2000,'retained-inputs')
+         callable(acquire),'retained-inputs')
     base=Path(__file__).resolve().parent.parent/'joint_n'/'fit_r3'/'meter_r3.py'
     need(Path(mt.__file__).resolve()==base and sha256(base.read_bytes()).hexdigest()==METER,'meter-version')
     link=mt.engine()
@@ -192,8 +193,9 @@ def retained_worker(keeper,mt,*,channels,worker_pids,bank,ids,prior,
         profile.require_team()
         peers=profile._parts._current.get()
         need(tuple(peers)==channels and tuple(peers.values())==worker_pids,'peer-order')
-        profile.schedule_ok(ids,len(bank))
         need(keeper.attach_observer() is True,'access-control')
         projected=bind(r,keeper,retain_modes=True)()
+        bank,ids,prior=acquire(keeper,projected,profile)
+        profile.schedule_ok(ids,len(bank))
         return retain_same_batch(link,ctx,teacher,projected,bank=bank,ids=ids,
                                  prior=prior,eng=eng,write_and_readback=write_and_readback)

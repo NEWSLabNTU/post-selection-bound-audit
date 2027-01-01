@@ -1,0 +1,64 @@
+nvidia-smi -h >/dev/null || exit 1; W=/home/thsxw/cl829_mtr_scoring/heldout_ledgers_4090_20261231_01; S=/home/thsxw/labdrive_home/mtr_formal/nuplan/heldout_ledgers_4090_20261231_01; P=/mnt/evo/thsxw/cl829_mtr_held31_r4_20270101; PY=/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python3.10; date -Is; J="$P/join_r2_rehearsal_01"; R=/home/thsxw/cl829_mtr_scoring/site_20261225/r3/bundle_s06/candidate_01; set -eu; umask 077; cd "$J"; T="$J/standin_07_08"; mkdir "$T"; cd "$T"; export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1; nohup nice -n 15 sh -c '"$@"; rc=$?; date -Is; echo "$rc" > build.rc; exit "$rc"' _ "$PY" -I -B -u - "$J" "$S" > build.out 2>build.err <<'PY' &
+import sys,hashlib,json,io,datetime
+from pathlib import Path
+import numpy as np
+J,S=map(Path,sys.argv[1:])
+sys.path.insert(0,str(J/'code'))
+from wfledger.storage import digest,file_sha,json_new,json_verified
+from wfledger.ledger import K,SLOTS,QUERIES as Q,FRAMES as F,SCHEMA,batch_slices
+ROOT=S/'synthetic_only_mtr_r2_20270101_01'
+ROOT.mkdir(mode=0o700)
+cfg=json.loads((J/'synthetic/configs/held31.c06.json').read_bytes())
+cfg['reader']['access_log']=str(J/'synthetic/log/standin_07_08.md')
+cfg['standin_only']=['certificate_20261007','certificate_20261008']
+n=4817
+rng = np.random.Generator(np.random.PCG64(20261212))
+t = (np.arange(1, F + 1) / 10.0)[:, None]
+base = np.cumsum(rng.normal([0.9, 0.0], 0.15, size=(n, F, 2)), axis=1)
+packing='certificate'
+jitter=1e-4
+for seed in (20261007,20261008):
+    ref=cfg['formal'][str(seed)]
+    idir=Path(ref['index_dir'])
+    index=json_verified(idir/'INDEX.json',ref['index_sha256'])
+    head=json_verified(idir/'HEADER.json',index['header_sha256'])
+    windows=index['windows']
+    actions=[r['actions'] for r in windows]
+    name='not_real_standin_'+str(seed)
+    out = ROOT / name
+    (out / 'w').mkdir(parents=True)
+    g = np.random.Generator(np.random.PCG64([seed, 5]))
+    rows = []
+    for e, w in enumerate(windows):
+        m = len(actions[e])
+        centre = base[e] + g.normal(0, 0.25, (1, 2)) * t
+        bank=(centre[None,None]+g.normal(0,0.5,(1,Q,1,2))*t+g.normal(0,0.12,(1,Q,1,2))*t).astype(np.float32)
+        traj=bank[0,(np.arange(m)[:,None]+np.arange(Q))%Q]
+        logit=g.normal(0,1,(1,Q))+g.normal(0,0.25,(16,Q))[np.arange(m)%16]
+        logit[:, g.integers(0, Q)] += 2.0
+        traj = traj + np.float32(jitter)
+        p = np.exp(logit - logit.max(1, keepdims=True))
+        p = (p / p.sum(1, keepdims=True)).astype(np.float32)
+        top = np.argmax(p, axis=1).astype(np.int64)
+        kept = np.argsort(-p, axis=1, kind='stable')[:, :6].astype(np.int64)
+        kind = np.array([{'S0': 0, 'D': 1, 'R': 2}[a['kind']] for a in actions[e]], np.int64)
+        rel = 'w/%s.npz' % w['window_id'][:24]
+        buf=io.BytesIO()
+        np.savez_compressed(buf,traj=traj,probs=p,top1=top,kept_ids=kept,kept_traj=traj[np.arange(m)[:,None],kept],a_type=kind,
+                            o_slot=np.array([a['slot'] for a in actions[e]],np.int64),i_index=np.array([a['candidate'] for a in actions[e]],np.int64))
+        with (out/rel).open('xb') as dst:
+            dst.write(buf.getbuffer())
+        rows.append(dict(w,batches=[list(x) for x in batch_slices(m,packing)],file=rel,shard_sha256=digest(buf.getbuffer())))
+    d=out/'index'
+    d.mkdir()
+    json_new(d/'HEADER.json',dict(schema=SCHEMA,packing=packing,batch_size=1,K=K,slots=SLOTS,queries=Q,store='full',
+        model=head['model'],scientific_ledger=False,synthetic=True,model_role='target identity from same-seed formal index only; no inference',source_formal_index_sha256=ref['index_sha256'],predictions='synthetic PCG64 window bank; no certificate inference'))
+    json_new(d/'INDEX.json',dict(header_sha256=file_sha(d/'HEADER.json'),windows=rows))
+    cfg['certificate'][str(seed)]=dict(index_dir=str(d),index_sha256=file_sha(d/'INDEX.json'))
+    print('SYNTHETIC_ONLY',seed,len(rows),datetime.datetime.now().isoformat())
+    del index,windows,actions,rows
+cfg['reader']['pc_time']=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S %z')
+json_new(J/'standin_07_08/REHEARSAL_ONLY.json',cfg)
+print('config',file_sha(J/'standin_07_08/REHEARSAL_ONLY.json'))
+PY
+pid=$!; echo "$pid" > build.pid; sleep 4; if test -s build.rc; then cat build.rc;tail -2 build.err | cut -c1-125;else ps -o pid,etime,stat,comm --ppid "$pid"; fi

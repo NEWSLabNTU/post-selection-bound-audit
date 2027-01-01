@@ -12,10 +12,10 @@ D=Path(__file__).resolve().parent
 J=D.parent
 T=D.parents[4]
 NAME='DenseTNT'
-BASIS='2f059778f4adfac7f60b98a0e580722928aa9e7945602646209ad7bba339fb3b'
+BASIS='46ab062c7e1e75d960f12c7eea21124eed948896b0d87f0f8387c802e70349bd'
 LOCAL={
  "budget_joint.py": "8f956f8eec71606a522d99afdb155448769e950652e8c09c33c2961f730d1248",
- "project_joint.py": "bb293903c82d15f6dad3187bd5ccea24b36cc7e28c388a5b3a0a69f5c96d655a",
+ "project_joint.py": "f39fad4a69c002db1a97a8c68c8b416528defa1d7667421d0d81c8b1f5b322fa",
  "read_joint.py": "1e2d1a301d6c0c9ee6691f02d4710e2fc3f211a07a56a9ea6110dbcdbaf8241e"
 }
 

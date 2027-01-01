@@ -19,7 +19,7 @@ PINS = {
  J/'packet_j.py':'b4cfdab1e87efa9a0a2a5660a09a1fa90a948f59f5c613abe5d5fdab8222b118',
  J/'training_j.py':'3eaf56ed1680941c133bfb099ef8bfdd9d28024adf0e58e3cbc7420d513c8c2a',
  S/'supervise_p12_open.py':'ffb673753e165ff0bacdc94da8a86639b78a5d17d72c34658bff0145a196f15e',
- I/'next/measured_next.py':'e68c392767fe6df31ffec9ea957b86c3a4779b07790c8693b295f17afbcfa078',
+ I/'next/measured_next.py':'7a45a3648521b730144c7e34d033c751d035d11c691cf693b4dee809a56dfb98',
 }
 def need(x,s):
     if not x: raise ValueError(s)

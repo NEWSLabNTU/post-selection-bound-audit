@@ -9,7 +9,7 @@ R=D.parent/'runtime_n'
 def need(ok,why):
     if not ok: raise ValueError(why)
 def check_source():
-    need(sha256((R/'runtime_n.py').read_bytes()).hexdigest()=='cbb3633f41248e978ece7d2f20bd9231df39858ae1429dba23c0cf4179d992fc','runtime')
+    need(sha256((R/'runtime_n.py').read_bytes()).hexdigest()=='46060226d3e7066e71c6c7b597efa8653fe306d7eb87741b48a5e7869b9274f9','runtime')
 need('runtime_n' not in sys.modules,'fresh')
 check_source()
 sys.path.insert(0,str(R))
@@ -129,6 +129,8 @@ def mechanism(acquire,admission,*,channels):
     endpoints=tuple(channels)
     batch=admission.batch
     need(type(batch) is str and batch and len(endpoints)==profile.TEAM_SIZE==6,'handoff')
+    protected_writer=admission.protected_writer
+    need(callable(protected_writer) and callable(job.pkt.receive_summary),'summary-port')
     first,proof=admission.first,admission.proof
     fit=o.Fit(s.NAME,'F0-29',o.KEYS,first['train_sha'],s.version(fn))
     o.fit_check(fit,o.REF)
@@ -143,20 +145,21 @@ def mechanism(acquire,admission,*,channels):
         audit=o.Opens(members,src)
         reuse=Buffers(audit)
         full=registered(o,reuse.raw,o.REF)
-        with admission.first_read(batch,full) as reading:
+        with admission.first_read(batch,full,job.pkt.s4.common,o.identity,o.q.old.r.fold) as reading:
             need(reading.batch==batch,'first-batch')
             view=rt.expected(ctx,reading.final_pairs)
             pairs=tuple(zip(view.axis,view.pins))
             keep=set(view.axis)
             need(tuple(p for p in full if p[0] in keep)==pairs,'registered-support')
             need(o.bind(first,refs,entries,view,proof)==members,'first-support')
-            bank=tuple(reading.bank)
+            acts={}
+            proj,_=o.project(refs,entries,view,reuse,proof['support_sha'],
+                             acts=acts,world=reading.targets(reuse.raw))
+            bank=proj.bank
             np=job.np
             need(tuple((k,p) for k,p,y in bank)==pairs and all(
                 type(y) is np.ndarray and y.shape==(30,2) and y.dtype==np.float64
                 and not y.flags.writeable and np.isfinite(y).all() for _,_,y in bank),'first-bank-mm')
-            acts={}
-            proj,_=o.project(refs,entries,view,reuse,proof['support_sha'],acts=acts)
             origin=job.NS(bank=bank,acts=acts)
             receipt=None
             def write_readback(protected):
@@ -176,5 +179,6 @@ def mechanism(acquire,admission,*,channels):
             reports=link.mechanism(ctx,proj,view,reading.ids,reading.prior,origin,eng,
                                    write_readback=write_readback)
             need(receipt is not None,'write-required')
-    # Remains in the admitted caller. No per-window output on the admin channel.
-    return receipt,reports
+            # link.mechanism has verified the same-batch per-window readback.
+            job.pkt.receive_summary(reports,protected_writer)
+    return receipt

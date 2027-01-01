@@ -147,7 +147,7 @@ def header(k,manifest,ix,c,a,meta):
     check(start==a.N and sha(compact(footer))==e['footer_sha'],'footer')
     return idx,parts,source['close']['physical']
 
-def product(k,meta,axis,h,chunks,c,a,*,modes=None):
+def product(k,meta,axis,h,chunks,c,a,*,modes=None,frames=None):
     idx,parts,target=h
     physical=sha256()
     basis=sha256()
@@ -155,7 +155,7 @@ def product(k,meta,axis,h,chunks,c,a,*,modes=None):
     group={}
     first={}
     for w,z,part,block in zip(meta,idx,parts,chunks,strict=True):
-        rec,s0,menu=m._packet(meta[w],z['start'],z,tuple(part),block,ref,physical,basis,modes=modes)
+        rec,s0,menu=m._packet(meta[w],z['start'],z,tuple(part),block,ref,physical,basis,modes=modes,frames=frames)
         group[w]=rec
         if k==a.SEEDS[0]:
             first[w]=s0,menu
@@ -187,13 +187,15 @@ def assemble(c,a,release,fetch,expected_view,*,retain_modes=False):
     check(view==expected_view,'view-order-anchor')
     check(type(retain_modes) is bool,'retention-option')
     acts={} if retain_modes else None
+    frames={} if retain_modes else None
     records=[]
     for k in a.SEEDS:
         info=header(k,take(k+'.manifest'),take(k+'.index'),c,a,meta)
         sizes=tuple(z['rows']*a.ROWB for z in info[0])
         # Digest a single seed in original physical order before interpreting any of its rows.
         modes={} if retain_modes else None
-        group,geometry=product(k,meta,axis,info,take(k+'.stream',sizes),c,a,modes=modes)
+        group,geometry=product(k,meta,axis,info,take(k+'.stream',sizes),c,a,modes=modes,
+                               frames=frames if not records else None)
         if retain_modes:
             tag=k[-2:]
             check(k=='202610'+tag and tag not in acts and
@@ -211,4 +213,5 @@ def assemble(c,a,release,fetch,expected_view,*,retain_modes=False):
     check(len(live)==a.LIVE,'live-axis')
     cell=m.intake.Cell(m.MODEL,m.COLUMNS,axis,live,tuple(records))
     return m.Projection(cell,view,m.fixed(np.stack([first[w][0] for w in axis])),
-                        tuple(first[w][1] for w in axis),acts=acts),expected_view
+                        tuple(first[w][1] for w in axis),acts=acts,
+                        frames=tuple(frames[w] for w in axis) if retain_modes else None),expected_view

@@ -144,10 +144,13 @@ def configured_digests(cfg, seed):
     return out
 
 
-def verify_release(path, expected_sha256, cfg, run_root, mode):
+def verify_release(path, expected_sha256, cfg, run_root, mode, *, autobot_mechanism=False):
     """Fail closed. Returns VerifiedRelease; any absence, mismatch or out-of-inventory path refuses."""
     if not path or not expected_sha256:
         raise ReleaseRefused('no release supplied')
+    old_s0 = os.path.abspath(cfg['s0_features'][str(SEEDS[-1])][0]) if autobot_mechanism else None
+    if old_s0 is not None and (os.path.abspath(path) == old_s0 or os.path.realpath(path) == old_s0):
+        raise ReleaseRefused('old third-seed S0 is outside the mechanism read scope')
     if not os.path.isfile(path):
         raise ReleaseRefused('release file absent')
     if sha256_file(path) != expected_sha256:
@@ -163,19 +166,26 @@ def verify_release(path, expected_sha256, cfg, run_root, mode):
     roots = rel.get('label_free_roots')
     if not isinstance(roots, list) or not roots or not all(isinstance(r, str) and os.path.isabs(r) for r in roots):
         raise ReleaseRefused('label-free inventory absent')
+    if old_s0 is not None and any(os.path.abspath(r) == old_s0 for r in roots):
+        raise ReleaseRefused('old third-seed S0 is outside the mechanism read scope')
     prot = protected_locations(rel, cfg, mode)
     if any(_inside(p, r) or _inside(r, p) for p in prot for r in roots):
         raise ReleaseRefused('label-free inventory overlaps a protected location')
 
     resolved_roots = [os.path.realpath(r) for r in roots]
+    if old_s0 in resolved_roots:
+        raise ReleaseRefused('old third-seed S0 is outside the mechanism read scope')
     if any(_inside(p, r) or _inside(r, p) for p in prot for r in resolved_roots):
         raise ReleaseRefused('resolved inventory overlaps a protected location')
 
     def admitted(p):
+        if old_s0 is not None and os.path.abspath(p) == old_s0:
+            return False
         if not os.path.isabs(p) or not any(_inside(p, r) for r in roots) or any(_inside(p, q) for q in prot):
             return False
         resolved = os.path.realpath(p)
-        return any(_inside(resolved, r) for r in resolved_roots) and not any(_inside(resolved, q) for q in prot)
+        return (resolved != old_s0 and any(_inside(resolved, r) for r in resolved_roots)
+                and not any(_inside(resolved, q) for q in prot))
     items = rel.get('items') or {}
     listed = {}
     for name in REQUIRED_RELEASE_ITEMS:

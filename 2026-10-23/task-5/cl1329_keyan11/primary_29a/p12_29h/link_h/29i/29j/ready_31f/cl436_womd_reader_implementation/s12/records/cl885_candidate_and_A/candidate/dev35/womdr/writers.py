@@ -20,6 +20,7 @@ from . import endpoints as EP
 SEED = r'2026100[678]'
 LEDGER = r'(original|eps0|eps1)'
 ROLES = r'[A-Za-z0-9_\-]+'
+_AUTOBOT_MECHANISM_SUMMARY = 'mechanism/AutoBot/SECOND_USE_31F_SUMMARY.json'
 ALLOW = [
     (r'run/RELEASE\.json', 'KL'), (r'run/ACCESS_%s\.jsonl' % SEED, 'KL'), (r'run/STATUS\.json', 'KL'),
     (r'run/STATUS\.json\.tmp', 'KL'), (r'run/STOP\.json', 'KL'),
@@ -44,6 +45,7 @@ ALLOW = [
     (r'joint/PROJECTION_SIGN\.json', 'GKL'),                        # rows 282-286
     (r'joint/PROJECTION_SIGN_FAILURE\.json', 'GK'),                 # rows 285, 286
     (r'mechanism/AutoBot/seed/%s/SECOND_USE_31F\.npz' % SEED, 'KJL'),
+    (re.escape(_AUTOBOT_MECHANISM_SUMMARY), 'G'),
 ]
 FORBIDDEN_FIELD = re.compile(r'(^|_)(gt|truth|fde|mask|masks|traj|trajs|xy|residual|residuals|frame|frames|future|'
                              r'center_gt|coordinates?|signed_error_series|per_frame)(_|$)', re.I)
@@ -183,6 +185,12 @@ class Writer:
         _check_fields(obj)
         data = (json.dumps(obj, sort_keys=True, indent=1, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
         return self._put(rel, classes, data)
+
+    def autobot_mechanism_summary(self, projection):
+        """Write the shared report projection after cellwise suppression on distinct scene support."""
+        if type(projection) is not dict:
+            raise Stop('mechanism_summary_projection', 'expected the projected aggregate report')
+        return self.json(_AUTOBOT_MECHANISM_SUMMARY, projection, 'G')
 
     def endpoint_json(self, rel, obj, n, passer=None):
         if re.fullmatch(r'seed/%s/ENDPOINT_AGGREGATES\.json' % SEED, rel) and type(passer) is bool:

@@ -93,9 +93,10 @@ class ArmsHook:
     def __init__(self, *, observe=None):
         self.observe = observe
 
-    def prepare(self, seed, cfg, cache, metas):
+    def prepare(self, seed, cfg, cache, metas, *, s0_rows=None):
         hist = IN.load_table_csv(cfg['history'], 'history features')
-        s0 = IN.load_table_csv(cfg['s0_features'][str(seed)], 's0 features')
+        if s0_rows is None:
+            s0_rows = IN.load_table_csv(cfg['s0_features'][str(seed)], 's0 features')
         tables = IN.Cl429Tables(cfg['cl429'])
         arr, meta = tables.c_train(seed)
         if set(arr) != {'cuts', 'values'} or arr['cuts'].shape != (9,) or arr['values'].shape != (10, 30, 2):
@@ -106,7 +107,7 @@ class ArmsHook:
             raise Stop('c_train_table', 'layer below 5 records or non-finite (A:335)')
         if float(meta.get('minimum_speed', 0.5)) != 0.5:
             raise Stop('c_train_table', 'minimum speed')
-        return {'hist': hist, 's0': s0, 'c_train': arr}
+        return {'hist': hist, 's0': s0_rows, 'c_train': arr}
 
     def run(self, ctx):
         import adapters as AD

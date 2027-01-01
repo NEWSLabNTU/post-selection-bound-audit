@@ -31,8 +31,13 @@ RC_PRECONDITION = {'joint_census', 'joint_identity', 'matrix_digest', 'prefix_re
 
 AUTOBOT_FIRST_READ_ROOT = Path('/home/thsxw/cl436_womd_reader/formal_dev35_evo20/run-root')
 AUTOBOT_CONFIG_SHA = '1eca6e2d8678da943eb76a801c85d4291fc2e419567f540f05cb1fb78b8bc8e1'
+AUTOBOT_P12 = Path('cl436_womd_reader_implementation/s12/records/p12_29h')
+AUTOBOT_S0_SOURCES = (
+    ('autobot_p12.py', '491c2e24c3e9db752ea0a43b7bd7742f17b64ae05486bab8bc7c12d9f9d5d365'),
+    ('fit_h/29i/next/rebuild_s0_29i.py', '79deaa1cb487e2f09ff4793592397e88b00de0c06a5e33727bcd5ed0f1d1e3b3'),
+)
 MEASURED_NEXT = 'cl1329_keyan11/primary_29a/p12_29h/link_h/29i/next/measured_next.py'
-MEASURED_NEXT_SHA = '4440e2d4587ca96d16e1112e846cf3ac972b1aa3cba2865b3b60db14e560610e'
+MEASURED_NEXT_SHA = '880415faaa74f69fc32d97e415bdd6972cacd2e5a400bc764fcda46c1d03e360'
 
 
 def return_code(st):
@@ -91,8 +96,34 @@ def autobot_first_read():
     return first, ids
 
 
+def autobot_s0_rebuilder(stage_root, pkg_root, cfg, manifest):
+    """Bind the original 29I/29K in-memory writer and its signed CSV commitment."""
+    from .common import sha256_file
+
+    versions = manifest['versions']
+    if (versions.get('python'), versions.get('numpy')) != ('3.10.22', '2.2.6'):
+        raise Stop('mechanism_s0', 'release must bind the first-read S0 writer runtime')
+    sources = [(stage_root / AUTOBOT_P12 / rel, digest) for rel, digest in AUTOBOT_S0_SOURCES]
+    for path, digest in sources:
+        if manifest['files'].get(str(path)) != digest or sha256_file(path) != digest:
+            raise Stop('mechanism_s0', 'original in-memory S0 source differs from the release')
+    sys.path[:0] = [str(path.parent) for path, _ in sources]
+    for path, _ in sources:
+        module = import_module(path.stem)
+        if Path(module.__file__).resolve() != path:
+            raise Stop('mechanism_s0', 'original in-memory S0 source came from another path')
+    rebuilder = sys.modules['rebuild_s0_29i']
+    writer = rebuilder.bind_s0_writer(Path(pkg_root) / 'cl298')
+    expected = cfg['s0_features'][str(SEEDS[-1])][1]
+
+    def rebuild(cache):
+        return rebuilder.RebuiltS0(tuple(cache.ids), tuple(cache.indices), expected, writer)
+
+    return rebuild
+
+
 def run_autobot_entry(a, pkg_root):
-    """Bind the CL436 owner ports for a separately released three-seed invocation."""
+    """Run the three seeds and hand the report to the holder's in-process projection sink."""
     from . import environment, release
     from .common import sha256_bytes, sha256_file
     from .writers import Writer
@@ -107,7 +138,7 @@ def run_autobot_entry(a, pkg_root):
         raise Stop('mechanism_config', 'configuration differs from the issued AutoBot input binding')
     cfg = json.loads(config)
     release_args = (a.release, a.release_sha)
-    verified = release.verify_release(*release_args, cfg, a.root, 'real')
+    verified = release.verify_release(*release_args, cfg, a.root, 'real', autobot_mechanism=True)
     environment.establish(cfg, a.root)
 
     stage_root = Path(pkg_root).resolve().parents[5]
@@ -122,19 +153,23 @@ def run_autobot_entry(a, pkg_root):
     if verified.code_manifest['files'].get(str(native)) != sha256_file(native):
         raise Stop('mechanism_code', 'the 31H2 native engine differs from the release')
     ports = measured.autobot_sources()
+    rebuild_s0 = autobot_s0_rebuilder(stage_root, pkg_root, cfg, verified.code_manifest)
     from parts_30p import prestart
     from .seed_main import check_seed_order
 
     release.match_manifest(verified, cfg, pkg_root)
+    receive_summary = measured.packets.receive_summary
     check_seed_order(a.root, SEEDS[0])
     histories = {seed: LaunchHistory(path, a.root, 'seed', seed, 'real')
                  for seed, path in zip(SEEDS, a.seed_history)}
     os.makedirs(root / 'run', exist_ok=True)
+    protected_writer = Writer(a.root)
     with prestart(workers=8), measured.Engine31H2() as eng:
         products, ids = autobot_first_read()
-        statuses, _ = ports.run_owner(measured_next=measured, ports=ports, products=products, ids=ids,
-                                     eng=eng, cfg=cfg, root=a.root, release=release_args, pkg_root=pkg_root,
-                                     histories=histories, protected_writer=Writer(a.root))
+        statuses, reports = ports.run_owner(measured_next=measured, ports=ports, products=products, ids=ids,
+                                           eng=eng, cfg=cfg, root=a.root, release=release_args, pkg_root=pkg_root,
+                                           histories=histories, protected_writer=protected_writer,
+                                           rebuild_s0=rebuild_s0)
         for seed, status in zip(SEEDS, statuses):
             stop = status.get('stop') or {}
             histories[seed].append('exit', state=status['state'], category=stop.get('category'),
@@ -142,6 +177,8 @@ def run_autobot_entry(a, pkg_root):
                                    clean_refusal=status.get('clean_refusal', False))
         for seed in SEEDS[len(statuses):]:
             histories[seed].append('not_started')
+    if reports is not None:
+        receive_summary(reports, protected_writer)
     return statuses[-1]
 
 

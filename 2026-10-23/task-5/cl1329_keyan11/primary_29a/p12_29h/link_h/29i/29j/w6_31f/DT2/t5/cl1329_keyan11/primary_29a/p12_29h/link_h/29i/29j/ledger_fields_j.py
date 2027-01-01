@@ -106,7 +106,7 @@ def series(cell,out,ids):
     report.unresolved=out.unresolved
     return report
 
-def mechanism(cell,out,ids,tol):
+def mechanism(cell,out,ids,tol,*,ab_common=None):
     """Use the existing outer predictions, one joint scene weight for all three seeds."""
     keys=tuple(k for k in out.held[0][0].values if k!='band')
     rows=np.asarray([[[v.values[k] for k in keys] for v in seed] for seed in out.held],float)
@@ -128,12 +128,21 @@ def mechanism(cell,out,ids,tol):
                   undefined={k:x.count(None) for k,x in buf.items()})
     sums=[scene.sum(0)]
     sizes=[len(cell.live)]
+    if ab_common is not None:
+        require(cell.name=='AutoBot' and ab_common.dtype==np.bool_ and
+                ab_common.shape==(len(cell.live),) and ab_common.any(),'ab-common-axis')
+        shared=scene[ab_common]
+        shared_sums=[shared.sum(0)]
+        shared_sizes=[len(shared)]
     for sample in ids:
         count=np.bincount(sample,minlength=len(cell.keys))[list(cell.live)]
         sizes.append(int(count.sum()))
         sums.append(count@scene)
-    rep=summary([point(t/n) if n else None for t,n in zip(sums,sizes)])
-    full=summary([point(t/len(cell.keys)) for t in sums])
+        if ab_common is not None:
+            # Same full-axis draw, including repeats. Zero outside the old common support.
+            weight=count[ab_common]
+            shared_sizes.append(int(weight.sum()))
+            shared_sums.append(weight@shared)
     # Q-min is a per-seed description. Empty groups have no conditional mean.
     def describe(v,mask):
         m=int(mask.sum())
@@ -149,8 +158,16 @@ def mechanism(cell,out,ids,tol):
         a,b=q0>2*e,ex>2*e
         return NS(n=m,bands=bands,qmin=q0.mean(),excess=ex.mean(),within=(q0<=e).mean(),
                   quantiles=np.quantile(q0,(.1,.25,.5,.75,.9)),tails=(group(a),group(b),group(a&b)))
-    desc=tuple((describe(v,np.ones(len(v),bool)),describe(v,v[:,keys.index('mhCount')]>0)) for v in rows)
-    return NS(rep=rep,full=full,counts=sizes,description=desc)
+    def panel(values,totals,denoms):
+        rep=summary([point(t/n) if n else None for t,n in zip(totals,denoms)])
+        full=summary([point(t/len(cell.keys)) for t in totals])
+        desc=tuple((describe(v,np.ones(len(v),bool)),describe(v,v[:,keys.index('mhCount')]>0))
+                   for v in values)
+        return NS(rep=rep,full=full,counts=denoms,description=desc)
+    primary=panel(rows,sums,sizes)
+    if ab_common is not None:
+        primary.common=panel(rows[:,ab_common],shared_sums,shared_sizes)
+    return primary
 
 
 def small(O,borrow,off_total,two_off):

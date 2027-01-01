@@ -40,9 +40,9 @@ class AutoBotMechanismHook:
         self.measured_next = measured_next
         self.observer = measured_next.mechanism('AutoBot', ids, products, ports, eng)
 
-    def prepare(self, seed, cfg, cache, metas):
+    def prepare(self, seed, cfg, cache, metas, *, s0_rows=None):
         self.observer.hook.root30 = self.root30
-        return self.observer.hook.prepare(seed, cfg, cache, metas)
+        return self.observer.hook.prepare(seed, cfg, cache, metas, s0_rows=s0_rows)
 
     def run(self, ctx):
         return self.observer.attach(ctx).run(ctx)
