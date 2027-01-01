@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import socket
 import stat
+import subprocess
 import sys
 
 
@@ -49,8 +50,15 @@ def timestamp(raw):
         return json.loads(text)
     blocks = re.findall(r"^~~~cl436-timestamp[ \t]*\r?\n([\s\S]*?)^~~~[ \t]*\r?$"
                         .replace("~~~", chr(96) * 3), text, re.MULTILINE)
-    require(len(blocks) == 1, "timestamp_record")
-    return json.loads(blocks[0])
+    if blocks:
+        require(len(blocks) == 1, "timestamp_record")
+        return json.loads(blocks[0])
+    fields = {}
+    for key in ("push_commit", "pushed_at", "ruling_sha256"):
+        entries = re.findall(r"^" + key + r":[ \t]*([^\r\n]+)", text, re.MULTILINE)
+        require(len(entries) == 1, "timestamp_record")
+        fields[key] = entries[0].strip()
+    return fields
 
 
 def credential(item, date, evidence, identities):
@@ -64,6 +72,46 @@ def write_new(path, raw):
         stream.write(raw)
         stream.flush()
         os.fsync(stream.fileno())
+
+
+def start_once(stage, run_root, launch, release_ref, launch_ref):
+    """Use the original detached reader pattern after acquiring this sequence's fresh slot."""
+    lock = stage / "control/admission.lock"
+    admission = stage / "control/ADMISSION.jsonl"
+    stdout = stage / "capture/controller.out"
+    stderr = stage / "capture/controller.err"
+    exit_path = stage / "audit/reader.exit"
+    histories = tuple(Path(path) for path in launch["history"])
+    require(not any(os.path.lexists(path) for path in
+                    (lock, admission, run_root, stdout, stderr, exit_path, *histories)),
+            "launch_slot_occupied")
+    now = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+    intent = {"scope": "AutoBot WOMD P12 31F", "at": now, "release": release_ref, "launch_plan": launch_ref}
+    write_new(lock, encode(intent))
+    run_root.mkdir(mode=0o700)
+    environment = {
+        "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TMPDIR": str(stage / "tmp"),
+        "CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1",
+        "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+        "BLIS_NUM_THREADS": "1", "VECLIB_MAXIMUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1",
+    }
+    shell = """set -Cu
+umask 077
+ulimit -c 0
+receipt=$1
+shift
+/usr/bin/nice -n 19 /usr/bin/ionice -c 3 "$@"
+rc=$?
+printf '%s\\n' "$rc" > "$receipt"
+exit "$rc"
+"""
+    with stdout.open("xb") as out, stderr.open("xb") as err:
+        worker = subprocess.Popen(
+            ["/bin/bash", "--noprofile", "--norc", "-c", shell, "_", str(exit_path), *launch["argv"]],
+            cwd=launch["cwd"], env=environment, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+            start_new_session=True)
+    write_new(admission, encode({**intent, "supervisor_pid": worker.pid}))
+    print("P12_AB_31F LAUNCHED supervisor_pid=" + str(worker.pid), flush=True)
 
 
 def main():
@@ -164,9 +212,9 @@ def main():
                            "signing_packet": packet_ref, "user_release_ruling": owner_ref,
                            "timestamp_record": stamp_ref, "push_commit": commit, "release": release_ref,
                            "input_inventory": inventory_ref, "freshness_evidence": fresh_ref})
-    launch_raw = encode({**launch, "release": release_ref,
-                         "formal_issuance": ref(paths["issuance"], issuance_raw),
-                         "argv": [release_ref["sha256"] if x == "{issued_release_sha256}" else x for x in launch["argv"]]})
+    issued_launch = {**launch, "release": release_ref, "formal_issuance": ref(paths["issuance"], issuance_raw),
+                     "argv": [release_ref["sha256"] if x == "{issued_release_sha256}" else x for x in launch["argv"]]}
+    launch_raw = encode(issued_launch)
     output = {**cred, "owner_ruling": ruling, "timestamp_record": stamp_raw, "freshness_evidence": fresh_raw,
               "signing_packet": packet_raw, "code_manifest": manifest_raw, "input_inventory": inventory_raw,
               "release": release_raw, "issuance": issuance_raw, "launch_plan": launch_raw}
@@ -176,7 +224,9 @@ def main():
                            "launch_plan_digest_for_external_argument": digest(launch_raw)})
     write_new(paths["host_index"], target_index)
     print("P12_AB_31F ISSUED index_sha256=" + digest(target_index) + " release_sha256=" + digest(release_raw)
-          + " launch_sha256=" + digest(launch_raw))
+          + " launch_sha256=" + digest(launch_raw), flush=True)
+    if request.get("start_once") is True:
+        start_once(stage, run_root, issued_launch, release_ref, ref(paths["launch_plan"], launch_raw))
 
 
 if __name__ == "__main__":
