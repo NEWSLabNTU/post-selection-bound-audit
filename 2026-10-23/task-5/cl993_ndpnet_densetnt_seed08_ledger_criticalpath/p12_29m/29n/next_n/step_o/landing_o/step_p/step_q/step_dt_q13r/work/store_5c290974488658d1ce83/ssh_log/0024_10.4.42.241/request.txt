@@ -1,0 +1,76 @@
+nvidia-smi --help >/dev/null 2>&1 || exit $?
+set -eu
+umask 077
+ulimit -c 0
+export CUDA_VISIBLE_DEVICES='' NVIDIA_VISIBLE_DEVICES=void CUDA_CACHE_DISABLE=1 XDG_CACHE_HOME=/dev/null
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 BLIS_NUM_THREADS=1 OPENBLAS_DEFAULT_NUM_THREADS=1 OMP_THREAD_LIMIT=1 OMP_DYNAMIC=FALSE
+exec nice -n 15 /mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python -IBS - <<'DTADM'
+import os,json,stat,sys,time
+from pathlib import Path
+desk=Path('/mnt/evo/thsxw/P12_DT_WOMD_0101_01_cont/P12_DT_WOMD_0101_01')/'t5'/'cl993_ndpnet_densetnt_seed08_ledger_criticalpath/p12_29m/29n/next_n'
+once=desk/'once'
+def state():
+    if not once.exists():print('not-admitted',[(k,(desk/k).is_file()) for k in ('AUTH.json','CONTROL.json')]);return
+    if not once.is_dir() or once.resolve()!=once or once.stat().st_uid!=os.geteuid():raise ValueError('domain')
+    start=json.loads((once/'start').read_bytes())
+    if start['generation']!='1b74e491f4907c8111054d39adeff659aec2370763c84d3e0ed46ca5fefd1a0b':raise ValueError('generation')
+    print('admitted', (once/'start').stat().st_mtime_ns)
+    for k in ('claim','opened','returned','failed','wait','incomplete'):
+        if not (once/k).is_file():continue
+        m=json.loads((once/k).read_bytes())
+        if m['lease']!=start['lease']:raise ValueError('lease')
+        print(k, (once/k).stat().st_mtime_ns)
+        if k=='wait':print('actual',m['exit'],m['elapsed_ns'])
+        if k=='failed':print('failure',str(m.get('phase'))[:36],str(m.get('category'))[:36])
+    path=once/'access.jsonl'
+    if path.is_file():
+        events=[]
+        with path.open('rb') as f:
+            for l in f:
+                if not l.endswith(b'\n'):break
+                v=json.loads(l)
+                if v['lease']!=start['lease']:raise ValueError('access')
+                events.append(v['event'])
+                if v['event'] in ('accepted','target-begin','target-complete','complete','failed','readback','write'):
+                    print(v['event'],v['time_ns'],v.get('windows',''))
+        print('verified inputs',events.count('input-verified'))
+        if events:print('last',events[-1])
+state()
+import hashlib,subprocess
+def pressure():
+    if any((once/k).exists() for k in ('failed','wait','returned','opened')):return
+    start=json.loads((once/'start').read_bytes())
+    child=json.loads((once/'claim').read_bytes())
+    if not (child['lease']==start['lease']==hashlib.sha256((desk/'CONTROL.json').read_bytes()).hexdigest() and child['generation']==start['generation'] and child['ppid']==start['pid'] and min(child['pid'],start['pid'])>1):raise ValueError('identity')
+    proc=Path('/proc')/str(child['pid'])
+    parent=Path('/proc')/str(start['pid'])
+    def ident():
+        ticks=[]
+        for p,mode in ((parent,b'--retained-owner'),(proc,b'--retained-worker')):
+            if p.stat().st_uid!=os.geteuid():raise ValueError('owner')
+            a=(p/'stat').read_text().rsplit(')',1)[1].split()
+            if p==proc and int(a[1])!=start['pid']:raise ValueError('tree')
+            line=(p/'cmdline').read_bytes().split(b'\0')
+            if line[1:6]!=[b'-IB',b'-X',b'utf8',os.fsencode(desk/'launch_dense.py'),mode]:raise ValueError('program')
+            ticks.append(int(a[19]))
+        if not ticks[0]<=ticks[1]<=start['start']*os.sysconf('SC_CLK_TCK')//10**9+300:raise ValueError('start')
+        return ticks
+    ticks=ident()
+    def frame():
+        if ident()!=ticks:raise ValueError('changed')
+        a=(proc/'stat').read_text().rsplit(')',1)[1].split()
+        m=dict((k,int(v)) for k,v in (l.split(':') for l in (proc/'io').read_text().splitlines()))
+        return (time.monotonic(),a[0],int(a[11])+int(a[12]),m['rchar'],m['read_bytes'])
+    def policy():
+        return subprocess.check_output(['ionice','-p',str(child['pid'])],env={'LC_ALL':'C','PATH':'/usr/bin:/bin'}).decode().strip()
+    pol=policy()
+    x=frame()
+    print('same owner and worker, disk class',pol,'cpu nice',os.getpriority(os.PRIO_PROCESS,child['pid']),'age_sec',int(x[0]-start['start']/1e9),'cpu_sec',round(x[2]/os.sysconf('SC_CLK_TCK'),2),'read MiB',round(x[3]/2**20,1),'disk MiB',round(x[4]/2**20,1),flush=True)
+    if not (pol=='idle' and x[1]=='D' and os.getpriority(os.PRIO_PROCESS,child['pid'])==15 and x[0]-start['start']/1e9>1400):print('no adjustment');return
+    if any((once/k).exists() for k in ('failed','wait','returned','opened')) or ident()!=ticks:return
+    subprocess.run(['ionice','-c','2','-n','7','-p',str(child['pid'])],env={'LC_ALL':'C','PATH':'/usr/bin:/bin'},check=True)
+    if ident()!=ticks:raise ValueError('changed')
+    print('confirmed',policy(),'cpu nice',os.getpriority(os.PRIO_PROCESS,child['pid']),time.time_ns(),flush=True)
+pressure()
+
+DTADM

@@ -165,7 +165,9 @@ def main():
     stage_info = stage_receipt.lstat()
     require(stage_info.st_uid == os.getuid() and stat.S_ISREG(stage_info.st_mode)
             and stat.S_IMODE(stage_info.st_mode) == 0o600, "private_stage_receipt")
-    stage_raw = pinned(stage_receipt, request["stage_receipt_sha256"])
+    stage_pin = inputs["site_stage_receipt_sha256"]
+    require(stage_pin == request["stage_receipt_sha256"], "stage_receipt_digest_binding")
+    stage_raw = pinned(stage_receipt, stage_pin)
     staged = json.loads(stage_raw)
     native = Path(deployment["site"]["software_root"]) / deployment["native_library"]["target"]
     native_sha = request["native_sha256"]
