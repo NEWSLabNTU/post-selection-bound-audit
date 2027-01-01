@@ -1,0 +1,136 @@
+nvidia-smi -h >/dev/null || exit 1; T=/home/thsxw/mtr_womd_first_read_run1/root; C=/home/thsxw/mtr_womd_first_read_5/code; I=/home/thsxw/mtr_formal_241/throughput06_20261206/inputs_full_s06_20261209/INPUT.json; PY=/mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python3.10; date -Is; set -eu; umask 077; cd "$T"; O="$T/METHOD_LEVEL_MTR_R3_GATES_0102.json"; test ! -e "$O"; export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1; nice -n 19 "$PY" -IB - "$T" "$C" "$I" "$O" <<'PY'
+import sys,json,math,os,numpy as np,base64,hashlib,zlib,ast,types
+from pathlib import Path
+T,C,I,O=map(Path,sys.argv[1:])
+def checked(data,sha):
+ if hashlib.sha256(data).hexdigest()!=sha:raise SystemExit("digest mismatch")
+ return data
+def defs(path,sha,names):
+ a=ast.parse(checked(path.read_bytes(),sha))
+ a.body=[f for f in a.body if isinstance(f,ast.FunctionDef) and f.name in names]
+ g=dict(np=np)
+ exec(compile(a,str(path),'exec'),g)
+ return types.SimpleNamespace(**g)
+joint=defs(C/'fit29/joint.py','88ae5337070ce4e95147db974fd5c5c947de61fc07ac90ff0e9bb9be89f83d14',('need','band'))
+common=defs(C/'common41.py','afab1e9e5a995001cfb6a81224ee7d52bb3c773e1ad1a5ce4e766ef8522b6c38',('registered',))
+seeds=(20261006,20261007,20261008)
+meta=[w['meta'] for w in json.loads(checked(I.read_bytes(),'a49f206229739486bee1567cd0300d64d11fe94b0aac3d77d8259a358b1b4390'))['windows']]
+n=len(meta)
+ids=hashlib.sha256(json.dumps([w['window_id'] for w in meta],ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+def read(s,arm,names):
+ p=T/f'records_{s}'/'stage_01'/arm
+ with p.open('rb',buffering=0) as f:
+  h=json.loads(f.readline())
+  a={}
+  for name,shape in h['arrays']:
+   count=math.prod(shape)
+   if name in names:a[name]=np.fromfile(f,dtype='<f8',count=count).reshape(shape)
+   else:f.seek(count*8,1)
+ return h,a
+
+x=[];fold=[];cells=[];avail=[]
+arms=['no_change','N6|F0','M1','M2','CG|F0','S|F0']
+for seed in seeds:
+ st,r=read(seed,'F_statistics',['baseline']+arms[1:])
+ ac,g=read(seed,'F_acted',arms[1:]+['replaceable'])
+ ft,f=read(seed,'F_decision',['fold'])
+ if not (st['seed']==ft['seed']==ac['seed']==seed and st['source']==ac['source']==ft['source'] and st['index']==ac['index']==ft['index'] and ac['order_sha256']==ft['order_sha256']==ids):raise SystemExit('source binding')
+ fold.append(f['fold'].astype(int))
+ avail.append(g['replaceable'].astype(bool))
+ x.append(np.column_stack([np.zeros(n)]+[np.where(g[k].astype(bool),r[k]-r['baseline'],0.) for k in arms[1:]]))
+ cells.append([2*g['S|F0'].astype(int)+g[k].astype(int) for k in ('N6|F0','CG|F0')])
+x=np.stack(x);fold=np.stack(fold);cells=np.stack(cells);avail=np.stack(avail)
+sets={'base':{'D':[0,1,4],'A':[0,1,4,5]},'extended':{'D':[0,1,2,3,4],'A':[0,1,2,3,4,5]}}
+M=common.registered(n)
+groups={'S_x_N6':cells[:,0],'S_x_CG':cells[:,1]}
+streams={'S_x_N6':21,'S_x_CG':22,'speed2':2,'speed3':3,'speed10':10}
+missing='Speed strata handled separately only if saved or supported by an eligible non-target source.'
+def arm_scores(X):
+ a=[v.as_integer_ratio() for v in X.ravel()]
+ scale=max(d for _,d in a)
+ return np.array([i*(scale//d) for i,d in a],object).reshape(X.shape)
+def choose(X,F,G,J,leave=False):
+ vals=np.zeros(n); slots=[];missing=[];sames=0
+ groups0=np.unique(G)
+ for a in np.unique(F) if leave else [-1]:
+  mask=F==a if leave else np.ones(n,bool)
+  for u in groups0:
+   ix=np.flatnonzero(mask&(G==u))
+   tag=[int(a),int(u)]
+   if len(ix)<(2 if leave else 1):
+    if len(ix):vals[ix]=np.nan
+    missing.append([*tag,len(ix)])
+    continue
+   z=X[ix][:,J]; sums=arm_scores(z)
+   total=sums.sum(0)
+   win=int(total.argmax())
+   if leave:
+    chosen=np.argmax(total[None,:]-sums,axis=1)
+    vals[ix]=z[np.arange(len(ix)),chosen]
+    same=int(np.count_nonzero(chosen==win))
+    sames+=same
+    slots.append(dict(fold_group=tag,scenes=len(ix),winner=arms[J[win]],share_unchanged=same/len(ix),all_unchanged=same==len(ix)))
+   else:
+    vals[ix]=z[:,win]
+    slots.append(dict(group=int(u),scenes=len(ix),winner=arms[J[win]]))
+ meta=dict(groups=slots,no_rule=missing,eligible=int(np.isfinite(vals).sum()))
+ if leave:meta['unchanged_share_of_all']=sames/n
+ return vals,meta
+def summarize(y):
+ if np.isnan(y).any():return {'undefined':'no other scene in same fold and group','support':int(np.isfinite(y).sum())}
+ return joint.band(y,M)
+def report(Y):
+ r={str(k):summarize(y) for k,y in zip(seeds,Y)}
+ r['equal_seeds']=summarize(Y.mean(0))
+ return r
+def calc(X,F,G,sets_,formatrows,unit):
+ base=X[:,:,5]
+ out={}
+ for roster,choices in sets_.items():
+  d=out[roster]=dict(tie_order={k:[arms[h] for h in ids] for k,ids in choices.items()},cells={},same={},leave={},shuffle={})
+  same={};leave={};ra={}
+  for nm,J in choices.items():
+   d['cells'][nm]={}
+   for lab,U in dict(fixed=np.zeros_like(F),**G).items():
+    for mode,box in [('same',same),('leave',leave)]:
+     vals,meta=zip(*(choose(xx,f,u,J,mode=='leave') for xx,f,u in zip(X,F,U)))
+     box[nm,lab]=np.stack(vals)
+     d['cells'][nm][mode+'_'+lab]=list(meta)
+   same[nm,'per_window']=X[:,:,J].max(2)
+  for lab in ['fixed',*G,'per_window']:
+   rows=d['same'][lab]={}
+   for nm in choices:
+    y=same[nm,lab];rows[nm]=formatrows(y);rows[nm+'_minus_S']=formatrows(y-base)
+   rows['A_minus_D']=formatrows(same['A',lab]-same['D',lab])
+  for lab in ['fixed',*G]:
+   rows=d['leave'][lab]={}
+   for nm in choices:
+    y=leave[nm,lab]
+    rows[nm+'_minus_S']=formatrows(y-base)
+    if lab!='fixed':rows[nm+'_minus_fixed_rule']=formatrows(y-leave[nm,'fixed'])
+   rows['A_minus_D']=formatrows(leave['A',lab]-leave['D',lab])
+  for lab,U in G.items():
+   rr={k:np.empty((len(X),200)) for k in choices}
+   for i,(xx,u) in enumerate(zip(X,U)):
+    rng=np.random.Generator(np.random.PCG64(np.random.SeedSequence([20270101,6,streams[lab],int(seeds[i]) if unit=='own' else 0])))
+    for rep in range(200):
+     g=rng.permutation(u)
+     sums=np.array([np.bincount(g,weights=v) for v in xx.T])
+     for nm,J in choices.items():rr[nm][i,rep]=sums[J].max(0).sum()/n
+   def ref(v):return [float(v.mean()),float(np.quantile(v,.975))]
+   d['shuffle'][lab]={nm:([ref(v) for v in r]+[ref(r.mean(0))] if unit=='own' else ref(r[0])) for nm,r in rr.items()}
+ return out
+common_groups={k:v[:1] for k,v in groups.items() if np.all(v==v[0]) and np.all(fold==fold[0])}
+doc=dict(label="读后补充，非登记终点",schema="WOMD MTR SUPP06 r3 甲",unit="mm from calibrated baseline; original gates; closed = 0",cohort=n,columns=list(seeds)+['equal_seeds'],sources=['F_statistics','F_acted','F_decision fold only','INPUT menu keys'],scene_band="common41.registered, fit29.joint.band; equal scenes, 20000 paired draws after fixing choices. Point, 2.5%, 97.5%.",selection="same is an in-sample upper bound. Leave out entire scene, other scenes only within its own fold. Arm order per set. Empty held cell -> full estimate undefined. No omitted scene imputation.",shuffle_key="PCG64 SeedSequence([20270101,6,partition,seed or 0 for common]), 200; same permutation for arm sets, equal-seed average within replicate; mean, q975; reference only",streams={k:streams[k] for k in groups},rule="group codes for gates = 2*S + reference (true acted). Common table if identical folds and groups only, calculated separately.",missing=missing)
+print("paired scene rows started",flush=True)
+doc['per_seed']=calc(x,fold,groups,sets,report,'own')
+doc['common_eligible']=list(common_groups)
+if common_groups:doc['common_only']=calc(x.mean(0,keepdims=True),fold[:1],common_groups,sets,lambda y:summarize(y[0]),'common')
+payload=json.dumps(doc,ensure_ascii=False,allow_nan=False,indent=1).encode()
+with O.open('xb') as f:
+ f.write(payload);f.flush();os.fsync(f.fileno());os.fchmod(f.fileno(),0o400)
+print("restricted table sealed",flush=True)
+print("shared gate table",bool(common_groups),"leave undefined",any(v['eligible']!=n for t in doc['per_seed'].values() for part in t['cells'].values() for k,h in part.items() if k.startswith('leave_') for v in h))
+
+PY
+date -Is

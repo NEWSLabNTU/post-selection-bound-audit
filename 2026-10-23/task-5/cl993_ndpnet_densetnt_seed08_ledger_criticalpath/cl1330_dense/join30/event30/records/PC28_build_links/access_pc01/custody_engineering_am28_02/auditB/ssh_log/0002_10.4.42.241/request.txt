@@ -1,0 +1,211 @@
+set -eu
+umask 077
+ulimit -c 0
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 BLIS_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=''
+exec nice -n 18 ionice -c 2 -n 7 /mnt/evo/thsxw/unitraj_av2_v1/env/miniforge3/envs/unitraj_cu128/bin/python -IB -X utf8 - <<'DT6'
+import os,json,hashlib,sys,math
+from pathlib import Path
+import numpy as np
+root=Path('/home/thsxw/womd_recv_v1/DenseTNT_CL1330_T1')
+sc=root/'restricted'
+feat=Path('/mnt/evo/thsxw/cl1137_reader_real_inputs/k31_a.jsonl')
+seeds=['20261006','20261007','20261008']
+def fetch():
+    global phase
+    phase='history'
+    hist={}
+    sha=hashlib.sha256()
+    with feat.open('rb') as f:
+        for line in f:
+            sha.update(line)
+            a=json.loads(line)
+            hist[a['id']]=(a['speed'],a['fold'],a['eligible_context'])
+    if sha.hexdigest()!='74e266244df5e42b5fa10d1b4eca13f2cda39b37f23d7682f9bb2ae2a9609855':raise ValueError('features')
+    X=[]
+    keys=None
+    phase='saved-scores'
+    for seed in seeds:
+        values=[]
+        order=[]
+        with (sc/seed/'actions.jsonl').open('rb') as f:
+            for line in f:
+                a=json.loads(line)
+                v=a['F0-29']
+                c=v['C_eval']
+                extra=v['other_totals']
+                key=a['id']
+                speed,fold,ok=hist[key]
+                if a['fold']!=fold:raise ValueError('fold')
+                order.append(key)
+                values.append([0.,v['W4'],extra.get('M1',np.nan)-c,extra.get('M2',np.nan)-c,extra['CG|F0']-c,v['W1']])
+        if keys is None:keys=order
+        if keys!=order or len(set(order))!=len(order):raise ValueError('axis')
+        X.append(values)
+    if len(keys)!=5858:raise ValueError('length')
+    return np.array(X),np.array([hist[k][0] for k in keys]),np.array([hist[k][1] for k in keys]),np.array([hist[k][2] for k in keys],bool)
+def layer(speed,fold,support):
+    out=np.empty(len(speed),dtype=int)
+    for f in np.unique(fold):
+        use=(fold!=f)&support
+        cuts=np.quantile(speed[use],[k/10 for k in range(1,10)])
+        out[fold==f]=np.searchsorted(cuts,speed[fold==f],side='right')
+    return out
+
+def exact(V):
+    # Common power-of-two scale for comparison, including exact ties.
+    a=[[float(x).as_integer_ratio() for x in row] for row in V]
+    scale=max(d for row in a for n,d in row)
+    return np.array([[n*(scale//d) for n,d in row] for row in a],dtype=object)
+
+def choose(T,X):
+    return X[:,np.argmax(T.sum(0))]
+
+def same(T,X,z):
+    r=np.empty(len(z))
+    for g in np.unique(z):
+        m=z==g
+        r[m]=choose(T[m],X[m])
+    return r
+
+def loo(T,X,z,fold,arms):
+    r=np.full(len(z),np.nan)
+    rec=[]
+    for f in np.unique(fold):
+        for g in range(1+int(z.max())):
+            i=np.flatnonzero((fold==f)&(z==g))
+            m=len(i)
+            cell=dict(fold=int(f),group=int(g),scenes=m)
+            rec.append(cell)
+            if m<=1:
+                cell.update(state='empty' if not m else 'no other same-fold scene',stable_fraction=None)
+                continue
+            total=T[i].sum(0)
+            best=int(total.argmax())
+            winners=(total-T[i]).argmax(1)
+            r[i]=X[i,winners]
+            cell.update(state='defined',full_winner=arms[best],stable_fraction=float(np.mean(winners==best)),all_unchanged=bool(np.all(winners==best)))
+    return r,rec
+
+def run():
+    global phase
+    V,speed,fold,support=fetch()
+    phase='strata'
+    n=len(fold)
+    strata=layer(speed,fold,support)
+    groups={'speed2':(strata>=3).astype(int),'speed3':np.searchsorted([3,7],strata,side='right'),'speed10_appendix':strata}
+    sets={'standard':[0,1,4,5]}
+    if np.isfinite(V[:,:,2:4]).all():sets['extended_appendix']=list(range(6))
+    armnames=['hold','N6','M1','M2','CG(F0)','S']
+    out=dict(model='DenseTNT',domain='WOMD',kind='post-read descriptive only',view='F0-29',unit='mm, gain from calibrated start, larger better',n=n,
+      axes='original scene order, equal scene weights including closed gates, same folds and strata across seeds',
+      strata='P10: train on other outer folds with replacements, linear deciles, right; speed2 0-2/3-9, speed3 0-2/3-6/7-9, speed10 appendix',
+      A1='same-set upper space only',A2='leave one scenario out within outer fold. stable_fraction compares against full fold cell winner. no imputation or reweighting.',
+      A3='reference only; numpy PCG64 SeedSequence([20270101,6,group ordinal 2/3/10,unit seed number or 0 for shared]); 200 permutations within unit, identical labels across arm sets, equal-seed averages paired by iteration; linear q975',
+      paired='original PCG64(20261115), 2000+18000 shared scene rows; fixed rules, A95 linear percentiles',
+      gate_partitions='S stored; N6 and CG true per-scene gates not recorded; no proxy',
+      layers={},cells={},shuffle={})
+    point={}
+    bands={}
+    drawRef={}
+    def record(k,v,band=False):
+        point[k]=v
+        if band:bands[k]=v
+    phase='selection'
+    unitnames=seeds+['common_table_appendix']
+    tables=[exact(v[:,sets['standard']]) if len(sets)==1 else exact(v) for v in V]
+    for ix,unit in enumerate(unitnames):
+        X=V[ix] if ix<3 else V.mean(0)
+        T=tables[ix] if ix<3 else exact(X[:,sets['standard']] if len(sets)==1 else X)
+        # For shared choices compare sums of seed gains before any rounding of the mean.
+        if ix==3:
+            den=max(float(x).as_integer_ratio()[1] for x in V[:, :, list(range(6)) if len(sets)>1 else sets['standard']].flat)
+            T=np.zeros_like(tables[0])
+            for v in V:
+                for j,c in enumerate(range(6) if len(sets)>1 else sets['standard']):
+                    T[:,j]+=np.array([a*(den//b) for a,b in (float(x).as_integer_ratio() for x in v[:,c])],dtype=object)
+        S=X[:,-1]
+        for name,cols in sets.items():
+            label=unit+'/'+name+'/'
+            for arms,ids in [('D',cols[:-1]),('A',cols)]:
+                p=label+arms+'/'
+                Z=X[:,ids]
+                I=T[:,ids] if len(sets)>1 else T[:,:len(ids)]
+                names=[armnames[j] for j in ids]
+                fix=choose(I,Z)
+                hindsight=Z.max(1)
+                for key,v in [('fixed',fix),('window',hindsight)]:
+                    record(p+'A1/'+key,v)
+                    record(p+'A1/'+key+'-S',v-S)
+                locked,stats=loo(I,Z,np.zeros(n,dtype=int),fold,names)
+                out['cells'][p+'fixed']=stats
+                record(p+'A2/fixed-S',locked-S,True)
+                for group,z in groups.items():
+                    upper=same(I,Z,z)
+                    record(p+'A1/'+group,upper)
+                    record(p+'A1/'+group+'-S',upper-S)
+                    switched,stats=loo(I,Z,z,fold,names)
+                    out['cells'][p+group]=stats
+                    record(p+'A2/'+group+'-S',switched-S,True)
+                    record(p+'A2/'+group+'-fixed',switched-locked,True)
+            for key in ['fixed','window',*groups]:
+                record(label+'A-D/A1/'+key,point[label+'A/A1/'+key]-point[label+'D/A1/'+key])
+            for group in groups:
+                record(label+'A-D/A2/'+group,point[label+'A/A2/'+group+'-S']-point[label+'D/A2/'+group+'-S'],True)
+        phase='permutation'
+        for group,z in groups.items():
+            rng=np.random.Generator(np.random.PCG64(np.random.SeedSequence([20270101,6,int(z.max())+1,int(unit) if ix<3 else 0])))
+            for i in range(200):
+                q=rng.permutation(z)
+                sums=np.stack([np.bincount(q,weights=col) for col in X.T],axis=1)
+                for name,cols in sets.items():
+                    for arms,ids in [('D',cols[:-1]),('A',cols)]:
+                        k=unit+'/'+name+'/'+arms+'/'+group
+                        drawRef.setdefault(k,[]).append(float(sums[:,ids].max(1).sum()/n))
+    for k in list(out['cells']):
+        if k.startswith(seeds[0]+'/'):
+            tail=k[len(seeds[0]):]
+            rows=[]
+            for cells in zip(*(out['cells'][s+tail] for s in seeds)):
+                p=cells[0]
+                vals=[c['stable_fraction'] for c in cells]
+                rows.append(dict(fold=p['fold'],group=p['group'],scenes=p['scenes'],state=p['state'],stable_fraction=None if None in vals else float(np.mean(vals))))
+            out['cells']['equal_seed_mean'+tail]=rows
+    for k in list(point):
+        if k.startswith(seeds[0]+'/'):
+            tail=k[len(seeds[0]):]
+            record('equal_seed_mean'+tail,np.mean([point[s+tail] for s in seeds],0),k in bands)
+    for k in list(drawRef):
+        if k.startswith(seeds[0]+'/'):
+            tail=k[len(seeds[0]):]
+            drawRef['equal_seed_mean'+tail]=np.mean([drawRef[s+tail] for s in seeds],0)
+    for k,v in drawRef.items():
+        out['shuffle'][k]=dict(mean=float(np.mean(v)),q975=float(np.quantile(v,.975)))
+    for k,v in point.items():
+        miss=int(np.isnan(v).sum())
+        out['layers'][k]=dict(unassigned=miss,point=None if miss else float(v.mean()))
+    phase='paired'
+    rng=np.random.Generator(np.random.PCG64(20261115))
+    good=[k for k,v in bands.items() if np.isfinite(v).all()]
+    mat=np.ascontiguousarray(np.stack([bands[k] for k in good],axis=1))
+    paired=np.empty((20000,len(good)))
+    for b,e in ((0,2000),(2000,20000)):
+        for i in range(b,e,100):
+            idx=rng.integers(0,n,size=(100,n))
+            counts=np.bincount((idx+n*np.arange(100)[:,None]).ravel(),minlength=100*n).reshape(100,n)
+            paired[i:i+100]=(counts@mat)/n
+    for k,v in zip(good,np.quantile(paired,[.025,.975],axis=0).T):
+        out['layers'][k]['A95']=v.tolist()
+    phase='save'
+    doc=json.dumps(out,allow_nan=False,separators=(',',':')).encode()
+    dest=root.parent/'DenseTNT_WOMD_method_0102'
+    dest.mkdir(mode=0o700,exist_ok=True)
+    with (dest/'description_r1.json').open('xb') as f:
+        f.write(doc)
+    print('STATUS finished', 'extended' if len(sets)==2 else 'base only','undefined noted' if len(good)<len(bands) else 'complete rules')
+phase='setup'
+try:
+    run()
+except Exception as e:
+    print('STATUS stopped',phase,type(e).__name__,sys.exc_info()[2].tb_next.tb_lineno)
+    sys.exit(1)
+DT6
